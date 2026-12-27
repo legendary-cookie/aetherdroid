@@ -1,0 +1,1330 @@
+//! Agent concurrency coordinator (concurrent Observe + per-instance serialized DeviceControl),
+//! structured visual automation workflows (conditions, loops, schedules, crash recovery),
+//! and opt-in local OCR / VLM provider traits.
+
+use crate::accessibility::{
+    find_actionable_node_by_text, find_nodes_by_text, parse_uiautomator_xml,
+};
+use crate::policy::{
+    constant_time_eq, sha256_hex, ActionAuditEntry, ActionAuditLedger, AgentAccessClass,
+    AgentConfig, AgentError, AgentResult, AgentScope, AgentTokenGrant, CommandPolicy,
+    EmergencyStop, RateLimiter, SecretGuard,
+};
+use aetherdroid_contracts::{
+    AppHealthReport, AppHealthStatus, AutomationProvider, BackendHealth, BackendInstanceHandle,
+    DisplayFrame, DisplayProvider, GuestIntegrationProvider, InputCommand, InputProvider,
+    InstalledAppInfo, MouseButtonKind, MultiTouchPoint, RuntimeBackend, TouchPhase, UiNode,
+};
+use chrono::{DateTime, Utc};
+use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+use tokio::sync::{broadcast, Mutex as AsyncMutex, Semaphore};
+use uuid::Uuid;
+
+pub const MAX_APPROVED_APK_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
+
+// ============================================================================
+// Opt-in Local OCR & VLM Provider Traits (Zero Bundled Weights)
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OcrDetection {
+    pub text: String,
+    pub confidence: f32,
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+pub trait OcrProvider: Send + Sync {
+    fn provider_name(&self) -> &'static str;
+    fn recognize_text(&self, frame: &DisplayFrame) -> AgentResult<Vec<OcrDetection>>;
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VlmAnalysis {
+    pub summary: String,
+    pub suggested_action: Option<String>,
+    pub model_name: String,
+}
+
+pub trait VlmProvider: Send + Sync {
+    fn provider_name(&self) -> &'static str;
+    fn analyze_screen(&self, frame: &DisplayFrame, prompt: &str) -> AgentResult<VlmAnalysis>;
+}
+
+// ============================================================================
+// Structured Visual Workflow & Scheduler Types
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum WorkflowStep {
+    Tap {
+        x: i32,
+        y: i32,
+    },
+    TapText {
+        query: String,
+    },
+    MultiTouch {
+        points: Vec<MultiTouchPoint>,
+    },
+    Swipe {
+        x1: i32,
+        y1: i32,
+        x2: i32,
+        y2: i32,
+        duration_ms: u32,
+    },
+    Key {
+        keycode: u32,
+    },
+    TypeText {
+        text: String,
+    },
+    MouseClick {
+        x: i32,
+        y: i32,
+        button: MouseButtonKind,
+    },
+    WaitMs {
+        ms: u64,
+    },
+    LaunchApp {
+        package_name: String,
+    },
+    CheckHealthAndRecover {
+        package_name: String,
+        restart_if_crashed: bool,
+    },
+    IfTextPresent {
+        query: String,
+        then_steps: Vec<WorkflowStep>,
+        else_steps: Vec<WorkflowStep>,
+    },
+    Loop {
+        iterations: u32,
+        body: Vec<WorkflowStep>,
+    },
+    CaptureScreen,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkflowDefinition {
+    pub name: String,
+    pub instance_id: Uuid,
+    pub max_steps: Option<usize>,
+    pub steps: Vec<WorkflowStep>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkflowRunReport {
+    pub run_id: Uuid,
+    pub workflow_name: String,
+    pub instance_id: Uuid,
+    pub steps_executed: usize,
+    pub recoveries_triggered: u32,
+    pub completed: bool,
+    pub aborted_by_emergency_stop: bool,
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScheduledWorkflow {
+    pub id: Uuid,
+    pub workflow: WorkflowDefinition,
+    pub interval_secs: u64,
+    pub enabled: bool,
+    pub last_run_at: Option<DateTime<Utc>>,
+}
+
+impl ScheduledWorkflow {
+    pub fn is_due(&self, now: DateTime<Utc>) -> bool {
+        if !self.enabled || self.interval_secs == 0 {
+            return false;
+        }
+        match self.last_run_at {
+            None => true,
+            Some(prev) => (now - prev).num_seconds() >= self.interval_secs as i64,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentEvent {
+    pub timestamp: DateTime<Utc>,
+    pub kind: String,
+    pub instance_id: Option<Uuid>,
+    pub agent_id: String,
+    pub detail: String,
+}
+
+// ============================================================================
+// Unified Agent Coordinator
+// ============================================================================
+
+/// Combined backend trait bound satisfied by `MockRuntimeHarness` and production daemon adapters.
+pub trait AgentBackend:
+    RuntimeBackend + InputProvider + DisplayProvider + AutomationProvider + GuestIntegrationProvider
+{
+}
+
+impl<T> AgentBackend for T where
+    T: RuntimeBackend
+        + InputProvider
+        + DisplayProvider
+        + AutomationProvider
+        + GuestIntegrationProvider
+{
+}
+
+pub struct AgentCoordinator<B: AgentBackend> {
+    config: RwLock<AgentConfig>,
+    backend: Arc<B>,
+    tokens: RwLock<Vec<AgentTokenGrant>>,
+    global_slots: Arc<Semaphore>,
+    device_locks: RwLock<HashMap<Uuid, Arc<AsyncMutex<()>>>>,
+    rate_limiter: RateLimiter,
+    secret_guard: Arc<SecretGuard>,
+    audit: ActionAuditLedger,
+    emergency_stop: Arc<EmergencyStop>,
+    events_tx: broadcast::Sender<AgentEvent>,
+}
+
+impl<B: AgentBackend + 'static> AgentCoordinator<B> {
+    pub fn new(config: AgentConfig, backend: Arc<B>) -> Self {
+        let secret_guard = Arc::new(SecretGuard::default());
+        let audit = ActionAuditLedger::new(config.audit_log_path.clone(), secret_guard.clone());
+        let max_conc = config.max_concurrent_ops.clamp(1, 32);
+        let (events_tx, _) = broadcast::channel(256);
+        Self {
+            config: RwLock::new(config),
+            backend,
+            tokens: RwLock::new(Vec::new()),
+            global_slots: Arc::new(Semaphore::new(max_conc)),
+            device_locks: RwLock::new(HashMap::new()),
+            rate_limiter: RateLimiter::default(),
+            secret_guard,
+            audit,
+            emergency_stop: Arc::new(EmergencyStop::new()),
+            events_tx,
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.config.read().enabled
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        self.config.write().enabled = enabled;
+    }
+
+    pub fn register_token(&self, raw_token: &str, grant: AgentTokenGrant) {
+        self.secret_guard.register_secret(raw_token);
+        self.tokens.write().push(grant);
+    }
+
+    pub fn authenticate(&self, raw_token: &str) -> AgentResult<AgentTokenGrant> {
+        if !self.is_enabled() {
+            return Err(AgentError::Disabled);
+        }
+        let hash = sha256_hex(raw_token.as_bytes());
+        self.tokens
+            .read()
+            .iter()
+            .find(|g| !g.revoked && constant_time_eq(g.token_sha256.as_bytes(), hash.as_bytes()))
+            .cloned()
+            .ok_or(AgentError::Unauthorized)
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<AgentEvent> {
+        self.events_tx.subscribe()
+    }
+
+    pub fn grant_can_view_event(grant: &AgentTokenGrant, evt: &AgentEvent) -> bool {
+        if !grant.has_scope(AgentScope::Observe) {
+            return false;
+        }
+        match evt.instance_id {
+            Some(id) => grant.allows_instance(id),
+            None => grant.has_scope(AgentScope::Admin) && grant.allowed_instances.is_empty(),
+        }
+    }
+
+    /// Return recent audit entries filtered strictly by the caller's `Observe` scope and instance grants.
+    pub fn recent_audit_for_grant(
+        &self,
+        grant: &AgentTokenGrant,
+        limit: usize,
+    ) -> AgentResult<Vec<ActionAuditEntry>> {
+        if !grant.has_scope(AgentScope::Observe) {
+            return Err(AgentError::PermissionDenied(AgentScope::Observe));
+        }
+        let is_global_admin =
+            grant.has_scope(AgentScope::Admin) && grant.allowed_instances.is_empty();
+        let all = self.audit.recent(limit.saturating_mul(4).max(100));
+        let filtered = all
+            .into_iter()
+            .filter(|e| match e.instance_id {
+                Some(id) => grant.allows_instance(id),
+                None => is_global_admin,
+            })
+            .take(limit)
+            .collect();
+        Ok(filtered)
+    }
+
+    pub fn recent_audit(&self, limit: usize) -> Vec<ActionAuditEntry> {
+        self.audit.recent(limit)
+    }
+
+    pub fn emergency_stop_active(&self) -> bool {
+        self.emergency_stop.is_triggered()
+    }
+
+    /// Trigger global (`instance_id = None`, requires global `Admin`) or instance-scoped
+    /// (`instance_id = Some(id)`, requires `Input`/`AppManage`/`AutomationRun`/`Admin` on that instance)
+    /// Emergency Stop, acquiring per-instance device locks before calling `release_all` so no
+    /// in-flight control call can land after release.
+    pub async fn trigger_emergency_stop(
+        &self,
+        grant: &AgentTokenGrant,
+        instance_id: Option<Uuid>,
+    ) -> AgentResult<()> {
+        let recorded_scope = match instance_id {
+            None => {
+                if !(grant.has_scope(AgentScope::Admin) && grant.allowed_instances.is_empty()) {
+                    return Err(AgentError::PermissionDenied(AgentScope::Admin));
+                }
+                AgentScope::Admin
+            }
+            Some(id) => {
+                if !grant.allows_instance(id) {
+                    return Err(AgentError::PermissionDenied(AgentScope::Input));
+                }
+                if grant.has_scope(AgentScope::Admin) {
+                    AgentScope::Admin
+                } else if grant.has_scope(AgentScope::Input) {
+                    AgentScope::Input
+                } else if grant.has_scope(AgentScope::AutomationRun) {
+                    AgentScope::AutomationRun
+                } else if grant.has_scope(AgentScope::AppManage) {
+                    AgentScope::AppManage
+                } else {
+                    return Err(AgentError::PermissionDenied(AgentScope::Input));
+                }
+            }
+        };
+
+        let targets: Vec<Uuid> = match instance_id {
+            None => {
+                self.emergency_stop.trigger();
+                let backend = self.backend.clone();
+                tokio::task::spawn_blocking(move || backend.list_running())
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|h| h.instance_id)
+                    .collect()
+            }
+            Some(id) => {
+                self.emergency_stop.trigger_instance(id);
+                vec![id]
+            }
+        };
+
+        // Acquire each target's per-instance device lock so any in-flight DeviceControl completes
+        // BEFORE release_all executes (preventing late input after release).
+        for tid in targets {
+            let _dev_guard = self.device_mutex(tid).lock_owned().await;
+            let backend = self.backend.clone();
+            let _ = tokio::task::spawn_blocking(move || backend.release_all(tid)).await;
+        }
+
+        let detail = match instance_id {
+            None => "global kill switch triggered; all workflows halted and inputs released",
+            Some(_) => "instance-scoped emergency stop triggered; active inputs released",
+        };
+        self.emit_event(
+            "emergency_stop.triggered",
+            instance_id,
+            &grant.agent_id,
+            detail,
+        );
+        self.audit.record(ActionAuditEntry {
+            timestamp: Utc::now(),
+            agent_id: grant.agent_id.clone(),
+            instance_id,
+            scope: recorded_scope,
+            action: "emergency_stop".into(),
+            allowed: true,
+            duration_ms: 0,
+            detail: detail.into(),
+        });
+        Ok(())
+    }
+
+    pub fn reset_emergency_stop(&self, grant: &AgentTokenGrant) -> AgentResult<()> {
+        if !(grant.has_scope(AgentScope::Admin) && grant.allowed_instances.is_empty()) {
+            return Err(AgentError::PermissionDenied(AgentScope::Admin));
+        }
+        self.emergency_stop.reset();
+        self.emit_event(
+            "emergency_stop.reset",
+            None,
+            &grant.agent_id,
+            "Owner reset emergency stop",
+        );
+        Ok(())
+    }
+
+    fn device_mutex(&self, instance_id: Uuid) -> Arc<AsyncMutex<()>> {
+        if let Some(m) = self.device_locks.read().get(&instance_id) {
+            return m.clone();
+        }
+        let mut map = self.device_locks.write();
+        map.entry(instance_id)
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone()
+    }
+
+    fn check_gate(
+        &self,
+        grant: &AgentTokenGrant,
+        required_scope: AgentScope,
+        instance_id: Option<Uuid>,
+        sensitive_payload: Option<&str>,
+    ) -> AgentResult<()> {
+        if !self.is_enabled() {
+            return Err(AgentError::Disabled);
+        }
+        if self.emergency_stop.is_stopped_for(instance_id) {
+            return Err(AgentError::EmergencyStopped);
+        }
+        if !grant.has_scope(required_scope) {
+            self.audit.record(ActionAuditEntry {
+                timestamp: Utc::now(),
+                agent_id: grant.agent_id.clone(),
+                instance_id,
+                scope: required_scope,
+                action: "scope_check".into(),
+                allowed: false,
+                duration_ms: 0,
+                detail: format!("missing scope {required_scope:?}"),
+            });
+            return Err(AgentError::PermissionDenied(required_scope));
+        }
+        if let Some(id) = instance_id {
+            if !grant.allows_instance(id) {
+                return Err(AgentError::PermissionDenied(required_scope));
+            }
+        }
+        if let Some(payload) = sensitive_payload {
+            self.secret_guard.ensure_clean(payload)?;
+        }
+        let max_rpm = self.config.read().max_actions_per_minute;
+        self.rate_limiter
+            .check_and_record(&grant.agent_id, max_rpm)?;
+        Ok(())
+    }
+
+    fn emit_event(&self, kind: &str, instance_id: Option<Uuid>, agent_id: &str, detail: &str) {
+        let _ = self.events_tx.send(AgentEvent {
+            timestamp: Utc::now(),
+            kind: kind.to_string(),
+            instance_id,
+            agent_id: agent_id.to_string(),
+            detail: self.secret_guard.redact(detail),
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_guarded<T, F>(
+        &self,
+        grant: &AgentTokenGrant,
+        scope: AgentScope,
+        access: AgentAccessClass,
+        instance_id: Option<Uuid>,
+        action_name: &str,
+        payload_check: Option<&str>,
+        f: F,
+    ) -> AgentResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&B) -> AgentResult<T> + Send + 'static,
+    {
+        self.check_gate(grant, scope, instance_id, payload_check)?;
+        let t0 = Instant::now();
+        // Acquire per-instance device lock FIRST so queued work on one slow instance never
+        // starves global concurrency slots for unrelated instances.
+        let _dev_guard = if access == AgentAccessClass::DeviceControl {
+            if let Some(id) = instance_id {
+                Some(self.device_mutex(id).lock_owned().await)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let _global = self
+            .global_slots
+            .acquire()
+            .await
+            .map_err(|_| AgentError::InvalidInput("coordinator shutting down".into()))?;
+
+        if self.emergency_stop.is_stopped_for(instance_id) {
+            return Err(AgentError::EmergencyStopped);
+        }
+
+        let backend = self.backend.clone();
+        let res = tokio::task::spawn_blocking(move || f(&backend))
+            .await
+            .map_err(|e| AgentError::InvalidInput(format!("backend worker task failed: {e}")))?;
+        let dur = t0.elapsed().as_millis() as u64;
+        self.audit.record(ActionAuditEntry {
+            timestamp: Utc::now(),
+            agent_id: grant.agent_id.clone(),
+            instance_id,
+            scope,
+            action: action_name.to_string(),
+            allowed: res.is_ok(),
+            duration_ms: dur,
+            detail: match &res {
+                Ok(_) => "ok".into(),
+                Err(e) => e.to_string(),
+            },
+        });
+        if res.is_ok() {
+            self.emit_event("action.executed", instance_id, &grant.agent_id, action_name);
+        }
+        res
+    }
+
+    // ---- Core Public Operations ----
+
+    pub async fn list_instances(
+        &self,
+        grant: &AgentTokenGrant,
+    ) -> AgentResult<Vec<BackendInstanceHandle>> {
+        let grant_clone = grant.clone();
+        self.run_guarded(
+            grant,
+            AgentScope::Observe,
+            AgentAccessClass::Observe,
+            None,
+            "list_instances",
+            None,
+            move |b| {
+                Ok(b.list_running()
+                    .into_iter()
+                    .filter(|h| grant_clone.allows_instance(h.instance_id))
+                    .collect())
+            },
+        )
+        .await
+    }
+
+    pub async fn list_apps(
+        &self,
+        grant: &AgentTokenGrant,
+        instance_id: Uuid,
+    ) -> AgentResult<Vec<InstalledAppInfo>> {
+        self.run_guarded(
+            grant,
+            AgentScope::Observe,
+            AgentAccessClass::Observe,
+            Some(instance_id),
+            "list_apps",
+            None,
+            move |b| Ok(b.list_apps(instance_id)?),
+        )
+        .await
+    }
+
+    pub async fn install_apk(
+        &self,
+        grant: &AgentTokenGrant,
+        instance_id: Uuid,
+        apk_path: &Path,
+    ) -> AgentResult<String> {
+        let approved_root = self.config.read().approved_apk_root.clone();
+        let canonical_apk = validate_approved_apk_path(approved_root.as_deref(), apk_path)?;
+        let p_str = canonical_apk.to_string_lossy().to_string();
+        self.run_guarded(
+            grant,
+            AgentScope::AppManage,
+            AgentAccessClass::DeviceControl,
+            Some(instance_id),
+            "install_apk",
+            Some(&p_str),
+            move |b| Ok(b.install_apk(instance_id, &canonical_apk)?),
+        )
+        .await
+    }
+
+    pub async fn launch_app(
+        &self,
+        grant: &AgentTokenGrant,
+        instance_id: Uuid,
+        package_name: &str,
+    ) -> AgentResult<()> {
+        CommandPolicy::validate_package_name(package_name)?;
+        let pkg = package_name.to_string();
+        self.run_guarded(
+            grant,
+            AgentScope::AppManage,
+            AgentAccessClass::DeviceControl,
+            Some(instance_id),
+            "launch_app",
+            Some(package_name),
+            move |b| Ok(b.launch_app(instance_id, &pkg)?),
+        )
+        .await
+    }
+
+    pub async fn stop_app(
+        &self,
+        grant: &AgentTokenGrant,
+        instance_id: Uuid,
+        package_name: &str,
+    ) -> AgentResult<()> {
+        CommandPolicy::validate_package_name(package_name)?;
+        let pkg = package_name.to_string();
+        self.run_guarded(
+            grant,
+            AgentScope::AppManage,
+            AgentAccessClass::DeviceControl,
+            Some(instance_id),
+            "stop_app",
+            Some(package_name),
+            move |b| Ok(b.stop_app(instance_id, &pkg)?),
+        )
+        .await
+    }
+
+    pub async fn capture_screen(
+        &self,
+        grant: &AgentTokenGrant,
+        instance_id: Uuid,
+    ) -> AgentResult<DisplayFrame> {
+        self.run_guarded(
+            grant,
+            AgentScope::Observe,
+            AgentAccessClass::Observe,
+            Some(instance_id),
+            "capture_screen",
+            None,
+            move |b| Ok(b.capture_frame(instance_id)?),
+        )
+        .await
+    }
+
+    pub async fn read_accessibility_tree(
+        &self,
+        grant: &AgentTokenGrant,
+        instance_id: Uuid,
+    ) -> AgentResult<Vec<UiNode>> {
+        let xml = self
+            .run_guarded(
+                grant,
+                AgentScope::Observe,
+                AgentAccessClass::Observe,
+                Some(instance_id),
+                "read_accessibility_tree",
+                None,
+                move |b| Ok(b.dump_accessibility_xml(instance_id)?),
+            )
+            .await?;
+        Ok(parse_uiautomator_xml(&xml))
+    }
+
+    pub async fn send_input(
+        &self,
+        grant: &AgentTokenGrant,
+        instance_id: Uuid,
+        cmd: InputCommand,
+    ) -> AgentResult<()> {
+        let check_text = match &cmd {
+            InputCommand::TypeText { text } => Some(text.clone()),
+            _ => None,
+        };
+        self.run_guarded(
+            grant,
+            AgentScope::Input,
+            AgentAccessClass::DeviceControl,
+            Some(instance_id),
+            "send_input",
+            check_text.as_deref(),
+            move |b| Ok(b.send_input(instance_id, cmd)?),
+        )
+        .await
+    }
+
+    /// Execute an atomic sequence of inputs (e.g. Key Down+Up, Mouse Down+Up) under ONE permit,
+    /// ONE rate-limit token, and ONE per-instance device lock, calling `release_all` on any error.
+    pub async fn send_input_sequence_atomic(
+        &self,
+        grant: &AgentTokenGrant,
+        instance_id: Uuid,
+        action_name: &str,
+        cmds: Vec<InputCommand>,
+    ) -> AgentResult<()> {
+        for cmd in &cmds {
+            if let InputCommand::TypeText { text } = cmd {
+                self.secret_guard.ensure_clean(text)?;
+            }
+        }
+        self.run_guarded(
+            grant,
+            AgentScope::Input,
+            AgentAccessClass::DeviceControl,
+            Some(instance_id),
+            action_name,
+            None,
+            move |b| {
+                for cmd in cmds {
+                    if let Err(err) = b.send_input(instance_id, cmd) {
+                        let _ = b.release_all(instance_id);
+                        return Err(AgentError::Provider(err));
+                    }
+                }
+                Ok(())
+            },
+        )
+        .await
+    }
+
+    pub async fn press_key(
+        &self,
+        grant: &AgentTokenGrant,
+        instance_id: Uuid,
+        keycode: u32,
+    ) -> AgentResult<()> {
+        self.send_input_sequence_atomic(
+            grant,
+            instance_id,
+            "press_key",
+            vec![
+                InputCommand::Key {
+                    keycode,
+                    down: true,
+                },
+                InputCommand::Key {
+                    keycode,
+                    down: false,
+                },
+            ],
+        )
+        .await
+    }
+
+    pub async fn mouse_click(
+        &self,
+        grant: &AgentTokenGrant,
+        instance_id: Uuid,
+        x: i32,
+        y: i32,
+        button: MouseButtonKind,
+    ) -> AgentResult<()> {
+        self.send_input_sequence_atomic(
+            grant,
+            instance_id,
+            "mouse_click",
+            vec![
+                InputCommand::MouseClick {
+                    x,
+                    y,
+                    button,
+                    down: true,
+                },
+                InputCommand::MouseClick {
+                    x,
+                    y,
+                    button,
+                    down: false,
+                },
+            ],
+        )
+        .await
+    }
+
+    pub async fn tap_text(
+        &self,
+        grant: &AgentTokenGrant,
+        instance_id: Uuid,
+        query: &str,
+    ) -> AgentResult<(i32, i32)> {
+        self.check_gate(grant, AgentScope::Input, Some(instance_id), Some(query))?;
+        let nodes = self.read_accessibility_tree(grant, instance_id).await?;
+        let target = find_actionable_node_by_text(&nodes, query).ok_or_else(|| {
+            AgentError::InvalidInput(format!("enabled text `{query}` not found on screen"))
+        })?;
+        let (cx, cy) = target.bounds.center();
+        self.send_input(
+            grant,
+            instance_id,
+            InputCommand::TouchBatch {
+                points: vec![
+                    MultiTouchPoint {
+                        pointer_id: 0,
+                        x: cx,
+                        y: cy,
+                        pressure: 255,
+                        phase: TouchPhase::Down,
+                    },
+                    MultiTouchPoint {
+                        pointer_id: 0,
+                        x: cx,
+                        y: cy,
+                        pressure: 0,
+                        phase: TouchPhase::Up,
+                    },
+                ],
+            },
+        )
+        .await?;
+        Ok((cx, cy))
+    }
+
+    pub async fn check_app_health(
+        &self,
+        grant: &AgentTokenGrant,
+        instance_id: Uuid,
+        package_name: &str,
+    ) -> AgentResult<AppHealthReport> {
+        CommandPolicy::validate_package_name(package_name)?;
+        let pkg = package_name.to_string();
+        self.run_guarded(
+            grant,
+            AgentScope::Observe,
+            AgentAccessClass::Observe,
+            Some(instance_id),
+            "check_app_health",
+            Some(package_name),
+            move |b| Ok(b.check_app_health(instance_id, &pkg)?),
+        )
+        .await
+    }
+
+    pub async fn recover_app(
+        &self,
+        grant: &AgentTokenGrant,
+        instance_id: Uuid,
+        package_name: &str,
+    ) -> AgentResult<AppHealthReport> {
+        CommandPolicy::validate_package_name(package_name)?;
+        let pkg = package_name.to_string();
+        let rep = self
+            .run_guarded(
+                grant,
+                AgentScope::AppManage,
+                AgentAccessClass::DeviceControl,
+                Some(instance_id),
+                "recover_app",
+                Some(package_name),
+                move |b| {
+                    b.restart_app(instance_id, &pkg)?;
+                    Ok(b.check_app_health(instance_id, &pkg)?)
+                },
+            )
+            .await?;
+        self.emit_event(
+            "app.recovered",
+            Some(instance_id),
+            &grant.agent_id,
+            package_name,
+        );
+        Ok(rep)
+    }
+
+    pub async fn get_performance(
+        &self,
+        grant: &AgentTokenGrant,
+        instance_id: Uuid,
+    ) -> AgentResult<BackendHealth> {
+        self.run_guarded(
+            grant,
+            AgentScope::Observe,
+            AgentAccessClass::Observe,
+            Some(instance_id),
+            "get_performance",
+            None,
+            move |b| Ok(b.health(instance_id)?),
+        )
+        .await
+    }
+
+    /// Execute a structured visual workflow under explicit step budgets, per-instance serialization,
+    /// automatic crash recovery, monotonic emergency-stop generation tracking, and guaranteed
+    /// lock-ordered input cleanup on BOTH error and stop.
+    pub async fn run_workflow(
+        &self,
+        grant: &AgentTokenGrant,
+        wf: &WorkflowDefinition,
+    ) -> AgentResult<WorkflowRunReport> {
+        self.check_gate(
+            grant,
+            AgentScope::AutomationRun,
+            Some(wf.instance_id),
+            Some(&wf.name),
+        )?;
+        let cfg = self.config.read().clone();
+        let max_steps = wf
+            .max_steps
+            .unwrap_or(cfg.default_max_steps_per_workflow)
+            .min(cfg.hard_max_steps_per_workflow);
+
+        let start_gen = self.emergency_stop.generation();
+        let run_id = Uuid::new_v4();
+        let mut executed = 0usize;
+        let mut recoveries = 0u32;
+        let mut notes = Vec::new();
+        let mut aborted_stop = false;
+
+        let exec_res = self
+            .exec_steps(
+                grant,
+                wf.instance_id,
+                start_gen,
+                &wf.steps,
+                max_steps,
+                &mut executed,
+                &mut recoveries,
+                &mut notes,
+                &mut aborted_stop,
+                0,
+            )
+            .await;
+
+        if aborted_stop || exec_res.is_err() {
+            let _dev_guard = self.device_mutex(wf.instance_id).lock_owned().await;
+            let backend = self.backend.clone();
+            let iid = wf.instance_id;
+            let _ = tokio::task::spawn_blocking(move || backend.release_all(iid)).await;
+        }
+        exec_res?;
+
+        Ok(WorkflowRunReport {
+            run_id,
+            workflow_name: wf.name.clone(),
+            instance_id: wf.instance_id,
+            steps_executed: executed,
+            recoveries_triggered: recoveries,
+            completed: !aborted_stop,
+            aborted_by_emergency_stop: aborted_stop,
+            notes,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_steps<'a>(
+        &'a self,
+        grant: &'a AgentTokenGrant,
+        instance_id: Uuid,
+        start_gen: u64,
+        steps: &'a [WorkflowStep],
+        max_steps: usize,
+        executed: &'a mut usize,
+        recoveries: &'a mut u32,
+        notes: &'a mut Vec<String>,
+        aborted_stop: &'a mut bool,
+        depth: usize,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = AgentResult<()>> + Send + 'a>> {
+        Box::pin(async move {
+            if depth > 6 {
+                return Err(AgentError::InvalidInput(
+                    "workflow nesting exceeds max depth (6)".into(),
+                ));
+            }
+            for step in steps {
+                if self
+                    .emergency_stop
+                    .has_stopped_since(start_gen, Some(instance_id))
+                {
+                    *aborted_stop = true;
+                    return Ok(());
+                }
+                if *executed >= max_steps {
+                    return Err(AgentError::StepBudgetExceeded(max_steps));
+                }
+                *executed += 1;
+
+                match step {
+                    WorkflowStep::Tap { x, y } => {
+                        self.send_input(
+                            grant,
+                            instance_id,
+                            InputCommand::TouchBatch {
+                                points: vec![
+                                    MultiTouchPoint {
+                                        pointer_id: 0,
+                                        x: *x,
+                                        y: *y,
+                                        pressure: 255,
+                                        phase: TouchPhase::Down,
+                                    },
+                                    MultiTouchPoint {
+                                        pointer_id: 0,
+                                        x: *x,
+                                        y: *y,
+                                        pressure: 0,
+                                        phase: TouchPhase::Up,
+                                    },
+                                ],
+                            },
+                        )
+                        .await?;
+                    }
+                    WorkflowStep::TapText { query } => {
+                        let (cx, cy) = self.tap_text(grant, instance_id, query).await?;
+                        notes.push(format!("tapped `{query}` at ({cx}, {cy})"));
+                    }
+                    WorkflowStep::MultiTouch { points } => {
+                        self.send_input(
+                            grant,
+                            instance_id,
+                            InputCommand::TouchBatch {
+                                points: points.clone(),
+                            },
+                        )
+                        .await?;
+                    }
+                    WorkflowStep::Swipe {
+                        x1,
+                        y1,
+                        x2,
+                        y2,
+                        duration_ms,
+                    } => {
+                        self.send_input(
+                            grant,
+                            instance_id,
+                            InputCommand::Swipe {
+                                x1: *x1,
+                                y1: *y1,
+                                x2: *x2,
+                                y2: *y2,
+                                duration_ms: *duration_ms,
+                            },
+                        )
+                        .await?;
+                    }
+                    WorkflowStep::Key { keycode } => {
+                        self.press_key(grant, instance_id, *keycode).await?;
+                    }
+                    WorkflowStep::TypeText { text } => {
+                        self.send_input(
+                            grant,
+                            instance_id,
+                            InputCommand::TypeText { text: text.clone() },
+                        )
+                        .await?;
+                    }
+                    WorkflowStep::MouseClick { x, y, button } => {
+                        self.mouse_click(grant, instance_id, *x, *y, *button)
+                            .await?;
+                    }
+                    WorkflowStep::WaitMs { ms } => {
+                        let mut remaining = (*ms).min(30_000);
+                        let mut rx = self.emergency_stop.subscribe();
+                        while remaining > 0 {
+                            if self
+                                .emergency_stop
+                                .has_stopped_since(start_gen, Some(instance_id))
+                            {
+                                *aborted_stop = true;
+                                return Ok(());
+                            }
+                            let slice = remaining.min(25);
+                            tokio::select! {
+                                _ = tokio::time::sleep(std::time::Duration::from_millis(slice)) => {
+                                    remaining -= slice;
+                                }
+                                _ = rx.changed() => {
+                                    if self.emergency_stop.has_stopped_since(start_gen, Some(instance_id)) {
+                                        *aborted_stop = true;
+                                        return Ok(());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    WorkflowStep::LaunchApp { package_name } => {
+                        self.launch_app(grant, instance_id, package_name).await?;
+                    }
+                    WorkflowStep::CheckHealthAndRecover {
+                        package_name,
+                        restart_if_crashed,
+                    } => {
+                        let health = self
+                            .check_app_health(grant, instance_id, package_name)
+                            .await?;
+                        if matches!(
+                            health.status,
+                            AppHealthStatus::Crashed | AppHealthStatus::NotResponding
+                        ) {
+                            self.emit_event(
+                                "app.crashed",
+                                Some(instance_id),
+                                &grant.agent_id,
+                                package_name,
+                            );
+                            if *restart_if_crashed {
+                                self.recover_app(grant, instance_id, package_name).await?;
+                                *recoveries += 1;
+                                notes.push(format!("recovered crashed app `{package_name}`"));
+                            }
+                        }
+                    }
+                    WorkflowStep::IfTextPresent {
+                        query,
+                        then_steps,
+                        else_steps,
+                    } => {
+                        let nodes = self.read_accessibility_tree(grant, instance_id).await?;
+                        let branch = if !find_nodes_by_text(&nodes, query).is_empty() {
+                            then_steps
+                        } else {
+                            else_steps
+                        };
+                        self.exec_steps(
+                            grant,
+                            instance_id,
+                            start_gen,
+                            branch,
+                            max_steps,
+                            executed,
+                            recoveries,
+                            notes,
+                            aborted_stop,
+                            depth + 1,
+                        )
+                        .await?;
+                    }
+                    WorkflowStep::Loop { iterations, body } => {
+                        for _ in 0..(*iterations).min(200) {
+                            self.exec_steps(
+                                grant,
+                                instance_id,
+                                start_gen,
+                                body,
+                                max_steps,
+                                executed,
+                                recoveries,
+                                notes,
+                                aborted_stop,
+                                depth + 1,
+                            )
+                            .await?;
+                            if *aborted_stop {
+                                break;
+                            }
+                        }
+                    }
+                    WorkflowStep::CaptureScreen => {
+                        let _ = self.capture_screen(grant, instance_id).await?;
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+fn strip_win_verbatim(p: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = p.to_str() {
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    p.to_path_buf()
+}
+
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Strictly confines `install_apk` paths to an explicitly configured `approved_apk_root`,
+/// rejecting network/UNC paths, traversal, symlinks/reparse points, non-`.apk` files,
+/// oversized payloads, and non-ZIP files.
+fn validate_approved_apk_path(
+    approved_root: Option<&Path>,
+    requested: &Path,
+) -> AgentResult<PathBuf> {
+    let Some(root) = approved_root else {
+        return Err(AgentError::PolicyRejected(
+            "APK installation is disabled until `AgentConfig::approved_apk_root` is explicitly configured".into(),
+        ));
+    };
+    let raw = requested.to_string_lossy();
+    if raw.is_empty() || raw.starts_with("\\\\") || raw.starts_with("//") {
+        return Err(AgentError::PolicyRejected(
+            "network/UNC or empty APK path rejected".into(),
+        ));
+    }
+    if requested
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(AgentError::PolicyRejected(
+            "parent-directory traversal in APK path rejected".into(),
+        ));
+    }
+
+    let root_meta = fs::symlink_metadata(root)
+        .map_err(|e| AgentError::PolicyRejected(format!("approved_apk_root unavailable: {e}")))?;
+    if is_symlink_or_reparse(&root_meta) || !root_meta.is_dir() {
+        return Err(AgentError::PolicyRejected(
+            "approved_apk_root must be a regular non-symlink directory".into(),
+        ));
+    }
+    let canonical_root = fs::canonicalize(root)?;
+    let display_root = strip_win_verbatim(&canonical_root);
+
+    let rel_under_root: PathBuf = if !requested.is_absolute() {
+        requested.to_path_buf()
+    } else if let Ok(rel) = requested.strip_prefix(&canonical_root) {
+        rel.to_path_buf()
+    } else if let Ok(rel) = requested.strip_prefix(&display_root) {
+        rel.to_path_buf()
+    } else if let Ok(rel) = requested.strip_prefix(root) {
+        rel.to_path_buf()
+    } else {
+        return Err(AgentError::PolicyRejected(
+            "APK path must reside strictly within approved_apk_root".into(),
+        ));
+    };
+
+    let mut probe = canonical_root.clone();
+    for comp in rel_under_root.components() {
+        match comp {
+            Component::Normal(part) => {
+                probe.push(part);
+                let meta = fs::symlink_metadata(&probe).map_err(|_| {
+                    AgentError::PolicyRejected(
+                        "requested APK does not exist inside approved root".into(),
+                    )
+                })?;
+                if is_symlink_or_reparse(&meta) {
+                    return Err(AgentError::PolicyRejected(
+                        "refusing symlink/reparse point inside approved_apk_root".into(),
+                    ));
+                }
+            }
+            _ => {
+                return Err(AgentError::PolicyRejected(
+                    "invalid path component in APK path".into(),
+                ));
+            }
+        }
+    }
+
+    let canonical_apk = fs::canonicalize(&probe)?;
+    if !canonical_apk.starts_with(&canonical_root) {
+        return Err(AgentError::PolicyRejected(
+            "canonical APK path escaped approved_apk_root".into(),
+        ));
+    }
+    let ext_ok = canonical_apk
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("apk"));
+    if !ext_ok {
+        return Err(AgentError::PolicyRejected(
+            "install_apk accepts only `.apk` files".into(),
+        ));
+    }
+    let meta = fs::symlink_metadata(&canonical_apk)?;
+    if !meta.is_file() || is_symlink_or_reparse(&meta) {
+        return Err(AgentError::PolicyRejected(
+            "APK target must be a regular file".into(),
+        ));
+    }
+    if meta.len() < 4 || meta.len() > MAX_APPROVED_APK_BYTES {
+        return Err(AgentError::PolicyRejected(format!(
+            "APK size {} bytes outside permitted range (4..={MAX_APPROVED_APK_BYTES})",
+            meta.len()
+        )));
+    }
+    let mut magic = [0u8; 4];
+    File::open(&canonical_apk)?.read_exact(&mut magic)?;
+    if &magic != b"PK\x03\x04" {
+        return Err(AgentError::PolicyRejected(
+            "file does not have valid APK/ZIP header magic (`PK\\x03\\x04`)".into(),
+        ));
+    }
+    Ok(canonical_apk)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aetherdroid_contracts::MockRuntimeHarness;
+
+    #[tokio::test]
+    async fn sleeping_workflow_aborts_even_when_emergency_stop_is_immediately_reset() {
+        let harness = Arc::new(MockRuntimeHarness::new());
+        let id = Uuid::new_v4();
+        harness.seed_instance(id, "emulator-5654", 1280, 720);
+        let coord = Arc::new(AgentCoordinator::new(
+            AgentConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            harness.clone(),
+        ));
+        let admin = AgentTokenGrant::from_raw_token(
+            "admin",
+            "tok_admin_sleep_test_9999",
+            [AgentScope::Admin],
+            vec![],
+        );
+
+        let wf = WorkflowDefinition {
+            name: "Sleepy".into(),
+            instance_id: id,
+            max_steps: Some(10),
+            steps: vec![
+                WorkflowStep::WaitMs { ms: 5_000 },
+                WorkflowStep::Tap { x: 100, y: 100 },
+            ],
+        };
+
+        let c2 = coord.clone();
+        let a2 = admin.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            c2.trigger_emergency_stop(&a2, None).await.unwrap();
+            // Immediately reset before the 5s wait could ever finish!
+            c2.reset_emergency_stop(&a2).unwrap();
+        });
+
+        let t0 = std::time::Instant::now();
+        let rep = coord.run_workflow(&admin, &wf).await.unwrap();
+        assert!(rep.aborted_by_emergency_stop);
+        assert!(!rep.completed);
+        assert!(t0.elapsed() < std::time::Duration::from_millis(500));
+    }
+}

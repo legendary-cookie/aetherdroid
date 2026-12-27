@@ -1,0 +1,34 @@
+[package]
+name = "aetherdroid-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Opt-in (disabled by default) Aether Agent subsystem: MCP JSON-RPC 2.0 server, loopback REST/WS API, Rust SDK, visual automation workflows, accessibility XML parser, crash recovery, and strict safety controls."
+
+[dependencies]
+aetherdroid-contracts = { path = "../aetherdroid-contracts" }
+aetherdroid-automation = { workspace = true }
+axum = { workspace = true }
+chrono = { workspace = true }
+image = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[[bin]]
+name = "aetherdroid-agent-mcp"
+path = "src/bin/aetherdroid_agent_mcp.rs"
+
+[[bin]]
+name = "aetherdroid-agent-server"
+path = "src/bin/aetherdroid_agent_server.rs"
