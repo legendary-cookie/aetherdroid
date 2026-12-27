@@ -1,21 +1,26 @@
 //! AetherDroid headless background daemon (`aetherdroidd`).
 //!
-//! Owns all Android instance lifecycles, CoW storage, resource governor, AFK watchdogs,
-//! and exposes a token-authenticated `127.0.0.1` REST API + optional static UI hosting.
+//! Owns all Android instance lifecycles (`AospWhpx`, `WhpxNative`, `QemuWhpx`),
+//! CoW storage, resource governor, AFK watchdogs, AetherLink remote companion host,
+//! and exposes a token-authenticated `127.0.0.1` REST API + desktop management UI.
 
 use aetherdroid_automation::MacroScript;
-use aetherdroid_backend::{BackendProbe, RunningQemuInstance};
+use aetherdroid_backend::{
+    adb_gpu_info, adb_screencap_png, adb_send_touch, install_android_package, BackendProbe,
+    RunningAospInstance, RunningQemuInstance,
+};
 use aetherdroid_core::{
     BackendKind, GlobalConfig, InstanceConfig, InstanceMetrics, InstanceState, OperatingMode,
     SystemImage,
 };
 use aetherdroid_governor::HostResources;
-use aetherdroid_input::KeymapProfile;
+use aetherdroid_input::{KeymapProfile, TouchEvent};
+use aetherdroid_link::{AetherLinkService, LinkConfig, LinkRole, StreamQualityProfile};
 use aetherdroid_security::{validate_loopback_bind, ApiAuthToken, AuditLogger};
 use aetherdroid_storage::StorageManager;
 use axum::{
     extract::{Path as AxumPath, Request, State},
-    http::{HeaderMap, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
@@ -39,7 +44,7 @@ use uuid::Uuid;
 #[derive(Parser, Debug)]
 #[command(
     name = "aetherdroidd",
-    about = "AetherDroid headless virtualization daemon"
+    about = "AetherDroid headless virtualization & AetherLink daemon"
 )]
 struct Args {
     /// Data directory for instances, images, tokens, and logs.
@@ -61,6 +66,7 @@ struct Args {
 
 struct LiveRuntime {
     started_at: Instant,
+    aosp: Option<RunningAospInstance>,
     qemu: Option<RunningQemuInstance>,
     #[allow(dead_code)]
     whpx_serial: Option<String>,
@@ -69,11 +75,36 @@ struct LiveRuntime {
     recovery_count: u32,
 }
 
+impl LiveRuntime {
+    fn pid(&self) -> Option<u32> {
+        self.aosp
+            .as_ref()
+            .map(|a| a.pid())
+            .or_else(|| self.qemu.as_ref().map(|q| q.pid()))
+    }
+
+    fn adb_pair(&self) -> Option<(PathBuf, String)> {
+        self.aosp
+            .as_ref()
+            .map(|a| (a.adb_bin.clone(), a.adb_serial.clone()))
+    }
+
+    fn stop(&mut self) {
+        if let Some(ref mut a) = self.aosp {
+            let _ = a.stop();
+        }
+        if let Some(ref mut q) = self.qemu {
+            let _ = q.stop();
+        }
+    }
+}
+
 struct DaemonState {
     config: GlobalConfig,
     token: ApiAuthToken,
     audit: AuditLogger,
     storage: StorageManager,
+    link: AetherLinkService,
     instances: RwLock<BTreeMap<Uuid, InstanceConfig>>,
     runtimes: RwLock<BTreeMap<Uuid, LiveRuntime>>,
     keymaps: RwLock<Vec<KeymapProfile>>,
@@ -94,7 +125,7 @@ impl DaemonState {
 
     fn next_adb_port(&self) -> u16 {
         let map = self.instances.read();
-        let mut port = 5555u16;
+        let mut port = 5554u16;
         while map.values().any(|i| i.network.adb_host_port == port) {
             port += 2;
         }
@@ -142,6 +173,37 @@ struct BatchReq {
     stagger_ms: Option<u64>,
 }
 
+#[derive(Deserialize)]
+struct InstallApkReq {
+    path: PathBuf,
+}
+
+#[derive(Deserialize)]
+struct LinkEnableReq {
+    enabled: bool,
+    full_desktop_mode_authorized: bool,
+}
+
+#[derive(Deserialize)]
+struct LinkPairReq {
+    role: LinkRole,
+    allowed_instances: Option<Vec<Uuid>>,
+    desktop_authorized: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct LinkCompleteReq {
+    code: String,
+    device_name: String,
+    platform: String,
+}
+
+#[derive(Deserialize)]
+struct QualityReq {
+    rtt_ms: u32,
+    packet_loss: f32,
+}
+
 async fn auth_middleware(
     State(state): State<Arc<DaemonState>>,
     headers: HeaderMap,
@@ -149,8 +211,8 @@ async fn auth_middleware(
     next: Next,
 ) -> Response {
     let path = req.uri().path();
-    // Allow public health probe and static UI assets; require Bearer token on all /api/v1/* endpoints
-    if !path.starts_with("/api/v1/") || path == "/api/v1/health" {
+    if !path.starts_with("/api/v1/") || path == "/api/v1/health" || path == "/api/v1/link/complete"
+    {
         return next.run(req).await;
     }
     let authorized = headers
@@ -217,6 +279,7 @@ async fn host_handler(State(state): State<Arc<DaemonState>>) -> Json<serde_json:
             "balanced_4gb": max_balanced,
             "multi_instance_2gb": max_multi,
         },
+        "aetherlink": state.link.config(),
         "security": {
             "loopback_only": true,
             "telemetry_enabled": state.config.telemetry_enabled,
@@ -238,8 +301,7 @@ async fn list_instances(State(state): State<Arc<DaemonState>>) -> Json<Vec<Insta
             metrics.uptime_secs = rt.started_at.elapsed().as_secs();
             metrics.recovery_count = rt.recovery_count;
             metrics.last_boot_ms = rt.boot_ms;
-            if let Some(ref q) = rt.qemu {
-                let pid = q.pid();
+            if let Some(pid) = rt.pid() {
                 metrics.pid = Some(pid);
                 sys.refresh_processes(ProcessesToUpdate::Some(&[Pid::from_u32(pid)]), true);
                 if let Some(proc_info) = sys.process(Pid::from_u32(pid)) {
@@ -293,7 +355,6 @@ async fn create_instance(
         )
     })?;
 
-    // If matching base image exists, create CoW overlay immediately
     if let Ok(images) = state.storage.list_images() {
         if let Some(base) = images.iter().find(|i| i.id == cfg.image_id) {
             let _ = state.storage.create_cow_overlay(
@@ -322,9 +383,7 @@ async fn delete_instance(
     AxumPath(id): AxumPath<Uuid>,
 ) -> Result<StatusCode, StatusCode> {
     if let Some(mut rt) = state.runtimes.write().remove(&id) {
-        if let Some(ref mut q) = rt.qemu {
-            let _ = q.stop();
-        }
+        rt.stop();
     }
     let removed = state.instances.write().remove(&id);
     if removed.is_none() {
@@ -389,20 +448,68 @@ async fn start_instance(
     };
 
     match chosen {
+        BackendKind::AospWhpx => {
+            let sdk_root = probe.aosp_sdk_root.ok_or_else(|| {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({ "error": "AOSP Android SDK emulator not installed" })),
+                )
+            })?;
+            let inst_dir = state.storage.instance_dir(id);
+            let running = RunningAospInstance::spawn(&sdk_root, &inst_dir, &cfg).map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": e.to_string() })),
+                )
+            })?;
+            let pid = running.pid();
+            let serial = running.adb_serial.clone();
+            let launch_ms = start.elapsed().as_millis() as u64;
+            let live_state = if cfg.display.headless {
+                InstanceState::AfkHeadless
+            } else {
+                InstanceState::Running
+            };
+            state.runtimes.write().insert(
+                id,
+                LiveRuntime {
+                    started_at: Instant::now(),
+                    aosp: Some(running),
+                    qemu: None,
+                    whpx_serial: None,
+                    boot_ms: Some(launch_ms),
+                    state: live_state,
+                    recovery_count: 0,
+                },
+            );
+            state
+                .audit
+                .record("api", "instance_start", &id.to_string(), true, "aosp_whpx");
+            Ok(Json(serde_json::json!({
+                "status": "started",
+                "backend": "aosp_whpx",
+                "pid": pid,
+                "adb_serial": serial,
+                "launch_ms": launch_ms,
+            })))
+        }
         BackendKind::QemuWhpx => {
             let qemu_bin = probe.qemu_path.ok_or_else(|| {
                 (
                     StatusCode::SERVICE_UNAVAILABLE,
-                    Json(serde_json::json!({ "error": "qemu-system-x86_64 not installed; use whpx_native backend or install QEMU" })),
+                    Json(serde_json::json!({ "error": "qemu-system-x86_64 not installed" })),
                 )
             })?;
             let images = state.storage.list_images().unwrap_or_default();
-            let base = images.into_iter().find(|i| i.id == cfg.image_id).ok_or_else(|| {
-                (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({ "error": format!("system image `{}` not registered", cfg.image_id) })),
-                )
-            })?;
+            let base = images
+                .into_iter()
+                .find(|i| i.id == cfg.image_id)
+                .ok_or_else(|| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({ "error": format!("system image `{}` not registered", cfg.image_id) })),
+                    )
+                })?;
             let overlay = state.storage.instance_dir(id).join("overlay.qcow2");
             if !overlay.exists() {
                 let _ = state.storage.create_cow_overlay(
@@ -431,6 +538,7 @@ async fn start_instance(
                 id,
                 LiveRuntime {
                     started_at: Instant::now(),
+                    aosp: None,
                     qemu: Some(running),
                     whpx_serial: None,
                     boot_ms: Some(boot_ms),
@@ -465,6 +573,7 @@ async fn start_instance(
                     id,
                     LiveRuntime {
                         started_at: Instant::now(),
+                        aosp: None,
                         qemu: None,
                         whpx_serial: Some(report.serial_output.clone()),
                         boot_ms: Some(boot_ms),
@@ -495,11 +604,95 @@ async fn stop_instance(
     AxumPath(id): AxumPath<Uuid>,
 ) -> Json<serde_json::Value> {
     if let Some(mut rt) = state.runtimes.write().remove(&id) {
-        if let Some(ref mut q) = rt.qemu {
-            let _ = q.stop();
-        }
+        rt.stop();
     }
     Json(serde_json::json!({ "status": "stopped", "id": id }))
+}
+
+async fn screen_png(
+    State(state): State<Arc<DaemonState>>,
+    AxumPath(id): AxumPath<Uuid>,
+) -> Response {
+    let pair = state.runtimes.read().get(&id).and_then(|r| r.adb_pair());
+    let Some((adb_bin, serial)) = pair else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "instance not running on ADB-capable backend" })),
+        )
+            .into_response();
+    };
+    match adb_screencap_png(&adb_bin, &serial) {
+        Ok(bytes) => ([(header::CONTENT_TYPE, "image/png")], bytes).into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn gpu_info(
+    State(state): State<Arc<DaemonState>>,
+    AxumPath(id): AxumPath<Uuid>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let pair = state.runtimes.read().get(&id).and_then(|r| r.adb_pair());
+    let Some((adb_bin, serial)) = pair else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "instance not running on ADB-capable backend" })),
+        ));
+    };
+    let info = adb_gpu_info(&adb_bin, &serial).map_err(|e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
+    Ok(Json(info))
+}
+
+async fn send_touch(
+    State(state): State<Arc<DaemonState>>,
+    AxumPath(id): AxumPath<Uuid>,
+    Json(ev): Json<TouchEvent>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let pair = state.runtimes.read().get(&id).and_then(|r| r.adb_pair());
+    let Some((adb_bin, serial)) = pair else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "instance not running on ADB-capable backend" })),
+        ));
+    };
+    adb_send_touch(&adb_bin, &serial, &ev).map_err(|e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn install_apk_handler(
+    State(state): State<Arc<DaemonState>>,
+    AxumPath(id): AxumPath<Uuid>,
+    Json(req): Json<InstallApkReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let pair = state.runtimes.read().get(&id).and_then(|r| r.adb_pair());
+    let Some((adb_bin, serial)) = pair else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "instance not running on ADB-capable backend" })),
+        ));
+    };
+    let out = install_android_package(&adb_bin, &serial, &req.path).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
+    Ok(Json(
+        serde_json::json!({ "installed": true, "output": out }),
+    ))
 }
 
 async fn set_mode(
@@ -513,16 +706,10 @@ async fn set_mode(
     let updated = cfg.clone();
     drop(instances);
 
-    if let Some(rt) = state.runtimes.read().get(&id) {
-        if let Some(ref q) = rt.qemu {
-            let trim = matches!(req.mode, OperatingMode::Eco | OperatingMode::Afk);
-            let _ = aetherdroid_governor::apply_to_process(
-                q.pid(),
-                updated.mode,
-                updated.cpu_affinity,
-                trim,
-            );
-        }
+    if let Some(pid) = state.runtimes.read().get(&id).and_then(|r| r.pid()) {
+        let trim = matches!(req.mode, OperatingMode::Eco | OperatingMode::Afk);
+        let _ =
+            aetherdroid_governor::apply_to_process(pid, updated.mode, updated.cpu_affinity, trim);
     }
     let _ = state.save_instances();
     Ok(Json(updated))
@@ -550,7 +737,7 @@ async fn trim_instance(
         .runtimes
         .read()
         .get(&id)
-        .and_then(|rt| rt.qemu.as_ref().map(|q| q.pid()))
+        .and_then(|rt| rt.pid())
         .unwrap_or_else(std::process::id);
     let cfg = state.instances.read().get(&id).cloned();
     let (mode, aff) = cfg.map(|c| (c.mode, c.cpu_affinity)).unwrap_or((
@@ -569,9 +756,7 @@ async fn batch_stop(
     let mut runtimes = state.runtimes.write();
     for id in &req.ids {
         if let Some(mut rt) = runtimes.remove(id) {
-            if let Some(ref mut q) = rt.qemu {
-                let _ = q.stop();
-            }
+            rt.stop();
             stopped += 1;
         }
     }
@@ -654,6 +839,91 @@ async fn save_macro(
     Ok(Json(script))
 }
 
+// --- AetherLink Remote Companion Handlers ---
+
+async fn link_get_config(State(state): State<Arc<DaemonState>>) -> Json<LinkConfig> {
+    Json(state.link.config())
+}
+
+async fn link_set_config(
+    State(state): State<Arc<DaemonState>>,
+    Json(req): Json<LinkEnableReq>,
+) -> Json<LinkConfig> {
+    state
+        .link
+        .set_enabled(req.enabled, req.full_desktop_mode_authorized);
+    state.audit.record(
+        "api",
+        "aetherlink_config",
+        "link",
+        true,
+        &format!(
+            "enabled={}, desktop={}",
+            req.enabled, req.full_desktop_mode_authorized
+        ),
+    );
+    Json(state.link.config())
+}
+
+async fn link_start_pair(
+    State(state): State<Arc<DaemonState>>,
+    Json(req): Json<LinkPairReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let pending = state
+        .link
+        .start_pairing(
+            req.role,
+            req.allowed_instances.unwrap_or_default(),
+            req.desktop_authorized.unwrap_or(false),
+        )
+        .map_err(|e| {
+            (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
+    Ok(Json(serde_json::to_value(pending).unwrap()))
+}
+
+async fn link_complete_pair(
+    State(state): State<Arc<DaemonState>>,
+    Json(req): Json<LinkCompleteReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let (dev, session_token) = state
+        .link
+        .complete_pairing(&req.code, req.device_name, req.platform)
+        .map_err(|e| {
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
+    Ok(Json(serde_json::json!({
+        "device": dev,
+        "session_token": session_token,
+    })))
+}
+
+async fn link_list_devices(State(state): State<Arc<DaemonState>>) -> Json<serde_json::Value> {
+    Json(serde_json::to_value(state.link.list_devices()).unwrap())
+}
+
+async fn link_revoke_device(
+    State(state): State<Arc<DaemonState>>,
+    AxumPath(id): AxumPath<Uuid>,
+) -> Json<serde_json::Value> {
+    let ok = state.link.revoke_device(id);
+    Json(serde_json::json!({ "revoked": ok, "device_id": id }))
+}
+
+async fn link_logs(State(state): State<Arc<DaemonState>>) -> Json<serde_json::Value> {
+    Json(serde_json::to_value(state.link.recent_logs()).unwrap())
+}
+
+async fn link_quality(Json(req): Json<QualityReq>) -> Json<StreamQualityProfile> {
+    Json(StreamQualityProfile::adapt(req.rtt_ms, req.packet_loss))
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -698,6 +968,7 @@ async fn main() -> anyhow::Result<()> {
         token,
         audit,
         storage,
+        link: AetherLinkService::new(LinkConfig::default()),
         instances: RwLock::new(loaded_instances),
         runtimes: RwLock::new(BTreeMap::new()),
         keymaps: RwLock::new(vec![KeymapProfile::default_fps_profile()]),
@@ -719,10 +990,27 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/v1/instances/{id}/mode", post(set_mode))
         .route("/api/v1/instances/{id}/snapshot", post(snapshot_instance))
         .route("/api/v1/instances/{id}/trim", post(trim_instance))
+        .route("/api/v1/instances/{id}/screen.png", get(screen_png))
+        .route("/api/v1/instances/{id}/gpu", get(gpu_info))
+        .route("/api/v1/instances/{id}/touch", post(send_touch))
+        .route(
+            "/api/v1/instances/{id}/install-apk",
+            post(install_apk_handler),
+        )
         .route("/api/v1/instances/batch/stop", post(batch_stop))
         .route("/api/v1/images", get(list_images))
         .route("/api/v1/keymaps", get(list_keymaps).post(save_keymap))
         .route("/api/v1/macros", get(list_macros).post(save_macro))
+        .route(
+            "/api/v1/link/config",
+            get(link_get_config).post(link_set_config),
+        )
+        .route("/api/v1/link/pair", post(link_start_pair))
+        .route("/api/v1/link/complete", post(link_complete_pair))
+        .route("/api/v1/link/devices", get(link_list_devices))
+        .route("/api/v1/link/devices/{id}/revoke", post(link_revoke_device))
+        .route("/api/v1/link/logs", get(link_logs))
+        .route("/api/v1/link/quality", post(link_quality))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,

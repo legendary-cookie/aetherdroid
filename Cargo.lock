@@ -120,6 +120,7 @@ dependencies = [
  "aetherdroid-core",
  "aetherdroid-governor",
  "aetherdroid-input",
+ "aetherdroid-link",
  "aetherdroid-security",
  "aetherdroid-storage",
  "aetherdroid-whpx",
@@ -158,6 +159,22 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.24",
  "toml",
+]
+
+[[package]]
+name = "aetherdroid-link"
+version = "0.1.0"
+dependencies = [
+ "aetherdroid-core",
+ "chrono",
+ "hex",
+ "parking_lot",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.24",
+ "uuid",
 ]
 
 [[package]]

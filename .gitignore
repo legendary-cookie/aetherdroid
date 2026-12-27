@@ -1,5 +1,7 @@
 /target
 /dist
+/runtime
+/test-apks
 /benchmarks/results
 *.log
 .aetherdroid-data/

@@ -1,12 +1,8 @@
-# PROGRESS.md — AetherDroid Engineering Log
+# PROGRESS.md — AetherDroid v0.2.0 Engineering Log
 
-## Release State: v0.1.0 Verified & Packaged
-- **Repository:** `C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid`
-- **Portable Distribution:** `dist\aetherdroid-0.1.0-windows-x86_64-portable.zip` (2.85 MB, SHA-256 `811E2354AF74D38290430B7EE905DA5DF4484861381D5C7EEF9274BC108F7F2F`)
-- **All Gates Passing:** `cargo fmt`, `cargo clippy -D warnings`, `cargo test --workspace` (19/19), `cargo build --release` (LTO + CFG), `tests/e2e_daemon_test.ps1` (10/10), `gitleaks` (0 leaks), REA hardening audit (`CFG=enabled`), `benchmarks/run_benchmarks.ps1` (7 runs).
-
-## Completed Phases
-- Phase 0–1: Host verification, REA binary analysis of MuMuPlayer 6.8.24.0, competitor landscape & feature matrix.
-- Phase 2–4: Modular 11-crate Rust workspace, native `WinHvPlatform.dll` VMM (`aetherdroid-whpx`), pluggable `QemuWhpxBackend` + APK/XAPK/split-APK installer, CoW storage engine with AES-256-GCM encryption, frame-pacing telemetry (`aetherdroid-renderer`).
-- Phase 5–10: Intelligent 6-mode Resource Governor (`aetherdroid-governor`), gaming keymapping & analog dead-zone input engine (`aetherdroid-input`), pure-Rust AFK automation & template recognition (`aetherdroid-automation`), headless daemon (`aetherdroidd`), CLI (`aetherdroid`), and lightweight zero-bloat UI (`ui/dist/index.html`).
-- Phase 11–14: Control Flow Guard (`/guard:cf`) hardening verified via REA, loopback-only API & ADB, 19.7× template-matching optimization (`104.66 ms` → `5.31 ms`), competitive benchmarks, and portable Windows packaging.
+## Current Validated State
+- **12-Crate Rust Workspace:** `aetherdroid-core`, `aetherdroid-whpx`, `aetherdroid-storage`, `aetherdroid-governor`, `aetherdroid-security`, `aetherdroid-input`, `aetherdroid-automation`, `aetherdroid-backend` (with `AospWhpxBackend`), `aetherdroid-link`, `aetherdroid-daemon`, `aetherdroid-cli`, `aetherdroid-renderer`.
+- **Real Live Android 14 (API 34) x86_64 Runtime:** Acquired official Google Platform-Tools `37.0.3`, Command-Line Tools `13114758`, AOSP Emulator `37.3.10.0` (`gfxstream` + WHPX), and Android 14 x86_64 system image (`runtime/android-sdk/`). Booted live (`43.94 s` first cold boot), verified hardware GPU acceleration on AMD Radeon RX 9070 XT, installed & launched 4 open-source APKs with 0 crashes, visually verified rendered screenshots.
+- **22-Screen Desktop Interface:** Full high-density dark/light/custom-accent/compact desktop console in `ui/dist/index.html` wired to live daemon APIs.
+- **AetherLink Ecosystem:** Rust host service (`crates/aetherdroid-link`) with RBAC, replay protection, pairing, revocation, adaptive streaming, and default-off Full Desktop Mode + native Kotlin/Jetpack Compose Android companion app (`aetherlink-android/`).
+- **Honest Complete-System Footprint:** `3,035.56 MB` (AetherDroid + full Android 14 SDK/image) vs `6,892.74 MB` (MuMuPlayer 6.8.24.0) — **55.96% smaller**.

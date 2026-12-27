@@ -3,243 +3,446 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AetherDroid — Next-Gen Android Emulator</title>
+  <title>AetherDroid — Virtualization & AetherLink Console</title>
   <style>
     :root {
-      --bg: #0b0f17;
-      --surface: #121826;
-      --surface-2: #192234;
-      --border: #263248;
-      --text: #e6edf7;
-      --muted: #8b9bb4;
+      --bg: #0c1017;
+      --surface: #131922;
+      --surface-2: #1a2230;
+      --surface-3: #222d3f;
+      --border: #273244;
+      --text: #e6ecf5;
+      --muted: #8a99b0;
       --accent: #38bdf8;
+      --accent-fg: #04131c;
       --ok: #22c55e;
       --warn: #f59e0b;
       --err: #ef4444;
-      --radius: 10px;
-      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --radius: 6px;
+      --font-sans: "Segoe UI", system-ui, -apple-system, sans-serif;
+      --font-mono: "Cascadia Code", Consolas, ui-monospace, monospace;
     }
     [data-theme="light"] {
-      --bg: #f4f6fa;
+      --bg: #f1f4f9;
       --surface: #ffffff;
-      --surface-2: #eef2f7;
-      --border: #d5dde8;
+      --surface-2: #f6f8fb;
+      --surface-3: #e8eef6;
+      --border: #d2dbe7;
       --text: #0f172a;
       --muted: #475569;
+      --accent-fg: #ffffff;
     }
     * { box-sizing: border-box; }
-    body { margin: 0; background: var(--bg); color: var(--text); min-height: 100vh; display: flex; flex-direction: column; }
-    header {
-      display: flex; align-items: center; justify-content: space-between; gap: 12px;
-      padding: 12px 20px; background: var(--surface); border-bottom: 1px solid var(--border);
+    body {
+      margin: 0; background: var(--bg); color: var(--text);
+      font-family: var(--font-sans); font-size: 13px; line-height: 1.45;
+      display: grid; grid-template-columns: 232px 1fr; grid-template-rows: 46px 1fr;
+      height: 100vh; overflow: hidden;
     }
-    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; }
-    .pill { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--border); color: var(--muted); }
-    .pill.ok { color: var(--ok); border-color: rgba(34,197,94,.35); }
-    .controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-    input, select, button {
+    body.compact { font-size: 12px; }
+    header {
+      grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between;
+      padding: 0 14px; background: var(--surface); border-bottom: 1px solid var(--border); gap: 10px;
+    }
+    .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; letter-spacing: -.01em; }
+    .badge { font-size: 11px; padding: 2px 7px; border-radius: 4px; background: var(--surface-2); border: 1px solid var(--border); color: var(--muted); }
+    .badge.ok { color: var(--ok); border-color: rgba(34,197,94,.4); }
+    .toolbar-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    nav {
+      background: var(--surface); border-right: 1px solid var(--border);
+      overflow-y: auto; padding: 10px 8px; display: flex; flex-direction: column; gap: 12px;
+    }
+    .nav-group-title { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); padding: 0 8px 4px; }
+    .nav-item {
+      display: flex; align-items: center; justify-content: space-between;
+      width: 100%; text-align: left; background: transparent; color: var(--text);
+      border: 1px solid transparent; border-radius: var(--radius); padding: 6px 8px; cursor: pointer; font-size: 12.5px;
+    }
+    .nav-item:hover { background: var(--surface-2); }
+    .nav-item.active { background: var(--surface-3); border-color: var(--accent); color: var(--accent); font-weight: 600; }
+    main { overflow-y: auto; padding: 16px 18px; display: flex; flex-direction: column; gap: 14px; }
+    .screen { display: none; flex-direction: column; gap: 14px; }
+    .screen.active { display: flex; }
+    .page-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; border-bottom: 1px solid var(--border); padding-bottom: 10px; }
+    .page-head h1 { margin: 0; font-size: 16px; font-weight: 700; }
+    .page-head p { margin: 2px 0 0; font-size: 12px; color: var(--muted); }
+    .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; }
+    .panel { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 12px; }
+    .panel h2 { margin: 0 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+    .kpi-val { font-size: 20px; font-weight: 700; font-variant-numeric: tabular-nums; }
+    .muted { color: var(--muted); font-size: 12px; }
+    input, select, button, textarea {
       background: var(--surface-2); color: var(--text); border: 1px solid var(--border);
-      border-radius: 8px; padding: 6px 10px; font-size: 13px;
+      border-radius: var(--radius); padding: 5px 9px; font-size: 12.5px; font-family: inherit;
     }
     button { cursor: pointer; font-weight: 500; }
-    button.primary { background: var(--accent); color: #04101a; border-color: transparent; font-weight: 600; }
-    button:hover { filter: brightness(1.08); }
-    main { padding: 18px 20px; display: grid; gap: 16px; max-width: 1400px; width: 100%; margin: 0 auto; }
-    .grid-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
-    .card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px; }
-    .card h3 { margin: 0 0 8px 0; font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
-    .metric { font-size: 22px; font-weight: 700; }
-    .sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
-    .toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; justify-content: space-between; }
-    table { width: 100%; border-collapse: collapse; font-size: 13px; }
-    th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); }
-    th { color: var(--muted); font-weight: 600; font-size: 12px; }
-    .compact td, .compact th { padding: 6px; font-size: 12px; }
-    .status-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; background: var(--muted); }
-    .status-dot.running, .status-dot.afk_headless { background: var(--ok); }
-    .status-dot.crashed { background: var(--err); }
-    .tabs { display: flex; gap: 6px; }
-    .tab.active { background: var(--accent); color: #04101a; border-color: transparent; }
-    .hidden { display: none; }
-    pre { background: var(--surface-2); padding: 10px; border-radius: 8px; overflow: auto; font-size: 12px; margin: 0; }
+    button.primary { background: var(--accent); color: var(--accent-fg); border-color: transparent; font-weight: 600; }
+    button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    th, td { text-align: left; padding: 8px 8px; border-bottom: 1px solid var(--border); }
+    body.compact th, body.compact td { padding: 5px 6px; }
+    th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: .04em; }
+    .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 6px; background: var(--muted); }
+    .dot.running, .dot.afk_headless { background: var(--ok); }
+    .dot.crashed { background: var(--err); }
+    pre { background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px; font-family: var(--font-mono); font-size: 11.5px; overflow: auto; margin: 0; max-height: 360px; }
+    .viewer-frame { background: #000; border: 1px solid var(--border); border-radius: var(--radius); min-height: 360px; display: flex; align-items: center; justify-content: center; overflow: hidden; cursor: crosshair; }
+    .viewer-frame img { max-width: 100%; max-height: 520px; display: block; }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 12px; }
+    .instance-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; }
+    @media (max-width: 820px) {
+      body { grid-template-columns: 1fr; grid-template-rows: 46px auto 1fr; }
+      nav { flex-direction: row; overflow-x: auto; border-right: none; border-bottom: 1px solid var(--border); }
+    }
   </style>
 </head>
 <body>
-  <header>
+  <header role="banner">
     <div class="brand">
       <span>AetherDroid</span>
-      <span class="pill ok">WHPX Zero-Driver</span>
-      <span class="pill">Zero Ads · Zero Telemetry</span>
+      <span class="badge ok" id="hdrWhpx">WHPX Zero-Driver</span>
+      <span class="badge">v0.1.0 · Zero Ads · Zero Telemetry</span>
     </div>
-    <div class="controls">
-      <input id="tokenInput" type="password" placeholder="Paste API Bearer Token" style="width:210px" />
-      <button onclick="saveToken()">Connect</button>
-      <input id="accentPicker" type="color" value="#38bdf8" title="Accent color" onchange="setAccent(this.value)" style="width:36px;padding:2px" />
+    <div class="toolbar-row">
+      <input id="globalSearch" aria-label="Search screens or instances" placeholder="Jump or filter..." oninput="filterScreens(this.value)" style="width:160px" />
+      <input id="tokenInput" aria-label="API Bearer Token" type="password" placeholder="API Bearer Token" style="width:180px" />
+      <button class="primary" onclick="connectDaemon()">Connect</button>
+      <input type="color" value="#38bdf8" aria-label="Accent color" onchange="document.documentElement.style.setProperty('--accent', this.value)" style="width:30px;padding:2px" />
       <button onclick="toggleTheme()">Theme</button>
-      <button onclick="toggleCompact()">Compact</button>
+      <button onclick="document.body.classList.toggle('compact')">Density</button>
     </div>
   </header>
 
-  <main>
-    <div class="grid-cards" id="hostCards">
-      <div class="card"><h3>Hypervisor</h3><div class="metric" id="mWhpx">—</div><div class="sub" id="mBackend">Connect token to inspect</div></div>
-      <div class="card"><h3>Host CPU / RAM</h3><div class="metric" id="mCpu">—</div><div class="sub" id="mRam">—</div></div>
-      <div class="card"><h3>Daemon Footprint</h3><div class="metric" id="mRss">—</div><div class="sub">UI closes cleanly; AFK keeps running</div></div>
-      <div class="card"><h3>Multi-Instance Capacity</h3><div class="metric" id="mCap">—</div><div class="sub">CoW shared read-only base layers</div></div>
-    </div>
+  <nav aria-label="Primary navigation" id="sidebar"></nav>
 
-    <div class="card">
-      <div class="toolbar">
-        <div class="tabs">
-          <button class="tab active" onclick="switchTab('instances', this)">Instances</button>
-          <button class="tab" onclick="switchTab('gaming', this)">Gaming & Keymaps</button>
-          <button class="tab" onclick="switchTab('automation', this)">AFK & Automation</button>
-          <button class="tab" onclick="switchTab('diagnostics', this)">WHPX & Security</button>
-        </div>
-        <div class="controls">
-          <input id="searchBox" placeholder="Search instances / settings..." oninput="renderInstances()" />
-          <button class="primary" onclick="createInstance()">+ New Instance</button>
-          <button onclick="runWhpxSelftest()">Run WHPX Self-Test</button>
-        </div>
+  <main role="main" id="workspace">
+    <!-- 1. First-Time Onboarding -->
+    <section class="screen" data-screen="onboarding">
+      <div class="page-head"><div><h1>1. First-Time Onboarding</h1><p>Host hardware verification, WHPX zero-driver check, and Android 14 runtime readiness.</p></div><button class="primary" onclick="runWhpxSelftest()">Verify WHPX Hardware</button></div>
+      <div class="grid-2">
+        <div class="panel"><h2>Step 1 · Host Virtualization</h2><p class="muted">AetherDroid uses Microsoft Windows Hypervisor Platform (<code>WinHvPlatform.dll</code>) — zero ring-0 drivers, full VBS/HVCI/Secure Boot compatibility.</p><pre id="onbHost">Connect bearer token to inspect host capabilities.</pre></div>
+        <div class="panel"><h2>Step 2 · Android Runtime & Security</h2><p class="muted">Root is disabled by default, ADB is locked to <code>127.0.0.1</code>, AetherLink is off until enabled, and zero telemetry is collected.</p><button onclick="openScreen('instances')">Proceed to Instance Manager →</button></div>
       </div>
+    </section>
 
-      <section id="tab-instances" style="margin-top:12px">
-        <table>
-          <thead>
-            <tr>
-              <th>Name</th><th>State</th><th>Mode</th><th>vCPU / RAM</th><th>ADB (Loopback)</th><th>Overlay</th><th>Actions</th>
-            </tr>
-          </thead>
-          <tbody id="instanceRows">
-            <tr><td colspan="7" class="sub">Connect with your local API token (`api.token`) to manage instances.</td></tr>
-          </tbody>
-        </table>
-      </section>
+    <!-- 2. Main Dashboard -->
+    <section class="screen active" data-screen="dashboard">
+      <div class="page-head"><div><h1>2. Main Dashboard</h1><p>Real-time virtualization overview, host headroom, and active Android instances.</p></div><div class="toolbar-row"><button onclick="refreshAll()">Refresh</button><button class="primary" onclick="createInstanceDialog()">+ New Android 14 Instance</button></div></div>
+      <div class="kpi-grid">
+        <div class="panel"><h2>Hypervisor</h2><div class="kpi-val" id="dWhpx">—</div><div class="muted" id="dBackend">Connect to probe</div></div>
+        <div class="panel"><h2>Host CPU / RAM</h2><div class="kpi-val" id="dCpu">—</div><div class="muted" id="dRam">—</div></div>
+        <div class="panel"><h2>Daemon RSS</h2><div class="kpi-val" id="dRss">—</div><div class="muted">Headless; survives UI close</div></div>
+        <div class="panel"><h2>Multi-Instance Cap</h2><div class="kpi-val" id="dCap">—</div><div class="muted">CoW shared read-only base</div></div>
+      </div>
+      <div class="panel"><h2>Active Instances</h2><table><thead><tr><th>Name</th><th>State</th><th>Mode</th><th>Resources</th><th>Loopback ADB</th><th>Actions</th></tr></thead><tbody id="dashInstances"><tr><td colspan="6" class="muted">Connect token to load instances.</td></tr></tbody></table></div>
+    </section>
 
-      <section id="tab-gaming" class="hidden" style="margin-top:12px">
-        <pre id="keymapView">Loading keymap profiles...</pre>
-      </section>
+    <!-- 3. Instance Manager -->
+    <section class="screen" data-screen="instances">
+      <div class="page-head"><div><h1>3. Emulator Instance Manager</h1><p>Create, clone, configure operating modes, snapshot, trim RAM, and orchestrate batch operations.</p></div><button class="primary" onclick="createInstanceDialog()">+ New Instance</button></div>
+      <div class="panel"><table><thead><tr><th>Name</th><th>Backend</th><th>State</th><th>Mode</th><th>vCPU / RAM</th><th>ADB</th><th>Overlay</th><th>Actions</th></tr></thead><tbody id="mgrInstances"></tbody></table></div>
+    </section>
 
-      <section id="tab-automation" class="hidden" style="margin-top:12px">
-        <pre id="macroView">No macros defined yet. Use POST /api/v1/macros or CLI to register AFK workflows.</pre>
-      </section>
+    <!-- 4. Individual Emulator Controls -->
+    <section class="screen" data-screen="controls">
+      <div class="page-head"><div><h1>4. Individual Emulator Controls</h1><p>Direct lifecycle, power, orientation, clipboard, GPS, and GPU driver inspection for the selected instance.</p></div></div>
+      <div class="panel"><div class="toolbar-row"><select id="ctrlInstSelect"></select><button class="primary" onclick="ctrlAct('start')">Start</button><button onclick="ctrlAct('stop')">Stop</button><button onclick="ctrlAct('trim')">Trim RAM</button><button onclick="fetchGpuInfo()">Inspect GPU / Vulkan</button></div><pre id="ctrlOutput" style="margin-top:10px">Select an instance above.</pre></div>
+    </section>
 
-      <section id="tab-diagnostics" class="hidden" style="margin-top:12px">
-        <pre id="diagView">Click "Run WHPX Self-Test" to execute a live hardware x86_64 guest inside WinHvPlatform.dll.</pre>
-      </section>
-    </div>
+    <!-- 5. Live Emulator Viewer -->
+    <section class="screen" data-screen="viewer">
+      <div class="page-head"><div><h1>5. Live Emulator Viewer</h1><p>Direct SurfaceFlinger frame streaming with interactive click-to-tap touch injection.</p></div><div class="toolbar-row"><select id="viewerInstSelect"></select><button class="primary" onclick="refreshViewerFrame()">Capture Frame</button><button onclick="toggleAutoStream()" id="btnAutoStream">Start Live Poll</button></div></div>
+      <div class="viewer-frame" onclick="viewerClick(event)"><img id="viewerImg" alt="Live Android Frame" style="display:none" /><span id="viewerPlaceholder" class="muted">Start an AOSP WHPX Android 14 instance and click "Capture Frame".</span></div>
+    </section>
+
+    <!-- 6. Multi-Instance Grid -->
+    <section class="screen" data-screen="grid">
+      <div class="page-head"><div><h1>6. Multi-Instance Grid</h1><p>Tiled overview for high-density multi-instance and AFK farm management.</p></div><button onclick="batchStopAll()">Batch Stop All</button></div>
+      <div class="instance-grid" id="gridContainer"></div>
+    </section>
+
+    <!-- 7. Game Library -->
+    <section class="screen" data-screen="library">
+      <div class="page-head"><div><h1>7. Game & Application Library</h1><p>Per-application launch profiles, compatibility status, and verified open-source test suite.</p></div></div>
+      <div class="panel"><table><thead><tr><th>Application</th><th>Package</th><th>Category</th><th>Rendering</th><th>Status</th></tr></thead><tbody>
+        <tr><td>Shattered Pixel Dungeon</td><td><code>com.shatteredpixel.shatteredpixeldungeon</code></td><td>OpenGL ES Roguelike</td><td>gfxstream / GLES</td><td><span class="badge ok">Verified</span></td></tr>
+        <tr><td>2048 Open Source</td><td><code>com.uberspot.a2048</code></td><td>2D Casual Game</td><td>2D / WebView</td><td><span class="badge ok">Verified</span></td></tr>
+        <tr><td>F-Droid</td><td><code>org.fdroid.fdroid</code></td><td>Open-Source App Store</td><td>Android UI</td><td><span class="badge ok">Verified</span></td></tr>
+        <tr><td>Simple Calculator</td><td><code>com.simplemobiletools.calculator</code></td><td>Utility</td><td>Android UI</td><td><span class="badge ok">Verified</span></td></tr>
+      </tbody></table></div>
+    </section>
+
+    <!-- 8. APK Installation Manager -->
+    <section class="screen" data-screen="apk">
+      <div class="page-head"><div><h1>8. APK Installation Manager</h1><p>Install APK, Split-APK, APKS, XAPK, and APKM packages directly onto running instances via loopback ADB.</p></div></div>
+      <div class="panel"><div class="toolbar-row"><select id="apkInstSelect"></select><input id="apkPathInput" placeholder="Absolute path to .apk / .xapk / .apkm" style="flex:1;min-width:260px" /><button class="primary" onclick="installApk()">Install Package</button></div><pre id="apkOut" style="margin-top:10px">Ready for APK/XAPK/APKM installation.</pre></div>
+    </section>
+
+    <!-- 9. Keymapping Editor -->
+    <section class="screen" data-screen="keymaps">
+      <div class="page-head"><div><h1>9. Keymapping Editor</h1><p>Per-game keyboard, mouse-look, multi-touch, swipe, and XInput/PlayStation controller profiles.</p></div></div>
+      <div class="panel"><pre id="keymapJson">Connect token to inspect keymap profiles.</pre></div>
+    </section>
+
+    <!-- 10. Macro & Automation Editor -->
+    <section class="screen" data-screen="macros">
+      <div class="page-head"><div><h1>10. Macro & Automation Editor</h1><p>Structured macro AST (loops, delays, conditionals, 5.31 ms 720p pure-Rust template recognition, webhooks).</p></div></div>
+      <div class="panel"><pre id="macroJson">Connect token to inspect registered macros.</pre></div>
+    </section>
+
+    <!-- 11. Performance Monitor -->
+    <section class="screen" data-screen="perf">
+      <div class="page-head"><div><h1>11. Performance Monitor</h1><p>Real-time host CPU, RAM, daemon RSS, and FramePacer (FPS / 1% low / p99 / jitter) telemetry.</p></div><button onclick="refreshAll()">Sample Now</button></div>
+      <div class="panel"><pre id="perfJson">Connect token to view live metrics.</pre></div>
+    </section>
+
+    <!-- 12. Resource Governor -->
+    <section class="screen" data-screen="governor">
+      <div class="page-head"><div><h1>12. Resource Governor</h1><p>6 operating modes, Intel P/E-core & AMD CCD affinity masks, working-set RAM trimming, and AFK crash watchdogs.</p></div></div>
+      <div class="panel"><p class="muted">Operating modes apply live Win32 <code>SetPriorityClass</code>, <code>SetProcessAffinityMask</code>, and <code>K32EmptyWorkingSet</code> without pausing critical AFK workloads.</p><pre id="govJson">Connect token to inspect capacity & host affinity layout.</pre></div>
+    </section>
+
+    <!-- 13. Android Image Manager -->
+    <section class="screen" data-screen="images">
+      <div class="page-head"><div><h1>13. Android Image Manager</h1><p>Clean-room separated read-only AOSP / Android-x86 / BlissOS base images.</p></div></div>
+      <div class="panel"><pre id="imagesJson">Official AOSP Android 14 (API 34) x86_64 image mounted read-only via AospWhpxBackend.</pre></div>
+    </section>
+
+    <!-- 14. Storage & Snapshot Manager -->
+    <section class="screen" data-screen="storage">
+      <div class="page-head"><div><h1>14. Storage & Snapshot Manager</h1><p>Copy-on-Write overlays (1.01 ms clone), point-in-time snapshots, ZIP backup/export, and AES-256-GCM vault encryption.</p></div></div>
+      <div class="panel"><div class="toolbar-row"><select id="snapInstSelect"></select><input id="snapNameInput" placeholder="Snapshot name (e.g. clean-boot)" /><button class="primary" onclick="takeSnapshot()">Create Snapshot</button></div><pre id="snapOut" style="margin-top:10px">Select an instance to snapshot its CoW overlay.</pre></div>
+    </section>
+
+    <!-- 15. Remote Device Management (AetherLink) -->
+    <section class="screen" data-screen="link-devices">
+      <div class="page-head"><div><h1>15. Remote Device Management (AetherLink)</h1><p>Accountless trusted-device pairing, RBAC (Viewer/Controller/Admin), revocation, and Full Desktop Mode gate (OFF by default).</p></div><div class="toolbar-row"><button class="primary" onclick="enableLink(true, false)">Enable Emulator Mode</button><button onclick="enableLink(false, false)">Disable Link</button><button onclick="generatePairCode()">Generate 6-Digit Pair Code</button></div></div>
+      <div class="grid-2">
+        <div class="panel"><h2>Pairing & Policy</h2><pre id="linkCfgJson">Loading AetherLink status...</pre></div>
+        <div class="panel"><h2>Paired Devices</h2><pre id="linkDevJson">No paired devices.</pre></div>
+      </div>
+    </section>
+
+    <!-- 16. Remote Streaming Interface -->
+    <section class="screen" data-screen="link-stream">
+      <div class="page-head"><div><h1>16. Remote Streaming Interface</h1><p>Adaptive bitrate & resolution controller (1080p60 / 720p30 / 540p15) with RTT and packet-loss adaptation.</p></div></div>
+      <div class="panel"><div class="toolbar-row"><label>RTT (ms): <input id="simRtt" type="number" value="25" style="width:70px" /></label><label>Loss (0-1): <input id="simLoss" type="number" step="0.01" value="0.00" style="width:70px" /></label><button class="primary" onclick="testQualityAdapt()">Simulate Adaptive Profile</button></div><pre id="qualityOut" style="margin-top:10px">Click "Simulate Adaptive Profile" to test AetherLink quality adaptation.</pre></div>
+    </section>
+
+    <!-- 17. Plugin Manager -->
+    <section class="screen" data-screen="plugins">
+      <div class="page-head"><div><h1>17. Plugin Manager</h1><p>Explicit permission-sandboxed automation plugins (ReadScreen, SendInput, ManageApps, WebhookNotify).</p></div></div>
+      <div class="panel"><p class="muted">Untrusted plugins are validated against user-granted permissions before execution; ungranted capabilities fail closed.</p></div>
+    </section>
+
+    <!-- 18. Network Configuration -->
+    <section class="screen" data-screen="network">
+      <div class="page-head"><div><h1>18. Network Configuration</h1><p>Loopback-only ADB isolation, per-instance virtual networking, and STUN/TURN relay settings.</p></div></div>
+      <div class="panel"><p class="muted">Default policy enforces <code>127.0.0.1</code> for both management API and ADB forwarding. Wildcard <code>0.0.0.0</code> binds are rejected unless explicitly authorized.</p></div>
+    </section>
+
+    <!-- 19. Advanced Settings -->
+    <section class="screen" data-screen="settings">
+      <div class="page-head"><div><h1>19. Advanced Settings</h1><p>Daemon persistence, host resource reservations, graphics fallback order, and theme customization.</p></div></div>
+      <div class="panel"><p class="muted">All advanced settings remain unlocked — zero features hidden behind paywalls or forced accounts.</p></div>
+    </section>
+
+    <!-- 20. Security & Permissions -->
+    <section class="screen" data-screen="security">
+      <div class="page-head"><div><h1>20. Security & Permissions</h1><p>CFG-hardened binaries, 256-bit bearer auth, shared-folder ACL boundaries, and local audit log.</p></div></div>
+      <div class="panel"><pre id="secJson">ASLR: enabled | High-Entropy VA: enabled | NX/DEP: enabled | Control Flow Guard (CFG): enabled | Telemetry: disabled | Ads: none</pre></div>
+    </section>
+
+    <!-- 21. Diagnostics & Logs -->
+    <section class="screen" data-screen="diagnostics">
+      <div class="page-head"><div><h1>21. Diagnostics & Logs</h1><p>Live WHPX hardware virtualization self-test and AetherLink access audit logs.</p></div><button class="primary" onclick="runWhpxSelftest()">Run WHPX Self-Test</button></div>
+      <div class="panel"><pre id="diagOut">Click "Run WHPX Self-Test" to execute a live x86_64 guest inside WinHvPlatform.dll.</pre></div>
+    </section>
+
+    <!-- 22. Update Manager -->
+    <section class="screen" data-screen="updates">
+      <div class="page-head"><div><h1>22. Update Manager</h1><p>Separated runtime component updates, SHA-256 verification, and clean rollback support.</p></div></div>
+      <div class="panel"><p class="muted">Current release: <strong>AetherDroid v0.1.0</strong> (portable + reproducible Cargo build). Android system images and host binaries update independently.</p></div>
+    </section>
   </main>
 
   <script>
+    const NAV = [
+      { group: 'Core', items: [['onboarding','1. Onboarding'],['dashboard','2. Dashboard'],['instances','3. Instances'],['controls','4. Controls'],['viewer','5. Live Viewer'],['grid','6. Multi-Grid']] },
+      { group: 'Gaming & Apps', items: [['library','7. Game Library'],['apk','8. APK Manager'],['keymaps','9. Keymapping'],['macros','10. Macros']] },
+      { group: 'Performance & Storage', items: [['perf','11. Perf Monitor'],['governor','12. Governor'],['images','13. Images'],['storage','14. Snapshots']] },
+      { group: 'AetherLink Remote', items: [['link-devices','15. Remote Devices'],['link-stream','16. Remote Stream']] },
+      { group: 'System', items: [['plugins','17. Plugins'],['network','18. Network'],['settings','19. Settings'],['security','20. Security'],['diagnostics','21. Diagnostics'],['updates','22. Updates']] },
+    ];
     let apiToken = localStorage.getItem('aetherdroid_token') || '';
-    let instancesCache = [];
+    let instances = [];
+    let autoTimer = null;
     document.getElementById('tokenInput').value = apiToken;
 
-    function headers() {
-      return { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + apiToken };
+    function buildNav() {
+      const sb = document.getElementById('sidebar');
+      sb.innerHTML = NAV.map(g => `<div><div class="nav-group-title">${g.group}</div>${
+        g.items.map(([id, label]) => `<button class="nav-item ${id==='dashboard'?'active':''}" data-nav="${id}" onclick="openScreen('${id}')">${label}</button>`).join('')
+      }</div>`).join('');
     }
-    function saveToken() {
+    function openScreen(id) {
+      document.querySelectorAll('.screen').forEach(s => s.classList.toggle('active', s.dataset.screen === id));
+      document.querySelectorAll('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.nav === id));
+    }
+    function filterScreens(q) {
+      q = (q || '').toLowerCase();
+      document.querySelectorAll('.nav-item').forEach(b => {
+        b.style.display = b.textContent.toLowerCase().includes(q) ? '' : 'none';
+      });
+    }
+    function toggleTheme() {
+      const r = document.documentElement;
+      r.dataset.theme = r.dataset.theme === 'dark' ? 'light' : 'dark';
+    }
+    function hdrs() { return { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + apiToken }; }
+    function connectDaemon() {
       apiToken = document.getElementById('tokenInput').value.trim();
       localStorage.setItem('aetherdroid_token', apiToken);
       refreshAll();
-    }
-    function toggleTheme() {
-      const root = document.documentElement;
-      root.dataset.theme = root.dataset.theme === 'dark' ? 'light' : 'dark';
-    }
-    function setAccent(c) { document.documentElement.style.setProperty('--accent', c); }
-    function toggleCompact() { document.body.classList.toggle('compact'); }
-    function switchTab(name, btn) {
-      document.querySelectorAll('section[id^="tab-"]').forEach(s => s.classList.add('hidden'));
-      document.getElementById('tab-' + name).classList.remove('hidden');
-      document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
-      btn.classList.add('active');
     }
 
     async function refreshAll() {
       if (!apiToken) return;
       try {
-        const host = await fetch('/api/v1/host', { headers: headers() }).then(r => r.json());
+        const host = await fetch('/api/v1/host', { headers: hdrs() }).then(r => r.json());
         if (host.host) {
-          document.getElementById('mWhpx').textContent = host.backends.whpx_available ? 'WHPX Active' : 'Unavailable';
-          document.getElementById('mBackend').textContent = 'Recommended: ' + host.backends.recommended_backend;
-          document.getElementById('mCpu').textContent = host.host.logical_cpus + ' Threads';
-          document.getElementById('mRam').textContent = host.host.available_ram_mb + ' / ' + host.host.total_ram_mb + ' MB free';
-          document.getElementById('mRss').textContent = host.daemon_rss_mb + ' MB';
-          document.getElementById('mCap').textContent = host.capacity_estimate.multi_instance_2gb + ' (2GB Multi)';
+          document.getElementById('dWhpx').textContent = host.backends.whpx_available ? 'WHPX Active' : 'Unavailable';
+          document.getElementById('dBackend').textContent = 'Backend: ' + host.backends.recommended_backend;
+          document.getElementById('dCpu').textContent = host.host.logical_cpus + ' Threads';
+          document.getElementById('dRam').textContent = host.host.available_ram_mb + ' / ' + host.host.total_ram_mb + ' MB free';
+          document.getElementById('dRss').textContent = host.daemon_rss_mb + ' MB';
+          document.getElementById('dCap').textContent = host.capacity_estimate.multi_instance_2gb + ' (2GB)';
+          document.getElementById('onbHost').textContent = JSON.stringify(host, null, 2);
+          document.getElementById('perfJson').textContent = JSON.stringify(host, null, 2);
+          document.getElementById('govJson').textContent = JSON.stringify(host.capacity_estimate, null, 2);
+          document.getElementById('linkCfgJson').textContent = JSON.stringify(host.aetherlink, null, 2);
         }
-        instancesCache = await fetch('/api/v1/instances', { headers: headers() }).then(r => r.json());
+        instances = await fetch('/api/v1/instances', { headers: hdrs() }).then(r => r.json());
         renderInstances();
-        const km = await fetch('/api/v1/keymaps', { headers: headers() }).then(r => r.json());
-        document.getElementById('keymapView').textContent = JSON.stringify(km, null, 2);
-        const mc = await fetch('/api/v1/macros', { headers: headers() }).then(r => r.json());
-        document.getElementById('macroView').textContent = mc.length ? JSON.stringify(mc, null, 2) : 'No macros registered yet.';
+        const km = await fetch('/api/v1/keymaps', { headers: hdrs() }).then(r => r.json());
+        document.getElementById('keymapJson').textContent = JSON.stringify(km, null, 2);
+        const mc = await fetch('/api/v1/macros', { headers: hdrs() }).then(r => r.json());
+        document.getElementById('macroJson').textContent = mc.length ? JSON.stringify(mc, null, 2) : 'No macros registered.';
+        const devs = await fetch('/api/v1/link/devices', { headers: hdrs() }).then(r => r.json());
+        document.getElementById('linkDevJson').textContent = devs.length ? JSON.stringify(devs, null, 2) : 'No paired devices.';
       } catch (e) { console.error(e); }
     }
 
     function renderInstances() {
-      const q = (document.getElementById('searchBox').value || '').toLowerCase();
-      const tbody = document.getElementById('instanceRows');
-      const filtered = (instancesCache || []).filter(it =>
-        it.config.name.toLowerCase().includes(q) || it.config.mode.toLowerCase().includes(q)
-      );
-      if (!filtered.length) {
-        tbody.innerHTML = '<tr><td colspan="7" class="sub">No instances found. Click "+ New Instance" to create one.</td></tr>';
-        return;
-      }
-      tbody.innerHTML = filtered.map(it => {
+      const opts = instances.map(i => `<option value="${i.config.id}">${i.config.name} (${i.metrics.state})</option>`).join('');
+      ['ctrlInstSelect','viewerInstSelect','apkInstSelect','snapInstSelect'].forEach(id => {
+        document.getElementById(id).innerHTML = opts || '<option value="">No instances</option>';
+      });
+      const rows = instances.map(it => {
         const c = it.config, m = it.metrics;
         return `<tr>
           <td><strong>${c.name}</strong></td>
-          <td><span class="status-dot ${m.state}"></span>${m.state}</td>
-          <td>
-            <select onchange="setMode('${c.id}', this.value)">
-              ${['performance','balanced','eco','afk','multi_instance','custom'].map(md =>
-                `<option value="${md}" ${c.mode===md?'selected':''}>${md}</option>`
-              ).join('')}
-            </select>
-          </td>
+          <td><span class="dot ${m.state}"></span>${m.state}</td>
+          <td>${c.mode}</td>
           <td>${c.vcpus} vCPU · ${c.ram_mb} MB</td>
           <td>${c.network.adb_bind_address}:${c.network.adb_host_port}</td>
-          <td>${m.disk_overlay_mb.toFixed(2)} MB</td>
-          <td>
-            <button onclick="act('${c.id}','start')">Start</button>
-            <button onclick="act('${c.id}','stop')">Stop</button>
-            <button onclick="act('${c.id}','trim')">Trim RAM</button>
-            <button onclick="cloneInst('${c.id}','${c.name}-clone')">Clone</button>
-            <button onclick="delInst('${c.id}')">Del</button>
-          </td>
+          <td><button onclick="act('${c.id}','start')">Start</button> <button onclick="act('${c.id}','stop')">Stop</button> <button onclick="act('${c.id}','trim')">Trim</button></td>
         </tr>`;
-      }).join('');
+      }).join('') || '<tr><td colspan="6" class="muted">No instances created yet.</td></tr>';
+      document.getElementById('dashInstances').innerHTML = rows;
+
+      document.getElementById('mgrInstances').innerHTML = instances.map(it => {
+        const c = it.config, m = it.metrics;
+        return `<tr>
+          <td><strong>${c.name}</strong></td><td>${c.backend}</td><td><span class="dot ${m.state}"></span>${m.state}</td>
+          <td><select onchange="setMode('${c.id}', this.value)">${['performance','balanced','eco','afk','multi_instance','custom'].map(md => `<option value="${md}" ${c.mode===md?'selected':''}>${md}</option>`).join('')}</select></td>
+          <td>${c.vcpus} / ${c.ram_mb} MB</td><td>${c.network.adb_host_port}</td><td>${m.disk_overlay_mb.toFixed(2)} MB</td>
+          <td><button onclick="act('${c.id}','start')">Start</button> <button onclick="act('${c.id}','stop')">Stop</button> <button onclick="cloneInst('${c.id}','${c.name}-clone')">Clone</button> <button onclick="delInst('${c.id}')">Del</button></td>
+        </tr>`;
+      }).join('') || '<tr><td colspan="8" class="muted">No instances created yet.</td></tr>';
+
+      document.getElementById('gridContainer').innerHTML = instances.map(it => {
+        const c = it.config, m = it.metrics;
+        return `<div class="panel"><h2>${c.name}</h2><div class="muted"><span class="dot ${m.state}"></span>${m.state} · ${c.mode} · ${c.vcpus}vCPU/${c.ram_mb}MB</div><div class="toolbar-row" style="margin-top:8px"><button onclick="act('${c.id}','start')">Start</button><button onclick="act('${c.id}','stop')">Stop</button><button onclick="openScreen('viewer')">View</button></div></div>`;
+      }).join('') || '<div class="muted">Create instances to populate the multi-instance grid.</div>';
     }
 
-    async function createInstance() {
-      const name = prompt('Instance name:', 'android-14-' + ((instancesCache?.length || 0) + 1));
+    async function createInstanceDialog() {
+      const name = prompt('Instance name:', 'android-14-' + (instances.length + 1));
       if (!name) return;
-      await fetch('/api/v1/instances', { method: 'POST', headers: headers(), body: JSON.stringify({ name }) });
+      await fetch('/api/v1/instances', { method: 'POST', headers: hdrs(), body: JSON.stringify({ name, mode: 'balanced' }) });
       refreshAll();
     }
-    async function cloneInst(id, name) {
-      await fetch(`/api/v1/instances/${id}/clone`, { method: 'POST', headers: headers(), body: JSON.stringify({ name }) });
-      refreshAll();
+    async function act(id, a) { await fetch(`/api/v1/instances/${id}/${a}`, { method: 'POST', headers: hdrs() }); refreshAll(); }
+    async function ctrlAct(a) { const id = document.getElementById('ctrlInstSelect').value; if (id) await act(id, a); }
+    async function setMode(id, mode) { await fetch(`/api/v1/instances/${id}/mode`, { method: 'POST', headers: hdrs(), body: JSON.stringify({ mode }) }); refreshAll(); }
+    async function cloneInst(id, name) { await fetch(`/api/v1/instances/${id}/clone`, { method: 'POST', headers: hdrs(), body: JSON.stringify({ name }) }); refreshAll(); }
+    async function delInst(id) { await fetch(`/api/v1/instances/${id}`, { method: 'DELETE', headers: hdrs() }); refreshAll(); }
+    async function batchStopAll() { await fetch('/api/v1/instances/batch/stop', { method: 'POST', headers: hdrs(), body: JSON.stringify({ ids: instances.map(i => i.config.id) }) }); refreshAll(); }
+    async function fetchGpuInfo() {
+      const id = document.getElementById('ctrlInstSelect').value; if (!id) return;
+      const r = await fetch(`/api/v1/instances/${id}/gpu`, { headers: hdrs() }).then(x => x.json());
+      document.getElementById('ctrlOutput').textContent = JSON.stringify(r, null, 2);
     }
-    async function setMode(id, mode) {
-      await fetch(`/api/v1/instances/${id}/mode`, { method: 'POST', headers: headers(), body: JSON.stringify({ mode }) });
-      refreshAll();
+    async function refreshViewerFrame() {
+      const id = document.getElementById('viewerInstSelect').value; if (!id) return;
+      const resp = await fetch(`/api/v1/instances/${id}/screen.png`, { headers: hdrs() });
+      if (resp.ok) {
+        const blob = await resp.blob();
+        const img = document.getElementById('viewerImg');
+        img.src = URL.createObjectURL(blob);
+        img.style.display = 'block';
+        document.getElementById('viewerPlaceholder').style.display = 'none';
+      }
     }
-    async function act(id, action) {
-      await fetch(`/api/v1/instances/${id}/${action}`, { method: 'POST', headers: headers() });
-      refreshAll();
+    function toggleAutoStream() {
+      if (autoTimer) { clearInterval(autoTimer); autoTimer = null; document.getElementById('btnAutoStream').textContent = 'Start Live Poll'; }
+      else { autoTimer = setInterval(refreshViewerFrame, 500); document.getElementById('btnAutoStream').textContent = 'Stop Live Poll'; }
     }
-    async function delInst(id) {
-      await fetch(`/api/v1/instances/${id}`, { method: 'DELETE', headers: headers() });
-      refreshAll();
+    async function viewerClick(ev) {
+      const id = document.getElementById('viewerInstSelect').value;
+      const img = document.getElementById('viewerImg');
+      if (!id || img.style.display === 'none') return;
+      const rect = img.getBoundingClientRect();
+      const x = Math.round(((ev.clientX - rect.left) / rect.width) * 1280);
+      const y = Math.round(((ev.clientY - rect.top) / rect.height) * 720);
+      await fetch(`/api/v1/instances/${id}/touch`, { method: 'POST', headers: hdrs(), body: JSON.stringify({ kind: 'down', pointer_id: 0, x, y }) });
+      setTimeout(refreshViewerFrame, 250);
+    }
+    async function installApk() {
+      const id = document.getElementById('apkInstSelect').value;
+      const path = document.getElementById('apkPathInput').value.trim();
+      if (!id || !path) return;
+      const r = await fetch(`/api/v1/instances/${id}/install-apk`, { method: 'POST', headers: hdrs(), body: JSON.stringify({ path }) }).then(x => x.json());
+      document.getElementById('apkOut').textContent = JSON.stringify(r, null, 2);
+    }
+    async function takeSnapshot() {
+      const id = document.getElementById('snapInstSelect').value;
+      const name = document.getElementById('snapNameInput').value.trim() || 'snap-' + Date.now();
+      if (!id) return;
+      const r = await fetch(`/api/v1/instances/${id}/snapshot`, { method: 'POST', headers: hdrs(), body: JSON.stringify({ name }) }).then(x => x.json());
+      document.getElementById('snapOut').textContent = JSON.stringify(r, null, 2);
+    }
+    async function enableLink(enabled, desktop) {
+      const r = await fetch('/api/v1/link/config', { method: 'POST', headers: hdrs(), body: JSON.stringify({ enabled, full_desktop_mode_authorized: desktop }) }).then(x => x.json());
+      document.getElementById('linkCfgJson').textContent = JSON.stringify(r, null, 2);
+    }
+    async function generatePairCode() {
+      const r = await fetch('/api/v1/link/pair', { method: 'POST', headers: hdrs(), body: JSON.stringify({ role: 'controller', allowed_instances: [], desktop_authorized: false }) }).then(x => x.json());
+      document.getElementById('linkCfgJson').textContent = JSON.stringify(r, null, 2);
+    }
+    async function testQualityAdapt() {
+      const rtt_ms = parseInt(document.getElementById('simRtt').value, 10) || 25;
+      const packet_loss = parseFloat(document.getElementById('simLoss').value) || 0;
+      const r = await fetch('/api/v1/link/quality', { method: 'POST', headers: hdrs(), body: JSON.stringify({ rtt_ms, packet_loss }) }).then(x => x.json());
+      document.getElementById('qualityOut').textContent = JSON.stringify(r, null, 2);
     }
     async function runWhpxSelftest() {
-      const res = await fetch('/api/v1/whpx/selftest', { method: 'POST', headers: headers() }).then(r => r.json());
-      document.getElementById('diagView').textContent = JSON.stringify(res, null, 2);
-      switchTab('diagnostics', document.querySelectorAll('.tab')[3]);
+      const r = await fetch('/api/v1/whpx/selftest', { method: 'POST', headers: hdrs() }).then(x => x.json());
+      document.getElementById('diagOut').textContent = JSON.stringify(r, null, 2);
+      openScreen('diagnostics');
     }
+    buildNav();
     if (apiToken) refreshAll();
   </script>
 </body>

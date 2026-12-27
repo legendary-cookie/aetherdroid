@@ -1,5 +1,5 @@
-//! Pluggable hypervisor/runtime backends (`WhpxNativeBackend`, `QemuWhpxBackend`),
-//! loopback ADB bridge, and APK / Split-APK / XAPK / APKM package installer.
+//! Pluggable hypervisor/runtime backends (`AospWhpxBackend`, `WhpxNativeBackend`,
+//! `QemuWhpxBackend`), loopback ADB bridge, GPU verification, and APK/XAPK/Split-APK installer.
 
 use aetherdroid_core::{BackendKind, GraphicsBackend, InstanceConfig, SystemImage};
 use aetherdroid_input::TouchEvent;
@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -22,6 +23,8 @@ pub enum BackendError {
     Unavailable(String),
     #[error("adb command failed: {0}")]
     AdbFailed(String),
+    #[error("boot timed out after {0}s")]
+    BootTimeout(u64),
     #[error("package error: {0}")]
     Package(String),
 }
@@ -32,6 +35,8 @@ pub type Result<T> = std::result::Result<T, BackendError>;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackendProbe {
     pub whpx_available: bool,
+    pub aosp_sdk_root: Option<PathBuf>,
+    pub aosp_emulator_path: Option<PathBuf>,
     pub qemu_path: Option<PathBuf>,
     pub adb_path: Option<PathBuf>,
     pub recommended_backend: BackendKind,
@@ -42,31 +47,76 @@ impl BackendProbe {
         let whpx_available = aetherdroid_whpx::query_capabilities()
             .map(|c| c.hypervisor_present)
             .unwrap_or(false);
+
+        let aosp_sdk_root = find_sdk_root();
+        let aosp_emulator_path = aosp_sdk_root
+            .as_ref()
+            .map(|r| r.join("emulator").join("emulator.exe"))
+            .filter(|p| p.exists());
+
         let qemu_path = find_binary(&[
             "qemu-system-x86_64.exe",
             "qemu-system-x86_64",
             r"C:\Program Files\qemu\qemu-system-x86_64.exe",
         ]);
-        let adb_path = find_binary(&[
-            "adb.exe",
-            "adb",
-            r"C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\tools\platform-tools\adb.exe",
-            r"C:\Users\Zhen Li\AppData\Local\Android\Sdk\platform-tools\adb.exe",
-        ]);
-        let recommended_backend = if qemu_path.is_some() && whpx_available {
+
+        let adb_path = aosp_sdk_root
+            .as_ref()
+            .map(|r| r.join("platform-tools").join("adb.exe"))
+            .filter(|p| p.exists())
+            .or_else(|| {
+                find_binary(&[
+                    "adb.exe",
+                    "adb",
+                    r"C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\runtime\platform-tools\adb.exe",
+                    r"C:\Users\Zhen Li\AppData\Local\Android\Sdk\platform-tools\adb.exe",
+                ])
+            });
+
+        let recommended_backend = if aosp_emulator_path.is_some() && whpx_available {
+            BackendKind::AospWhpx
+        } else if qemu_path.is_some() && whpx_available {
             BackendKind::QemuWhpx
-        } else if whpx_available {
-            BackendKind::WhpxNative
         } else {
-            BackendKind::QemuWhpx
+            BackendKind::WhpxNative
         };
+
         Self {
             whpx_available,
+            aosp_sdk_root,
+            aosp_emulator_path,
             qemu_path,
             adb_path,
             recommended_backend,
         }
     }
+}
+
+fn find_sdk_root() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(env_sdk) = std::env::var("AETHERDROID_SDK_ROOT") {
+        candidates.push(PathBuf::from(env_sdk));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("runtime").join("android-sdk"));
+            if let Some(p1) = dir.parent() {
+                candidates.push(p1.join("runtime").join("android-sdk"));
+                if let Some(p2) = p1.parent() {
+                    candidates.push(p2.join("runtime").join("android-sdk"));
+                }
+            }
+        }
+    }
+    candidates.push(PathBuf::from(
+        r"C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\runtime\android-sdk",
+    ));
+    if let Ok(ah) = std::env::var("ANDROID_HOME") {
+        candidates.push(PathBuf::from(ah));
+    }
+    candidates
+        .into_iter()
+        .find(|p| p.join("emulator").join("emulator.exe").exists())
 }
 
 fn find_binary(candidates: &[&str]) -> Option<PathBuf> {
@@ -87,6 +137,258 @@ fn find_binary(candidates: &[&str]) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Live handle to a running AOSP WHPX + gfxstream Android instance.
+pub struct RunningAospInstance {
+    pub child: Child,
+    pub console_port: u16,
+    pub adb_serial: String,
+    pub adb_bin: PathBuf,
+    pub avd_name: String,
+}
+
+impl RunningAospInstance {
+    /// Prepare an isolated per-instance AVD referencing the shared read-only Android system image
+    /// and launch the AOSP WHPX + gfxstream hardware-accelerated emulator.
+    pub fn spawn(sdk_root: &Path, instance_dir: &Path, cfg: &InstanceConfig) -> Result<Self> {
+        validate_adb_policy(&cfg.network, false)?;
+
+        let emulator_bin = sdk_root.join("emulator").join("emulator.exe");
+        let adb_bin = sdk_root.join("platform-tools").join("adb.exe");
+        if !emulator_bin.exists() {
+            return Err(BackendError::Unavailable(format!(
+                "AOSP emulator binary not found at {}",
+                emulator_bin.display()
+            )));
+        }
+
+        // Console port must be even in 5554..=5682; ADB port is console_port + 1 (loopback-only).
+        let raw_port = cfg.network.adb_host_port.clamp(5554, 5682);
+        let console_port = if raw_port.is_multiple_of(2) {
+            raw_port
+        } else {
+            raw_port.saturating_sub(1).max(5554)
+        };
+        let avd_name = format!(
+            "aether_{}",
+            cfg.id
+                .to_string()
+                .replace('-', "")
+                .chars()
+                .take(12)
+                .collect::<String>()
+        );
+        let avd_home = instance_dir.join("avd");
+        let avd_dir = avd_home.join(format!("{avd_name}.avd"));
+        fs::create_dir_all(&avd_dir)?;
+
+        let sys_img_rel = "system-images/android-34/default/x86_64/";
+        let sys_img_abs = sdk_root
+            .join("system-images")
+            .join("android-34")
+            .join("default")
+            .join("x86_64");
+        if !sys_img_abs.exists() {
+            return Err(BackendError::Unavailable(format!(
+                "Android 14 x86_64 system image not found at {}",
+                sys_img_abs.display()
+            )));
+        }
+
+        // Write <avd_name>.ini
+        let ini_content = format!(
+            "avd.ini.encoding=UTF-8\npath={}\npath.rel=avd/{}.avd\ntarget=android-34\n",
+            avd_dir.display(),
+            avd_name
+        );
+        fs::write(avd_home.join(format!("{avd_name}.ini")), ini_content)?;
+
+        // Write <avd_name>.avd/config.ini (shared read-only system image + per-instance CoW userdata)
+        let config_ini = format!(
+            "AvdId={avd_name}\n\
+             PlayStore.enabled=false\n\
+             abi.type=x86_64\n\
+             avd.ini.displayname={name}\n\
+             avd.ini.encoding=UTF-8\n\
+             disk.dataPartition.size={disk}G\n\
+             fastboot.forceColdBoot=no\n\
+             hw.accelerometer=yes\n\
+             hw.audioInput=yes\n\
+             hw.battery=yes\n\
+             hw.camera.back=emulated\n\
+             hw.camera.front=emulated\n\
+             hw.cpu.arch=x86_64\n\
+             hw.cpu.ncore={vcpus}\n\
+             hw.dPad=no\n\
+             hw.device.manufacturer={mfg}\n\
+             hw.device.name={model}\n\
+             hw.gps=yes\n\
+             hw.gpu.enabled=yes\n\
+             hw.gpu.mode=auto\n\
+             hw.initialOrientation=landscape\n\
+             hw.keyboard=yes\n\
+             hw.lcd.density={dpi}\n\
+             hw.lcd.height={height}\n\
+             hw.lcd.width={width}\n\
+             hw.mainKeys=no\n\
+             hw.ramSize={ram}\n\
+             hw.sensors.orientation=yes\n\
+             hw.sensors.proximity=yes\n\
+             image.sysdir.1={sys_img_rel}\n\
+             runtime.network.latency=none\n\
+             runtime.network.speed=full\n\
+             sdcard.size=512M\n\
+             showDeviceFrame=no\n\
+             tag.display=Default Android System Image\n\
+             tag.id=default\n\
+             vm.heapSize=512\n",
+            name = cfg.name,
+            disk = cfg.disk_size_gb.clamp(4, 128),
+            vcpus = cfg.vcpus.clamp(1, 16),
+            mfg = cfg.device.manufacturer,
+            model = cfg.device.model,
+            dpi = cfg.display.dpi,
+            height = cfg.display.height,
+            width = cfg.display.width,
+            ram = cfg.ram_mb.clamp(1024, 16384),
+        );
+        fs::write(avd_dir.join("config.ini"), config_ini)?;
+
+        let gpu_mode = match cfg.graphics {
+            GraphicsBackend::SwiftShader => "swiftshader_indirect",
+            GraphicsBackend::Angle => "angle_indirect",
+            GraphicsBackend::Vulkan
+            | GraphicsBackend::Direct3d11
+            | GraphicsBackend::Auto
+            | GraphicsBackend::OpenGlEs => "host",
+        };
+
+        let mut args: Vec<String> = vec![
+            "-avd".into(),
+            avd_name.clone(),
+            "-port".into(),
+            console_port.to_string(),
+            "-gpu".into(),
+            gpu_mode.into(),
+            "-cores".into(),
+            cfg.vcpus.clamp(1, 16).to_string(),
+            "-memory".into(),
+            cfg.ram_mb.clamp(1024, 16384).to_string(),
+            "-no-metrics".into(),
+            "-no-boot-anim".into(),
+            "-no-snapshot-save".into(),
+        ];
+
+        if cfg.display.headless {
+            args.push("-no-window".into());
+        }
+        if !cfg.audio_enabled {
+            args.push("-no-audio".into());
+        }
+
+        let child = Command::new(&emulator_bin)
+            .args(&args)
+            .env("ANDROID_SDK_ROOT", sdk_root)
+            .env("ANDROID_HOME", sdk_root)
+            .env("ANDROID_AVD_HOME", &avd_home)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+
+        let pid = child.id();
+        let _ = aetherdroid_governor::apply_to_process(pid, cfg.mode, cfg.cpu_affinity, false);
+
+        Ok(Self {
+            child,
+            console_port,
+            adb_serial: format!("emulator-{console_port}"),
+            adb_bin,
+            avd_name,
+        })
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    pub fn stop(&mut self) -> Result<()> {
+        // Attempt graceful emulator shutdown via ADB first
+        let _ = Command::new(&self.adb_bin)
+            .args(["-s", &self.adb_serial, "emu", "kill"])
+            .output();
+        std::thread::sleep(Duration::from_millis(400));
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        Ok(())
+    }
+}
+
+/// Wait until a booted Android instance reports `sys.boot_completed == 1` over ADB.
+pub fn adb_wait_for_boot(adb_bin: &Path, serial: &str, timeout_secs: u64) -> Result<u64> {
+    let start = Instant::now();
+    let deadline = Duration::from_secs(timeout_secs);
+    while start.elapsed() < deadline {
+        if let Ok(out) = Command::new(adb_bin)
+            .args(["-s", serial, "shell", "getprop", "sys.boot_completed"])
+            .output()
+        {
+            if out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "1" {
+                return Ok(start.elapsed().as_millis() as u64);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    Err(BackendError::BootTimeout(timeout_secs))
+}
+
+/// Capture a live PNG screenshot from a booted Android instance via `adb exec-out screencap -p`.
+pub fn adb_screencap_png(adb_bin: &Path, serial: &str) -> Result<Vec<u8>> {
+    let out = Command::new(adb_bin)
+        .args(["-s", serial, "exec-out", "screencap", "-p"])
+        .output()?;
+    if !out.status.success() || out.stdout.len() < 8 {
+        return Err(BackendError::AdbFailed(
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        ));
+    }
+    Ok(out.stdout)
+}
+
+/// Query GPU renderer & Vulkan/EGL properties inside a booted Android instance.
+pub fn adb_gpu_info(adb_bin: &Path, serial: &str) -> Result<serde_json::Value> {
+    let egl = adb_shell_trim(adb_bin, serial, &["getprop", "ro.hardware.egl"]);
+    let vulkan = adb_shell_trim(adb_bin, serial, &["getprop", "ro.hardware.vulkan"]);
+    let api = adb_shell_trim(adb_bin, serial, &["getprop", "ro.build.version.sdk"]);
+    let release = adb_shell_trim(adb_bin, serial, &["getprop", "ro.build.version.release"]);
+    let abi = adb_shell_trim(adb_bin, serial, &["getprop", "ro.product.cpu.abi"]);
+    let gl = adb_shell_trim(
+        adb_bin,
+        serial,
+        &[
+            "sh",
+            "-c",
+            "dumpsys SurfaceFlinger | grep -i GLES | head -n 2",
+        ],
+    );
+    Ok(serde_json::json!({
+        "android_release": release,
+        "api_level": api,
+        "abi": abi,
+        "egl_driver": egl,
+        "vulkan_driver": vulkan,
+        "surfaceflinger_gles": gl,
+    }))
+}
+
+fn adb_shell_trim(adb_bin: &Path, serial: &str, args: &[&str]) -> String {
+    let mut cmd = Command::new(adb_bin);
+    cmd.args(["-s", serial, "shell"]).args(args);
+    cmd.output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default()
 }
 
 /// Build the exact `qemu-system-x86_64` argument vector for a WHPX-accelerated Android instance.
@@ -117,13 +419,11 @@ pub fn build_qemu_whpx_args(
         "virtio-tablet-pci".into(),
         "-device".into(),
         "virtio-keyboard-pci".into(),
-        // Copy-on-Write QCOW2 disk overlay over shared read-only base image
         "-drive".into(),
         format!(
             "file={},if=virtio,cache=writeback,aio=threads",
             overlay_path.display()
         ),
-        // Localhost-only ADB forwarding (never 0.0.0.0)
         "-netdev".into(),
         format!(
             "user,id=net0,hostfwd=tcp:{}:{}-:5555",
@@ -131,12 +431,10 @@ pub fn build_qemu_whpx_args(
         ),
         "-device".into(),
         "virtio-net-pci,netdev=net0".into(),
-        // Localhost QMP control socket for pause/resume/ballooning/screenshots
         "-qmp".into(),
         format!("tcp:127.0.0.1:{qmp_port},server,nowait"),
     ];
 
-    // Direct kernel boot if provided
     if let Some(ref k) = image.kernel_path {
         args.push("-kernel".into());
         args.push(k.display().to_string());
@@ -151,7 +449,6 @@ pub fn build_qemu_whpx_args(
         args.push(rd.display().to_string());
     }
 
-    // Graphics & headless AFK configuration
     if cfg.display.headless {
         args.push("-display".into());
         args.push("none".into());
@@ -202,7 +499,6 @@ impl RunningQemuInstance {
             .stderr(Stdio::piped())
             .spawn()?;
         let pid = child.id();
-        // Immediately apply governor affinity & priority policy
         let _ = aetherdroid_governor::apply_to_process(pid, cfg.mode, cfg.cpu_affinity, false);
         Ok(Self {
             child,
@@ -266,7 +562,7 @@ pub fn adb_send_touch(adb_bin: &Path, serial: &str, ev: &TouchEvent) -> Result<(
     Ok(())
 }
 
-/// Install `.apk`, `.xapk`, `.apkm`, or a directory of split APKs via ADB.
+/// Install `.apk`, `.xapk`, `.apkm`, `.apks`, or a directory of split APKs via ADB.
 pub fn install_android_package(
     adb_bin: &Path,
     serial: &str,
@@ -296,7 +592,7 @@ pub fn install_android_package(
         return Ok(String::from_utf8_lossy(&out.stdout).to_string());
     }
 
-    if ext == "xapk" || ext == "apkm" || ext == "zip" {
+    if matches!(ext.as_str(), "xapk" | "apkm" | "apks" | "zip") {
         let tmp = tempfile::tempdir()?;
         let f = File::open(package_path)?;
         let mut archive =
@@ -395,7 +691,6 @@ mod tests {
         assert!(args.iter().any(|a| a.contains("accel=whpx")));
         assert!(args.iter().any(|a| a.contains("127.0.0.1:5555-:5555")));
 
-        // Wildcard ADB bind must be rejected by security policy
         cfg.network.adb_bind_address = "0.0.0.0".into();
         assert!(build_qemu_whpx_args(&cfg, &img, Path::new("overlay.qcow2"), 4444).is_err());
     }

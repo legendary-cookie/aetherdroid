@@ -30,7 +30,9 @@ pub enum BackendKind {
     Auto,
     /// Native Rust Windows Hypervisor Platform (`WinHvPlatform.dll`) VMM.
     WhpxNative,
-    /// QEMU with WHPX hardware acceleration + VirtIO-GPU/ANGLE/Vulkan + QMP + ADB.
+    /// Official AOSP Android Emulator engine with WHPX + gfxstream Vulkan/ANGLE GPU acceleration.
+    AospWhpx,
+    /// Upstream QEMU with WHPX hardware acceleration + VirtIO + QMP + ADB.
     QemuWhpx,
     /// Linux KVM backend (reserved for future Linux portability).
     Kvm,

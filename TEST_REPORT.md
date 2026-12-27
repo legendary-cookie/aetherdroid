@@ -1,18 +1,13 @@
-# TEST_REPORT.md — Verification & Quality Gate Report
-
-## Summary
-All automated formatting, linting, unit, hardware virtualization, security, live E2E, benchmarking, and packaging gates **PASSED** with exit code `0`.
-
-## Executed Verification Commands
+# TEST_REPORT.md — Complete Verification Report (v0.2.0)
 
 | Check | Command | Exit Code | Observed Result |
 |---|---|---:|---|
-| **Formatter** | `cargo fmt --all -- --check` | `0` | Clean |
-| **Clippy Lint Gate** | `cargo clippy --workspace --all-targets -- -D warnings` | `0` | 0 warnings across all 11 crates |
-| **Unit + Hardware WHPX Tests** | `cargo test --workspace` | `0` | **19 / 19 passed** (including live AMD-V/WHPX x86 guest execution & COM1 serial capture) |
-| **Release Build (LTO + CFG)** | `cargo build --release --workspace` | `0` | `aetherdroidd.exe` (2.81 MB) & `aetherdroid.exe` (3.25 MB) |
-| **Live E2E Daemon + CLI + UI** | `tests/e2e_daemon_test.ps1` | `0` | **10 / 10 checks passed**: UI HTTP 200, unauth HTTP 401, live WHPX API selftest (24 exits), multi-instance CRUD, CoW clone with unique loopback ADB port, AFK mode start, Win32 working-set RAM trim, batch stop, CLI status, audit log |
+| **Rust Formatter** | `cargo fmt --all -- --check` | `0` | Clean |
+| **Clippy Lint Gate** | `cargo clippy --workspace --all-targets -- -D warnings` | `0` | 0 warnings across all **12 crates** |
+| **Unit + Hardware WHPX + AetherLink Tests** | `cargo test --workspace` | `0` | **21 / 21 passed** (incl. live AMD-V/WHPX guest execution & AetherLink RBAC/replay/revocation) |
+| **CFG-Hardened Release Build** | `cargo build --release --workspace` | `0` | LTO + Control Flow Guard (`/guard:cf`) |
+| **Live Daemon + UI + Security E2E** | `tests/e2e_daemon_test.ps1` | `0` | **10 / 10 passed** |
+| **Live Full Android 14 Boot + GPU + 4-APK + AetherLink E2E** | `tests/live_android14_e2e.ps1` | `0` | **Booted Android 14 (43.94 s)**, verified **AMD RX 9070 XT OpenGL ES 3.1 + Vulkan**, installed & launched 4 real APKs (`0 crashes`, visually verified screenshots), verified AetherLink pairing & revocation |
+| **REA Binary Hardening Audit** | `npx -y rea-agents@7.2.0 inspect-binary-hardening` | `0` | `aetherdroidd.exe` & `aetherdroid.exe`: ASLR + HEVA + NX + **CFG=enabled** |
 | **Secret Scan** | `gitleaks dir . --redact --no-banner` | `0` | 0 leaks found |
-| **REA Binary Hardening Audit** | `npx -y rea-agents@7.2.0 inspect-binary-hardening` | `0` | Both `aetherdroidd.exe` (`ev_c5a65e25ffc8`) & `aetherdroid.exe` (`ev_83270db45e2b`): ASLR=enabled, HEVA=enabled, NX=enabled, **CFG=enabled** |
-| **Competitive Benchmarks** | `benchmarks/run_benchmarks.ps1 -Runs 7` | `0` | Saved to `benchmarks/results/latest.json` |
-| **Portable Distribution Package** | `packaging/build_package.ps1 -Version 0.1.0` | `0` | `dist/aetherdroid-0.1.0-windows-x86_64-portable.zip` (2.85 MB) + `.sha256` |
+| **Portable Distribution Package** | `packaging/build_package.ps1` | `0` | Verified `.zip` + `.sha256` |
