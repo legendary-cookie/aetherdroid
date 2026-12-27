@@ -4,7 +4,7 @@
 - [x] **12-Crate Rust Workspace:** `cargo fmt`, `clippy -D warnings`, 21/21 unit + WHPX + AetherLink tests passing, CFG (`/guard:cf`) hardened (verified via REA CLI 7.2.0).
 - [x] **Native Windows Desktop Application:** Tauri 2 + React 19 + TypeScript + Vite (`aetherdroid-desktop.exe`, 28 screens, seamless auto-daemon IPC, custom icon, 80.61 kB gzipped frontend).
 - [x] **Real Android 14 Runtime:** Booted 1, 2, and 3 simultaneous Android 14 x86_64 instances via WHPX + `gfxstream`, verified Vulkan 1.3.0 on physical AMD RX 9070 XT, Multi-Instance Sync `3/3`.
-- [x] **Physical Hardware Lab:** Validated across AMD Ryzen 7 9700X / RX 9070 XT (AMF `479.8 fps`), Gigabyte G5 KD Intel i5-11400H / RTX 3060 (Intel VT-x WHPX `0.81 ms` + NVENC `280.0 fps`), ASUS TP3407S Intel Core Ultra 7 258V / Arc 140V (WHPX ready), physical Samsung Galaxy S22 Ultra (`AetherLink-debug.apk` launched `947 ms`, 0 crashes), and TrueNAS SCALE (read-only SSH `486 ms`).
+- [x] **Physical Hardware Lab:** Validated across AMD Ryzen 7 9700X / RX 9070 XT (WHPX `0.68 ms`, AMF `357.7 / 479.8 fps`), Gigabyte G5 KD Intel i5-11400H / RTX 3060 (WHPX `0.81 ms`, NVENC `87.7 / 280.0 fps`), ASUS TP3407S Intel Core Ultra 7 258V / Arc 140V (WHPX `1.09 ms`, Intel QSV `233.3 / 257.7 / 268.6 fps`, decode `561.9 fps`, `TEMP_DIR_EXISTS=False`), physical Samsung Galaxy S22 Ultra (`AetherLink-debug.apk` launched `947 ms`, 0 crashes), and TrueNAS SCALE (read-only SSH `486 ms`).
 - [x] **Distribution & Cleanup:** Windows installer (`install_aetherdroid.ps1`), runtime bootstrapper (`bootstrap_runtime.ps1`), portable zip (`11.14 MB`), compiled `AetherLink` APK (`8.34 MB`), `gitleaks git` 0 leaks, all 3 GitHub repos live & synchronized.
 
 ## Explicitly Documented External / Wall-Clock Boundaries

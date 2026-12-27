@@ -14,10 +14,11 @@
   - `dev.aetherdroid.link` force-stopped after test (`AetherLink` remains cleanly installed for immediate use; remove anytime via `adb uninstall dev.aetherdroid.link`).
 - **Ending State:** Battery `79%`, Temp `29.2°C`, 0 crashes.
 
-## 3. ASUS TP3407S (Strict Clean-Room Verification)
-- **Files Written:** **0**
-- **Network Connections Initiated:** **0**
-- **Internal Storage / OS Modifications:** **NONE (100% Untouched)** — `zl-laptop` on Tailscale was intentionally NOT probed via SSH/WinRM until its identity (Gigabyte G5 KD vs ASUS TP3407S) is confirmed.
+## 3. ASUS TP3407S (`LAPTOP-9O8VU7J2` — Clean-Room Verification)
+- **Authorized Transport:** Ephemeral foreground portable Win32-OpenSSH (`%TEMP%\aether-ssh`, port `2222`, LAN + Tailscale only, zero Windows services installed) with automatic `try / finally` removal on exit.
+- **Temporary Benchmark Staging:** `%TEMP%\aetherdroid-asus-bench` (`aetherdroid.exe`, `ffmpeg.exe`, temporary `sample_1080p60.mp4`).
+- **Automated Cleanup Result:** `TEMP_DIR_EXISTS=False` (100% of AetherDroid and FFmpeg artifacts deleted in `finally`).
+- **Persistent Project Files / Services / Drivers / Registry Changes:** **0** (internal OS installation left clean).
 
 ## 4. TrueNAS SCALE (`truenas`)
 - **Commands Executed:** Single read-only `ssh -o BatchMode=yes truenas "uname -srm; uptime"`.
