@@ -29,6 +29,8 @@ pub struct LocalApk {
     pub size_mb: f64,
 }
 
+pub type ApiClient = DaemonClient;
+
 #[derive(Clone)]
 pub struct DaemonClient {
     pub base_url: String,
@@ -89,6 +91,34 @@ impl DaemonClient {
             data_dir,
             http,
         }
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    pub fn fetch_image(&self, path: &str) -> Result<egui::ColorImage, String> {
+        let res = self
+            .http
+            .get(format!("{}{path}", self.base_url))
+            .bearer_auth(&self.token)
+            .send()
+            .map_err(|e| e.to_string())?;
+        if !res.status().is_success() {
+            return Err(format!("HTTP {}", res.status()));
+        }
+        let bytes = res.bytes().map_err(|e| e.to_string())?;
+        let img = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
+        let rgba = img.to_rgba8();
+        let size = [rgba.width() as usize, rgba.height() as usize];
+        Ok(egui::ColorImage::from_rgba_unmultiplied(
+            size,
+            rgba.as_raw(),
+        ))
     }
 
     pub fn reload_token(&mut self) {
@@ -163,6 +193,7 @@ impl DaemonClient {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn fetch_png(&self, path: &str) -> Result<egui::ColorImage, String> {
         let res = self
             .http
@@ -244,6 +275,7 @@ pub fn list_local_apks() -> Vec<LocalApk> {
     out
 }
 
+#[allow(dead_code)]
 pub fn open_data_folder() {
     let dir = default_data_dir();
     let _ = fs::create_dir_all(&dir);

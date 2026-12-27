@@ -153,7 +153,7 @@ dependencies = [
 
 [[package]]
 name = "aetherdroid-automation"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "image",
@@ -167,7 +167,7 @@ dependencies = [
 
 [[package]]
 name = "aetherdroid-backend"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "aetherdroid-core",
  "aetherdroid-governor",
@@ -186,7 +186,7 @@ dependencies = [
 
 [[package]]
 name = "aetherdroid-cli"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "aetherdroid-automation",
  "aetherdroid-backend",
@@ -208,7 +208,7 @@ dependencies = [
 
 [[package]]
 name = "aetherdroid-core"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "directories",
@@ -221,7 +221,7 @@ dependencies = [
 
 [[package]]
 name = "aetherdroid-daemon"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "aetherdroid-automation",
  "aetherdroid-backend",
@@ -234,14 +234,17 @@ dependencies = [
  "aetherdroid-whpx",
  "anyhow",
  "axum",
+ "bytes",
  "chrono",
  "clap",
  "directories",
+ "image",
  "parking_lot",
  "serde",
  "serde_json",
  "sysinfo",
  "tokio",
+ "tokio-stream",
  "tower-http",
  "tracing",
  "tracing-subscriber",
@@ -250,7 +253,7 @@ dependencies = [
 
 [[package]]
 name = "aetherdroid-governor"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "aetherdroid-core",
  "serde",
@@ -261,7 +264,7 @@ dependencies = [
 
 [[package]]
 name = "aetherdroid-gui"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "aetherdroid-core",
  "directories",
@@ -277,7 +280,7 @@ dependencies = [
 
 [[package]]
 name = "aetherdroid-input"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -287,7 +290,7 @@ dependencies = [
 
 [[package]]
 name = "aetherdroid-link"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "aetherdroid-core",
  "chrono",
@@ -303,7 +306,7 @@ dependencies = [
 
 [[package]]
 name = "aetherdroid-renderer"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "aetherdroid-core",
  "serde",
@@ -311,7 +314,7 @@ dependencies = [
 
 [[package]]
 name = "aetherdroid-security"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "aetherdroid-core",
  "chrono",
@@ -325,7 +328,7 @@ dependencies = [
 
 [[package]]
 name = "aetherdroid-storage"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "aes-gcm",
  "aetherdroid-core",
@@ -344,7 +347,7 @@ dependencies = [
 
 [[package]]
 name = "aetherdroid-whpx"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "thiserror 2.0.24",
@@ -3658,7 +3661,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.4.15",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -4305,6 +4308,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c9cc2678c2cdd569ef8215e2afd7954ada2ae20b4fdd2c5fe6139a3b02d105db"
 dependencies = [
  "rustls",
+ "tokio",
+]
+
+[[package]]
+name = "tokio-stream"
+version = "0.1.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a3d06f0b082ba57c26b79407372e57cf2a1e28124f78e9479fe80322cf53420b"
+dependencies = [
+ "futures-core",
+ "pin-project-lite",
  "tokio",
 ]
 

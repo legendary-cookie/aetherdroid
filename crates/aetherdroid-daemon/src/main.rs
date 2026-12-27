@@ -4,6 +4,8 @@
 //! CoW storage, resource governor, AFK watchdogs, AetherLink remote companion host,
 //! and exposes a token-authenticated `127.0.0.1` REST API + desktop management UI.
 
+mod stream;
+
 use aetherdroid_automation::{
     verify_plugin_sandbox, MacroScript, PluginManifest, PluginPermission,
 };
@@ -27,7 +29,7 @@ use aetherdroid_security::{
 };
 use aetherdroid_storage::StorageManager;
 use axum::{
-    extract::{Path as AxumPath, Request, State},
+    extract::{Path as AxumPath, Query, Request, State},
     http::{header, HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -1619,6 +1621,271 @@ async fn desktop_screen_png(State(state): State<Arc<DaemonState>>) -> Response {
     }
 }
 
+#[derive(Deserialize)]
+struct StreamQuery {
+    bitrate: Option<u32>,
+    size: Option<String>,
+    fps: Option<u32>,
+    width: Option<u32>,
+    height: Option<u32>,
+    monitor: Option<usize>,
+    q: Option<u8>,
+}
+
+async fn ping_handler() -> Json<serde_json::Value> {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    Json(serde_json::json!({
+        "ok": true,
+        "server_ms": now_ms,
+        "hw_encoder": stream::detect_hw_encoder(),
+    }))
+}
+
+async fn stream_instance_h264(
+    State(state): State<Arc<DaemonState>>,
+    AxumPath(id): AxumPath<Uuid>,
+    Query(q): Query<StreamQuery>,
+) -> Response {
+    let pair = state.runtimes.read().get(&id).and_then(|r| r.adb_pair());
+    let Some((adb_bin, serial)) = pair else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "instance not running on ADB-capable backend" })),
+        )
+            .into_response();
+    };
+    let body = stream::stream_android_h264(adb_bin, serial, q.bitrate.unwrap_or(6_000_000), q.size);
+    (
+        [
+            (header::CONTENT_TYPE, "video/h264"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+async fn screen_jpg(
+    State(state): State<Arc<DaemonState>>,
+    AxumPath(id): AxumPath<Uuid>,
+    Query(q): Query<StreamQuery>,
+) -> Response {
+    let pair = state.runtimes.read().get(&id).and_then(|r| r.adb_pair());
+    let Some((adb_bin, serial)) = pair else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "instance not running" })),
+        )
+            .into_response();
+    };
+    let png = match tokio::task::spawn_blocking(move || adb_screencap_png(&adb_bin, &serial)).await
+    {
+        Ok(Ok(bytes)) => bytes,
+        _ => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({ "error": "capture failed" })),
+            )
+                .into_response();
+        }
+    };
+    let quality = q.q.unwrap_or(75);
+    match stream::png_to_jpeg(&png, quality) {
+        Some(jpg) => (
+            [
+                (header::CONTENT_TYPE, "image/jpeg"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            jpg,
+        )
+            .into_response(),
+        None => ([(header::CONTENT_TYPE, "image/png")], png).into_response(),
+    }
+}
+
+async fn desktop_stream_h264(
+    State(state): State<Arc<DaemonState>>,
+    Query(q): Query<StreamQuery>,
+) -> Response {
+    let cfg = state.link.config();
+    if !cfg.enabled || !cfg.full_desktop_mode_authorized {
+        state.audit.record(
+            "aetherlink",
+            "desktop_stream_h264",
+            "host",
+            false,
+            "full desktop mode not explicitly authorized",
+        );
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "Full Desktop Mode is disabled by default and must be explicitly authorized"
+            })),
+        )
+            .into_response();
+    }
+    let monitors = stream::list_monitors();
+    let mon = monitors
+        .get(q.monitor.unwrap_or(0))
+        .or_else(|| monitors.first())
+        .cloned();
+    let (ox, oy, src_sz) = match mon {
+        Some(m) => (m.x, m.y, Some((m.width, m.height))),
+        None => (0, 0, None),
+    };
+    let w = q.width.unwrap_or(1280);
+    let h = q.height.unwrap_or(720);
+    let fps = q.fps.unwrap_or(30);
+    let mbps = (q.bitrate.unwrap_or(6_000_000) / 1_000_000).max(1);
+    match stream::stream_desktop_h264(w, h, fps, mbps, ox, oy, src_sz) {
+        Some(body) => (
+            [
+                (header::CONTENT_TYPE, "video/h264"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            body,
+        )
+            .into_response(),
+        None => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "FFmpeg H.264 encoder unavailable on host" })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct DesktopClickReq {
+    monitor: Option<usize>,
+    nx: f32,
+    ny: f32,
+}
+
+async fn desktop_click_handler(
+    State(state): State<Arc<DaemonState>>,
+    Json(req): Json<DesktopClickReq>,
+) -> Response {
+    let cfg = state.link.config();
+    if !cfg.enabled || !cfg.full_desktop_mode_authorized {
+        state.audit.record(
+            "aetherlink",
+            "desktop_click",
+            "host",
+            false,
+            "full desktop mode not explicitly authorized",
+        );
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Full Desktop Mode not authorized" })),
+        )
+            .into_response();
+    }
+    let monitors = stream::list_monitors();
+    let mon = monitors
+        .get(req.monitor.unwrap_or(0))
+        .or_else(|| monitors.first())
+        .cloned();
+    let (x, y) = match mon {
+        Some(m) => (
+            m.x + (req.nx.clamp(0.0, 1.0) * m.width as f32) as i32,
+            m.y + (req.ny.clamp(0.0, 1.0) * m.height as f32) as i32,
+        ),
+        None => (
+            (req.nx.clamp(0.0, 1.0) * 1920.0) as i32,
+            (req.ny.clamp(0.0, 1.0) * 1080.0) as i32,
+        ),
+    };
+    let ok = tokio::task::spawn_blocking(move || stream::desktop_left_click(x, y))
+        .await
+        .unwrap_or(false);
+    Json(serde_json::json!({ "ok": ok, "x": x, "y": y })).into_response()
+}
+
+async fn list_monitors_handler() -> Json<Vec<stream::MonitorInfo>> {
+    Json(stream::list_monitors())
+}
+
+async fn arrange_windows_handler(Json(req): Json<stream::ArrangeReq>) -> Json<serde_json::Value> {
+    let count = tokio::task::spawn_blocking(move || stream::arrange_windows(&req))
+        .await
+        .unwrap_or(0);
+    Json(serde_json::json!({ "arranged": count }))
+}
+
+async fn shake_instance_handler(
+    State(state): State<Arc<DaemonState>>,
+    AxumPath(id): AxumPath<Uuid>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let pair = state.runtimes.read().get(&id).and_then(|r| r.adb_pair());
+    let Some((adb_bin, serial)) = pair else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    let ok = tokio::task::spawn_blocking(move || stream::adb_shake_device(&adb_bin, &serial))
+        .await
+        .unwrap_or(false);
+    Ok(Json(serde_json::json!({ "shaken": ok })))
+}
+
+#[derive(Deserialize)]
+struct GroupReq {
+    group: Option<String>,
+}
+
+async fn set_instance_group(
+    State(state): State<Arc<DaemonState>>,
+    AxumPath(id): AxumPath<Uuid>,
+    Json(req): Json<GroupReq>,
+) -> Result<Json<InstanceConfig>, StatusCode> {
+    let mut instances = state.instances.write();
+    let cfg = instances.get_mut(&id).ok_or(StatusCode::NOT_FOUND)?;
+    cfg.group = req
+        .group
+        .map(|g| g.trim().to_string())
+        .filter(|g| !g.is_empty());
+    let updated = cfg.clone();
+    drop(instances);
+    let _ = state.save_instances();
+    Ok(Json(updated))
+}
+
+#[derive(Deserialize)]
+struct BatchStartReq {
+    ids: Vec<Uuid>,
+    interval_secs: Option<u64>,
+}
+
+async fn batch_start_handler(
+    State(state): State<Arc<DaemonState>>,
+    Json(req): Json<BatchStartReq>,
+) -> Json<serde_json::Value> {
+    let interval = req.interval_secs.unwrap_or(5).min(60);
+    let mut started = 0usize;
+    for (idx, id) in req.ids.into_iter().enumerate() {
+        if idx > 0 && interval > 0 {
+            tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
+        }
+        if start_instance(State(state.clone()), AxumPath(id))
+            .await
+            .is_ok()
+        {
+            started += 1;
+        }
+    }
+    Json(serde_json::json!({ "started": started }))
+}
+
+async fn restart_instance_handler(
+    State(state): State<Arc<DaemonState>>,
+    AxumPath(id): AxumPath<Uuid>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let _ = stop_instance(State(state.clone()), AxumPath(id)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    start_instance(State(state), AxumPath(id)).await
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -1687,6 +1954,7 @@ async fn main() -> anyhow::Result<()> {
 
     let mut app = Router::new()
         .route("/api/v1/health", get(health_handler))
+        .route("/api/v1/ping", get(ping_handler))
         .route("/api/v1/host", get(host_handler))
         .route("/api/v1/profiler", get(profiler_handler))
         .route("/api/v1/settings", get(get_settings).post(update_settings))
@@ -1707,10 +1975,21 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/v1/instances/{id}/clone", post(clone_instance))
         .route("/api/v1/instances/{id}/start", post(start_instance))
         .route("/api/v1/instances/{id}/stop", post(stop_instance))
+        .route(
+            "/api/v1/instances/{id}/restart",
+            post(restart_instance_handler),
+        )
+        .route("/api/v1/instances/{id}/shake", post(shake_instance_handler))
+        .route("/api/v1/instances/{id}/group", post(set_instance_group))
         .route("/api/v1/instances/{id}/mode", post(set_mode))
         .route("/api/v1/instances/{id}/snapshot", post(snapshot_instance))
         .route("/api/v1/instances/{id}/trim", post(trim_instance))
         .route("/api/v1/instances/{id}/screen.png", get(screen_png))
+        .route("/api/v1/instances/{id}/screen.jpg", get(screen_jpg))
+        .route(
+            "/api/v1/instances/{id}/stream.h264",
+            get(stream_instance_h264),
+        )
         .route("/api/v1/instances/{id}/apps", get(list_instance_apps))
         .route(
             "/api/v1/instances/{id}/apps/launch",
@@ -1731,9 +2010,14 @@ async fn main() -> anyhow::Result<()> {
         )
         .route("/api/v1/instances/sync/touch", post(sync_touch_handler))
         .route("/api/v1/instances/sync/key", post(sync_key_handler))
+        .route("/api/v1/instances/batch/start", post(batch_start_handler))
         .route("/api/v1/instances/batch/stop", post(batch_stop))
+        .route("/api/v1/windows/arrange", post(arrange_windows_handler))
+        .route("/api/v1/link/monitors", get(list_monitors_handler))
         .route("/api/v1/link/desktop/info", get(desktop_info_handler))
         .route("/api/v1/link/desktop/screen.png", get(desktop_screen_png))
+        .route("/api/v1/link/desktop/stream.h264", get(desktop_stream_h264))
+        .route("/api/v1/link/desktop/click", post(desktop_click_handler))
         .route("/api/v1/images", get(list_images))
         .route("/api/v1/keymaps", get(list_keymaps).post(save_keymap))
         .route("/api/v1/macros", get(list_macros).post(save_macro))

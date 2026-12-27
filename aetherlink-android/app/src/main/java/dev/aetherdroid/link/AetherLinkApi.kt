@@ -27,10 +27,38 @@ data class PairResult(
     val sessionToken: String,
 )
 
+data class PingStats(
+    val rttMs: Long,
+    val hwEncoder: String,
+)
+
+data class RemoteMonitor(
+    val index: Int,
+    val name: String,
+    val width: Int,
+    val height: Int,
+    val primary: Boolean,
+)
+
 class AetherLinkClient(
     private val hostUrl: String,
     private val authToken: String,
 ) {
+    fun instanceH264Url(id: String, bitrate: Int, size: String? = null): String {
+        val base = "$hostUrl/api/v1/instances/$id/stream.h264?bitrate=$bitrate"
+        return if (size != null) "$base&size=$size" else base
+    }
+
+    fun desktopH264Url(monitor: Int, width: Int, height: Int, fps: Int, bitrate: Int): String =
+        "$hostUrl/api/v1/link/desktop/stream.h264?monitor=$monitor&width=$width&height=$height&fps=$fps&bitrate=$bitrate"
+
+    suspend fun ping(): PingStats = withContext(Dispatchers.IO) {
+        val t0 = System.nanoTime()
+        val resp = JSONObject(request("GET", "/api/v1/ping", null))
+        val rtt = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
+        PingStats(rttMs = rtt, hwEncoder = resp.optString("hw_encoder", "auto"))
+    }
+
     suspend fun completePairing(code: String, deviceName: String): PairResult =
         withContext(Dispatchers.IO) {
             val payload = JSONObject().apply {
@@ -64,8 +92,26 @@ class AetherLinkClient(
                         vcpus = cfg.getInt("vcpus"),
                         ramMb = cfg.getInt("ram_mb"),
                         ramRssMb = met.optDouble("ram_rss_mb", 0.0),
-                        width = disp?.optInt("width", 1920) ?: 1920,
-                        height = disp?.optInt("height", 1080) ?: 1080,
+                        width = disp?.optInt("width", 1280) ?: 1280,
+                        height = disp?.optInt("height", 720) ?: 720,
+                    ),
+                )
+            }
+        }
+    }
+
+    suspend fun listMonitors(): List<RemoteMonitor> = withContext(Dispatchers.IO) {
+        val arr = JSONArray(request("GET", "/api/v1/link/monitors", null))
+        buildList {
+            for (i in 0 until arr.length()) {
+                val m = arr.getJSONObject(i)
+                add(
+                    RemoteMonitor(
+                        index = m.optInt("index", i),
+                        name = m.optString("name", "Monitor ${i + 1}"),
+                        width = m.optInt("width", 1920),
+                        height = m.optInt("height", 1080),
+                        primary = m.optBoolean("primary", i == 0),
                     ),
                 )
             }
@@ -76,9 +122,16 @@ class AetherLinkClient(
         request("POST", "/api/v1/instances/$id/$action", "{}")
     }
 
-    suspend fun setMode(id: String, mode: String) = withContext(Dispatchers.IO) {
-        val body = JSONObject().apply { put("mode", mode) }
-        request("POST", "/api/v1/instances/$id/mode", body.toString())
+    suspend fun batchStart(ids: List<String>, intervalSecs: Int = 5) = withContext(Dispatchers.IO) {
+        val body = JSONObject().apply {
+            put("ids", JSONArray(ids))
+            put("interval_secs", intervalSecs)
+        }
+        request("POST", "/api/v1/instances/batch/start", body.toString())
+    }
+
+    suspend fun batchStop() = withContext(Dispatchers.IO) {
+        request("POST", "/api/v1/instances/batch/stop", "{}")
     }
 
     suspend fun sendTap(id: String, x: Int, y: Int) = withContext(Dispatchers.IO) {
@@ -108,7 +161,22 @@ class AetherLinkClient(
         request("POST", "/api/v1/instances/$id/key", body.toString())
     }
 
-    suspend fun fetchFrame(id: String): Bitmap? = fetchImage("/api/v1/instances/$id/screen.png")
+    suspend fun sendClipboard(id: String, text: String) = withContext(Dispatchers.IO) {
+        val body = JSONObject().apply { put("text", text) }
+        request("POST", "/api/v1/instances/$id/clipboard", body.toString())
+    }
+
+    suspend fun sendDesktopClick(monitor: Int, nx: Float, ny: Float) = withContext(Dispatchers.IO) {
+        val body = JSONObject().apply {
+            put("monitor", monitor)
+            put("nx", nx.toDouble())
+            put("ny", ny.toDouble())
+        }
+        request("POST", "/api/v1/link/desktop/click", body.toString())
+    }
+
+    suspend fun fetchThumbnailJpeg(id: String, quality: Int = 72): Bitmap? =
+        fetchImage("/api/v1/instances/$id/screen.jpg?q=$quality")
 
     suspend fun fetchDesktopFrame(): Bitmap? = fetchImage("/api/v1/link/desktop/screen.png")
 
