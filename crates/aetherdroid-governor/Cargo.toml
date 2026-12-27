@@ -1,0 +1,12 @@
+[package]
+name = "aetherdroid-governor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aetherdroid-core = { path = "../aetherdroid-core" }
+sysinfo.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

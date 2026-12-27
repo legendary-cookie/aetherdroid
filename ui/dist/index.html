@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AetherDroid — Next-Gen Android Emulator</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --surface: #121826;
+      --surface-2: #192234;
+      --border: #263248;
+      --text: #e6edf7;
+      --muted: #8b9bb4;
+      --accent: #38bdf8;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+      --radius: 10px;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+    [data-theme="light"] {
+      --bg: #f4f6fa;
+      --surface: #ffffff;
+      --surface-2: #eef2f7;
+      --border: #d5dde8;
+      --text: #0f172a;
+      --muted: #475569;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--text); min-height: 100vh; display: flex; flex-direction: column; }
+    header {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 12px 20px; background: var(--surface); border-bottom: 1px solid var(--border);
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; }
+    .pill { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--border); color: var(--muted); }
+    .pill.ok { color: var(--ok); border-color: rgba(34,197,94,.35); }
+    .controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    input, select, button {
+      background: var(--surface-2); color: var(--text); border: 1px solid var(--border);
+      border-radius: 8px; padding: 6px 10px; font-size: 13px;
+    }
+    button { cursor: pointer; font-weight: 500; }
+    button.primary { background: var(--accent); color: #04101a; border-color: transparent; font-weight: 600; }
+    button:hover { filter: brightness(1.08); }
+    main { padding: 18px 20px; display: grid; gap: 16px; max-width: 1400px; width: 100%; margin: 0 auto; }
+    .grid-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+    .card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px; }
+    .card h3 { margin: 0 0 8px 0; font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+    .metric { font-size: 22px; font-weight: 700; }
+    .sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
+    .toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; justify-content: space-between; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; font-size: 12px; }
+    .compact td, .compact th { padding: 6px; font-size: 12px; }
+    .status-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; background: var(--muted); }
+    .status-dot.running, .status-dot.afk_headless { background: var(--ok); }
+    .status-dot.crashed { background: var(--err); }
+    .tabs { display: flex; gap: 6px; }
+    .tab.active { background: var(--accent); color: #04101a; border-color: transparent; }
+    .hidden { display: none; }
+    pre { background: var(--surface-2); padding: 10px; border-radius: 8px; overflow: auto; font-size: 12px; margin: 0; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span>AetherDroid</span>
+      <span class="pill ok">WHPX Zero-Driver</span>
+      <span class="pill">Zero Ads · Zero Telemetry</span>
+    </div>
+    <div class="controls">
+      <input id="tokenInput" type="password" placeholder="Paste API Bearer Token" style="width:210px" />
+      <button onclick="saveToken()">Connect</button>
+      <input id="accentPicker" type="color" value="#38bdf8" title="Accent color" onchange="setAccent(this.value)" style="width:36px;padding:2px" />
+      <button onclick="toggleTheme()">Theme</button>
+      <button onclick="toggleCompact()">Compact</button>
+    </div>
+  </header>
+
+  <main>
+    <div class="grid-cards" id="hostCards">
+      <div class="card"><h3>Hypervisor</h3><div class="metric" id="mWhpx">—</div><div class="sub" id="mBackend">Connect token to inspect</div></div>
+      <div class="card"><h3>Host CPU / RAM</h3><div class="metric" id="mCpu">—</div><div class="sub" id="mRam">—</div></div>
+      <div class="card"><h3>Daemon Footprint</h3><div class="metric" id="mRss">—</div><div class="sub">UI closes cleanly; AFK keeps running</div></div>
+      <div class="card"><h3>Multi-Instance Capacity</h3><div class="metric" id="mCap">—</div><div class="sub">CoW shared read-only base layers</div></div>
+    </div>
+
+    <div class="card">
+      <div class="toolbar">
+        <div class="tabs">
+          <button class="tab active" onclick="switchTab('instances', this)">Instances</button>
+          <button class="tab" onclick="switchTab('gaming', this)">Gaming & Keymaps</button>
+          <button class="tab" onclick="switchTab('automation', this)">AFK & Automation</button>
+          <button class="tab" onclick="switchTab('diagnostics', this)">WHPX & Security</button>
+        </div>
+        <div class="controls">
+          <input id="searchBox" placeholder="Search instances / settings..." oninput="renderInstances()" />
+          <button class="primary" onclick="createInstance()">+ New Instance</button>
+          <button onclick="runWhpxSelftest()">Run WHPX Self-Test</button>
+        </div>
+      </div>
+
+      <section id="tab-instances" style="margin-top:12px">
+        <table>
+          <thead>
+            <tr>
+              <th>Name</th><th>State</th><th>Mode</th><th>vCPU / RAM</th><th>ADB (Loopback)</th><th>Overlay</th><th>Actions</th>
+            </tr>
+          </thead>
+          <tbody id="instanceRows">
+            <tr><td colspan="7" class="sub">Connect with your local API token (`api.token`) to manage instances.</td></tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section id="tab-gaming" class="hidden" style="margin-top:12px">
+        <pre id="keymapView">Loading keymap profiles...</pre>
+      </section>
+
+      <section id="tab-automation" class="hidden" style="margin-top:12px">
+        <pre id="macroView">No macros defined yet. Use POST /api/v1/macros or CLI to register AFK workflows.</pre>
+      </section>
+
+      <section id="tab-diagnostics" class="hidden" style="margin-top:12px">
+        <pre id="diagView">Click "Run WHPX Self-Test" to execute a live hardware x86_64 guest inside WinHvPlatform.dll.</pre>
+      </section>
+    </div>
+  </main>
+
+  <script>
+    let apiToken = localStorage.getItem('aetherdroid_token') || '';
+    let instancesCache = [];
+    document.getElementById('tokenInput').value = apiToken;
+
+    function headers() {
+      return { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + apiToken };
+    }
+    function saveToken() {
+      apiToken = document.getElementById('tokenInput').value.trim();
+      localStorage.setItem('aetherdroid_token', apiToken);
+      refreshAll();
+    }
+    function toggleTheme() {
+      const root = document.documentElement;
+      root.dataset.theme = root.dataset.theme === 'dark' ? 'light' : 'dark';
+    }
+    function setAccent(c) { document.documentElement.style.setProperty('--accent', c); }
+    function toggleCompact() { document.body.classList.toggle('compact'); }
+    function switchTab(name, btn) {
+      document.querySelectorAll('section[id^="tab-"]').forEach(s => s.classList.add('hidden'));
+      document.getElementById('tab-' + name).classList.remove('hidden');
+      document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+    }
+
+    async function refreshAll() {
+      if (!apiToken) return;
+      try {
+        const host = await fetch('/api/v1/host', { headers: headers() }).then(r => r.json());
+        if (host.host) {
+          document.getElementById('mWhpx').textContent = host.backends.whpx_available ? 'WHPX Active' : 'Unavailable';
+          document.getElementById('mBackend').textContent = 'Recommended: ' + host.backends.recommended_backend;
+          document.getElementById('mCpu').textContent = host.host.logical_cpus + ' Threads';
+          document.getElementById('mRam').textContent = host.host.available_ram_mb + ' / ' + host.host.total_ram_mb + ' MB free';
+          document.getElementById('mRss').textContent = host.daemon_rss_mb + ' MB';
+          document.getElementById('mCap').textContent = host.capacity_estimate.multi_instance_2gb + ' (2GB Multi)';
+        }
+        instancesCache = await fetch('/api/v1/instances', { headers: headers() }).then(r => r.json());
+        renderInstances();
+        const km = await fetch('/api/v1/keymaps', { headers: headers() }).then(r => r.json());
+        document.getElementById('keymapView').textContent = JSON.stringify(km, null, 2);
+        const mc = await fetch('/api/v1/macros', { headers: headers() }).then(r => r.json());
+        document.getElementById('macroView').textContent = mc.length ? JSON.stringify(mc, null, 2) : 'No macros registered yet.';
+      } catch (e) { console.error(e); }
+    }
+
+    function renderInstances() {
+      const q = (document.getElementById('searchBox').value || '').toLowerCase();
+      const tbody = document.getElementById('instanceRows');
+      const filtered = (instancesCache || []).filter(it =>
+        it.config.name.toLowerCase().includes(q) || it.config.mode.toLowerCase().includes(q)
+      );
+      if (!filtered.length) {
+        tbody.innerHTML = '<tr><td colspan="7" class="sub">No instances found. Click "+ New Instance" to create one.</td></tr>';
+        return;
+      }
+      tbody.innerHTML = filtered.map(it => {
+        const c = it.config, m = it.metrics;
+        return `<tr>
+          <td><strong>${c.name}</strong></td>
+          <td><span class="status-dot ${m.state}"></span>${m.state}</td>
+          <td>
+            <select onchange="setMode('${c.id}', this.value)">
+              ${['performance','balanced','eco','afk','multi_instance','custom'].map(md =>
+                `<option value="${md}" ${c.mode===md?'selected':''}>${md}</option>`
+              ).join('')}
+            </select>
+          </td>
+          <td>${c.vcpus} vCPU · ${c.ram_mb} MB</td>
+          <td>${c.network.adb_bind_address}:${c.network.adb_host_port}</td>
+          <td>${m.disk_overlay_mb.toFixed(2)} MB</td>
+          <td>
+            <button onclick="act('${c.id}','start')">Start</button>
+            <button onclick="act('${c.id}','stop')">Stop</button>
+            <button onclick="act('${c.id}','trim')">Trim RAM</button>
+            <button onclick="cloneInst('${c.id}','${c.name}-clone')">Clone</button>
+            <button onclick="delInst('${c.id}')">Del</button>
+          </td>
+        </tr>`;
+      }).join('');
+    }
+
+    async function createInstance() {
+      const name = prompt('Instance name:', 'android-14-' + ((instancesCache?.length || 0) + 1));
+      if (!name) return;
+      await fetch('/api/v1/instances', { method: 'POST', headers: headers(), body: JSON.stringify({ name }) });
+      refreshAll();
+    }
+    async function cloneInst(id, name) {
+      await fetch(`/api/v1/instances/${id}/clone`, { method: 'POST', headers: headers(), body: JSON.stringify({ name }) });
+      refreshAll();
+    }
+    async function setMode(id, mode) {
+      await fetch(`/api/v1/instances/${id}/mode`, { method: 'POST', headers: headers(), body: JSON.stringify({ mode }) });
+      refreshAll();
+    }
+    async function act(id, action) {
+      await fetch(`/api/v1/instances/${id}/${action}`, { method: 'POST', headers: headers() });
+      refreshAll();
+    }
+    async function delInst(id) {
+      await fetch(`/api/v1/instances/${id}`, { method: 'DELETE', headers: headers() });
+      refreshAll();
+    }
+    async function runWhpxSelftest() {
+      const res = await fetch('/api/v1/whpx/selftest', { method: 'POST', headers: headers() }).then(r => r.json());
+      document.getElementById('diagView').textContent = JSON.stringify(res, null, 2);
+      switchTab('diagnostics', document.querySelectorAll('.tab')[3]);
+    }
+    if (apiToken) refreshAll();
+  </script>
+</body>
+</html>

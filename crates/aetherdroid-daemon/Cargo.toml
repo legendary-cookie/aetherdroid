@@ -1,0 +1,33 @@
+[package]
+name = "aetherdroid-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "aetherdroidd"
+path = "src/main.rs"
+
+[dependencies]
+aetherdroid-core = { path = "../aetherdroid-core" }
+aetherdroid-whpx = { path = "../aetherdroid-whpx" }
+aetherdroid-storage = { path = "../aetherdroid-storage" }
+aetherdroid-governor = { path = "../aetherdroid-governor" }
+aetherdroid-security = { path = "../aetherdroid-security" }
+aetherdroid-input = { path = "../aetherdroid-input" }
+aetherdroid-automation = { path = "../aetherdroid-automation" }
+aetherdroid-backend = { path = "../aetherdroid-backend" }
+axum.workspace = true
+tower-http.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+parking_lot.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+sysinfo.workspace = true
+directories.workspace = true

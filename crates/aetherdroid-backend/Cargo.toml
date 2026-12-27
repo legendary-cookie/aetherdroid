@@ -1,0 +1,20 @@
+[package]
+name = "aetherdroid-backend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aetherdroid-core = { path = "../aetherdroid-core" }
+aetherdroid-whpx = { path = "../aetherdroid-whpx" }
+aetherdroid-storage = { path = "../aetherdroid-storage" }
+aetherdroid-governor = { path = "../aetherdroid-governor" }
+aetherdroid-security = { path = "../aetherdroid-security" }
+aetherdroid-input = { path = "../aetherdroid-input" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+zip.workspace = true
+tempfile.workspace = true
+uuid.workspace = true

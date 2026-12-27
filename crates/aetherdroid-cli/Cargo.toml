@@ -1,0 +1,27 @@
+[package]
+name = "aetherdroid-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "aetherdroid"
+path = "src/main.rs"
+
+[dependencies]
+aetherdroid-core = { path = "../aetherdroid-core" }
+aetherdroid-whpx = { path = "../aetherdroid-whpx" }
+aetherdroid-storage = { path = "../aetherdroid-storage" }
+aetherdroid-governor = { path = "../aetherdroid-governor" }
+aetherdroid-backend = { path = "../aetherdroid-backend" }
+aetherdroid-automation = { path = "../aetherdroid-automation" }
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+image.workspace = true
+tempfile.workspace = true
+uuid.workspace = true
+directories.workspace = true

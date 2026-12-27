@@ -1,0 +1,264 @@
+//! Intelligent Operating Modes, CPU P/E-core & CCD affinity, Windows working-set
+//! memory reclamation, multi-instance capacity planning, and AFK health watchdog.
+
+use aetherdroid_core::{AfkPolicy, CpuAffinityPolicy, OperatingMode};
+use serde::{Deserialize, Serialize};
+use sysinfo::System;
+
+/// Snapshot of host CPU and RAM resources for resource-aware scheduling.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostResources {
+    pub logical_cpus: usize,
+    pub total_ram_mb: u64,
+    pub available_ram_mb: u64,
+    pub cpu_brand: String,
+}
+
+impl HostResources {
+    pub fn probe() -> Self {
+        let mut sys = System::new_all();
+        sys.refresh_memory();
+        sys.refresh_cpu_all();
+        let cpu_brand = sys
+            .cpus()
+            .first()
+            .map(|c| c.brand().to_string())
+            .unwrap_or_else(|| "Unknown CPU".to_string());
+        Self {
+            logical_cpus: sys.cpus().len().max(1),
+            total_ram_mb: sys.total_memory() / (1024 * 1024),
+            available_ram_mb: sys.available_memory() / (1024 * 1024),
+            cpu_brand,
+        }
+    }
+
+    /// Estimate sustainable simultaneous instance count while honoring host reservations.
+    pub fn estimate_max_instances(
+        &self,
+        per_instance_ram_mb: u32,
+        reserved_ram_mb: u32,
+        mode: OperatingMode,
+    ) -> usize {
+        let usable_ram = self.total_ram_mb.saturating_sub(reserved_ram_mb as u64);
+        // Eco/AFK/MultiInstance modes reclaim ~25% working set via trimming/ballooning.
+        let effective_ram_mb = match mode {
+            OperatingMode::Afk | OperatingMode::Eco | OperatingMode::MultiInstance => {
+                ((per_instance_ram_mb as f64) * 0.75).max(512.0) as u64
+            }
+            _ => per_instance_ram_mb.max(512) as u64,
+        };
+        (usable_ram / effective_ram_mb).max(1) as usize
+    }
+}
+
+/// Compute a 64-bit Windows process affinity mask for the requested CPU affinity policy.
+pub fn compute_affinity_mask(policy: CpuAffinityPolicy, logical_cpus: usize) -> u64 {
+    let cpus = logical_cpus.clamp(1, 64);
+    let full_mask: u64 = if cpus == 64 {
+        u64::MAX
+    } else {
+        (1u64 << cpus) - 1
+    };
+    match policy {
+        CpuAffinityPolicy::Auto => full_mask,
+        CpuAffinityPolicy::ExplicitMask(m) => {
+            let masked = m & full_mask;
+            if masked == 0 {
+                full_mask
+            } else {
+                masked
+            }
+        }
+        CpuAffinityPolicy::PerformanceCoresOnly => {
+            // Lower half of logical CPUs (P-cores on hybrid Intel, CCD0 on dual-CCD AMD)
+            let p_count = (cpus / 2).clamp(2.min(cpus), cpus);
+            (1u64 << p_count) - 1
+        }
+        CpuAffinityPolicy::EfficiencyCoresOnly => {
+            // Upper half of logical CPUs for background/AFK/Eco workloads
+            let half = cpus / 2;
+            if half == 0 {
+                full_mask
+            } else {
+                full_mask & !((1u64 << half) - 1)
+            }
+        }
+        CpuAffinityPolicy::SingleCcd => {
+            // Keep within first 8 logical threads (or first CCD) to avoid cross-CCD latency
+            let ccd = cpus.min(8);
+            (1u64 << ccd) - 1
+        }
+    }
+}
+
+#[cfg(windows)]
+#[allow(dead_code)]
+mod win32 {
+    use std::ffi::c_void;
+
+    pub const PROCESS_SET_INFORMATION: u32 = 0x0200;
+    pub const PROCESS_SET_QUOTA: u32 = 0x0100;
+    pub const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
+
+    pub const HIGH_PRIORITY_CLASS: u32 = 0x0000_0080;
+    pub const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+    pub const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
+    pub const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+    pub const IDLE_PRIORITY_CLASS: u32 = 0x0000_0040;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        pub fn CloseHandle(handle: *mut c_void) -> i32;
+        pub fn SetPriorityClass(process: *mut c_void, priority_class: u32) -> i32;
+        pub fn SetProcessAffinityMask(process: *mut c_void, mask: usize) -> i32;
+        pub fn K32EmptyWorkingSet(process: *mut c_void) -> i32;
+    }
+}
+
+/// Result of applying a governor policy to a live OS process.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GovernorApplyResult {
+    pub pid: u32,
+    pub priority_applied: bool,
+    pub affinity_mask: u64,
+    pub affinity_applied: bool,
+    pub working_set_trimmed: bool,
+}
+
+/// Apply operating mode priority, CPU affinity, and optional working-set RAM trimming to a live PID.
+pub fn apply_to_process(
+    pid: u32,
+    mode: OperatingMode,
+    affinity_policy: CpuAffinityPolicy,
+    trim_memory: bool,
+) -> GovernorApplyResult {
+    let host = HostResources::probe();
+    let mask = compute_affinity_mask(affinity_policy, host.logical_cpus);
+
+    #[cfg(windows)]
+    unsafe {
+        let handle = win32::OpenProcess(
+            win32::PROCESS_SET_INFORMATION
+                | win32::PROCESS_SET_QUOTA
+                | win32::PROCESS_QUERY_INFORMATION,
+            0,
+            pid,
+        );
+        if handle.is_null() {
+            return GovernorApplyResult {
+                pid,
+                priority_applied: false,
+                affinity_mask: mask,
+                affinity_applied: false,
+                working_set_trimmed: false,
+            };
+        }
+
+        let prio_class = match mode {
+            OperatingMode::Performance => win32::HIGH_PRIORITY_CLASS,
+            OperatingMode::Balanced | OperatingMode::Custom => win32::NORMAL_PRIORITY_CLASS,
+            OperatingMode::MultiInstance => win32::BELOW_NORMAL_PRIORITY_CLASS,
+            OperatingMode::Eco | OperatingMode::Afk => win32::IDLE_PRIORITY_CLASS,
+        };
+        let priority_applied = win32::SetPriorityClass(handle, prio_class) != 0;
+        let affinity_applied = win32::SetProcessAffinityMask(handle, mask as usize) != 0;
+        let working_set_trimmed = if trim_memory {
+            win32::K32EmptyWorkingSet(handle) != 0
+        } else {
+            false
+        };
+        win32::CloseHandle(handle);
+
+        GovernorApplyResult {
+            pid,
+            priority_applied,
+            affinity_mask: mask,
+            affinity_applied,
+            working_set_trimmed,
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = (mode, trim_memory);
+        GovernorApplyResult {
+            pid,
+            priority_applied: false,
+            affinity_mask: mask,
+            affinity_applied: false,
+            working_set_trimmed: false,
+        }
+    }
+}
+
+/// Tracks crash-recovery attempts and exponential backoff for AFK & long-duration workloads.
+#[derive(Debug, Clone, Default)]
+pub struct RecoveryWatchdog {
+    pub attempts: u32,
+}
+
+impl RecoveryWatchdog {
+    /// Returns `Some(delay_secs)` if another recovery attempt is allowed, or `None` if exhausted.
+    pub fn next_backoff(&mut self, policy: &AfkPolicy) -> Option<u64> {
+        if !policy.auto_recover_on_crash || self.attempts >= policy.max_recovery_attempts {
+            return None;
+        }
+        let exp = 1u64.checked_shl(self.attempts.min(5)).unwrap_or(32);
+        let delay = policy.recovery_backoff_secs.saturating_mul(exp).min(300);
+        self.attempts += 1;
+        Some(delay)
+    }
+
+    pub fn reset(&mut self) {
+        self.attempts = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn affinity_masks_partition_cores_correctly() {
+        assert_eq!(compute_affinity_mask(CpuAffinityPolicy::Auto, 16), 0xFFFF);
+        assert_eq!(
+            compute_affinity_mask(CpuAffinityPolicy::PerformanceCoresOnly, 16),
+            0x00FF
+        );
+        assert_eq!(
+            compute_affinity_mask(CpuAffinityPolicy::EfficiencyCoresOnly, 16),
+            0xFF00
+        );
+        assert_eq!(
+            compute_affinity_mask(CpuAffinityPolicy::SingleCcd, 16),
+            0x00FF
+        );
+    }
+
+    #[test]
+    fn watchdog_respects_max_attempts_and_backoff() {
+        let mut wd = RecoveryWatchdog::default();
+        let policy = AfkPolicy {
+            max_recovery_attempts: 3,
+            recovery_backoff_secs: 5,
+            ..Default::default()
+        };
+
+        assert_eq!(wd.next_backoff(&policy), Some(5));
+        assert_eq!(wd.next_backoff(&policy), Some(10));
+        assert_eq!(wd.next_backoff(&policy), Some(20));
+        assert_eq!(wd.next_backoff(&policy), None);
+        wd.reset();
+        assert_eq!(wd.next_backoff(&policy), Some(5));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn governor_can_apply_to_current_process() {
+        let pid = std::process::id();
+        let res = apply_to_process(pid, OperatingMode::Balanced, CpuAffinityPolicy::Auto, false);
+        assert!(res.priority_applied);
+        assert!(res.affinity_applied);
+    }
+}

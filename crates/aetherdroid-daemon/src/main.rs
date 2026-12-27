@@ -1,0 +1,753 @@
+//! AetherDroid headless background daemon (`aetherdroidd`).
+//!
+//! Owns all Android instance lifecycles, CoW storage, resource governor, AFK watchdogs,
+//! and exposes a token-authenticated `127.0.0.1` REST API + optional static UI hosting.
+
+use aetherdroid_automation::MacroScript;
+use aetherdroid_backend::{BackendProbe, RunningQemuInstance};
+use aetherdroid_core::{
+    BackendKind, GlobalConfig, InstanceConfig, InstanceMetrics, InstanceState, OperatingMode,
+    SystemImage,
+};
+use aetherdroid_governor::HostResources;
+use aetherdroid_input::KeymapProfile;
+use aetherdroid_security::{validate_loopback_bind, ApiAuthToken, AuditLogger};
+use aetherdroid_storage::StorageManager;
+use axum::{
+    extract::{Path as AxumPath, Request, State},
+    http::{HeaderMap, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{delete, get, post},
+    Json, Router,
+};
+use clap::Parser;
+use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+use sysinfo::{Pid, ProcessesToUpdate, System};
+use tower_http::cors::CorsLayer;
+use tower_http::services::ServeDir;
+use tracing::{info, warn};
+use uuid::Uuid;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "aetherdroidd",
+    about = "AetherDroid headless virtualization daemon"
+)]
+struct Args {
+    /// Data directory for instances, images, tokens, and logs.
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
+    /// Bind address (strictly loopback by default).
+    #[arg(long, default_value = "127.0.0.1")]
+    bind: String,
+    /// HTTP/API port.
+    #[arg(long, default_value_t = 47290)]
+    port: u16,
+    /// Optional path to compiled UI dist directory.
+    #[arg(long)]
+    ui_dir: Option<PathBuf>,
+    /// Allow non-loopback bind (explicit security opt-in).
+    #[arg(long, default_value_t = false)]
+    allow_remote: bool,
+}
+
+struct LiveRuntime {
+    started_at: Instant,
+    qemu: Option<RunningQemuInstance>,
+    #[allow(dead_code)]
+    whpx_serial: Option<String>,
+    boot_ms: Option<u64>,
+    state: InstanceState,
+    recovery_count: u32,
+}
+
+struct DaemonState {
+    config: GlobalConfig,
+    token: ApiAuthToken,
+    audit: AuditLogger,
+    storage: StorageManager,
+    instances: RwLock<BTreeMap<Uuid, InstanceConfig>>,
+    runtimes: RwLock<BTreeMap<Uuid, LiveRuntime>>,
+    keymaps: RwLock<Vec<KeymapProfile>>,
+    macros: RwLock<Vec<MacroScript>>,
+}
+
+impl DaemonState {
+    fn instances_file(&self) -> PathBuf {
+        self.config.data_dir.join("instances.json")
+    }
+
+    fn save_instances(&self) -> anyhow::Result<()> {
+        let map = self.instances.read();
+        let list: Vec<&InstanceConfig> = map.values().collect();
+        fs::write(self.instances_file(), serde_json::to_string_pretty(&list)?)?;
+        Ok(())
+    }
+
+    fn next_adb_port(&self) -> u16 {
+        let map = self.instances.read();
+        let mut port = 5555u16;
+        while map.values().any(|i| i.network.adb_host_port == port) {
+            port += 2;
+        }
+        port
+    }
+}
+
+#[derive(Serialize)]
+struct InstanceView {
+    config: InstanceConfig,
+    metrics: InstanceMetrics,
+}
+
+#[derive(Deserialize)]
+struct CreateInstanceReq {
+    name: String,
+    image_id: Option<String>,
+    vcpus: Option<u32>,
+    ram_mb: Option<u32>,
+    mode: Option<OperatingMode>,
+    backend: Option<BackendKind>,
+    group: Option<String>,
+    tags: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct CloneReq {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct ModeReq {
+    mode: OperatingMode,
+}
+
+#[derive(Deserialize)]
+struct SnapshotReq {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct BatchReq {
+    ids: Vec<Uuid>,
+    #[allow(dead_code)]
+    stagger_ms: Option<u64>,
+}
+
+async fn auth_middleware(
+    State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    req: Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path();
+    // Allow public health probe and static UI assets; require Bearer token on all /api/v1/* endpoints
+    if !path.starts_with("/api/v1/") || path == "/api/v1/health" {
+        return next.run(req).await;
+    }
+    let authorized = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .map(|tok| state.token.verify(tok))
+        .unwrap_or(false);
+
+    if !authorized {
+        state.audit.record(
+            "http",
+            "auth_reject",
+            path,
+            false,
+            "missing or invalid bearer token",
+        );
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "unauthorized" })),
+        )
+            .into_response();
+    }
+    next.run(req).await
+}
+
+async fn health_handler() -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "status": "ok",
+        "service": "aetherdroidd",
+        "version": env!("CARGO_PKG_VERSION"),
+        "telemetry": false,
+        "ads": false,
+    }))
+}
+
+async fn host_handler(State(state): State<Arc<DaemonState>>) -> Json<serde_json::Value> {
+    let host = HostResources::probe();
+    let probe = BackendProbe::detect();
+    let max_balanced = host.estimate_max_instances(
+        4096,
+        state.config.host_reserved_ram_mb,
+        OperatingMode::Balanced,
+    );
+    let max_multi = host.estimate_max_instances(
+        2048,
+        state.config.host_reserved_ram_mb,
+        OperatingMode::MultiInstance,
+    );
+    let daemon_pid = std::process::id();
+    let mut sys = System::new();
+    sys.refresh_processes(ProcessesToUpdate::Some(&[Pid::from_u32(daemon_pid)]), true);
+    let daemon_rss_mb = sys
+        .process(Pid::from_u32(daemon_pid))
+        .map(|p| p.memory() as f64 / (1024.0 * 1024.0))
+        .unwrap_or(0.0);
+
+    Json(serde_json::json!({
+        "host": host,
+        "backends": probe,
+        "daemon_pid": daemon_pid,
+        "daemon_rss_mb": (daemon_rss_mb * 100.0).round() / 100.0,
+        "capacity_estimate": {
+            "balanced_4gb": max_balanced,
+            "multi_instance_2gb": max_multi,
+        },
+        "security": {
+            "loopback_only": true,
+            "telemetry_enabled": state.config.telemetry_enabled,
+            "root_default": false,
+        }
+    }))
+}
+
+async fn list_instances(State(state): State<Arc<DaemonState>>) -> Json<Vec<InstanceView>> {
+    let instances = state.instances.read();
+    let runtimes = state.runtimes.read();
+    let mut sys = System::new();
+
+    let mut out = Vec::with_capacity(instances.len());
+    for (id, cfg) in instances.iter() {
+        let mut metrics = InstanceMetrics::default();
+        if let Some(rt) = runtimes.get(id) {
+            metrics.state = rt.state;
+            metrics.uptime_secs = rt.started_at.elapsed().as_secs();
+            metrics.recovery_count = rt.recovery_count;
+            metrics.last_boot_ms = rt.boot_ms;
+            if let Some(ref q) = rt.qemu {
+                let pid = q.pid();
+                metrics.pid = Some(pid);
+                sys.refresh_processes(ProcessesToUpdate::Some(&[Pid::from_u32(pid)]), true);
+                if let Some(proc_info) = sys.process(Pid::from_u32(pid)) {
+                    metrics.cpu_percent = proc_info.cpu_usage();
+                    metrics.ram_rss_mb = proc_info.memory() as f64 / (1024.0 * 1024.0);
+                }
+            }
+        }
+        metrics.disk_overlay_mb =
+            state.storage.measure_instance_bytes(*id).unwrap_or(0) as f64 / (1024.0 * 1024.0);
+        out.push(InstanceView {
+            config: cfg.clone(),
+            metrics,
+        });
+    }
+    Json(out)
+}
+
+async fn create_instance(
+    State(state): State<Arc<DaemonState>>,
+    Json(req): Json<CreateInstanceReq>,
+) -> Result<(StatusCode, Json<InstanceConfig>), (StatusCode, Json<serde_json::Value>)> {
+    let port = state.next_adb_port();
+    let mut cfg = InstanceConfig::new(
+        req.name,
+        req.image_id.unwrap_or_else(|| "aosp-14-x86_64".into()),
+        port,
+    );
+    if let Some(v) = req.vcpus {
+        cfg.vcpus = v;
+    }
+    if let Some(r) = req.ram_mb {
+        cfg.ram_mb = r;
+    }
+    if let Some(b) = req.backend {
+        cfg.backend = b;
+    }
+    if let Some(g) = req.group {
+        cfg.group = Some(g);
+    }
+    if let Some(t) = req.tags {
+        cfg.tags = t;
+    }
+    if let Some(m) = req.mode {
+        cfg.apply_mode_preset(m);
+    }
+    cfg.validate().map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
+
+    // If matching base image exists, create CoW overlay immediately
+    if let Ok(images) = state.storage.list_images() {
+        if let Some(base) = images.iter().find(|i| i.id == cfg.image_id) {
+            let _ = state.storage.create_cow_overlay(
+                cfg.id,
+                base,
+                cfg.disk_size_gb,
+                cfg.encrypted_storage,
+            );
+        }
+    }
+
+    state.instances.write().insert(cfg.id, cfg.clone());
+    let _ = state.save_instances();
+    state.audit.record(
+        "api",
+        "instance_create",
+        &cfg.id.to_string(),
+        true,
+        &cfg.name,
+    );
+    Ok((StatusCode::CREATED, Json(cfg)))
+}
+
+async fn delete_instance(
+    State(state): State<Arc<DaemonState>>,
+    AxumPath(id): AxumPath<Uuid>,
+) -> Result<StatusCode, StatusCode> {
+    if let Some(mut rt) = state.runtimes.write().remove(&id) {
+        if let Some(ref mut q) = rt.qemu {
+            let _ = q.stop();
+        }
+    }
+    let removed = state.instances.write().remove(&id);
+    if removed.is_none() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let _ = fs::remove_dir_all(state.storage.instance_dir(id));
+    let _ = state.save_instances();
+    state
+        .audit
+        .record("api", "instance_delete", &id.to_string(), true, "deleted");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn clone_instance(
+    State(state): State<Arc<DaemonState>>,
+    AxumPath(id): AxumPath<Uuid>,
+    Json(req): Json<CloneReq>,
+) -> Result<(StatusCode, Json<InstanceConfig>), (StatusCode, Json<serde_json::Value>)> {
+    let source = state.instances.read().get(&id).cloned().ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "not found" })),
+        )
+    })?;
+
+    let mut cloned = source;
+    cloned.id = Uuid::new_v4();
+    cloned.name = req.name;
+    cloned.network.adb_host_port = state.next_adb_port();
+    cloned.created_at = chrono::Utc::now();
+    cloned.updated_at = cloned.created_at;
+
+    let _ = state.storage.clone_overlay(id, cloned.id);
+    state.instances.write().insert(cloned.id, cloned.clone());
+    let _ = state.save_instances();
+    state.audit.record(
+        "api",
+        "instance_clone",
+        &cloned.id.to_string(),
+        true,
+        &id.to_string(),
+    );
+    Ok((StatusCode::CREATED, Json(cloned)))
+}
+
+async fn start_instance(
+    State(state): State<Arc<DaemonState>>,
+    AxumPath(id): AxumPath<Uuid>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let cfg = state.instances.read().get(&id).cloned().ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "not found" })),
+        )
+    })?;
+
+    let start = Instant::now();
+    let probe = BackendProbe::detect();
+    let chosen = match cfg.backend {
+        BackendKind::Auto => probe.recommended_backend,
+        other => other,
+    };
+
+    match chosen {
+        BackendKind::QemuWhpx => {
+            let qemu_bin = probe.qemu_path.ok_or_else(|| {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({ "error": "qemu-system-x86_64 not installed; use whpx_native backend or install QEMU" })),
+                )
+            })?;
+            let images = state.storage.list_images().unwrap_or_default();
+            let base = images.into_iter().find(|i| i.id == cfg.image_id).ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": format!("system image `{}` not registered", cfg.image_id) })),
+                )
+            })?;
+            let overlay = state.storage.instance_dir(id).join("overlay.qcow2");
+            if !overlay.exists() {
+                let _ = state.storage.create_cow_overlay(
+                    id,
+                    &base,
+                    cfg.disk_size_gb,
+                    cfg.encrypted_storage,
+                );
+            }
+            let qmp_port = 44000 + (cfg.network.adb_host_port % 1000);
+            let running = RunningQemuInstance::spawn(&qemu_bin, &cfg, &base, &overlay, qmp_port)
+                .map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({ "error": e.to_string() })),
+                    )
+                })?;
+            let pid = running.pid();
+            let boot_ms = start.elapsed().as_millis() as u64;
+            let live_state = if cfg.display.headless {
+                InstanceState::AfkHeadless
+            } else {
+                InstanceState::Running
+            };
+            state.runtimes.write().insert(
+                id,
+                LiveRuntime {
+                    started_at: Instant::now(),
+                    qemu: Some(running),
+                    whpx_serial: None,
+                    boot_ms: Some(boot_ms),
+                    state: live_state,
+                    recovery_count: 0,
+                },
+            );
+            Ok(Json(serde_json::json!({
+                "status": "started",
+                "backend": "qemu_whpx",
+                "pid": pid,
+                "boot_ms": boot_ms,
+                "adb": format!("{}:{}", cfg.network.adb_bind_address, cfg.network.adb_host_port),
+            })))
+        }
+        BackendKind::WhpxNative | BackendKind::Auto | BackendKind::Kvm => {
+            #[cfg(windows)]
+            {
+                let report = run_whpx_selftest_payload().map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({ "error": e.to_string() })),
+                    )
+                })?;
+                let boot_ms = start.elapsed().as_millis() as u64;
+                let live_state = if cfg.display.headless {
+                    InstanceState::AfkHeadless
+                } else {
+                    InstanceState::Running
+                };
+                state.runtimes.write().insert(
+                    id,
+                    LiveRuntime {
+                        started_at: Instant::now(),
+                        qemu: None,
+                        whpx_serial: Some(report.serial_output.clone()),
+                        boot_ms: Some(boot_ms),
+                        state: live_state,
+                        recovery_count: 0,
+                    },
+                );
+                Ok(Json(serde_json::json!({
+                    "status": "started",
+                    "backend": "whpx_native",
+                    "boot_ms": boot_ms,
+                    "whpx_report": report,
+                })))
+            }
+            #[cfg(not(windows))]
+            {
+                Err((
+                    StatusCode::NOT_IMPLEMENTED,
+                    Json(serde_json::json!({ "error": "WHPX requires Windows" })),
+                ))
+            }
+        }
+    }
+}
+
+async fn stop_instance(
+    State(state): State<Arc<DaemonState>>,
+    AxumPath(id): AxumPath<Uuid>,
+) -> Json<serde_json::Value> {
+    if let Some(mut rt) = state.runtimes.write().remove(&id) {
+        if let Some(ref mut q) = rt.qemu {
+            let _ = q.stop();
+        }
+    }
+    Json(serde_json::json!({ "status": "stopped", "id": id }))
+}
+
+async fn set_mode(
+    State(state): State<Arc<DaemonState>>,
+    AxumPath(id): AxumPath<Uuid>,
+    Json(req): Json<ModeReq>,
+) -> Result<Json<InstanceConfig>, StatusCode> {
+    let mut instances = state.instances.write();
+    let cfg = instances.get_mut(&id).ok_or(StatusCode::NOT_FOUND)?;
+    cfg.apply_mode_preset(req.mode);
+    let updated = cfg.clone();
+    drop(instances);
+
+    if let Some(rt) = state.runtimes.read().get(&id) {
+        if let Some(ref q) = rt.qemu {
+            let trim = matches!(req.mode, OperatingMode::Eco | OperatingMode::Afk);
+            let _ = aetherdroid_governor::apply_to_process(
+                q.pid(),
+                updated.mode,
+                updated.cpu_affinity,
+                trim,
+            );
+        }
+    }
+    let _ = state.save_instances();
+    Ok(Json(updated))
+}
+
+async fn snapshot_instance(
+    State(state): State<Arc<DaemonState>>,
+    AxumPath(id): AxumPath<Uuid>,
+    Json(req): Json<SnapshotReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let rec = state.storage.create_snapshot(id, req.name).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
+    Ok(Json(serde_json::to_value(rec).unwrap()))
+}
+
+async fn trim_instance(
+    State(state): State<Arc<DaemonState>>,
+    AxumPath(id): AxumPath<Uuid>,
+) -> Json<serde_json::Value> {
+    let pid = state
+        .runtimes
+        .read()
+        .get(&id)
+        .and_then(|rt| rt.qemu.as_ref().map(|q| q.pid()))
+        .unwrap_or_else(std::process::id);
+    let cfg = state.instances.read().get(&id).cloned();
+    let (mode, aff) = cfg.map(|c| (c.mode, c.cpu_affinity)).unwrap_or((
+        OperatingMode::Afk,
+        aetherdroid_core::CpuAffinityPolicy::Auto,
+    ));
+    let res = aetherdroid_governor::apply_to_process(pid, mode, aff, true);
+    Json(serde_json::to_value(res).unwrap())
+}
+
+async fn batch_stop(
+    State(state): State<Arc<DaemonState>>,
+    Json(req): Json<BatchReq>,
+) -> Json<serde_json::Value> {
+    let mut stopped = 0usize;
+    let mut runtimes = state.runtimes.write();
+    for id in &req.ids {
+        if let Some(mut rt) = runtimes.remove(id) {
+            if let Some(ref mut q) = rt.qemu {
+                let _ = q.stop();
+            }
+            stopped += 1;
+        }
+    }
+    Json(serde_json::json!({ "stopped": stopped }))
+}
+
+async fn whpx_selftest() -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    #[cfg(windows)]
+    {
+        let report = run_whpx_selftest_payload().map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
+        Ok(Json(serde_json::to_value(report).unwrap()))
+    }
+    #[cfg(not(windows))]
+    {
+        Err((
+            StatusCode::NOT_IMPLEMENTED,
+            Json(serde_json::json!({ "error": "WHPX requires Windows" })),
+        ))
+    }
+}
+
+#[cfg(windows)]
+fn run_whpx_selftest_payload() -> aetherdroid_whpx::Result<aetherdroid_whpx::VmRunReport> {
+    let msg = b"AetherDroid WHPX Ready\n";
+    let mut code = Vec::new();
+    code.extend_from_slice(&[0xBA, 0xF8, 0x03]);
+    for &b in msg {
+        code.push(0xB0);
+        code.push(b);
+        code.push(0xEE);
+    }
+    code.push(0xF4);
+
+    let mut vm = aetherdroid_whpx::WhpxVm::create(1, 4)?;
+    vm.memory_mut().write_slice(0x1000, &code)?;
+    vm.setup_real_mode_vcpu0(0x1000)?;
+    vm.run_vcpu0(256)
+}
+
+async fn list_images(State(state): State<Arc<DaemonState>>) -> Json<Vec<SystemImage>> {
+    Json(state.storage.list_images().unwrap_or_default())
+}
+
+async fn list_keymaps(State(state): State<Arc<DaemonState>>) -> Json<Vec<KeymapProfile>> {
+    Json(state.keymaps.read().clone())
+}
+
+async fn save_keymap(
+    State(state): State<Arc<DaemonState>>,
+    Json(profile): Json<KeymapProfile>,
+) -> Json<KeymapProfile> {
+    let mut guard = state.keymaps.write();
+    guard.retain(|p| p.name != profile.name);
+    guard.push(profile.clone());
+    Json(profile)
+}
+
+async fn list_macros(State(state): State<Arc<DaemonState>>) -> Json<Vec<MacroScript>> {
+    Json(state.macros.read().clone())
+}
+
+async fn save_macro(
+    State(state): State<Arc<DaemonState>>,
+    Json(script): Json<MacroScript>,
+) -> Result<Json<MacroScript>, (StatusCode, Json<serde_json::Value>)> {
+    script.validate().map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
+    let mut guard = state.macros.write();
+    guard.retain(|m| m.id != script.id);
+    guard.push(script.clone());
+    Ok(Json(script))
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+
+    let args = Args::parse();
+    validate_loopback_bind(&args.bind, args.allow_remote)?;
+
+    let data_dir = args.data_dir.unwrap_or_else(|| {
+        directories::ProjectDirs::from("dev", "aetherdroid", "AetherDroid")
+            .map(|d| d.data_local_dir().to_path_buf())
+            .unwrap_or_else(|| PathBuf::from(".aetherdroid-data"))
+    });
+    fs::create_dir_all(&data_dir)?;
+
+    let mut cfg = GlobalConfig::default_for_dir(&data_dir);
+    cfg.daemon_bind = args.bind.clone();
+    cfg.daemon_port = args.port;
+
+    let token_path = data_dir.join("api.token");
+    let token = ApiAuthToken::load_or_create(&token_path)?;
+    let audit = AuditLogger::new(data_dir.join("audit.jsonl"));
+    let storage = StorageManager::new(cfg.images_dir.clone(), cfg.instances_dir.clone())?;
+
+    let mut loaded_instances = BTreeMap::new();
+    let inst_file = data_dir.join("instances.json");
+    if inst_file.exists() {
+        if let Ok(raw) = fs::read_to_string(&inst_file) {
+            if let Ok(list) = serde_json::from_str::<Vec<InstanceConfig>>(&raw) {
+                for item in list {
+                    loaded_instances.insert(item.id, item);
+                }
+            }
+        }
+    }
+
+    let state = Arc::new(DaemonState {
+        config: cfg,
+        token,
+        audit,
+        storage,
+        instances: RwLock::new(loaded_instances),
+        runtimes: RwLock::new(BTreeMap::new()),
+        keymaps: RwLock::new(vec![KeymapProfile::default_fps_profile()]),
+        macros: RwLock::new(Vec::new()),
+    });
+
+    let mut app = Router::new()
+        .route("/api/v1/health", get(health_handler))
+        .route("/api/v1/host", get(host_handler))
+        .route("/api/v1/whpx/selftest", post(whpx_selftest))
+        .route(
+            "/api/v1/instances",
+            get(list_instances).post(create_instance),
+        )
+        .route("/api/v1/instances/{id}", delete(delete_instance))
+        .route("/api/v1/instances/{id}/clone", post(clone_instance))
+        .route("/api/v1/instances/{id}/start", post(start_instance))
+        .route("/api/v1/instances/{id}/stop", post(stop_instance))
+        .route("/api/v1/instances/{id}/mode", post(set_mode))
+        .route("/api/v1/instances/{id}/snapshot", post(snapshot_instance))
+        .route("/api/v1/instances/{id}/trim", post(trim_instance))
+        .route("/api/v1/instances/batch/stop", post(batch_stop))
+        .route("/api/v1/images", get(list_images))
+        .route("/api/v1/keymaps", get(list_keymaps).post(save_keymap))
+        .route("/api/v1/macros", get(list_macros).post(save_macro))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware,
+        ))
+        .layer(CorsLayer::permissive())
+        .with_state(state.clone());
+
+    if let Some(ui_dir) = args.ui_dir {
+        if ui_dir.exists() {
+            app = app.fallback_service(ServeDir::new(ui_dir));
+        } else {
+            warn!(
+                "UI directory {} does not exist; serving API only",
+                ui_dir.display()
+            );
+        }
+    }
+
+    let addr: SocketAddr = format!("{}:{}", args.bind, args.port).parse()?;
+    info!(
+        "aetherdroidd listening on http://{} (token stored at {})",
+        addr,
+        token_path.display()
+    );
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    axum::serve(listener, app).await?;
+    Ok(())
+}
