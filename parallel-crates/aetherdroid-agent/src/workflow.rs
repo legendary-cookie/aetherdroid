@@ -330,7 +330,11 @@ impl<B: AgentBackend + 'static> AgentCoordinator<B> {
                 let backend = self.backend.clone();
                 tokio::task::spawn_blocking(move || backend.list_running())
                     .await
-                    .unwrap_or_default()
+                    .map_err(|e| {
+                        AgentError::InvalidInput(format!(
+                            "emergency stop failed to enumerate running instances: {e}"
+                        ))
+                    })?
                     .into_iter()
                     .map(|h| h.instance_id)
                     .collect()
@@ -341,23 +345,45 @@ impl<B: AgentBackend + 'static> AgentCoordinator<B> {
             }
         };
 
-        // Acquire each target's per-instance device lock so any in-flight DeviceControl completes
-        // BEFORE release_all executes (preventing late input after release).
+        // Acquire each target's per-instance device lock and move the guard into the blocking
+        // worker so any in-flight DeviceControl finishes before release_all runs, and report
+        // any release failure honestly rather than claiming unverified success.
+        let mut failures: Vec<String> = Vec::new();
         for tid in targets {
-            let _dev_guard = self.device_mutex(tid).lock_owned().await;
+            let dev_guard = self.device_mutex(tid).lock_owned().await;
             let backend = self.backend.clone();
-            let _ = tokio::task::spawn_blocking(move || backend.release_all(tid)).await;
+            let res = tokio::task::spawn_blocking(move || {
+                let _hold_guard = dev_guard;
+                backend.release_all(tid)
+            })
+            .await;
+            match res {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => failures.push(format!("{tid}: {e}")),
+                Err(e) => failures.push(format!("{tid}: worker join failed: {e}")),
+            }
         }
 
-        let detail = match instance_id {
-            None => "global kill switch triggered; all workflows halted and inputs released",
-            Some(_) => "instance-scoped emergency stop triggered; active inputs released",
+        let all_released = failures.is_empty();
+        let detail = if all_released {
+            match instance_id {
+                None => "global kill switch triggered; all workflows halted and inputs released"
+                    .to_string(),
+                Some(_) => {
+                    "instance-scoped emergency stop triggered; active inputs released".to_string()
+                }
+            }
+        } else {
+            format!(
+                "emergency stop latched, but input release failed on: {}",
+                failures.join("; ")
+            )
         };
         self.emit_event(
             "emergency_stop.triggered",
             instance_id,
             &grant.agent_id,
-            detail,
+            &detail,
         );
         self.audit.record(ActionAuditEntry {
             timestamp: Utc::now(),
@@ -365,10 +391,13 @@ impl<B: AgentBackend + 'static> AgentCoordinator<B> {
             instance_id,
             scope: recorded_scope,
             action: "emergency_stop".into(),
-            allowed: true,
+            allowed: all_released,
             duration_ms: 0,
-            detail: detail.into(),
+            detail: detail.clone(),
         });
+        if !all_released {
+            return Err(AgentError::InvalidInput(detail));
+        }
         Ok(())
     }
 
@@ -462,10 +491,11 @@ impl<B: AgentBackend + 'static> AgentCoordinator<B> {
         F: FnOnce(&B) -> AgentResult<T> + Send + 'static,
     {
         self.check_gate(grant, scope, instance_id, payload_check)?;
+        let start_snap = self.emergency_stop.snapshot(instance_id);
         let t0 = Instant::now();
         // Acquire per-instance device lock FIRST so queued work on one slow instance never
         // starves global concurrency slots for unrelated instances.
-        let _dev_guard = if access == AgentAccessClass::DeviceControl {
+        let dev_guard = if access == AgentAccessClass::DeviceControl {
             if let Some(id) = instance_id {
                 Some(self.device_mutex(id).lock_owned().await)
             } else {
@@ -474,20 +504,31 @@ impl<B: AgentBackend + 'static> AgentCoordinator<B> {
         } else {
             None
         };
-        let _global = self
+        let global_permit = self
             .global_slots
-            .acquire()
+            .clone()
+            .acquire_owned()
             .await
             .map_err(|_| AgentError::InvalidInput("coordinator shutting down".into()))?;
 
-        if self.emergency_stop.is_stopped_for(instance_id) {
+        // Detect BOTH active stops AND stop+reset transitions that happened while queued.
+        if self
+            .emergency_stop
+            .has_stopped_since(start_snap, instance_id)
+        {
             return Err(AgentError::EmergencyStopped);
         }
 
+        // Move owned device lock + global permit INTO the blocking worker so cancellation of the
+        // awaiting future NEVER releases device serialization while the backend call is still running!
         let backend = self.backend.clone();
-        let res = tokio::task::spawn_blocking(move || f(&backend))
-            .await
-            .map_err(|e| AgentError::InvalidInput(format!("backend worker task failed: {e}")))?;
+        let res = tokio::task::spawn_blocking(move || {
+            let _hold_dev = dev_guard;
+            let _hold_global = global_permit;
+            f(&backend)
+        })
+        .await
+        .map_err(|e| AgentError::InvalidInput(format!("backend worker task failed: {e}")))?;
         let dur = t0.elapsed().as_millis() as u64;
         self.audit.record(ActionAuditEntry {
             timestamp: Utc::now(),
@@ -555,9 +596,12 @@ impl<B: AgentBackend + 'static> AgentCoordinator<B> {
         instance_id: Uuid,
         apk_path: &Path,
     ) -> AgentResult<String> {
+        // Authorize FIRST via run_guarded (so unauthorized callers cannot probe host paths),
+        // then validate canonical root containment & APK magic inside the serialized worker
+        // immediately prior to handing the file to the backend.
         let approved_root = self.config.read().approved_apk_root.clone();
-        let canonical_apk = validate_approved_apk_path(approved_root.as_deref(), apk_path)?;
-        let p_str = canonical_apk.to_string_lossy().to_string();
+        let req_path = apk_path.to_path_buf();
+        let p_str = req_path.to_string_lossy().to_string();
         self.run_guarded(
             grant,
             AgentScope::AppManage,
@@ -565,7 +609,11 @@ impl<B: AgentBackend + 'static> AgentCoordinator<B> {
             Some(instance_id),
             "install_apk",
             Some(&p_str),
-            move |b| Ok(b.install_apk(instance_id, &canonical_apk)?),
+            move |b| {
+                let canonical_apk =
+                    validate_approved_apk_path(approved_root.as_deref(), &req_path)?;
+                Ok(b.install_apk(instance_id, &canonical_apk)?)
+            },
         )
         .await
     }
@@ -882,7 +930,7 @@ impl<B: AgentBackend + 'static> AgentCoordinator<B> {
             .unwrap_or(cfg.default_max_steps_per_workflow)
             .min(cfg.hard_max_steps_per_workflow);
 
-        let start_gen = self.emergency_stop.generation();
+        let start_snap = self.emergency_stop.snapshot(Some(wf.instance_id));
         let run_id = Uuid::new_v4();
         let mut executed = 0usize;
         let mut recoveries = 0u32;
@@ -893,7 +941,7 @@ impl<B: AgentBackend + 'static> AgentCoordinator<B> {
             .exec_steps(
                 grant,
                 wf.instance_id,
-                start_gen,
+                start_snap,
                 &wf.steps,
                 max_steps,
                 &mut executed,
@@ -905,10 +953,14 @@ impl<B: AgentBackend + 'static> AgentCoordinator<B> {
             .await;
 
         if aborted_stop || exec_res.is_err() {
-            let _dev_guard = self.device_mutex(wf.instance_id).lock_owned().await;
+            let dev_guard = self.device_mutex(wf.instance_id).lock_owned().await;
             let backend = self.backend.clone();
             let iid = wf.instance_id;
-            let _ = tokio::task::spawn_blocking(move || backend.release_all(iid)).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                let _hold_guard = dev_guard;
+                backend.release_all(iid)
+            })
+            .await;
         }
         exec_res?;
 
@@ -929,7 +981,7 @@ impl<B: AgentBackend + 'static> AgentCoordinator<B> {
         &'a self,
         grant: &'a AgentTokenGrant,
         instance_id: Uuid,
-        start_gen: u64,
+        start_gen: (u64, u64),
         steps: &'a [WorkflowStep],
         max_steps: usize,
         executed: &'a mut usize,
@@ -1326,5 +1378,56 @@ mod tests {
         assert!(rep.aborted_by_emergency_stop);
         assert!(!rep.completed);
         assert!(t0.elapsed() < std::time::Duration::from_millis(500));
+    }
+
+    #[tokio::test]
+    async fn instance_scoped_emergency_stop_never_cancels_unrelated_instance_workflow() {
+        let harness = Arc::new(MockRuntimeHarness::new());
+        let inst_a = Uuid::new_v4();
+        let inst_b = Uuid::new_v4();
+        harness.seed_instance(inst_a, "emulator-5654", 1280, 720);
+        harness.seed_instance(inst_b, "emulator-5656", 1280, 720);
+        let coord = Arc::new(AgentCoordinator::new(
+            AgentConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            harness,
+        ));
+        let grant_a = AgentTokenGrant::from_raw_token(
+            "agent-a",
+            "tok_agent_a_99999999",
+            [AgentScope::Input],
+            vec![inst_a],
+        );
+        let grant_b = AgentTokenGrant::from_raw_token(
+            "agent-b",
+            "tok_agent_b_88888888",
+            [AgentScope::AutomationRun, AgentScope::Input],
+            vec![inst_b],
+        );
+
+        let wf_b = WorkflowDefinition {
+            name: "KeepRunningB".into(),
+            instance_id: inst_b,
+            max_steps: Some(10),
+            steps: vec![
+                WorkflowStep::WaitMs { ms: 80 },
+                WorkflowStep::Tap { x: 200, y: 200 },
+            ],
+        };
+
+        let c2 = coord.clone();
+        let ga2 = grant_a.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            c2.trigger_emergency_stop(&ga2, Some(inst_a)).await.unwrap();
+        });
+
+        let rep_b = coord.run_workflow(&grant_b, &wf_b).await.unwrap();
+        assert!(
+            rep_b.completed && !rep_b.aborted_by_emergency_stop,
+            "stopping instance A must NOT cancel instance B's workflow"
+        );
     }
 }

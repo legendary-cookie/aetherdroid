@@ -641,36 +641,37 @@ impl ImageCatalogManager {
         Ok((actual, total))
     }
 
-    /// Strict bijective image identifier validator — prevents lossy sanitization collisions
-    /// (e.g. `a/b` colliding with `a_b`) and rejects path traversal tokens.
+    /// Strict lowercase ASCII bijective image identifier validator — prevents lossy sanitization
+    /// collisions, Windows case-insensitive filesystem collisions (`Foo` vs `foo`), reserved
+    /// catalog metadata filenames (`installed_catalog.json`), and path traversal tokens.
     pub fn validate_image_id(id: &str) -> CatalogResult<&str> {
         if id.is_empty()
             || id.len() > 64
-            || id == "."
-            || id == ".."
-            || id.starts_with('.')
-            || id.ends_with('.')
+            || id.starts_with('-')
+            || id.starts_with('_')
+            || id == "installed_catalog"
             || !id
                 .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_'))
         {
             return Err(CatalogError::InvalidArchive(format!(
-                "invalid image id `{id}`: must be 1..=64 ASCII `[A-Za-z0-9._-]` with no leading/trailing dots"
+                "invalid image id `{id}`: must be 1..=64 lowercase ASCII `[a-z0-9_-]` with no dots or leading punctuation"
             )));
         }
         Ok(id)
     }
 
     /// Import an offline Android system image `.zip` archive transactionally into the shared
-    /// read-only catalog store, enforcing active-instance protection, symlink/reparse checks,
-    /// aggregate extraction byte limits, and atomic swap on success.
+    /// read-only catalog store, enforcing explicit active-instance protection, symlink/reparse checks,
+    /// aggregate extraction byte limits, and atomic rollback if catalog metadata persistence fails.
     pub fn import_offline_zip(
         &mut self,
         id: &str,
         zip_path: &Path,
         expected_zip_sha256: Option<&str>,
+        active_instance_base_ids: &[String],
     ) -> CatalogResult<InstalledImageRecord> {
-        self.import_offline_zip_checked(id, zip_path, expected_zip_sha256, &[])
+        self.import_offline_zip_checked(id, zip_path, expected_zip_sha256, active_instance_base_ids)
     }
 
     pub fn import_offline_zip_checked(
@@ -799,9 +800,6 @@ impl ImageCatalogManager {
             }
             return Err(CatalogError::Io(err));
         }
-        if had_existing && backup_dir.exists() {
-            let _ = fs::remove_dir_all(&backup_dir);
-        }
 
         let manifest = AndroidImageManifest {
             schema_version: 1,
@@ -839,10 +837,9 @@ impl ImageCatalogManager {
             compatibility_warnings: vec![],
         };
 
-        self.manifests.insert(manifest.id.clone(), manifest.clone());
         let rec = InstalledImageRecord {
-            manifest,
-            install_dir: target_dir,
+            manifest: manifest.clone(),
+            install_dir: target_dir.clone(),
             verified_sha256: zip_hash,
             installed_bytes: total_bytes,
             installed_at: Utc::now(),
@@ -851,7 +848,18 @@ impl ImageCatalogManager {
         let mut records = self.list_installed()?;
         records.retain(|r| r.manifest.id != valid_id);
         records.push(rec.clone());
-        self.save_installed(&records)?;
+        // Persist catalog metadata BEFORE discarding the backup so metadata failure rolls back cleanly!
+        if let Err(err) = self.save_installed(&records) {
+            let _ = fs::remove_dir_all(&target_dir);
+            if had_existing && backup_dir.exists() {
+                let _ = fs::rename(&backup_dir, &target_dir);
+            }
+            return Err(err);
+        }
+        if had_existing && backup_dir.exists() {
+            let _ = fs::remove_dir_all(&backup_dir);
+        }
+        self.manifests.insert(manifest.id.clone(), manifest);
         Ok(rec)
     }
 
@@ -1045,17 +1053,23 @@ mod tests {
 
         // Wrong checksum fails cleanly
         assert!(mgr
-            .import_offline_zip("custom-a13", &zip_path, Some("0000"))
+            .import_offline_zip("custom-a13", &zip_path, Some("0000"), &[])
             .is_err());
 
-        // Invalid / collision-prone ID rejected rather than silently sanitized
+        // Invalid, uppercase (Windows case-collision), and reserved metadata filename IDs rejected
         assert!(mgr
-            .import_offline_zip("custom/a13", &zip_path, Some(&sha))
+            .import_offline_zip("custom/a13", &zip_path, Some(&sha), &[])
+            .is_err());
+        assert!(mgr
+            .import_offline_zip("Custom-A13", &zip_path, Some(&sha), &[])
+            .is_err());
+        assert!(mgr
+            .import_offline_zip("installed_catalog.json", &zip_path, Some(&sha), &[])
             .is_err());
 
         // Matching checksum imports and parses build.prop
         let rec = mgr
-            .import_offline_zip("custom-a13", &zip_path, Some(&sha))
+            .import_offline_zip("custom-a13", &zip_path, Some(&sha), &[])
             .unwrap();
         assert_eq!(rec.manifest.api_level, 33);
         assert!(rec.manifest.abis.contains(&"armeabi-v7a".to_string()));
@@ -1075,7 +1089,7 @@ mod tests {
             zw.finish().unwrap();
         }
         assert!(mgr_reloaded
-            .import_offline_zip("custom-a13", &bad_zip, None)
+            .import_offline_zip("custom-a13", &bad_zip, None, &[])
             .is_err());
         assert!(tmp
             .path()

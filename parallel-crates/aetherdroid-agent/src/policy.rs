@@ -378,11 +378,14 @@ impl SecretGuard {
 
 pub struct EmergencyStop {
     triggered: AtomicBool,
-    /// Monotonic stop generation incremented on every global or per-instance stop trigger
-    /// so sleeping workflows detect stop+reset cycles reliably.
-    generation: AtomicU64,
+    /// Monotonic global stop generation incremented ONLY on global stops.
+    global_gen: AtomicU64,
+    /// Per-instance stop generations incremented ONLY when that specific instance stops,
+    /// ensuring stopping instance A never cancels instance B's workflow.
+    instance_gens: RwLock<HashMap<Uuid, u64>>,
     stopped_instances: RwLock<HashMap<Uuid, u64>>,
     tx: watch::Sender<u64>,
+    notify_seq: AtomicU64,
 }
 
 impl Default for EmergencyStop {
@@ -396,24 +399,31 @@ impl EmergencyStop {
         let (tx, _rx) = watch::channel(0u64);
         Self {
             triggered: AtomicBool::new(false),
-            generation: AtomicU64::new(0),
+            global_gen: AtomicU64::new(0),
+            instance_gens: RwLock::new(HashMap::new()),
             stopped_instances: RwLock::new(HashMap::new()),
             tx,
+            notify_seq: AtomicU64::new(0),
         }
     }
 
     pub fn trigger(&self) -> u64 {
-        let gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let gen = self.global_gen.fetch_add(1, Ordering::AcqRel) + 1;
         self.triggered.store(true, Ordering::Release);
-        let _ = self.tx.send(gen);
+        let seq = self.notify_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = self.tx.send(seq);
         gen
     }
 
     pub fn trigger_instance(&self, instance_id: Uuid) -> u64 {
-        let gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
-        self.stopped_instances.write().insert(instance_id, gen);
-        let _ = self.tx.send(gen);
-        gen
+        let mut gens = self.instance_gens.write();
+        let next = gens.get(&instance_id).copied().unwrap_or(0) + 1;
+        gens.insert(instance_id, next);
+        drop(gens);
+        self.stopped_instances.write().insert(instance_id, next);
+        let seq = self.notify_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = self.tx.send(seq);
+        next
     }
 
     pub fn reset(&self) {
@@ -441,12 +451,21 @@ impl EmergencyStop {
         false
     }
 
-    pub fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
+    /// Snapshot `(global_gen, instance_gen)` for isolated stop+reset detection.
+    pub fn snapshot(&self, instance_id: Option<Uuid>) -> (u64, u64) {
+        let g = self.global_gen.load(Ordering::Acquire);
+        let ig = instance_id
+            .and_then(|id| self.instance_gens.read().get(&id).copied())
+            .unwrap_or(0);
+        (g, ig)
     }
 
-    pub fn has_stopped_since(&self, start_gen: u64, instance_id: Option<Uuid>) -> bool {
-        self.is_stopped_for(instance_id) || self.generation.load(Ordering::Acquire) != start_gen
+    pub fn has_stopped_since(&self, snap: (u64, u64), instance_id: Option<Uuid>) -> bool {
+        if self.is_stopped_for(instance_id) {
+            return true;
+        }
+        let cur = self.snapshot(instance_id);
+        cur.0 != snap.0 || cur.1 != snap.1
     }
 
     pub fn subscribe(&self) -> watch::Receiver<u64> {

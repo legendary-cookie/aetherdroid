@@ -429,15 +429,18 @@ fn is_public_routable_ip(ip: IpAddr) -> bool {
                 return is_public_routable_v4(mapped);
             }
             let seg = v6.segments();
-            let is_ula = (seg[0] & 0xfe00) == 0xfc00;
-            let is_link_local = (seg[0] & 0xffc0) == 0xfe80;
-            let is_doc = seg[0] == 0x2001 && seg[1] == 0x0db8;
-            !(v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || is_ula
-                || is_link_local
-                || is_doc)
+            // Positive allowlist: ONLY IANA Global Unicast (`2000::/3`), minus special-purpose sub-blocks!
+            let is_iana_global_unicast = (seg[0] & 0xe000) == 0x2000;
+            if !is_iana_global_unicast {
+                return false;
+            }
+            let is_doc = seg[0] == 0x2001 && seg[1] == 0x0db8; // RFC 3849 documentation
+            let is_teredo = seg[0] == 0x2001 && seg[1] == 0x0000; // RFC 4380 Teredo tunneling
+            let is_benchmark = seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0x0000; // RFC 5180
+            let is_orchid =
+                seg[0] == 0x2001 && ((seg[1] & 0xfff0) == 0x0010 || (seg[1] & 0xfff0) == 0x0020);
+            let is_6to4 = seg[0] == 0x2002; // RFC 3056 (may encapsulate private IPv4)
+            !(is_doc || is_teredo || is_benchmark || is_orchid || is_6to4)
         }
     }
 }

@@ -107,7 +107,8 @@ pub struct ApkAbiReport {
     pub compatibility_notes: Vec<String>,
 }
 
-/// Parse an ELF32/ELF64 binary header (`>= 20` bytes) to verify true CPU architecture & bitness.
+/// Parse an ELF32/ELF64 binary header (`>= 20` bytes) to verify true CPU architecture & bitness,
+/// enforcing strict consistency between ELF class (`ELF32` vs `ELF64`) and `e_machine`.
 pub fn parse_elf_header(bytes: &[u8]) -> Option<(ElfArch, bool, bool)> {
     if bytes.len() < 20 || &bytes[0..4] != b"\x7fELF" {
         return None;
@@ -127,13 +128,15 @@ pub fn parse_elf_header(bytes: &[u8]) -> Option<(ElfArch, bool, bool)> {
     } else {
         u16::from_be_bytes([bytes[18], bytes[19]])
     };
-    let arch = match e_machine {
-        3 => ElfArch::X86,
-        40 => ElfArch::Arm32,
-        62 => ElfArch::X86_64,
-        183 => ElfArch::Arm64,
-        243 => ElfArch::RiscV64,
-        other => ElfArch::Unknown(other),
+    let arch = match (e_machine, is_64bit) {
+        (3, false) => ElfArch::X86,
+        (40, false) => ElfArch::Arm32,
+        (62, true) => ElfArch::X86_64,
+        (183, true) => ElfArch::Arm64,
+        (243, true) => ElfArch::RiscV64,
+        // Reject impossible ELF class / e_machine combinations (e.g. ELF64 EM_ARM or ELF32 EM_AARCH64)
+        (3, true) | (40, true) | (62, false) | (183, false) | (243, false) => return None,
+        (other, _) => ElfArch::Unknown(other),
     };
     Some((arch, is_64bit, little_endian))
 }
@@ -193,10 +196,14 @@ fn inspect_apk_reader<R: Read + Seek>(
         let lower = name.to_ascii_lowercase();
 
         if lower == "androidmanifest.xml" {
-            has_manifest = true;
-            // Quick UTF-16LE / ASCII scan for vulkan/gles feature strings in binary AXML string pool
+            // Verify non-empty manifest payload (binary AXML `0x0003` chunk header or XML text)
             let mut buf = Vec::with_capacity(entry_size.min(512 * 1024) as usize);
-            let _ = entry.take(512 * 1024).read_to_end(&mut buf);
+            entry.take(512 * 1024).read_to_end(&mut buf)?;
+            let valid_axml = buf.len() >= 8 && buf[0] == 0x03 && buf[1] == 0x00;
+            let valid_text_xml = buf.starts_with(b"<?xml") || buf.starts_with(b"<manifest");
+            if valid_axml || valid_text_xml {
+                has_manifest = true;
+            }
             if contains_ascii_or_utf16le(&buf, "android.hardware.vulkan") {
                 uses_vulkan_hint = true;
             }
@@ -224,7 +231,7 @@ fn inspect_apk_reader<R: Read + Seek>(
                 detect_engine_from_so(&lib_name, &mut engines);
 
                 let mut hdr_and_scan = Vec::with_capacity(entry_size.min(64 * 1024) as usize);
-                let _ = entry.take(64 * 1024).read_to_end(&mut hdr_and_scan);
+                entry.take(64 * 1024).read_to_end(&mut hdr_and_scan)?;
                 if contains_bytes(&hdr_and_scan, b"libvulkan.so") {
                     uses_vulkan_hint = true;
                 }
@@ -472,8 +479,10 @@ mod tests {
     #[test]
     fn classifies_arm32_only_arm64_mixed_and_native_x86_64_apks_accurately() {
         // 1. Legacy ARM32-only Cocos2d + GLESv2 game
+        let mut axml_gles = vec![0x03, 0x00, 0x08, 0x00, 0x20, 0x00, 0x00, 0x00];
+        axml_gles.extend_from_slice(b"glEsVersion");
         let arm32_apk = build_test_apk(&[
-            ("AndroidManifest.xml", b"glEsVersion".to_vec()),
+            ("AndroidManifest.xml", axml_gles),
             ("classes.dex", b"dex\n035\0".to_vec()),
             (
                 "lib/armeabi-v7a/libcocos2dcpp.so",
@@ -491,8 +500,10 @@ mod tests {
         assert!(!r32.has_abi_dir_mismatch);
 
         // 2. Mixed ARM32 + ARM64 Unity IL2CPP Vulkan game -> AetherOS 16 Digitalis
+        let mut axml_vk = vec![0x03, 0x00, 0x08, 0x00, 0x20, 0x00, 0x00, 0x00];
+        axml_vk.extend_from_slice(b"android.hardware.vulkan");
         let mixed_apk = build_test_apk(&[
-            ("AndroidManifest.xml", b"android.hardware.vulkan".to_vec()),
+            ("AndroidManifest.xml", axml_vk),
             ("classes.dex", b"dex\n039\0".to_vec()),
             ("lib/armeabi-v7a/libil2cpp.so", fake_elf(1, 40, b"")),
             (
@@ -510,8 +521,9 @@ mod tests {
         assert!(rmixed.uses_vulkan_hint);
 
         // 3. Mismatched ELF inside wrong ABI folder caught loudly and NOT falsely rated compatible
+        let axml_min = vec![0x03, 0x00, 0x08, 0x00, 0x08, 0x00, 0x00, 0x00];
         let bad_apk = build_test_apk(&[
-            ("AndroidManifest.xml", b"manifest".to_vec()),
+            ("AndroidManifest.xml", axml_min.clone()),
             ("lib/arm64-v8a/libwrong.so", fake_elf(1, 40, b"")),
         ]);
         let rbad = inspect_apk_bytes("mismatched.apk", &bad_apk).unwrap();
@@ -521,9 +533,10 @@ mod tests {
             AbiCompatibilityTier::IncompatibleOrMalformed
         );
 
-        // 4. Corrupt non-ELF .so under lib/x86_64/ must NOT falsely pass as NativeOptimal
+        // 4. Corrupt non-ELF & inconsistent ELF class/machine (ELF32 with EM_AARCH64) rejected
+        assert!(parse_elf_header(&fake_elf(1, 183, b"")).is_none());
         let corrupt_apk = build_test_apk(&[
-            ("AndroidManifest.xml", b"manifest".to_vec()),
+            ("AndroidManifest.xml", axml_min),
             ("lib/x86_64/libcorrupt.so", b"not-an-elf".to_vec()),
         ]);
         let rcorrupt = inspect_apk_bytes("corrupt.apk", &corrupt_apk).unwrap();

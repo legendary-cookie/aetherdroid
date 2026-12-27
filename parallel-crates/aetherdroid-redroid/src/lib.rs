@@ -382,23 +382,51 @@ impl RuntimeBackend for ReDroidBackend {
     }
 
     fn stop(&self, instance_id: Uuid) -> ContractResult<()> {
-        let run_spec = {
+        let (handle, run_spec) = {
             let map = self.running.read();
-            let Some((_, spec)) = map.get(&instance_id) else {
-                return Err(ContractError::InstanceNotFound(instance_id));
-            };
-            spec.clone()
+            map.get(&instance_id)
+                .cloned()
+                .ok_or(ContractError::InstanceNotFound(instance_id))?
         };
         if !self.config.dry_run {
+            // Verify ownership via immutable container ID + AetherDroid ownership labels
+            // before issuing destructive removal.
+            let target_ref =
+                if !handle.runtime_ref.is_empty() && !handle.runtime_ref.starts_with("dryrun:") {
+                    handle.runtime_ref.as_str()
+                } else {
+                    run_spec.container_name.as_str()
+                };
+            let verify = Command::new(run_spec.engine.binary())
+                .args([
+                    "inspect",
+                    "--format",
+                    "{{index .Config.Labels \"managed-by\"}}|{{index .Config.Labels \"aetherdroid.instance\"}}",
+                    target_ref,
+                ])
+                .output()?;
+            if !verify.status.success() {
+                return Err(ContractError::Internal(format!(
+                    "refusing stop: failed to inspect container ownership for `{target_ref}`: {}",
+                    String::from_utf8_lossy(&verify.stderr).trim()
+                )));
+            }
+            let expected = format!("aetherdroid-redroid|{instance_id}");
+            let observed = String::from_utf8_lossy(&verify.stdout).trim().to_string();
+            if observed != expected {
+                return Err(ContractError::PermissionDenied(format!(
+                    "refusing destructive removal: container `{target_ref}` ownership labels `{observed}` != `{expected}`"
+                )));
+            }
+
             let out = Command::new(run_spec.engine.binary())
-                .args(["rm", "-f", &run_spec.container_name])
+                .args(["rm", "-f", target_ref])
                 .output()?;
             if !out.status.success() {
                 // Keep instance tracked when removal fails so caller never loses lifecycle control!
                 let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
                 return Err(ContractError::Internal(format!(
-                    "failed to remove container `{}`: {err}",
-                    run_spec.container_name
+                    "failed to remove container `{target_ref}`: {err}"
                 )));
             }
         }
