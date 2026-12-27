@@ -27,6 +27,10 @@ New-Item -ItemType Directory -Force -Path "$InstallDir\bin", "$InstallDir\ui\dis
 $rel = Join-Path $root "target\release"
 Copy-Item -Force (Join-Path $rel "aetherdroidd.exe") "$InstallDir\bin\"
 Copy-Item -Force (Join-Path $rel "aetherdroid.exe") "$InstallDir\bin\"
+$deskExe = Join-Path $root "desktop\src-tauri\target\release\aetherdroid-desktop.exe"
+if (Test-Path $deskExe) {
+    Copy-Item -Force $deskExe "$InstallDir\AetherDroid.exe"
+}
 Copy-Item -Force (Join-Path $root "ui\dist\index.html") "$InstallDir\ui\dist\"
 Copy-Item -Force "$PSScriptRoot\bootstrap_runtime.ps1" "$InstallDir\scripts\"
 $apk = Join-Path $root "aetherlink-android\app\build\outputs\apk\debug\app-debug.apk"

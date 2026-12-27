@@ -15,6 +15,10 @@ New-Item -ItemType Directory -Force -Path "$stage\bin", "$stage\ui\dist", "$stag
 $release = Join-Path $root "target\release"
 Copy-Item (Join-Path $release "aetherdroidd.exe") "$stage\bin\"
 Copy-Item (Join-Path $release "aetherdroid.exe") "$stage\bin\"
+$deskExe = Join-Path $root "desktop\src-tauri\target\release\aetherdroid-desktop.exe"
+if (Test-Path $deskExe) {
+    Copy-Item $deskExe "$stage\AetherDroid.exe"
+}
 Copy-Item (Join-Path $root "ui\dist\index.html") "$stage\ui\dist\"
 if (Test-Path "$PSScriptRoot\bootstrap_runtime.ps1") {
     Copy-Item "$PSScriptRoot\bootstrap_runtime.ps1" "$stage\scripts\"
