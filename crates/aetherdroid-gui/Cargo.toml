@@ -1,0 +1,21 @@
+[package]
+name = "aetherdroid-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "AetherDroid"
+path = "src/main.rs"
+
+[dependencies]
+aetherdroid-core = { path = "../aetherdroid-core" }
+eframe = { version = "0.31", default-features = true }
+egui = "0.31"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+image.workspace = true
+parking_lot.workspace = true
+directories.workspace = true

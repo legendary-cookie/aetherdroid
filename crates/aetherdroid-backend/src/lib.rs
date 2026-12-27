@@ -204,6 +204,17 @@ impl RunningAospInstance {
         );
         fs::write(avd_home.join(format!("{avd_name}.ini")), ini_content)?;
 
+        let orientation = if cfg.display.width < cfg.display.height {
+            "portrait"
+        } else {
+            "landscape"
+        };
+        let vm_heap = match cfg.mode {
+            aetherdroid_core::OperatingMode::Eco
+            | aetherdroid_core::OperatingMode::Afk
+            | aetherdroid_core::OperatingMode::MultiInstance => 256,
+            _ => 512,
+        };
         // Write <avd_name>.avd/config.ini (shared read-only system image + per-instance CoW userdata)
         let config_ini = format!(
             "AvdId={avd_name}\n\
@@ -226,7 +237,7 @@ impl RunningAospInstance {
              hw.gps=yes\n\
              hw.gpu.enabled=yes\n\
              hw.gpu.mode=auto\n\
-             hw.initialOrientation=landscape\n\
+             hw.initialOrientation={orientation}\n\
              hw.keyboard=yes\n\
              hw.lcd.density={dpi}\n\
              hw.lcd.height={height}\n\
@@ -242,9 +253,9 @@ impl RunningAospInstance {
              showDeviceFrame=no\n\
              tag.display=Default Android System Image\n\
              tag.id=default\n\
-             vm.heapSize=512\n",
+             vm.heapSize={vm_heap}\n",
             name = cfg.name,
-            disk = cfg.disk_size_gb.clamp(4, 128),
+            disk = cfg.disk_size_gb.clamp(2, 128),
             vcpus = cfg.vcpus.clamp(1, 16),
             mfg = cfg.device.manufacturer,
             model = cfg.device.model,
@@ -429,9 +440,19 @@ pub fn adb_push_file(adb_bin: &Path, serial: &str, local: &Path, remote: &str) -
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
-/// Synchronize text into the guest input/clipboard via `adb shell cmd clipboard` or `input text`.
+/// Synchronize text into the guest clipboard via `adb shell cmd clipboard` with strict shell-safe filtering.
 pub fn adb_set_clipboard(adb_bin: &Path, serial: &str, text: &str) -> Result<()> {
-    let safe = text.replace('\'', "");
+    let safe: String = text
+        .chars()
+        .filter(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(
+                    c,
+                    ' ' | '.' | ',' | '-' | '_' | ':' | '/' | '@' | '+' | '=' | '?' | '!'
+                )
+        })
+        .take(512)
+        .collect();
     let _ = Command::new(adb_bin)
         .args([
             "-s",
@@ -449,6 +470,15 @@ pub fn adb_set_clipboard(adb_bin: &Path, serial: &str, text: &str) -> Result<()>
 
 /// Query real Android rendering frame-time percentiles (`dumpsys gfxinfo <pkg>`) for graphics validation.
 pub fn adb_gfxinfo(adb_bin: &Path, serial: &str, package: &str) -> Result<serde_json::Value> {
+    if package.is_empty()
+        || !package
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_')
+    {
+        return Err(BackendError::Package(format!(
+            "invalid Android package name `{package}`"
+        )));
+    }
     let raw = adb_shell_trim(adb_bin, serial, &["dumpsys", "gfxinfo", package]);
     let mut total_frames: Option<u64> = None;
     let mut janky_frames: Option<u64> = None;
@@ -532,6 +562,142 @@ pub fn adb_vulkan_vkjson(adb_bin: &Path, serial: &str) -> Result<serde_json::Val
         }
     }
     Ok(serde_json::json!({ "vulkan_verified": false, "raw_len": raw.len() }))
+}
+
+/// List third-party installed Android packages via `pm list packages -3`.
+pub fn adb_list_packages(adb_bin: &Path, serial: &str) -> Result<Vec<String>> {
+    let raw = adb_shell_trim(adb_bin, serial, &["pm", "list", "packages", "-3"]);
+    let mut pkgs: Vec<String> = raw
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("package:"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    pkgs.sort();
+    Ok(pkgs)
+}
+
+/// Launch an installed Android package using its launcher activity.
+pub fn adb_launch_package(adb_bin: &Path, serial: &str, package: &str) -> Result<String> {
+    if package.is_empty()
+        || !package
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_')
+    {
+        return Err(BackendError::Package(format!(
+            "invalid Android package name `{package}`"
+        )));
+    }
+    let out = Command::new(adb_bin)
+        .args([
+            "-s",
+            serial,
+            "shell",
+            "monkey",
+            "-p",
+            package,
+            "-c",
+            "android.intent.category.LAUNCHER",
+            "1",
+        ])
+        .output()?;
+    if !out.status.success() {
+        return Err(BackendError::AdbFailed(
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Inject a smooth touch swipe gesture over ADB.
+pub fn adb_swipe(
+    adb_bin: &Path,
+    serial: &str,
+    x1: i32,
+    y1: i32,
+    x2: i32,
+    y2: i32,
+    duration_ms: u32,
+) -> Result<()> {
+    let out = Command::new(adb_bin)
+        .args([
+            "-s",
+            serial,
+            "shell",
+            "input",
+            "swipe",
+            &x1.to_string(),
+            &y1.to_string(),
+            &x2.to_string(),
+            &y2.to_string(),
+            &duration_ms.clamp(20, 3000).to_string(),
+        ])
+        .output()?;
+    if !out.status.success() {
+        return Err(BackendError::AdbFailed(
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Capture the Windows primary desktop as PNG bytes (gated by Full Desktop Mode authorization).
+#[cfg(windows)]
+pub fn capture_windows_desktop_png() -> Result<Vec<u8>> {
+    let script = r#"
+Add-Type -AssemblyName System.Windows.Forms,System.Drawing
+$b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+$bmp = New-Object System.Drawing.Bitmap($b.Width, $b.Height)
+$g = [System.Drawing.Graphics]::FromImage($bmp)
+$g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+$ms = New-Object System.IO.MemoryStream
+$bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+$g.Dispose(); $bmp.Dispose()
+[Convert]::ToBase64String($ms.ToArray())
+"#;
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .output()?;
+    if !out.status.success() {
+        return Err(BackendError::Unavailable(
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        ));
+    }
+    let b64 = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    decode_base64(&b64)
+        .ok_or_else(|| BackendError::Unavailable("invalid desktop PNG base64".into()))
+}
+
+#[cfg(not(windows))]
+pub fn capture_windows_desktop_png() -> Result<Vec<u8>> {
+    Err(BackendError::Unavailable(
+        "desktop screen capture is only supported on Windows hosts".into(),
+    ))
+}
+
+#[cfg(windows)]
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in input.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\r' | b'\n' | b' ' | b'\t' => continue,
+            _ => return None,
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Some(out)
 }
 
 /// Build the exact `qemu-system-x86_64` argument vector for a WHPX-accelerated Android instance.

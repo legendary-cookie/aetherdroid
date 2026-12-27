@@ -197,6 +197,24 @@ impl AetherLinkService {
         cfg.full_desktop_mode_authorized = allow_full_desktop;
     }
 
+    /// Verify a paired device's bearer session token (constant-time SHA-256 comparison).
+    pub fn verify_session_token(&self, session_token: &str) -> Option<PairedDevice> {
+        if !self.config.read().enabled {
+            return None;
+        }
+        let candidate_hash = sha256_hex(session_token.as_bytes());
+        let now = Utc::now();
+        self.devices
+            .read()
+            .values()
+            .find(|d| {
+                !d.revoked
+                    && now <= d.expires_at
+                    && constant_time_eq(d.token_hash.as_bytes(), candidate_hash.as_bytes())
+            })
+            .cloned()
+    }
+
     /// Generate a short-lived 6-digit pairing code (valid 5 minutes) for trusted device pairing.
     pub fn start_pairing(
         &self,

@@ -8,18 +8,23 @@ use aetherdroid_automation::{
     verify_plugin_sandbox, MacroScript, PluginManifest, PluginPermission,
 };
 use aetherdroid_backend::{
-    adb_gfxinfo, adb_gpu_info, adb_guest_meminfo, adb_push_file, adb_screencap_png, adb_send_key,
-    adb_send_touch, adb_set_clipboard, adb_vulkan_vkjson, install_android_package, BackendProbe,
+    adb_gfxinfo, adb_gpu_info, adb_guest_meminfo, adb_launch_package, adb_list_packages,
+    adb_push_file, adb_screencap_png, adb_send_key, adb_send_touch, adb_set_clipboard, adb_swipe,
+    adb_vulkan_vkjson, capture_windows_desktop_png, install_android_package, BackendProbe,
     RunningAospInstance, RunningQemuInstance,
 };
 use aetherdroid_core::{
-    BackendKind, GlobalConfig, InstanceConfig, InstanceMetrics, InstanceState, OperatingMode,
-    SystemImage,
+    BackendKind, GlobalConfig, GraphicsBackend, InstanceConfig, InstanceMetrics, InstanceState,
+    OperatingMode, SystemImage,
 };
 use aetherdroid_governor::{sample_system_profile_with_goal, HostResources, SchedulingGoal};
 use aetherdroid_input::{KeymapProfile, TouchEvent};
-use aetherdroid_link::{AetherLinkService, LinkConfig, LinkRole, StreamQualityProfile};
-use aetherdroid_security::{validate_loopback_bind, ApiAuthToken, AuditLogger};
+use aetherdroid_link::{
+    AetherLinkService, LinkConfig, LinkRole, PairedDevice, StreamQualityProfile,
+};
+use aetherdroid_security::{
+    validate_loopback_bind, validate_shared_folder, ApiAuthToken, AuditLogger,
+};
 use aetherdroid_storage::StorageManager;
 use axum::{
     extract::{Path as AxumPath, Request, State},
@@ -149,6 +154,13 @@ struct CreateInstanceReq {
     image_id: Option<String>,
     vcpus: Option<u32>,
     ram_mb: Option<u32>,
+    disk_size_gb: Option<u32>,
+    width: Option<u32>,
+    height: Option<u32>,
+    dpi: Option<u32>,
+    fps_limit: Option<u32>,
+    graphics: Option<GraphicsBackend>,
+    headless: Option<bool>,
     mode: Option<OperatingMode>,
     backend: Option<BackendKind>,
     group: Option<String>,
@@ -208,38 +220,113 @@ struct QualityReq {
     packet_loss: f32,
 }
 
+#[derive(Clone)]
+enum AuthPrincipal {
+    HostAdmin,
+    LinkDevice(PairedDevice),
+}
+
 async fn auth_middleware(
     State(state): State<Arc<DaemonState>>,
     headers: HeaderMap,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Response {
-    let path = req.uri().path();
+    let path = req.uri().path().to_string();
+    let method = req.method().clone();
     if !path.starts_with("/api/v1/") || path == "/api/v1/health" || path == "/api/v1/link/complete"
     {
         return next.run(req).await;
     }
-    let authorized = headers
+    let bearer = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-        .map(|tok| state.token.verify(tok))
-        .unwrap_or(false);
+        .and_then(|s| s.strip_prefix("Bearer "));
 
-    if !authorized {
-        state.audit.record(
-            "http",
-            "auth_reject",
-            path,
-            false,
-            "missing or invalid bearer token",
-        );
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({ "error": "unauthorized" })),
-        )
-            .into_response();
+    let principal = match bearer {
+        Some(tok) if state.token.verify(tok) => AuthPrincipal::HostAdmin,
+        Some(tok) => match state.link.verify_session_token(tok) {
+            Some(dev) => AuthPrincipal::LinkDevice(dev),
+            None => {
+                state.audit.record(
+                    "http",
+                    "auth_reject",
+                    &path,
+                    false,
+                    "missing or invalid bearer token",
+                );
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(serde_json::json!({ "error": "unauthorized" })),
+                )
+                    .into_response();
+            }
+        },
+        None => {
+            state
+                .audit
+                .record("http", "auth_reject", &path, false, "missing bearer token");
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({ "error": "unauthorized" })),
+            )
+                .into_response();
+        }
+    };
+
+    // Enforce strict RBAC & host-admin boundaries for paired AetherLink devices (fixes C1)
+    if let AuthPrincipal::LinkDevice(ref dev) = principal {
+        let host_admin_only = path.starts_with("/api/v1/link/config")
+            || path.starts_with("/api/v1/link/pair")
+            || path.starts_with("/api/v1/link/devices")
+            || path.starts_with("/api/v1/settings")
+            || path.starts_with("/api/v1/plugins")
+            || path.starts_with("/api/v1/audit");
+        if host_admin_only {
+            state.audit.record(
+                "aetherlink",
+                "rbac_deny",
+                &path,
+                false,
+                &format!("paired device {} denied host-admin endpoint", dev.device_id),
+            );
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "host administrator authorization required" })),
+            )
+                .into_response();
+        }
+        if path.starts_with("/api/v1/link/desktop/") && !dev.desktop_authorized {
+            state.audit.record(
+                "aetherlink",
+                "desktop_deny",
+                &path,
+                false,
+                &format!("device {} lacks desktop_authorized", dev.device_id),
+            );
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "paired device is not authorized for Full Desktop Mode" })),
+            )
+                .into_response();
+        }
+        if dev.role == LinkRole::Viewer && method != axum::http::Method::GET {
+            state.audit.record(
+                "aetherlink",
+                "rbac_deny",
+                &path,
+                false,
+                &format!("viewer device {} denied mutating request", dev.device_id),
+            );
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "viewer role is read-only" })),
+            )
+                .into_response();
+        }
     }
+
+    req.extensions_mut().insert(principal);
     next.run(req).await
 }
 
@@ -330,11 +417,35 @@ async fn create_instance(
         req.image_id.unwrap_or_else(|| "aosp-14-x86_64".into()),
         port,
     );
+    if let Some(m) = req.mode {
+        cfg.apply_mode_preset(m);
+    }
     if let Some(v) = req.vcpus {
-        cfg.vcpus = v;
+        cfg.vcpus = v.clamp(1, 16);
     }
     if let Some(r) = req.ram_mb {
-        cfg.ram_mb = r;
+        cfg.ram_mb = r.clamp(1024, 16384);
+    }
+    if let Some(d) = req.disk_size_gb {
+        cfg.disk_size_gb = d.clamp(2, 128);
+    }
+    if let Some(w) = req.width {
+        cfg.display.width = w.clamp(480, 3840);
+    }
+    if let Some(h) = req.height {
+        cfg.display.height = h.clamp(480, 3840);
+    }
+    if let Some(dpi) = req.dpi {
+        cfg.display.dpi = dpi.clamp(120, 640);
+    }
+    if let Some(fps) = req.fps_limit {
+        cfg.display.fps_limit = fps.clamp(5, 240);
+    }
+    if let Some(g) = req.graphics {
+        cfg.graphics = g;
+    }
+    if let Some(hl) = req.headless {
+        cfg.display.headless = hl;
     }
     if let Some(b) = req.backend {
         cfg.backend = b;
@@ -344,9 +455,6 @@ async fn create_instance(
     }
     if let Some(t) = req.tags {
         cfg.tags = t;
-    }
-    if let Some(m) = req.mode {
-        cfg.apply_mode_preset(m);
     }
     cfg.validate().map_err(|e| {
         (
@@ -991,6 +1099,18 @@ async fn push_file_handler(
     AxumPath(id): AxumPath<Uuid>,
     Json(req): Json<FilePushReq>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    validate_shared_folder(&aetherdroid_core::SharedFolderGrant {
+        name: "api-push".into(),
+        host_path: req.local_path.clone(),
+        guest_mount: req.remote_path.clone(),
+        writable: false,
+    })
+    .map_err(|e| {
+        (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": format!("blocked host path: {e}") })),
+        )
+    })?;
     let pair = state.runtimes.read().get(&id).and_then(|r| r.adb_pair());
     let Some((adb_bin, serial)) = pair else {
         return Err((
@@ -1256,6 +1376,201 @@ async fn link_quality(Json(req): Json<QualityReq>) -> Json<StreamQualityProfile>
     Json(StreamQualityProfile::adapt(req.rtt_ms, req.packet_loss))
 }
 
+#[derive(Deserialize)]
+struct UpdateConfigReq {
+    name: Option<String>,
+    vcpus: Option<u32>,
+    ram_mb: Option<u32>,
+    disk_size_gb: Option<u32>,
+    graphics: Option<GraphicsBackend>,
+    audio_enabled: Option<bool>,
+    root_enabled: Option<bool>,
+    width: Option<u32>,
+    height: Option<u32>,
+    dpi: Option<u32>,
+    fps_limit: Option<u32>,
+    headless: Option<bool>,
+    manufacturer: Option<String>,
+    model: Option<String>,
+}
+
+async fn update_instance_config(
+    State(state): State<Arc<DaemonState>>,
+    AxumPath(id): AxumPath<Uuid>,
+    Json(req): Json<UpdateConfigReq>,
+) -> Result<Json<InstanceConfig>, StatusCode> {
+    let mut instances = state.instances.write();
+    let cfg = instances.get_mut(&id).ok_or(StatusCode::NOT_FOUND)?;
+    if let Some(n) = req.name {
+        if !n.trim().is_empty() {
+            cfg.name = n.trim().to_string();
+        }
+    }
+    if let Some(v) = req.vcpus {
+        cfg.vcpus = v.clamp(1, 16);
+    }
+    if let Some(r) = req.ram_mb {
+        cfg.ram_mb = r.clamp(1024, 16384);
+    }
+    if let Some(d) = req.disk_size_gb {
+        cfg.disk_size_gb = d.clamp(2, 128);
+    }
+    if let Some(g) = req.graphics {
+        cfg.graphics = g;
+    }
+    if let Some(a) = req.audio_enabled {
+        cfg.audio_enabled = a;
+    }
+    if let Some(rt) = req.root_enabled {
+        cfg.root_enabled = rt;
+    }
+    if let Some(w) = req.width {
+        cfg.display.width = w.clamp(480, 3840);
+    }
+    if let Some(h) = req.height {
+        cfg.display.height = h.clamp(480, 3840);
+    }
+    if let Some(dpi) = req.dpi {
+        cfg.display.dpi = dpi.clamp(120, 640);
+    }
+    if let Some(fps) = req.fps_limit {
+        cfg.display.fps_limit = fps.clamp(5, 240);
+    }
+    if let Some(hl) = req.headless {
+        cfg.display.headless = hl;
+    }
+    if let Some(mfg) = req.manufacturer {
+        cfg.device.manufacturer = mfg;
+    }
+    if let Some(mdl) = req.model {
+        cfg.device.model = mdl;
+    }
+    let updated = cfg.clone();
+    drop(instances);
+    let _ = state.save_instances();
+    state
+        .audit
+        .record("api", "update_config", &id.to_string(), true, "saved");
+    Ok(Json(updated))
+}
+
+async fn list_instance_apps(
+    State(state): State<Arc<DaemonState>>,
+    AxumPath(id): AxumPath<Uuid>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let pair = state.runtimes.read().get(&id).and_then(|r| r.adb_pair());
+    let Some((adb_bin, serial)) = pair else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "instance not running on ADB-capable backend" })),
+        ));
+    };
+    let packages = adb_list_packages(&adb_bin, &serial).map_err(|e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
+    Ok(Json(serde_json::json!({ "packages": packages })))
+}
+
+#[derive(Deserialize)]
+struct LaunchAppReq {
+    package: String,
+}
+
+async fn launch_instance_app(
+    State(state): State<Arc<DaemonState>>,
+    AxumPath(id): AxumPath<Uuid>,
+    Json(req): Json<LaunchAppReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let pair = state.runtimes.read().get(&id).and_then(|r| r.adb_pair());
+    let Some((adb_bin, serial)) = pair else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "instance not running on ADB-capable backend" })),
+        ));
+    };
+    let out = adb_launch_package(&adb_bin, &serial, &req.package).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
+    Ok(Json(serde_json::json!({
+        "launched": true,
+        "package": req.package,
+        "output": out,
+    })))
+}
+
+#[derive(Deserialize)]
+struct SwipeReq {
+    x1: i32,
+    y1: i32,
+    x2: i32,
+    y2: i32,
+    duration_ms: Option<u32>,
+}
+
+async fn swipe_instance(
+    State(state): State<Arc<DaemonState>>,
+    AxumPath(id): AxumPath<Uuid>,
+    Json(req): Json<SwipeReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let pair = state.runtimes.read().get(&id).and_then(|r| r.adb_pair());
+    let Some((adb_bin, serial)) = pair else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "instance not running on ADB-capable backend" })),
+        ));
+    };
+    adb_swipe(
+        &adb_bin,
+        &serial,
+        req.x1,
+        req.y1,
+        req.x2,
+        req.y2,
+        req.duration_ms.unwrap_or(180),
+    )
+    .map_err(|e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn desktop_screen_png(State(state): State<Arc<DaemonState>>) -> Response {
+    let cfg = state.link.config();
+    if !cfg.enabled || !cfg.full_desktop_mode_authorized {
+        state.audit.record(
+            "aetherlink",
+            "desktop_screen",
+            "host",
+            false,
+            "full desktop mode not explicitly authorized",
+        );
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "Full Desktop Mode is disabled by default and must be explicitly authorized"
+            })),
+        )
+            .into_response();
+    }
+    match capture_windows_desktop_png() {
+        Ok(bytes) => ([(header::CONTENT_TYPE, "image/png")], bytes).into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -1312,6 +1627,11 @@ async fn main() -> anyhow::Result<()> {
         .allow_origin([
             format!("http://127.0.0.1:{}", args.port).parse().unwrap(),
             format!("http://localhost:{}", args.port).parse().unwrap(),
+            "http://tauri.localhost".parse().unwrap(),
+            "https://tauri.localhost".parse().unwrap(),
+            "tauri://localhost".parse().unwrap(),
+            "http://localhost:1420".parse().unwrap(),
+            "http://127.0.0.1:1420".parse().unwrap(),
         ])
         .allow_methods(tower_http::cors::Any)
         .allow_headers(tower_http::cors::Any);
@@ -1331,6 +1651,10 @@ async fn main() -> anyhow::Result<()> {
             get(list_instances).post(create_instance),
         )
         .route("/api/v1/instances/{id}", delete(delete_instance))
+        .route(
+            "/api/v1/instances/{id}/config",
+            post(update_instance_config),
+        )
         .route("/api/v1/instances/{id}/clone", post(clone_instance))
         .route("/api/v1/instances/{id}/start", post(start_instance))
         .route("/api/v1/instances/{id}/stop", post(stop_instance))
@@ -1338,11 +1662,17 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/v1/instances/{id}/snapshot", post(snapshot_instance))
         .route("/api/v1/instances/{id}/trim", post(trim_instance))
         .route("/api/v1/instances/{id}/screen.png", get(screen_png))
+        .route("/api/v1/instances/{id}/apps", get(list_instance_apps))
+        .route(
+            "/api/v1/instances/{id}/apps/launch",
+            post(launch_instance_app),
+        )
         .route("/api/v1/instances/{id}/gpu", get(gpu_info))
         .route("/api/v1/instances/{id}/vulkan", get(vulkan_handler))
         .route("/api/v1/instances/{id}/meminfo", get(meminfo_handler))
         .route("/api/v1/instances/{id}/gfxinfo/{pkg}", get(gfxinfo_handler))
         .route("/api/v1/instances/{id}/touch", post(send_touch))
+        .route("/api/v1/instances/{id}/swipe", post(swipe_instance))
         .route("/api/v1/instances/{id}/key", post(send_key_handler))
         .route("/api/v1/instances/{id}/clipboard", post(clipboard_handler))
         .route("/api/v1/instances/{id}/files", post(push_file_handler))
@@ -1354,6 +1684,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/v1/instances/sync/key", post(sync_key_handler))
         .route("/api/v1/instances/batch/stop", post(batch_stop))
         .route("/api/v1/link/desktop/info", get(desktop_info_handler))
+        .route("/api/v1/link/desktop/screen.png", get(desktop_screen_png))
         .route("/api/v1/images", get(list_images))
         .route("/api/v1/keymaps", get(list_keymaps).post(save_keymap))
         .route("/api/v1/macros", get(list_macros).post(save_macro))

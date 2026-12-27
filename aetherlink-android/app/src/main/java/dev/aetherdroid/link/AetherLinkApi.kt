@@ -16,6 +16,9 @@ data class RemoteInstance(
     val mode: String,
     val vcpus: Int,
     val ramMb: Int,
+    val ramRssMb: Double,
+    val width: Int,
+    val height: Int,
 )
 
 data class PairResult(
@@ -51,6 +54,7 @@ class AetherLinkClient(
                 val item = arr.getJSONObject(i)
                 val cfg = item.getJSONObject("config")
                 val met = item.getJSONObject("metrics")
+                val disp = cfg.optJSONObject("display")
                 add(
                     RemoteInstance(
                         id = cfg.getString("id"),
@@ -59,6 +63,9 @@ class AetherLinkClient(
                         mode = cfg.getString("mode"),
                         vcpus = cfg.getInt("vcpus"),
                         ramMb = cfg.getInt("ram_mb"),
+                        ramRssMb = met.optDouble("ram_rss_mb", 0.0),
+                        width = disp?.optInt("width", 1920) ?: 1920,
+                        height = disp?.optInt("height", 1080) ?: 1080,
                     ),
                 )
             }
@@ -69,22 +76,48 @@ class AetherLinkClient(
         request("POST", "/api/v1/instances/$id/$action", "{}")
     }
 
+    suspend fun setMode(id: String, mode: String) = withContext(Dispatchers.IO) {
+        val body = JSONObject().apply { put("mode", mode) }
+        request("POST", "/api/v1/instances/$id/mode", body.toString())
+    }
+
     suspend fun sendTap(id: String, x: Int, y: Int) = withContext(Dispatchers.IO) {
         val body = JSONObject().apply {
-            put("kind", "down")
             put("pointer_id", 0)
             put("x", x)
             put("y", y)
+            put("action", "tap")
         }
         request("POST", "/api/v1/instances/$id/touch", body.toString())
     }
 
-    suspend fun fetchFrame(id: String): Bitmap? = withContext(Dispatchers.IO) {
-        val conn = (URL("$hostUrl/api/v1/instances/$id/screen.png").openConnection() as HttpURLConnection).apply {
+    suspend fun sendSwipe(id: String, x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Int = 180) =
+        withContext(Dispatchers.IO) {
+            val body = JSONObject().apply {
+                put("x1", x1)
+                put("y1", y1)
+                put("x2", x2)
+                put("y2", y2)
+                put("duration_ms", durationMs)
+            }
+            request("POST", "/api/v1/instances/$id/swipe", body.toString())
+        }
+
+    suspend fun sendKey(id: String, keycode: Int) = withContext(Dispatchers.IO) {
+        val body = JSONObject().apply { put("keycode", keycode) }
+        request("POST", "/api/v1/instances/$id/key", body.toString())
+    }
+
+    suspend fun fetchFrame(id: String): Bitmap? = fetchImage("/api/v1/instances/$id/screen.png")
+
+    suspend fun fetchDesktopFrame(): Bitmap? = fetchImage("/api/v1/link/desktop/screen.png")
+
+    private suspend fun fetchImage(path: String): Bitmap? = withContext(Dispatchers.IO) {
+        val conn = (URL("$hostUrl$path").openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
-            setRequestProperty("Authorization", "Bearer $authToken")
+            if (authToken.isNotBlank()) setRequestProperty("Authorization", "Bearer $authToken")
             connectTimeout = 3000
-            readTimeout = 4000
+            readTimeout = 4500
         }
         try {
             if (conn.responseCode == 200) BitmapFactory.decodeStream(conn.inputStream) else null
@@ -108,8 +141,11 @@ class AetherLinkClient(
             }
         }
         return try {
-            val stream = if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
-            stream?.bufferedReader()?.readText().orEmpty()
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val text = stream?.bufferedReader()?.readText().orEmpty()
+            if (code !in 200..299) throw IllegalStateException("HTTP $code: $text")
+            text
         } finally {
             conn.disconnect()
         }

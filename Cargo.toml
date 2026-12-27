@@ -13,6 +13,7 @@ members = [
     "crates/aetherdroid-daemon",
     "crates/aetherdroid-cli",
     "crates/aetherdroid-renderer",
+    "crates/aetherdroid-gui",
 ]
 
 [workspace.package]

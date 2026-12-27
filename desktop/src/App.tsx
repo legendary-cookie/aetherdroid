@@ -1,681 +1,953 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
-  Activity,
-  AppWindow,
-  Cpu,
-  Download,
-  Gamepad2,
-  HardDrive,
-  Home,
-  Keyboard,
-  Layers,
-  LayoutGrid,
-  Monitor,
-  Network,
-  Package,
-  Play,
-  Plus,
-  Plug,
-  RefreshCw,
-  ScrollText,
-  Search,
-  Settings,
-  Shield,
-  Sliders,
-  Smartphone,
-  Sparkles,
-  Square,
-  Sun,
-  Moon,
-  Terminal,
-  Wrench,
-  Zap,
+  Activity, Cpu, Gamepad2, HardDrive, Layers, LayoutGrid, Monitor,
+  MoreVertical, Package, Play, Plus, RefreshCw, Search, Settings,
+  Shield, Smartphone, Square, Sun, Moon, Trash2, Copy, Download,
+  Zap, CheckCircle2, Radio, List, Grid, Sparkles,
 } from 'lucide-react';
-import { AetherClient, InstanceView } from './api';
+import {
+  AetherClient, InstanceView, LocalApkEntry, nativeListLocalApks,
+} from './api';
+import { CreateDeviceModal, CreateDevicePayload } from './components/CreateDeviceModal';
+import { DeviceSettingsModal } from './components/DeviceSettingsModal';
+import { GlobalSettingsModal } from './components/GlobalSettingsModal';
+import { LiveViewportView } from './views/LiveViewportView';
 
-type ScreenId =
-  | 'welcome' | 'dashboard' | 'instances' | 'wizard' | 'detail' | 'multi'
-  | 'library' | 'launch_cfg' | 'keymaps' | 'macros' | 'automation'
-  | 'perf' | 'governor' | 'gpu' | 'images' | 'apk' | 'storage' | 'snapshots'
-  | 'link' | 'remote_viewer' | 'network' | 'profiles' | 'plugins'
-  | 'settings' | 'diagnostics' | 'logs' | 'security' | 'updates';
+type HubId = 'devices' | 'viewport' | 'library' | 'multi' | 'automation' | 'performance' | 'remote';
 
-interface NavGroup {
-  label: string;
-  items: { id: ScreenId; title: string; icon: React.ReactNode }[];
-}
-
-const NAV_GROUPS: NavGroup[] = [
-  {
-    label: 'Core',
-    items: [
-      { id: 'welcome', title: '1. Welcome', icon: <Sparkles size={14} /> },
-      { id: 'dashboard', title: '2. Dashboard', icon: <Home size={14} /> },
-      { id: 'instances', title: '3. Instances', icon: <Layers size={14} /> },
-      { id: 'wizard', title: '4. New Instance', icon: <Plus size={14} /> },
-      { id: 'detail', title: '5. Instance Detail', icon: <Sliders size={14} /> },
-      { id: 'multi', title: '6. Multi-Instance', icon: <LayoutGrid size={14} /> },
-    ],
-  },
-  {
-    label: 'Gaming & Controls',
-    items: [
-      { id: 'library', title: '7. Game Library', icon: <Gamepad2 size={14} /> },
-      { id: 'launch_cfg', title: '8. Launch Config', icon: <AppWindow size={14} /> },
-      { id: 'keymaps', title: '9. Keymapping', icon: <Keyboard size={14} /> },
-      { id: 'macros', title: '10. Macro Editor', icon: <Zap size={14} /> },
-      { id: 'automation', title: '11. Automation', icon: <RefreshCw size={14} /> },
-    ],
-  },
-  {
-    label: 'Performance & Storage',
-    items: [
-      { id: 'perf', title: '12. Performance', icon: <Activity size={14} /> },
-      { id: 'governor', title: '13. CPU / RAM Gov', icon: <Cpu size={14} /> },
-      { id: 'gpu', title: '14. GPU & Render', icon: <Monitor size={14} /> },
-      { id: 'images', title: '15. Android Images', icon: <HardDrive size={14} /> },
-      { id: 'apk', title: '16. APK Manager', icon: <Package size={14} /> },
-      { id: 'storage', title: '17. Storage', icon: <HardDrive size={14} /> },
-      { id: 'snapshots', title: '18. Snapshots', icon: <Download size={14} /> },
-    ],
-  },
-  {
-    label: 'AetherLink Remote',
-    items: [
-      { id: 'link', title: '19. AetherLink', icon: <Smartphone size={14} /> },
-      { id: 'remote_viewer', title: '20. Live Viewer', icon: <Monitor size={14} /> },
-    ],
-  },
-  {
-    label: 'System & Security',
-    items: [
-      { id: 'network', title: '21. Network', icon: <Network size={14} /> },
-      { id: 'profiles', title: '22. Device Profiles', icon: <Smartphone size={14} /> },
-      { id: 'plugins', title: '23. Plugins', icon: <Plug size={14} /> },
-      { id: 'settings', title: '24. Settings', icon: <Settings size={14} /> },
-      { id: 'diagnostics', title: '25. Diagnostics', icon: <Wrench size={14} /> },
-      { id: 'logs', title: '26. Audit Logs', icon: <ScrollText size={14} /> },
-      { id: 'security', title: '27. Security', icon: <Shield size={14} /> },
-      { id: 'updates', title: '28. Updates', icon: <Terminal size={14} /> },
-    ],
-  },
-];
-
-const VERIFIED_APPS = [
-  { name: 'AetherLink Companion', pkg: 'dev.aetherdroid.link', cat: 'Compose Remote', p50: '17 ms', tier: 'Functionally Tested' },
-  { name: 'Shattered Pixel Dungeon', pkg: 'com.shatteredpixel.shatteredpixeldungeon', cat: 'OpenGL ES Roguelike', p50: '21 ms', tier: 'Functionally Tested' },
-  { name: '2048 Open Source', pkg: 'com.uberspot.a2048', cat: '2D Casual', p50: '17 ms', tier: 'Functionally Tested' },
-  { name: 'Unciv', pkg: 'com.unciv.app', cat: 'Strategy (libGDX)', p50: '44 ms', tier: 'Functionally Tested' },
-  { name: 'Termux', pkg: 'com.termux', cat: 'Terminal (x86_64)', p50: '21 ms', tier: 'Functionally Tested' },
-  { name: 'AnkiDroid', pkg: 'com.ichi2.anki', cat: 'Productivity (x86_64)', p50: '18 ms', tier: 'Functionally Tested' },
-  { name: 'VLC for Android', pkg: 'org.videolan.vlc', cat: 'Video Streaming', p50: '20 ms', tier: 'Functionally Tested' },
-  { name: 'Pixel Wheels', pkg: 'com.agateau.tinywheels.android', cat: '2D/GL Racing', p50: 'Verified', tier: 'Verified APK' },
+const CURATED_GAMES = [
+  { name: 'Shattered Pixel Dungeon', pkg: 'com.shatteredpixel.shatteredpixeldungeon', genre: 'OpenGL Roguelike', color: '#1e3a5f', p50: '21 ms', apkHint: 'ShatteredPixelDungeon' },
+  { name: 'Unciv', pkg: 'com.unciv.app', genre: '4X Strategy (libGDX)', color: '#1b4332', p50: '44 ms', apkHint: 'Unciv' },
+  { name: 'Pixel Wheels', pkg: 'com.agateau.tinywheels.android', genre: '2D/GL Racing', color: '#5c2b29', p50: 'Verified', apkHint: 'PixelWheels' },
+  { name: '2048 Open Source', pkg: 'com.uberspot.a2048', genre: 'Casual Puzzle', color: '#4a3f1f', p50: '17 ms', apkHint: '2048' },
+  { name: 'AetherLink Companion', pkg: 'dev.aetherdroid.link', genre: 'Remote Companion', color: '#0c4a6e', p50: '17 ms', apkHint: 'AetherLink' },
+  { name: 'VLC for Android', pkg: 'org.videolan.vlc', genre: 'Media & Streaming', color: '#5c3317', p50: '20 ms', apkHint: 'VLC' },
+  { name: 'Termux', pkg: 'com.termux', genre: 'Linux Terminal', color: '#1f2937', p50: '21 ms', apkHint: 'Termux' },
+  { name: 'AnkiDroid', pkg: 'com.ichi2.anki', genre: 'Productivity', color: '#1e3a8a', p50: '18 ms', apkHint: 'AnkiDroid' },
 ];
 
 export const App: React.FC = () => {
-  const [screen, setScreen] = useState<ScreenId>('dashboard');
-  const [search, setSearch] = useState('');
-  const [theme, setTheme] = useState<'dark' | 'light'>('dark');
-  const [density, setDensity] = useState<'comfortable' | 'compact' | 'advanced'>('comfortable');
-  const [accent, setAccent] = useState('#38bdf8');
-
+  const [hub, setHub] = useState<HubId>('devices');
   const [client, setClient] = useState<AetherClient | null>(null);
-  const [connected, setConnected] = useState(false);
-  const [statusMsg, setStatusMsg] = useState('Connecting to local aetherdroidd daemon...');
-
-  const [hostInfo, setHostInfo] = useState<any>(null);
+  const [daemonOk, setDaemonOk] = useState(false);
+  const [host, setHost] = useState<any>(null);
   const [profiler, setProfiler] = useState<any>(null);
   const [instances, setInstances] = useState<InstanceView[]>([]);
-  const [selectedId, setSelectedId] = useState<string>('');
-  const [keymaps, setKeymaps] = useState<any[]>([]);
-  const [macros, setMacros] = useState<any[]>([]);
+  const [selectedId, setSelectedId] = useState('');
+  const [auditLogs, setAuditLogs] = useState<string[]>([]);
+  const [bootstrap, setBootstrap] = useState<any>(null);
   const [linkCfg, setLinkCfg] = useState<any>(null);
   const [linkDevices, setLinkDevices] = useState<any[]>([]);
-  const [auditEntries, setAuditEntries] = useState<string[]>([]);
-  const [bootstrap, setBootstrap] = useState<any>(null);
-  const [settings, setSettings] = useState<any>(null);
-  const [actionOut, setActionOut] = useState<string>('');
+  const [pairingCode, setPairingCode] = useState<string | null>(null);
+  const [desktopFrame, setDesktopFrame] = useState<string | null>(null);
+  const [localApks, setLocalApks] = useState<LocalApkEntry[]>([]);
+  const [installedPkgs, setInstalledPkgs] = useState<string[]>([]);
+  const [vulkanProof, setVulkanProof] = useState<any>(null);
 
-  // Wizard state
-  const [wizName, setWizName] = useState('android14-gaming');
-  const [wizVcpus, setWizVcpus] = useState(4);
-  const [wizRam, setWizRam] = useState(4096);
-  const [wizMode, setWizMode] = useState('balanced');
-  const [wizBackend, setWizBackend] = useState('aosp_whpx');
+  // UI state
+  const [theme, setTheme] = useState<'dark' | 'light'>('dark');
+  const [accent, setAccent] = useState('#0ea5e9');
+  const [density, setDensity] = useState<'comfortable' | 'compact' | 'advanced'>('comfortable');
+  const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
+  const [filterState, setFilterState] = useState<'all' | 'online' | 'offline'>('all');
+  const [search, setSearch] = useState('');
+  const [openMenuId, setOpenMenuId] = useState<string | null>(null);
+  const [showCreate, setShowCreate] = useState(false);
+  const [settingsInst, setSettingsInst] = useState<InstanceView | null>(null);
+  const [showGlobalSettings, setShowGlobalSettings] = useState(false);
+  const [minimizeToTray, setMinimizeToTray] = useState(true);
+  const [staggerSecs, setStaggerSecs] = useState(5);
+  const [arrangement, setArrangement] = useState<'grid' | 'diagonal'>('grid');
+  const [toast, setToast] = useState<string | null>(null);
+  const [ramHistory, setRamHistory] = useState<number[]>([]);
+  const [macroName, setMacroName] = useState('AFK Auto-Collect Loop');
+  const [macroSteps, setMacroSteps] = useState([
+    { action: 'Tap', detail: '960, 540', delayMs: 600 },
+    { action: 'Wait', detail: '5000 ms', delayMs: 5000 },
+    { action: 'Tap', detail: '1620, 920', delayMs: 400 },
+  ]);
 
-  // APK & Viewer & Snapshot inputs
-  const [apkPath, setApkPath] = useState('');
-  const [snapName, setSnapName] = useState('clean-boot');
-  const [frameUrl, setFrameUrl] = useState<string | null>(null);
-  const [autoStream, setAutoStream] = useState(false);
-  const [govGoal, setGovGoal] = useState<'max_performance' | 'balanced' | 'max_density'>('balanced');
-  const searchRef = useRef<HTMLInputElement>(null);
+  const notify = (msg: string) => {
+    setToast(msg);
+    setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3600);
+  };
 
   useEffect(() => {
-    document.documentElement.dataset.theme = theme;
-  }, [theme]);
-
-  useEffect(() => {
-    document.body.dataset.density = density;
-  }, [density]);
-
-  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
     document.documentElement.style.setProperty('--accent', accent);
-  }, [accent]);
+    document.body.setAttribute('data-density', density);
+  }, [theme, accent, density]);
 
-  // Ctrl+K shortcut to jump to search
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
-        searchRef.current?.focus();
+        document.getElementById('global-search-input')?.focus();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
-  // Seamless Tauri IPC auto-connection (zero manual token copy)
+  const refreshAll = async (c: AetherClient) => {
+    try {
+      const [h, inst, prof, lk, devs, aud, boot] = await Promise.all([
+        c.get<any>('/api/v1/host'),
+        c.get<InstanceView[]>('/api/v1/instances'),
+        c.get<any>('/api/v1/profiler'),
+        c.get<any>('/api/v1/link/config'),
+        c.get<any[]>('/api/v1/link/devices'),
+        c.get<any>('/api/v1/audit'),
+        c.get<any>('/api/v1/bootstrap/status'),
+      ]);
+      setDaemonOk(true);
+      setHost(h);
+      setInstances(inst);
+      setProfiler(prof);
+      setLinkCfg(lk);
+      setLinkDevices(devs);
+      setAuditLogs(aud.lines || []);
+      setBootstrap(boot);
+      if (prof?.vm_total_rss_mb !== undefined) {
+        setRamHistory((prev) => [...prev.slice(-23), Math.round(prof.vm_total_rss_mb)]);
+      }
+      if (!selectedId && inst.length > 0) setSelectedId(inst[0].config.id);
+    } catch {
+      setDaemonOk(false);
+    }
+  };
+
   useEffect(() => {
     AetherClient.autoConnect().then((c) => {
       setClient(c);
       refreshAll(c);
+      nativeListLocalApks().then(setLocalApks);
     });
   }, []);
 
-  async function refreshAll(c: AetherClient | null = client) {
-    if (!c) return;
-    try {
-      const [h, insts, prof, km, mc, lc, ld, aud, bs, st] = await Promise.all([
-        c.get('/api/v1/host'),
-        c.get<InstanceView[]>('/api/v1/instances'),
-        c.get(`/api/v1/profiler?goal=${govGoal}`),
-        c.get<any[]>('/api/v1/keymaps'),
-        c.get<any[]>('/api/v1/macros'),
-        c.get('/api/v1/link/config'),
-        c.get<any[]>('/api/v1/link/devices'),
-        c.get<{ entries: string[] }>('/api/v1/audit'),
-        c.get('/api/v1/bootstrap/status'),
-        c.get('/api/v1/settings'),
-      ]);
-      setHostInfo(h);
-      setInstances(insts);
-      if (!selectedId && insts.length > 0) setSelectedId(insts[0].config.id);
-      setProfiler(prof);
-      setKeymaps(km);
-      setMacros(mc);
-      setLinkCfg(lc);
-      setLinkDevices(ld);
-      setAuditEntries(aud.entries || []);
-      setBootstrap(bs);
-      setSettings(st);
-      setConnected(true);
-      setStatusMsg(`Connected to ${c.baseUrl} · Zero Ads · Zero Telemetry`);
-    } catch (err: any) {
-      setConnected(false);
-      setStatusMsg(`Daemon unreachable (${err?.message || err})`);
-    }
-  }
-
   useEffect(() => {
-    if (!autoStream || !client || !selectedId) return;
-    const t = setInterval(async () => {
-      try {
-        const u = await client.fetchFrameUrl(selectedId);
-        setFrameUrl(u);
-      } catch {}
-    }, 500);
+    if (!client) return;
+    const t = setInterval(() => refreshAll(client), 3000);
     return () => clearInterval(t);
-  }, [autoStream, client, selectedId]);
+  }, [client, selectedId]);
 
-  const filteredNav = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    if (!q) return NAV_GROUPS;
-    return NAV_GROUPS.map((g) => ({
-      ...g,
-      items: g.items.filter((i) => i.title.toLowerCase().includes(q)),
-    })).filter((g) => g.items.length > 0);
-  }, [search]);
+  const activeInst = useMemo(
+    () => instances.find((i) => i.config.id === selectedId) || instances[0] || null,
+    [instances, selectedId],
+  );
 
-  async function runAction(fn: () => Promise<unknown>, label: string) {
-    try {
-      setStatusMsg(`${label}...`);
-      const res = await fn();
-      setActionOut(typeof res === 'string' ? res : JSON.stringify(res, null, 2));
-      setStatusMsg(`${label} succeeded`);
-      await refreshAll();
-    } catch (e: any) {
-      setActionOut(`Error: ${e?.message || e}`);
-      setStatusMsg(`${label} failed`);
+  const runningInstances = useMemo(
+    () => instances.filter((i) => i.metrics.state === 'running' || i.metrics.state === 'afk_headless'),
+    [instances],
+  );
+
+  const filteredInstances = useMemo(() => {
+    return instances.filter((i) => {
+      const online = i.metrics.state === 'running' || i.metrics.state === 'afk_headless';
+      if (filterState === 'online' && !online) return false;
+      if (filterState === 'offline' && online) return false;
+      if (search.trim() && !i.config.name.toLowerCase().includes(search.toLowerCase())) return false;
+      return true;
+    });
+  }, [instances, filterState, search]);
+
+  const handleCreateDevices = async (p: CreateDevicePayload) => {
+    if (!client) return;
+    const [w, h] = p.orientation === 'portrait' ? [1080, 1920] : [1920, 1080];
+    for (let idx = 0; idx < p.count; idx++) {
+      const nm = p.count > 1 ? `${p.name}-${idx + 1}` : p.name;
+      await client.post('/api/v1/instances', {
+        name: nm,
+        image_id: p.image_id,
+        vcpus: p.vcpus,
+        ram_mb: p.ram_mb,
+        disk_size_gb: p.small_disk_mode ? 3 : 16,
+        width: w,
+        height: h,
+        dpi: p.orientation === 'portrait' ? 420 : 280,
+        mode: p.mode,
+        backend: p.backend,
+        headless: p.headless,
+      });
     }
-  }
+    await refreshAll(client);
+    notify(p.count > 1 ? `Created ${p.count} Android instances` : `Created "${p.name}"`);
+  };
 
-  const selectedInst = instances.find((i) => i.config.id === selectedId) || instances[0];
+  const handleStartStop = async (inst: InstanceView) => {
+    if (!client) return;
+    const online = inst.metrics.state === 'running' || inst.metrics.state === 'afk_headless';
+    try {
+      notify(online ? `Stopping ${inst.config.name}…` : `Launching ${inst.config.name}…`);
+      await client.post(`/api/v1/instances/${inst.config.id}/${online ? 'stop' : 'start'}`);
+      await refreshAll(client);
+      notify(online ? `Stopped ${inst.config.name}` : `Launched ${inst.config.name}`);
+    } catch (e) {
+      notify(`Action failed: ${String(e)}`);
+    }
+  };
+
+  const handleSaveInstanceConfig = async (id: string, patch: Record<string, unknown>, mode?: string) => {
+    if (!client) return;
+    await client.post(`/api/v1/instances/${id}/config`, patch);
+    if (mode) await client.post(`/api/v1/instances/${id}/mode`, { mode });
+    await refreshAll(client);
+    notify('Device settings saved');
+  };
+
+  const handleInstallApk = async (apkPath: string, label: string) => {
+    if (!client || !activeInst) { notify('Start an Android instance first'); return; }
+    try {
+      notify(`Installing ${label} onto ${activeInst.config.name}…`);
+      await client.post(`/api/v1/instances/${activeInst.config.id}/install-apk`, { path: apkPath });
+      notify(`Installed ${label}`);
+      refreshInstalledApps(activeInst.config.id);
+    } catch (e) {
+      notify(`APK install failed: ${String(e)}`);
+    }
+  };
+
+  const refreshInstalledApps = async (id: string) => {
+    if (!client) return;
+    try {
+      const res = await client.get<{ packages: string[] }>(`/api/v1/instances/${id}/apps`);
+      setInstalledPkgs(res.packages || []);
+    } catch {
+      setInstalledPkgs([]);
+    }
+  };
+
+  const handleLaunchApp = async (pkg: string, name: string) => {
+    if (!client || !activeInst) { notify('Start an Android instance first'); return; }
+    try {
+      await client.post(`/api/v1/instances/${activeInst.config.id}/apps/launch`, { package: pkg });
+      notify(`Launched ${name} on ${activeInst.config.name}`);
+      setHub('viewport');
+    } catch (e) {
+      notify(`Launch failed (is ${name} installed?): ${String(e)}`);
+    }
+  };
+
+  const totalVmRam = profiler?.vm_total_rss_mb ? Math.round(profiler.vm_total_rss_mb) : 0;
+  const daemonRss = host?.daemon_rss_mb ? Math.round(host.daemon_rss_mb) : 0;
 
   return (
-    <div className="app-shell">
+    <div className="app-shell" onClick={() => setOpenMenuId(null)}>
+      {/* Top Command Bar */}
       <header className="topbar">
-        <div className="brand">
-          <Cpu size={16} color="var(--accent)" />
-          <span>AetherDroid</span>
-          <span className={`pill ${connected ? 'ok' : 'warn'}`}>
-            {connected ? 'WHPX Daemon Connected' : 'Connecting...'}
+        <div className="brand-group">
+          <div className="brand-logo">AD</div>
+          <div>
+            <div className="row" style={{ gap: 6 }}>
+              <span className="brand-title">AetherDroid</span>
+              <span className="version-badge">v0.4.0</span>
+            </div>
+            <div className="brand-sub">Mission Control · WHPX Zero-Driver</div>
+          </div>
+          <span className={`pill ${daemonOk ? 'ok' : 'err'}`} style={{ marginLeft: 8 }}>
+            <span className={`dot ${daemonOk ? 'ok' : 'err'}`} />
+            {daemonOk ? 'DAEMON ONLINE' : 'RECONNECTING'}
           </span>
-          <span className="pill">v0.4.0 · Native Tauri 2</span>
+          {host?.backends?.whpx_available && <span className="pill accent">WHPX + VULKAN</span>}
         </div>
+
         <div className="row">
-          <div style={{ position: 'relative' }}>
+          <div className="row" style={{ position: 'relative' }}>
+            <Search size={13} style={{ position: 'absolute', left: 9, color: 'var(--muted)' }} />
             <input
-              ref={searchRef}
+              id="global-search-input"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Jump screen (Ctrl+K)..."
-              style={{ width: 175 }}
+              placeholder="Search devices or apps (Ctrl+K)…"
+              style={{ paddingLeft: 28, width: 230 }}
             />
           </div>
-          <select value={density} onChange={(e) => setDensity(e.target.value as any)} aria-label="Layout density">
-            <option value="comfortable">Comfortable</option>
-            <option value="compact">Compact</option>
-            <option value="advanced">Advanced</option>
-          </select>
-          <input type="color" value={accent} onChange={(e) => setAccent(e.target.value)} style={{ width: 30, padding: 2 }} title="Accent Color" />
-          <button onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')} title="Toggle Theme">
-            {theme === 'dark' ? <Sun size={14} /> : <Moon size={14} />}
+          <button className="primary" onClick={() => setShowCreate(true)}>
+            <Plus size={14} /> New Device
           </button>
-          <button onClick={() => refreshAll()} title="Refresh">
-            <RefreshCw size={14} />
+          <button
+            className="danger"
+            disabled={runningInstances.length === 0}
+            onClick={async () => {
+              if (!client) return;
+              await client.post('/api/v1/instances/batch/stop', { ids: runningInstances.map((i) => i.config.id) });
+              await refreshAll(client);
+              notify('Stopped all running instances');
+            }}
+          >
+            <Square size={12} /> Shutdown All
+          </button>
+          <button className="icon-btn" onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))} title="Toggle Theme">
+            {theme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
+          </button>
+          <button className="icon-btn" onClick={() => setShowGlobalSettings(true)} title="Preferences & System">
+            <Settings size={15} />
           </button>
         </div>
       </header>
 
-      <nav className="sidebar" aria-label="Main navigation">
-        {filteredNav.map((g) => (
-          <div key={g.label}>
-            <div className="nav-group-label">{g.label}</div>
-            {g.items.map((item) => (
-              <button
-                key={item.id}
-                className={`nav-btn ${screen === item.id ? 'active' : ''}`}
-                onClick={() => setScreen(item.id)}
-              >
-                {item.icon}
-                <span>{item.title}</span>
-              </button>
-            ))}
-          </div>
-        ))}
-      </nav>
+      {/* Slim Left Icon Rail */}
+      <aside className="rail">
+        <div className="rail-group">
+          {([
+            ['devices', 'Devices', <Layers size={18} />],
+            ['viewport', 'Viewport', <Monitor size={18} />],
+            ['library', 'Library', <Gamepad2 size={18} />],
+            ['multi', 'Multi-Wall', <LayoutGrid size={18} />],
+            ['automation', 'Macros', <Zap size={18} />],
+            ['performance', 'Monitor', <Activity size={18} />],
+            ['remote', 'AetherLink', <Radio size={18} />],
+          ] as [HubId, string, React.ReactNode][]).map(([id, label, icon]) => (
+            <button key={id} className={`rail-btn ${hub === id ? 'active' : ''}`} onClick={() => setHub(id)}>
+              {icon}
+              <span>{label}</span>
+            </button>
+          ))}
+        </div>
 
+        <div className="rail-group">
+          <button className="rail-btn" onClick={() => setShowGlobalSettings(true)}>
+            <Settings size={18} />
+            <span>Settings</span>
+          </button>
+        </div>
+      </aside>
+
+      {/* Main Workspace */}
       <main className="workspace">
-        {screen === 'welcome' && (
+        {/* HUB 1: DEVICES MISSION CONTROL (WSLUI + MuMuPlayer + LDPlayer) */}
+        {hub === 'devices' && (
           <>
-            <div className="page-header">
-              <div>
-                <h1>Welcome to AetherDroid v0.4.0</h1>
-                <p>Zero-driver Windows Hypervisor Platform (WHPX) Android 14 virtualization &amp; AetherLink remote workstation.</p>
-              </div>
-              <button className="primary" onClick={() => setScreen('wizard')}>
-                <Plus size={14} /> Create First Android 14 Instance
-              </button>
-            </div>
-            <div className="grid-2">
-              <div className="panel">
-                <h2>Host Hardware Readiness</h2>
-                <p className="muted">Auto-connected to local Rust daemon with 256-bit bearer authentication. Closing this window leaves headless AFK Android instances running.</p>
-                <pre>{JSON.stringify(hostInfo?.backends || { status: 'Probing...' }, null, 2)}</pre>
-              </div>
-              <div className="panel">
-                <h2>Security &amp; Privacy Defaults</h2>
-                <ul className="muted" style={{ paddingLeft: 18 }}>
-                  <li>Zero ring-0 kernel drivers (100% VBS / HVCI / Secure Boot compatible)</li>
-                  <li>Loopback-only ADB (<code>127.0.0.1</code>) &amp; localhost-restricted CORS</li>
-                  <li>Root OFF by default · Full Desktop Mode OFF by default</li>
-                  <li>Zero ads · Zero forced login · Zero telemetry</li>
-                </ul>
-              </div>
-            </div>
-          </>
-        )}
-
-        {screen === 'dashboard' && (
-          <>
-            <div className="page-header">
-              <div>
-                <h1>Main Dashboard</h1>
-                <p>Live host telemetry, WHPX virtualization status, and active Android instances.</p>
-              </div>
+            <div className="filter-strip" style={{ justifyContent: 'space-between' }}>
               <div className="row">
-                <button onClick={() => client && runAction(() => client.post('/api/v1/whpx/selftest'), 'WHPX Self-Test')}>
-                  Run WHPX Self-Test
+                <button className={filterState === 'all' ? 'primary' : ''} onClick={() => setFilterState('all')}>
+                  All ({instances.length})
                 </button>
-                <button className="primary" onClick={() => setScreen('wizard')}>
-                  <Plus size={14} /> New Instance
+                <button className={filterState === 'online' ? 'success' : ''} onClick={() => setFilterState('online')}>
+                  <span className="dot ok" /> Online ({runningInstances.length})
+                </button>
+                <button className={filterState === 'offline' ? 'primary' : ''} onClick={() => setFilterState('offline')}>
+                  Offline ({instances.length - runningInstances.length})
                 </button>
               </div>
-            </div>
-            <div className="kpi-grid">
-              <div className="panel">
-                <h2>Hypervisor</h2>
-                <div className="kpi-value">{hostInfo?.backends?.whpx_available ? 'WHPX Active' : '—'}</div>
-                <div className="muted">Backend: {hostInfo?.backends?.recommended_backend || '—'}</div>
-              </div>
-              <div className="panel">
-                <h2>Host CPU / RAM</h2>
-                <div className="kpi-value">{hostInfo?.host?.logical_cpus ?? '—'} Threads</div>
-                <div className="muted">{hostInfo?.host?.available_ram_mb ?? '—'} / {hostInfo?.host?.total_ram_mb ?? '—'} MB free</div>
-              </div>
-              <div className="panel">
-                <h2>Daemon RSS</h2>
-                <div className="kpi-value">{profiler?.daemon?.rss_mb ?? hostInfo?.daemon_rss_mb ?? '—'} MB</div>
-                <div className="muted">VM RSS: {profiler?.total_vm_rss_mb ?? 0} MB</div>
-              </div>
-              <div className="panel">
-                <h2>Sustainable Capacity</h2>
-                <div className="kpi-value">{profiler?.estimated_max_sustainable_instances ?? '—'} VMs</div>
-                <div className="muted">Goal: {govGoal} · CoW Base</div>
-              </div>
-            </div>
-            <div className="panel">
-              <h2>Managed Instances ({instances.length})</h2>
-              <table>
-                <thead>
-                  <tr><th>Name</th><th>State</th><th>Mode</th><th>Resources</th><th>Loopback ADB</th><th>Actions</th></tr>
-                </thead>
-                <tbody>
-                  {instances.length === 0 ? (
-                    <tr><td colSpan={6} className="muted">No instances yet. Click "New Instance" to create an Android 14 VM.</td></tr>
-                  ) : instances.map((i) => (
-                    <tr key={i.config.id}>
-                      <td><strong>{i.config.name}</strong></td>
-                      <td><span className={`dot ${i.metrics.state}`} />{i.metrics.state}</td>
-                      <td>{i.config.mode}</td>
-                      <td>{i.config.vcpus} vCPU · {i.config.ram_mb} MB</td>
-                      <td>{i.config.network.adb_bind_address}:{i.config.network.adb_host_port}</td>
-                      <td className="row">
-                        <button onClick={() => client && runAction(() => client.post(`/api/v1/instances/${i.config.id}/start`), `Start ${i.config.name}`)}><Play size={12} /> Start</button>
-                        <button onClick={() => client && runAction(() => client.post(`/api/v1/instances/${i.config.id}/stop`), `Stop ${i.config.name}`)}><Square size={12} /> Stop</button>
-                        <button onClick={() => { setSelectedId(i.config.id); setScreen('detail'); }}>Inspect</button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-            {actionOut && <div className="panel"><h2>Last Action Output</h2><pre>{actionOut}</pre></div>}
-          </>
-        )}
-
-        {screen === 'instances' && (
-          <>
-            <div className="page-header">
-              <div><h1>Emulator Instance Manager</h1><p>Full lifecycle, operating mode switching, CoW cloning, and working-set RAM trimming.</p></div>
-              <button className="primary" onClick={() => setScreen('wizard')}><Plus size={14} /> New Instance</button>
-            </div>
-            <div className="panel">
-              <table>
-                <thead><tr><th>Name</th><th>Backend</th><th>State</th><th>Mode</th><th>vCPU / RAM</th><th>Overlay</th><th>Actions</th></tr></thead>
-                <tbody>
-                  {instances.map((i) => (
-                    <tr key={i.config.id}>
-                      <td><strong>{i.config.name}</strong></td>
-                      <td>{i.config.backend}</td>
-                      <td><span className={`dot ${i.metrics.state}`} />{i.metrics.state}</td>
-                      <td>
-                        <select value={i.config.mode} onChange={(e) => client && runAction(() => client.post(`/api/v1/instances/${i.config.id}/mode`, { mode: e.target.value }), 'Set Mode')}>
-                          {['performance','balanced','eco','afk','multi_instance','custom'].map((m) => <option key={m} value={m}>{m}</option>)}
-                        </select>
-                      </td>
-                      <td>{i.config.vcpus} / {i.config.ram_mb} MB</td>
-                      <td>{i.metrics.disk_overlay_mb.toFixed(2)} MB</td>
-                      <td className="row">
-                        <button onClick={() => client && runAction(() => client.post(`/api/v1/instances/${i.config.id}/start`), 'Start')}>Start</button>
-                        <button onClick={() => client && runAction(() => client.post(`/api/v1/instances/${i.config.id}/stop`), 'Stop')}>Stop</button>
-                        <button onClick={() => client && runAction(() => client.post(`/api/v1/instances/${i.config.id}/clone`, { name: `${i.config.name}-clone` }), 'Clone')}>Clone</button>
-                        <button onClick={() => client && runAction(() => client.post(`/api/v1/instances/${i.config.id}/trim`), 'Trim RAM')}>Trim</button>
-                        <button onClick={() => client && runAction(() => client.del(`/api/v1/instances/${i.config.id}`), 'Delete')}>Delete</button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </>
-        )}
-
-        {screen === 'wizard' && (
-          <>
-            <div className="page-header"><div><h1>New Instance Wizard</h1><p>Provision a new Android 14 x86_64 instance backed by a shared read-only base image + CoW overlay.</p></div></div>
-            <div className="panel col" style={{ maxWidth: 520 }}>
-              <label className="col">Instance Name<input value={wizName} onChange={(e) => setWizName(e.target.value)} /></label>
               <div className="row">
-                <label className="col">vCPUs<input type="number" min={1} max={16} value={wizVcpus} onChange={(e) => setWizVcpus(Number(e.target.value))} /></label>
-                <label className="col">RAM (MB)<input type="number" min={1024} max={16384} step={512} value={wizRam} onChange={(e) => setWizRam(Number(e.target.value))} /></label>
+                <span className="pill">HOST {host?.host?.cpu_brand?.split(' ').slice(0, 4).join(' ') || 'Detecting…'}</span>
+                <button className="icon-btn" onClick={() => client && refreshAll(client)} title="Refresh"><RefreshCw size={14} /></button>
+                <button className={`icon-btn ${viewMode === 'grid' ? 'primary' : ''}`} onClick={() => setViewMode('grid')} title="Card Grid"><Grid size={14} /></button>
+                <button className={`icon-btn ${viewMode === 'list' ? 'primary' : ''}`} onClick={() => setViewMode('list')} title="Compact List"><List size={14} /></button>
               </div>
-              <div className="row">
-                <label className="col">Operating Mode
-                  <select value={wizMode} onChange={(e) => setWizMode(e.target.value)}>
-                    {['performance','balanced','eco','afk','multi_instance','custom'].map((m) => <option key={m} value={m}>{m}</option>)}
-                  </select>
-                </label>
-                <label className="col">Backend
-                  <select value={wizBackend} onChange={(e) => setWizBackend(e.target.value)}>
-                    <option value="aosp_whpx">AOSP WHPX (Android 14 + Vulkan/GLES)</option>
-                    <option value="whpx_native">Native Rust WHPX Micro-VMM</option>
-                    <option value="qemu_whpx">QEMU WHPX</option>
-                  </select>
-                </label>
-              </div>
-              <button
-                className="primary"
-                onClick={() => client && runAction(async () => {
-                  const created = await client.post('/api/v1/instances', { name: wizName, vcpus: wizVcpus, ram_mb: wizRam, mode: wizMode, backend: wizBackend });
-                  setScreen('instances');
-                  return created;
-                }, 'Create Instance')}
-              >
-                Create Instance
-              </button>
             </div>
-          </>
-        )}
 
-        {screen === 'detail' && (
-          <>
-            <div className="page-header">
-              <div><h1>Individual Instance Detail</h1><p>Inspect live Vulkan 1.3.0 hardware driver, guest /proc/meminfo, and send remote ADB controls.</p></div>
-              <select value={selectedId} onChange={(e) => setSelectedId(e.target.value)}>
-                {instances.map((i) => <option key={i.config.id} value={i.config.id}>{i.config.name}</option>)}
-              </select>
-            </div>
-            <div className="panel col">
-              <div className="row">
-                <button className="primary" onClick={() => client && selectedInst && runAction(() => client.get(`/api/v1/instances/${selectedInst.config.id}/vulkan`), 'Probe Vulkan vkjson')}>Probe Vulkan 1.3</button>
-                <button onClick={() => client && selectedInst && runAction(() => client.get(`/api/v1/instances/${selectedInst.config.id}/gpu`), 'Inspect GLES')}>Inspect SurfaceFlinger GLES</button>
-                <button onClick={() => client && selectedInst && runAction(() => client.get(`/api/v1/instances/${selectedInst.config.id}/meminfo`), 'Guest MemInfo')}>Guest /proc/meminfo</button>
-                <button onClick={() => client && selectedInst && runAction(() => client.post(`/api/v1/instances/${selectedInst.config.id}/key`, { keycode: 3 }), 'Send HOME Key')}>Send HOME</button>
-              </div>
-              <pre>{actionOut || JSON.stringify(selectedInst || { info: 'Select an instance' }, null, 2)}</pre>
-            </div>
-          </>
-        )}
-
-        {screen === 'multi' && (
-          <>
-            <div className="page-header">
-              <div><h1>Multi-Instance Manager &amp; Synchronizer</h1><p>Broadcast synchronized touch/key inputs across all running instances and manage density.</p></div>
-              <div className="row">
-                <button className="primary" onClick={() => client && runAction(() => client.post('/api/v1/instances/sync/key', { ids: instances.map((i) => i.config.id), keycode: 3 }), 'Sync HOME Across All')}>Sync HOME (All)</button>
-                <button onClick={() => client && runAction(() => client.post('/api/v1/instances/batch/stop', { ids: instances.map((i) => i.config.id) }), 'Batch Stop')}>Batch Stop All</button>
-              </div>
-            </div>
-            <div className="grid-cards">
-              {instances.map((i) => (
-                <div className="panel" key={i.config.id}>
-                  <h2>{i.config.name}</h2>
-                  <div className="muted"><span className={`dot ${i.metrics.state}`} />{i.metrics.state} · {i.config.mode}</div>
-                  <div className="muted" style={{ marginTop: 4 }}>{i.config.vcpus} vCPU · {i.config.ram_mb} MB · ADB :{i.config.network.adb_host_port}</div>
+            {filteredInstances.length === 0 ? (
+              <div className="panel col" style={{ alignItems: 'center', padding: 48, textAlign: 'center', gap: 12 }}>
+                <Sparkles size={32} color="var(--accent)" />
+                <div style={{ fontSize: 16, fontWeight: 700 }}>Ready to Launch Your First Android 14 Instance</div>
+                <div className="muted" style={{ maxWidth: 460 }}>
+                  AetherDroid uses shared read-only Android images with per-instance Copy-on-Write overlays and signed Microsoft WHPX virtualization — zero kernel drivers, zero ads.
                 </div>
-              ))}
+                <button className="primary" onClick={() => setShowCreate(true)}><Plus size={14} /> Create Android Device</button>
+              </div>
+            ) : viewMode === 'grid' ? (
+              <div className="instance-grid">
+                {filteredInstances.map((inst) => {
+                  const online = inst.metrics.state === 'running' || inst.metrics.state === 'afk_headless';
+                  return (
+                    <div key={inst.config.id} className={`inst-card ${online ? 'online' : ''}`}>
+                      <div className="inst-card-head">
+                        <div className="row" style={{ gap: 6 }}>
+                          <span className="pill accent">Android {inst.config.device.android_version}</span>
+                          <span className="pill">{inst.config.mode}</span>
+                        </div>
+                        <div className="row" style={{ gap: 6 }}>
+                          <span className={`pill ${online ? 'ok' : ''}`}>{online ? 'ONLINE' : 'OFFLINE'}</span>
+                          <button
+                            className="ghost icon-btn"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setOpenMenuId((cur) => (cur === inst.config.id ? null : inst.config.id));
+                            }}
+                          >
+                            <MoreVertical size={15} />
+                          </button>
+                        </div>
+                      </div>
+
+                      {openMenuId === inst.config.id && (
+                        <div className="ctx-menu" onClick={(e) => e.stopPropagation()}>
+                          <button onClick={() => { setSettingsInst(inst); setOpenMenuId(null); }}><Settings size={13} /> Device Settings</button>
+                          <button onClick={async () => {
+                            if (!client) return;
+                            await client.post(`/api/v1/instances/${inst.config.id}/trim`);
+                            notify(`Trimmed idle memory on ${inst.config.name}`);
+                            setOpenMenuId(null);
+                          }}><Cpu size={13} /> Smart Memory Trim</button>
+                          <button onClick={async () => {
+                            if (!client) return;
+                            await client.post(`/api/v1/instances/${inst.config.id}/clone`, { name: `${inst.config.name}-Copy` });
+                            await refreshAll(client);
+                            notify(`Cloned ${inst.config.name}`);
+                            setOpenMenuId(null);
+                          }}><Copy size={13} /> Clone Device</button>
+                          <button onClick={async () => {
+                            if (!client) return;
+                            await client.post(`/api/v1/instances/${inst.config.id}/snapshot`, { name: `snap-${Date.now()}` });
+                            notify(`Snapshot created for ${inst.config.name}`);
+                            setOpenMenuId(null);
+                          }}><Download size={13} /> Create Snapshot</button>
+                          <button className="danger" onClick={async () => {
+                            if (!client) return;
+                            await client.del(`/api/v1/instances/${inst.config.id}`);
+                            await refreshAll(client);
+                            notify(`Deleted ${inst.config.name}`);
+                            setOpenMenuId(null);
+                          }}><Trash2 size={13} /> Delete Device</button>
+                        </div>
+                      )}
+
+                      <div>
+                        <div className="inst-name">
+                          <span className={`dot ${online ? 'ok' : ''}`} />
+                          {inst.config.name}
+                        </div>
+                        <div className="inst-sub">
+                          {inst.config.vcpus} Cores · {(inst.config.ram_mb / 1024).toFixed(0)} GB RAM · {inst.config.display.width}×{inst.config.display.height} · ADB :{inst.config.network.adb_host_port}
+                        </div>
+                      </div>
+
+                      <div className="inst-telemetry">
+                        <div>
+                          <div className="tel-label">OVERLAY</div>
+                          <div className="tel-val">{inst.metrics.disk_overlay_mb.toFixed(0)} MB</div>
+                        </div>
+                        <div>
+                          <div className="tel-label">MEMORY</div>
+                          <div className="tel-val">{online ? `${inst.metrics.ram_rss_mb.toFixed(0)} MB` : '—'}</div>
+                        </div>
+                        <div>
+                          <div className="tel-label">CPU</div>
+                          <div className="tel-val">{online ? `${inst.metrics.cpu_percent.toFixed(1)}%` : '—'}</div>
+                        </div>
+                      </div>
+
+                      <div className="inst-actions">
+                        <button
+                          className={`main-act ${online ? 'warn' : 'success'}`}
+                          onClick={() => handleStartStop(inst)}
+                        >
+                          {online ? <Square size={13} /> : <Play size={13} />}
+                          {online ? 'Stop' : 'Launch'}
+                        </button>
+                        <button
+                          disabled={!online}
+                          onClick={() => { setSelectedId(inst.config.id); setHub('viewport'); }}
+                          title="Open Live Viewport"
+                        >
+                          <Monitor size={14} /> View
+                        </button>
+                        <button onClick={() => setSettingsInst(inst)} title="Device Settings">
+                          <Settings size={14} />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="panel" style={{ padding: 0, overflow: 'hidden' }}>
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Device</th><th>Specs</th><th>Display</th><th>RAM RSS</th><th>Overlay</th><th>Status</th><th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredInstances.map((inst) => {
+                      const online = inst.metrics.state === 'running' || inst.metrics.state === 'afk_headless';
+                      return (
+                        <tr key={inst.config.id}>
+                          <td><strong>{inst.config.name}</strong></td>
+                          <td>{inst.config.vcpus}C / {(inst.config.ram_mb / 1024).toFixed(0)}G</td>
+                          <td>{inst.config.display.width}×{inst.config.display.height}</td>
+                          <td>{online ? `${inst.metrics.ram_rss_mb.toFixed(0)} MB` : '—'}</td>
+                          <td>{inst.metrics.disk_overlay_mb.toFixed(0)} MB</td>
+                          <td><span className={`pill ${online ? 'ok' : ''}`}>{online ? 'ONLINE' : 'OFFLINE'}</span></td>
+                          <td>
+                            <div className="row">
+                              <button className={online ? 'warn' : 'success'} onClick={() => handleStartStop(inst)}>
+                                {online ? 'Stop' : 'Launch'}
+                              </button>
+                              <button onClick={() => setSettingsInst(inst)}><Settings size={13} /></button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </>
+        )}
+
+        {/* HUB 2: LIVE VIEWPORT & GAMING */}
+        {hub === 'viewport' && (
+          <LiveViewportView
+            client={client}
+            instances={instances}
+            selectedId={selectedId}
+            onSelectId={setSelectedId}
+            onOpenSettings={setSettingsInst}
+            onToast={notify}
+          />
+        )}
+
+        {/* HUB 3: GAME & APP LIBRARY (Conscherry-inspired) */}
+        {hub === 'library' && (
+          <>
+            <div className="filter-strip" style={{ justifyContent: 'space-between' }}>
+              <div className="row">
+                <Gamepad2 size={15} color="var(--accent)" />
+                <strong>Game &amp; Application Library</strong>
+                <span className="pill accent">{localApks.length} Local APKs Ready</span>
+              </div>
+              <div className="row">
+                <span className="muted">Target Instance:</span>
+                <select value={activeInst?.config.id || ''} onChange={(e) => { setSelectedId(e.target.value); refreshInstalledApps(e.target.value); }}>
+                  {instances.map((i) => <option key={i.config.id} value={i.config.id}>{i.config.name} ({i.metrics.state})</option>)}
+                </select>
+                <button onClick={() => activeInst && refreshInstalledApps(activeInst.config.id)}>
+                  <RefreshCw size={13} /> Scan Installed
+                </button>
+              </div>
+            </div>
+
+            <div className="game-grid">
+              {CURATED_GAMES.filter((g) => !search || g.name.toLowerCase().includes(search.toLowerCase())).map((g) => {
+                const localApk = localApks.find((a) => a.name.toLowerCase().includes(g.apkHint.toLowerCase()));
+                const isInstalled = installedPkgs.includes(g.pkg);
+                return (
+                  <div key={g.pkg} className="game-card">
+                    <div className="game-poster" style={{ background: `linear-gradient(135deg, ${g.color}, #11151d)` }}>
+                      <div className="row" style={{ justifyContent: 'space-between' }}>
+                        <span className="pill" style={{ background: 'rgba(0,0,0,0.45)' }}>{g.p50}</span>
+                        {isInstalled && <span className="pill ok">Installed</span>}
+                      </div>
+                      <div style={{ fontWeight: 800, fontSize: 15, color: '#fff' }}>{g.name}</div>
+                    </div>
+                    <div className="game-body">
+                      <div className="game-meta">{g.genre}</div>
+                      <div className="game-meta" style={{ opacity: 0.7 }}>{g.pkg}</div>
+                      <div className="row" style={{ marginTop: 'auto', paddingTop: 6 }}>
+                        <button className="primary" style={{ flex: 1 }} onClick={() => handleLaunchApp(g.pkg, g.name)}>
+                          <Play size={13} /> Launch
+                        </button>
+                        {localApk && (
+                          <button onClick={() => handleInstallApk(localApk.path, g.name)} title={`Install ${localApk.name}`}>
+                            <Package size={13} /> Install
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {localApks.length > 0 && (
+              <div className="panel">
+                <div className="panel-title">Local Verified APK Repository ({localApks.length} Packages)</div>
+                <table>
+                  <thead><tr><th>Package File</th><th>Size</th><th>Action</th></tr></thead>
+                  <tbody>
+                    {localApks.slice(0, 12).map((a) => (
+                      <tr key={a.path}>
+                        <td><code>{a.name}</code></td>
+                        <td>{a.size_mb.toFixed(2)} MB</td>
+                        <td><button onClick={() => handleInstallApk(a.path, a.name)}>Install to Active Instance</button></td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </>
+        )}
+
+        {/* HUB 4: MULTI-INSTANCE WALL */}
+        {hub === 'multi' && (
+          <>
+            <div className="filter-strip" style={{ justifyContent: 'space-between' }}>
+              <div className="row">
+                <LayoutGrid size={15} color="var(--accent)" />
+                <strong>Multi-Instance Orchestrator &amp; Synchronizer</strong>
+                <span className="pill ok">{runningInstances.length} Active</span>
+              </div>
+              <div className="row">
+                <button className="primary" onClick={async () => {
+                  if (!client) return;
+                  const res = await client.post<any>('/api/v1/instances/sync/key', { keycode: 3 });
+                  notify(`Synced HOME key to ${res.synced}/${res.total} instances`);
+                }}>Sync HOME to All</button>
+                <button onClick={async () => {
+                  if (!client) return;
+                  const res = await client.post<any>('/api/v1/instances/sync/touch', { pointer_id: 0, x: 540, y: 960, action: 'tap' });
+                  notify(`Synced Center Tap to ${res.synced}/${res.total} instances`);
+                }}>Sync Tap to All</button>
+              </div>
+            </div>
+
+            <div className="instance-grid">
+              {instances.map((i) => {
+                const online = i.metrics.state === 'running' || i.metrics.state === 'afk_headless';
+                return (
+                  <div key={i.config.id} className={`inst-card ${online ? 'online' : ''}`}>
+                    <div className="inst-card-head">
+                      <strong>{i.config.name}</strong>
+                      <span className={`pill ${online ? 'ok' : ''}`}>{i.metrics.state}</span>
+                    </div>
+                    <div className="muted">
+                      Mode: <strong>{i.config.mode}</strong> · {i.config.vcpus}C / {(i.config.ram_mb / 1024).toFixed(0)}G · RSS {i.metrics.ram_rss_mb.toFixed(0)} MB
+                    </div>
+                    <div className="row">
+                      {(['performance', 'balanced', 'eco', 'afk'] as const).map((m) => (
+                        <button
+                          key={m}
+                          className={i.config.mode === m ? 'primary' : ''}
+                          style={{ padding: '4px 8px', fontSize: 11.5 }}
+                          onClick={async () => {
+                            if (!client) return;
+                            await client.post(`/api/v1/instances/${i.config.id}/mode`, { mode: m });
+                            await refreshAll(client);
+                            notify(`${i.config.name} switched to ${m}`);
+                          }}
+                        >{m}</button>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           </>
         )}
 
-        {screen === 'library' && (
-          <>
-            <div className="page-header"><div><h1>Game &amp; Application Library</h1><p>Verified open-source compatibility database tested on live Android 14 (AMD RX 9070 XT).</p></div></div>
-            <div className="panel">
+        {/* HUB 5: AUTOMATION & MACROS */}
+        {hub === 'automation' && (
+          <div className="grid-2">
+            <div className="panel col">
+              <div className="panel-title">Visual Macro &amp; AFK Script Editor</div>
+              <input value={macroName} onChange={(e) => setMacroName(e.target.value)} />
               <table>
-                <thead><tr><th>Application</th><th>Package</th><th>Category</th><th>gfxinfo p50</th><th>Tier</th></tr></thead>
+                <thead><tr><th>#</th><th>Step</th><th>Parameters</th><th>Delay</th></tr></thead>
                 <tbody>
-                  {VERIFIED_APPS.map((a) => (
-                    <tr key={a.pkg}><td><strong>{a.name}</strong></td><td><code>{a.pkg}</code></td><td>{a.cat}</td><td>{a.p50}</td><td><span className="pill ok">{a.tier}</span></td></tr>
+                  {macroSteps.map((s, idx) => (
+                    <tr key={idx}>
+                      <td>{idx + 1}</td>
+                      <td><span className="pill accent">{s.action}</span></td>
+                      <td><code>{s.detail}</code></td>
+                      <td>{s.delayMs} ms</td>
+                    </tr>
                   ))}
                 </tbody>
               </table>
+              <div className="row">
+                <button onClick={() => setMacroSteps((prev) => [...prev, { action: 'Tap', detail: '640, 360', delayMs: 500 }])}>
+                  <Plus size={13} /> Add Tap
+                </button>
+                <button onClick={() => setMacroSteps((prev) => [...prev, { action: 'Wait', detail: '2000 ms', delayMs: 2000 }])}>
+                  <Plus size={13} /> Add Wait
+                </button>
+                <button className="primary" onClick={async () => {
+                  if (!client) return;
+                  await client.post('/api/v1/macros', {
+                    id: crypto.randomUUID(),
+                    name: macroName,
+                    loop_count: 0,
+                    steps: macroSteps.map((s) => ({ SleepMs: s.delayMs })),
+                  });
+                  notify(`Saved macro "${macroName}"`);
+                }}>Save Macro</button>
+              </div>
             </div>
-          </>
+
+            <div className="panel col">
+              <div className="panel-title">AFK Watchdog &amp; Permitted Automation Policy</div>
+              <div className="setting-row">
+                <div><div className="setting-row-title">Automatic Crash Recovery</div><div className="setting-row-desc">Exponential backoff restart (5s → 30s) when an AFK instance exits unexpectedly</div></div>
+                <span className="pill ok">Active</span>
+              </div>
+              <div className="setting-row">
+                <div><div className="setting-row-title">Plugin Sandbox Isolation</div><div className="setting-row-desc">Untrusted plugins require explicit permission grants (no ambient filesystem/network access)</div></div>
+                <span className="pill ok">Enforced</span>
+              </div>
+            </div>
+          </div>
         )}
 
-        {screen === 'perf' && (
+        {/* HUB 6: PERFORMANCE & STORAGE */}
+        {hub === 'performance' && (
           <>
-            <div className="page-header">
-              <div><h1>Performance Monitor &amp; GPU Encoding Benchmark</h1><p>Separated Daemon vs. Android VM RSS &amp; Commit Charge, plus identical-FFmpeg AMD AMF vs. NVIDIA NVENC.</p></div>
-              <button onClick={() => refreshAll()}>Sample Live</button>
+            <div className="kpi-grid">
+              <div className="kpi-card">
+                <div className="tel-label">DAEMON RSS</div>
+                <div className="kpi-val">{daemonRss} MB</div>
+                <div className="muted">Zero-bloat Rust host service</div>
+              </div>
+              <div className="kpi-card">
+                <div className="tel-label">ANDROID VM RSS</div>
+                <div className="kpi-val">{totalVmRam} MB</div>
+                <div className="muted">{runningInstances.length} active instance(s)</div>
+              </div>
+              <div className="kpi-card">
+                <div className="tel-label">HOST RAM AVAILABLE</div>
+                <div className="kpi-val">{host ? `${(host.host.available_ram_mb / 1024).toFixed(1)} GB` : '—'}</div>
+                <div className="muted">of {host ? `${(host.host.total_ram_mb / 1024).toFixed(1)} GB` : '—'}</div>
+              </div>
+              <div className="kpi-card">
+                <div className="tel-label">2 GB MULTI-INSTANCE CAPACITY</div>
+                <div className="kpi-val">{host?.capacity_estimate?.multi_instance_2gb ?? '—'}×</div>
+                <div className="muted">Recommended safe ceiling</div>
+              </div>
             </div>
+
             <div className="grid-2">
               <div className="panel col">
-                <h2>Hardware Video Encoding (1080p60 · 8 Mbps · FFmpeg 9.1)</h2>
-                <div><div className="muted">AMD RX 9070 XT — HEVC AMF (479.8 fps · 8.0× RT)</div><div className="bar-track"><div className="bar-fill" style={{ width: '100%' }} /></div></div>
-                <div><div className="muted">AMD RX 9070 XT — H.264 AMF (357.7 fps · 6.0× RT)</div><div className="bar-track"><div className="bar-fill" style={{ width: '75%' }} /></div></div>
-                <div><div className="muted">NVIDIA RTX 3060 (G5) — HEVC NVENC (280.0 fps · 4.7× RT)</div><div className="bar-track"><div className="bar-fill" style={{ width: '58%' }} /></div></div>
-                <div><div className="muted">NVIDIA RTX 3060 (G5) — H.264 NVENC (87.7 fps · 1.5× RT)</div><div className="bar-track"><div className="bar-fill" style={{ width: '18%' }} /></div></div>
+                <div className="panel-title">Live VM Memory Telemetry (MB)</div>
+                <svg viewBox="0 0 360 90" style={{ width: '100%', height: 96, background: 'var(--surface-2)', borderRadius: 6 }}>
+                  {ramHistory.length > 1 && (
+                    <polyline
+                      fill="none"
+                      stroke="var(--accent)"
+                      strokeWidth="2.5"
+                      points={ramHistory.map((v, idx) => {
+                        const x = (idx / Math.max(1, ramHistory.length - 1)) * 340 + 10;
+                        const maxV = Math.max(1024, ...ramHistory);
+                        const y = 80 - (v / maxV) * 68;
+                        return `${x},${y}`;
+                      }).join(' ')}
+                    />
+                  )}
+                </svg>
+                <div className="muted">Shared read-only Android 14 base image + per-instance sparse CoW overlays.</div>
               </div>
-              <div className="panel">
-                <h2>Live Multi-Process Profiler</h2>
-                <pre>{JSON.stringify(profiler, null, 2)}</pre>
+
+              <div className="panel col">
+                <div className="panel-title">Physical GPU &amp; Vulkan Hardware Verification</div>
+                <div className="row">
+                  <button className="primary" disabled={!activeInst} onClick={async () => {
+                    if (!client || !activeInst) return;
+                    try {
+                      const v = await client.get(`/api/v1/instances/${activeInst.config.id}/vulkan`);
+                      setVulkanProof(v);
+                      notify('Verified live guest Vulkan device');
+                    } catch (e) {
+                      notify(`Vulkan check requires running instance: ${String(e)}`);
+                    }
+                  }}>Inspect Live Guest Vulkan (`vkjson`)</button>
+                </div>
+                <pre>{vulkanProof ? JSON.stringify(vulkanProof, null, 2) : 'Click above while an Android 14 instance is running to verify physical GPU pass-through.'}</pre>
               </div>
             </div>
           </>
         )}
 
-        {screen === 'governor' && (
-          <>
-            <div className="page-header">
-              <div><h1>CPU &amp; RAM Resource Governor</h1><p>Choose between Maximum Performance per Instance and Maximum Sustainable Density.</p></div>
-              <select value={govGoal} onChange={(e) => { setGovGoal(e.target.value as any); refreshAll(); }}>
-                <option value="max_performance">Max Performance</option>
-                <option value="balanced">Balanced</option>
-                <option value="max_density">Max Density (Multi-Instance / AFK)</option>
-              </select>
-            </div>
-            <div className="panel"><pre>{JSON.stringify(profiler, null, 2)}</pre></div>
-          </>
-        )}
+        {/* HUB 7: AETHERLINK REMOTE PLAY & REMOTE DESKTOP */}
+        {hub === 'remote' && (
+          <div className="grid-2">
+            <div className="panel col" style={{ gap: 12 }}>
+              <div className="panel-title">
+                <span>AetherLink Mobile Remote Control</span>
+                <span className={`pill ${linkCfg?.enabled ? 'ok' : ''}`}>{linkCfg?.enabled ? 'ENABLED' : 'DISABLED'}</span>
+              </div>
 
-        {screen === 'apk' && (
-          <>
-            <div className="page-header"><div><h1>APK / XAPK / Split-APK Installation Manager</h1><p>Install packages directly onto running instances over loopback ADB.</p></div></div>
+              <div className="setting-row" style={{ marginBottom: 0 }}>
+                <div>
+                  <div className="setting-row-title">Allow Remote Control (Emulator Mode)</div>
+                  <div className="setting-row-desc">Stream Android instances to AetherLink on your Samsung Galaxy S22 Ultra over LAN or Tailscale</div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={Boolean(linkCfg?.enabled)}
+                  onChange={async (e) => {
+                    if (!client) return;
+                    await client.post('/api/v1/link/config', {
+                      enabled: e.target.checked,
+                      full_desktop_mode_authorized: Boolean(linkCfg?.full_desktop_mode_authorized),
+                    });
+                    await refreshAll(client);
+                    notify(e.target.checked ? 'AetherLink enabled' : 'AetherLink disabled');
+                  }}
+                />
+              </div>
+
+              <div className="setting-row" style={{ marginBottom: 0 }}>
+                <div>
+                  <div className="setting-row-title">Full Windows Desktop Mode (Separate Gate)</div>
+                  <div className="setting-row-desc">Disabled by default. Explicitly authorize full host screen viewing when needed.</div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={Boolean(linkCfg?.full_desktop_mode_authorized)}
+                  onChange={async (e) => {
+                    if (!client) return;
+                    await client.post('/api/v1/link/config', {
+                      enabled: true,
+                      full_desktop_mode_authorized: e.target.checked,
+                    });
+                    await refreshAll(client);
+                    notify(e.target.checked ? 'Full Desktop Mode authorized' : 'Full Desktop Mode revoked');
+                  }}
+                />
+              </div>
+
+              <div className="row">
+                <button className="primary" onClick={async () => {
+                  if (!client) return;
+                  try {
+                    await client.post('/api/v1/link/config', {
+                      enabled: true,
+                      full_desktop_mode_authorized: Boolean(linkCfg?.full_desktop_mode_authorized),
+                    });
+                    const res = await client.post<any>('/api/v1/link/pair', {
+                      role: 'Operator',
+                      desktop_authorized: Boolean(linkCfg?.full_desktop_mode_authorized),
+                    });
+                    setPairingCode(res.code);
+                    await refreshAll(client);
+                    notify(`Pairing code generated: ${res.code}`);
+                  } catch (e) {
+                    notify(`Pairing error: ${String(e)}`);
+                  }
+                }}>
+                  <Smartphone size={14} /> Generate 6-Digit Pairing Code
+                </button>
+                <button onClick={async () => {
+                  if (!client) return;
+                  try {
+                    const url = await client.fetchImageUrl('/api/v1/link/desktop/screen.png');
+                    setDesktopFrame(url);
+                    notify('Captured authorized Windows Desktop frame');
+                  } catch (e) {
+                    notify(`Desktop capture blocked: ${String(e)}`);
+                  }
+                }}>
+                  <Monitor size={14} /> Preview Desktop Stream
+                </button>
+              </div>
+
+              {pairingCode && (
+                <div className="panel" style={{ background: 'var(--accent-soft)', borderColor: 'var(--accent)', textAlign: 'center' }}>
+                  <div className="muted">Enter this code in AetherLink Android (valid 5 minutes)</div>
+                  <div style={{ fontFamily: 'var(--font-mono)', fontSize: 32, fontWeight: 800, letterSpacing: '0.2em', color: 'var(--accent)' }}>
+                    {pairingCode}
+                  </div>
+                </div>
+              )}
+
+              <div className="panel-title" style={{ marginTop: 4 }}>Paired Devices ({linkDevices.length})</div>
+              <table>
+                <thead><tr><th>Device</th><th>Platform</th><th>Role</th><th>Status</th><th>Action</th></tr></thead>
+                <tbody>
+                  {linkDevices.map((d) => (
+                    <tr key={d.device_id}>
+                      <td>{d.device_name}</td>
+                      <td>{d.platform}</td>
+                      <td><span className="pill">{d.role}</span></td>
+                      <td><span className={`pill ${d.revoked ? 'err' : 'ok'}`}>{d.revoked ? 'Revoked' : 'Active'}</span></td>
+                      <td>
+                        {!d.revoked && (
+                          <button className="danger" onClick={async () => {
+                            if (!client) return;
+                            await client.post(`/api/v1/link/devices/${d.device_id}/revoke`);
+                            await refreshAll(client);
+                            notify(`Revoked ${d.device_name}`);
+                          }}>Revoke</button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                  {linkDevices.length === 0 && (
+                    <tr><td colSpan={5} className="muted">No remote devices paired yet.</td></tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+
             <div className="panel col">
-              <div className="row">
-                <select value={selectedId} onChange={(e) => setSelectedId(e.target.value)}>
-                  {instances.map((i) => <option key={i.config.id} value={i.config.id}>{i.config.name}</option>)}
-                </select>
-                <input value={apkPath} onChange={(e) => setApkPath(e.target.value)} placeholder="Absolute path to .apk / .xapk / .apkm" style={{ flex: 1 }} />
-                <button className="primary" onClick={() => client && selectedInst && runAction(() => client.post(`/api/v1/instances/${selectedInst.config.id}/install-apk`, { path: apkPath }), 'Install APK')}>Install</button>
-              </div>
-              {actionOut && <pre>{actionOut}</pre>}
+              <div className="panel-title">Remote Desktop Preview &amp; Hardware Encode Fleet</div>
+              {desktopFrame ? (
+                <img src={desktopFrame} alt="Authorized Desktop Preview" style={{ width: '100%', borderRadius: 6, border: '1px solid var(--border)' }} />
+              ) : (
+                <div className="muted" style={{ padding: 20, textAlign: 'center', background: 'var(--surface-2)', borderRadius: 6 }}>
+                  Full Desktop Mode is disabled by default. Authorize it on the left to preview or stream the Windows desktop.
+                </div>
+              )}
+              <div className="panel-title" style={{ marginTop: 10 }}>Validated Multi-Vendor Hardware Encoders</div>
+              <table>
+                <thead><tr><th>Host</th><th>GPU</th><th>1080p60 Encode</th><th>WHPX</th></tr></thead>
+                <tbody>
+                  <tr><td>Primary Workstation</td><td>AMD RX 9070 XT</td><td><code>AMF 358 / 480 fps</code></td><td><code>0.68 ms</code></td></tr>
+                  <tr><td>Gigabyte G5 KD</td><td>NVIDIA RTX 3060</td><td><code>NVENC 88 / 280 fps</code></td><td><code>0.81 ms</code></td></tr>
+                  <tr><td>ASUS TP3407S</td><td>Intel Arc 140V</td><td><code>QSV 233 / 269 fps</code></td><td><code>1.09 ms</code></td></tr>
+                </tbody>
+              </table>
             </div>
-          </>
-        )}
-
-        {screen === 'snapshots' && (
-          <>
-            <div className="page-header"><div><h1>Snapshot &amp; Backup Manager</h1><p>Point-in-time CoW overlay snapshots (1.01 ms clone) and ZIP instance exports.</p></div></div>
-            <div className="panel row">
-              <select value={selectedId} onChange={(e) => setSelectedId(e.target.value)}>
-                {instances.map((i) => <option key={i.config.id} value={i.config.id}>{i.config.name}</option>)}
-              </select>
-              <input value={snapName} onChange={(e) => setSnapName(e.target.value)} />
-              <button className="primary" onClick={() => client && selectedInst && runAction(() => client.post(`/api/v1/instances/${selectedInst.config.id}/snapshot`, { name: snapName }), 'Create Snapshot')}>Create Snapshot</button>
-            </div>
-            {actionOut && <div className="panel"><pre>{actionOut}</pre></div>}
-          </>
-        )}
-
-        {screen === 'link' && (
-          <>
-            <div className="page-header">
-              <div><h1>Remote AetherLink Manager</h1><p>Accountless 6-digit pairing, RBAC (Viewer/Controller/Admin), revocation, and separately gated Full Desktop Mode.</p></div>
-              <div className="row">
-                <button className="primary" onClick={() => client && runAction(() => client.post('/api/v1/link/config', { enabled: true, full_desktop_mode_authorized: false }), 'Enable Emulator Mode')}>Enable Emulator Mode</button>
-                <button onClick={() => client && runAction(() => client.post('/api/v1/link/pair', { role: 'controller', allowed_instances: [], desktop_authorized: false }), 'Generate 6-Digit Pair Code')}>Generate Pair Code</button>
-                <button onClick={() => client && runAction(() => client.post('/api/v1/link/config', { enabled: false, full_desktop_mode_authorized: false }), 'Disable Link')}>Disable</button>
-              </div>
-            </div>
-            <div className="grid-2">
-              <div className="panel"><h2>Policy &amp; Pairing State</h2><pre>{actionOut || JSON.stringify(linkCfg, null, 2)}</pre></div>
-              <div className="panel"><h2>Paired Devices ({linkDevices.length})</h2><pre>{JSON.stringify(linkDevices, null, 2)}</pre></div>
-            </div>
-          </>
-        )}
-
-        {screen === 'remote_viewer' && (
-          <>
-            <div className="page-header">
-              <div><h1>Live Emulator &amp; Remote Desktop Viewer</h1><p>Interactive SurfaceFlinger viewer with click-to-tap touch injection.</p></div>
-              <div className="row">
-                <select value={selectedId} onChange={(e) => setSelectedId(e.target.value)}>
-                  {instances.map((i) => <option key={i.config.id} value={i.config.id}>{i.config.name}</option>)}
-                </select>
-                <button className="primary" onClick={() => client && selectedInst && client.fetchFrameUrl(selectedInst.config.id).then(setFrameUrl)}>Capture Frame</button>
-                <button onClick={() => setAutoStream(!autoStream)}>{autoStream ? 'Stop Poll' : 'Start Live Poll'}</button>
-              </div>
-            </div>
-            <div
-              className="viewer-stage"
-              onClick={async (e) => {
-                if (!client || !selectedInst || !frameUrl) return;
-                const r = e.currentTarget.getBoundingClientRect();
-                const x = Math.round(((e.clientX - r.left) / r.width) * 1280);
-                const y = Math.round(((e.clientY - r.top) / r.height) * 720);
-                await client.post(`/api/v1/instances/${selectedInst.config.id}/touch`, { kind: 'down', pointer_id: 0, x, y });
-              }}
-            >
-              {frameUrl ? <img src={frameUrl} alt="Live Android Screen" /> : <span className="muted">Start an Android 14 instance and click "Capture Frame".</span>}
-            </div>
-          </>
-        )}
-
-        {['launch_cfg','keymaps','macros','automation','gpu','images','storage','network','profiles','plugins','settings','diagnostics','logs','security','updates'].includes(screen) && (
-          <>
-            <div className="page-header">
-              <div><h1>{NAV_GROUPS.flatMap((g) => g.items).find((i) => i.id === screen)?.title}</h1><p>Live daemon-backed configuration and diagnostics.</p></div>
-              <div className="row">
-                {screen === 'diagnostics' && <button className="primary" onClick={() => client && runAction(() => client.post('/api/v1/whpx/selftest'), 'WHPX Self-Test')}>Run WHPX Self-Test</button>}
-                {screen === 'plugins' && <button className="primary" onClick={() => client && runAction(() => client.post('/api/v1/plugins/validate', { manifest: { id: 'afk-helper', name: 'AFK Helper', version: '0.4.0', entrypoint: 'mod.wasm', requested_permissions: ['read_screen'] }, granted: ['read_screen'] }), 'Validate Plugin')}>Validate Sample Plugin</button>}
-                <button onClick={() => refreshAll()}>Refresh</button>
-              </div>
-            </div>
-            <div className="panel">
-              <pre>
-                {screen === 'keymaps' && JSON.stringify(keymaps, null, 2)}
-                {screen === 'macros' && JSON.stringify(macros, null, 2)}
-                {screen === 'logs' && (auditEntries.join('\n') || 'No audit entries yet.')}
-                {screen === 'updates' && JSON.stringify(bootstrap, null, 2)}
-                {screen === 'settings' && JSON.stringify(settings, null, 2)}
-                {screen === 'security' && JSON.stringify({ binary_hardening: 'ASLR + HEVA + NX + CFG (/guard:cf)', cors: 'localhost-only', adb: '127.0.0.1 loopback', full_desktop_mode_default: '403 Forbidden', telemetry: false, ads: false }, null, 2)}
-                {screen === 'gpu' && JSON.stringify({ vulkan: '1.3.0 verified on AMD RX 9070 XT', amf_hevc_1080p60: '479.8 fps', nvenc_hevc_1080p60_g5: '280.0 fps', intel_arc_140v_asus: 'WHPX ready' }, null, 2)}
-                {!['keymaps','macros','logs','updates','settings','security','gpu'].includes(screen) && (actionOut || JSON.stringify(hostInfo || { status: 'Ready' }, null, 2))}
-              </pre>
-            </div>
-          </>
+          </div>
         )}
       </main>
 
+      {/* WSLUI-Inspired Bottom Mission Control Status Bar */}
       <footer className="statusbar">
-        <span>{statusMsg}</span>
-        <span>WHPX Zero-Driver · Ctrl+K Quick Jump · AFK Headless Safe</span>
+        <div>
+          <span className="status-item"><HardDrive size={12} /> WHPX v0.4.0</span>
+          <span className="status-sep">|</span>
+          <span className="status-item">INSTANCES <strong>{instances.length}</strong></span>
+          <span className="status-sep">|</span>
+          <span className="status-item">ACTIVE <strong>{runningInstances.length}</strong></span>
+          <span className="status-sep">|</span>
+          <span className="status-item">VM MEM <strong>{totalVmRam} MB</strong></span>
+          <span className="status-sep">|</span>
+          <span className="status-item">DAEMON <strong>{daemonRss} MB</strong></span>
+        </div>
+        <div className="status-item" style={{ color: daemonOk ? 'var(--ok)' : 'var(--err)' }}>
+          <CheckCircle2 size={12} /> {daemonOk ? 'OPERATIONAL · ZERO ADS · ZERO TELEMETRY' : 'DAEMON OFFLINE'}
+        </div>
       </footer>
+
+      {/* Modals */}
+      {showCreate && <CreateDeviceModal onClose={() => setShowCreate(false)} onCreate={handleCreateDevices} />}
+      {settingsInst && (
+        <DeviceSettingsModal
+          instance={settingsInst}
+          onClose={() => setSettingsInst(null)}
+          onSave={handleSaveInstanceConfig}
+          onTrim={async (id) => {
+            if (!client) return;
+            await client.post(`/api/v1/instances/${id}/trim`);
+            notify('Smart memory optimization applied');
+          }}
+        />
+      )}
+      {showGlobalSettings && (
+        <GlobalSettingsModal
+          theme={theme} setTheme={setTheme}
+          accent={accent} setAccent={setAccent}
+          density={density} setDensity={setDensity}
+          minimizeToTray={minimizeToTray} setMinimizeToTray={setMinimizeToTray}
+          staggerSecs={staggerSecs} setStaggerSecs={setStaggerSecs}
+          arrangement={arrangement} setArrangement={setArrangement}
+          instances={instances}
+          auditLogs={auditLogs}
+          bootstrap={bootstrap}
+          onRunWhpxTest={async () => {
+            if (!client) return;
+            const r = await client.post<any>('/api/v1/whpx/selftest');
+            notify(`WHPX OK: ${r.serial_output?.trim()} (${r.vm_exits} exits)`);
+          }}
+          onClose={() => setShowGlobalSettings(false)}
+        />
+      )}
+
+      {toast && <div className="toast">{toast}</div>}
     </div>
   );
 };
