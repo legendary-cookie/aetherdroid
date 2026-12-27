@@ -34,6 +34,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -731,6 +732,7 @@ private fun PairAndSettingsScreen(
             value = token,
             onValueChange = onTokenChange,
             label = { Text("Active Session Token") },
+            visualTransformation = PasswordVisualTransformation(),
             shape = RoundedCornerShape(12.dp),
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
@@ -756,18 +758,35 @@ private fun ImmersiveStreamScreen(
     var dragStart by remember { mutableStateOf<Offset?>(null) }
     var dragEnd by remember { mutableStateOf<Offset?>(null) }
 
+    // Map container pointer coordinates strictly into the ContentScale.Fit rendered video rect (fixes P1 letterboxing!)
+    fun mapToGuest(offset: Offset, boxW: Float, boxH: Float): Pair<Int, Int>? {
+        val imgW = (frame?.width ?: inst.width).toFloat().coerceAtLeast(1f)
+        val imgH = (frame?.height ?: inst.height).toFloat().coerceAtLeast(1f)
+        val scale = minOf(boxW / imgW, boxH / imgH)
+        val drawW = imgW * scale
+        val drawH = imgH * scale
+        val left = (boxW - drawW) / 2f
+        val top = (boxH - drawH) / 2f
+        if (offset.x < left || offset.x > left + drawW || offset.y < top || offset.y > top + drawH) {
+            return null
+        }
+        val gx = (((offset.x - left) / drawW) * inst.width).toInt().coerceIn(0, inst.width)
+        val gy = (((offset.y - top) / drawH) * inst.height).toInt().coerceIn(0, inst.height)
+        return gx to gy
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
-            .pointerInput(inst.id) {
+            .pointerInput(inst.id, frame?.width, frame?.height) {
                 detectTapGestures { offset ->
-                    val x = (offset.x / size.width * inst.width).toInt()
-                    val y = (offset.y / size.height * inst.height).toInt()
-                    onTap(x, y)
+                    mapToGuest(offset, size.width.toFloat(), size.height.toFloat())?.let { (x, y) ->
+                        onTap(x, y)
+                    }
                 }
             }
-            .pointerInput(inst.id) {
+            .pointerInput(inst.id, frame?.width, frame?.height) {
                 detectDragGestures(
                     onDragStart = { dragStart = it; dragEnd = it },
                     onDrag = { change, _ -> dragEnd = change.position },
@@ -775,12 +794,11 @@ private fun ImmersiveStreamScreen(
                         val s = dragStart
                         val e = dragEnd
                         if (s != null && e != null) {
-                            onSwipe(
-                                (s.x / size.width * inst.width).toInt(),
-                                (s.y / size.height * inst.height).toInt(),
-                                (e.x / size.width * inst.width).toInt(),
-                                (e.y / size.height * inst.height).toInt(),
-                            )
+                            val p1 = mapToGuest(s, size.width.toFloat(), size.height.toFloat())
+                            val p2 = mapToGuest(e, size.width.toFloat(), size.height.toFloat())
+                            if (p1 != null && p2 != null) {
+                                onSwipe(p1.first, p1.second, p2.first, p2.second)
+                            }
                         }
                         dragStart = null
                         dragEnd = null
@@ -821,10 +839,16 @@ private fun ImmersiveStreamScreen(
                 IconButton(onClick = { onKey(4) }, modifier = Modifier.size(28.dp)) {
                     Icon(Icons.Rounded.ArrowBack, contentDescription = "Back", tint = AetherText, modifier = Modifier.size(18.dp))
                 }
-                IconButton(onClick = { onKey(3) }, modifier = Modifier.size(28.dp)) {
+                IconButton(onClick = { onKey(3) }, modifier = Modifier.size(32.dp)) {
                     Icon(Icons.Rounded.Home, contentDescription = "Home", tint = AetherText, modifier = Modifier.size(18.dp))
                 }
-                IconButton(onClick = onExit, modifier = Modifier.size(28.dp)) {
+                IconButton(onClick = { onKey(187) }, modifier = Modifier.size(32.dp)) {
+                    Icon(Icons.Rounded.CropSquare, contentDescription = "Recents", tint = AetherText, modifier = Modifier.size(18.dp))
+                }
+                IconButton(onClick = onToggleToolbar, modifier = Modifier.size(32.dp)) {
+                    Icon(Icons.Rounded.VisibilityOff, contentDescription = "Hide Toolbar", tint = AetherMuted, modifier = Modifier.size(17.dp))
+                }
+                IconButton(onClick = onExit, modifier = Modifier.size(32.dp)) {
                     Icon(Icons.Rounded.Close, contentDescription = "Exit", tint = Color(0xFFF87171), modifier = Modifier.size(18.dp))
                 }
             }
@@ -832,7 +856,7 @@ private fun ImmersiveStreamScreen(
 
         // Translucent Pro Gaming Overlay (L/R sticks + A/B/X/Y diamond + LT/RT triggers)
         if (showGamepad) {
-            // Left Virtual Analog Stick
+            // Left Interactive Virtual Analog Stick (sends directional swipe to live Android instance!)
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
@@ -841,7 +865,21 @@ private fun ImmersiveStreamScreen(
                     .size(96.dp)
                     .clip(CircleShape)
                     .background(Color.White.copy(alpha = 0.12f * overlayAlpha))
-                    .border(1.5.dp, Color.White.copy(alpha = 0.35f * overlayAlpha), CircleShape),
+                    .border(1.5.dp, Color.White.copy(alpha = 0.35f * overlayAlpha), CircleShape)
+                    .pointerInput(inst.id) {
+                        var delta = Offset.Zero
+                        detectDragGestures(
+                            onDragStart = { delta = Offset.Zero },
+                            onDrag = { _, dragAmount -> delta += dragAmount },
+                            onDragEnd = {
+                                val cx = (inst.width * 0.18).toInt()
+                                val cy = (inst.height * 0.72).toInt()
+                                val dx = (delta.x * 2.2f).toInt().coerceIn(-180, 180)
+                                val dy = (delta.y * 2.2f).toInt().coerceIn(-180, 180)
+                                onSwipe(cx, cy, (cx + dx).coerceIn(0, inst.width), (cy + dy).coerceIn(0, inst.height))
+                            },
+                        )
+                    },
                 contentAlignment = Alignment.Center,
             ) {
                 Box(

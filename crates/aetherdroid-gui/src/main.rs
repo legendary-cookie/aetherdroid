@@ -87,6 +87,7 @@ struct AetherApp {
     // Modals
     create_modal: CreateDeviceState,
     device_modal: Option<DeviceSettingsState>,
+    confirm_delete: Option<(String, String)>,
     global_modal_open: bool,
     global_tab: GlobalTab,
     stagger_secs: u32,
@@ -279,6 +280,7 @@ impl AetherApp {
             last_sample: Instant::now(),
             create_modal: CreateDeviceState::default(),
             device_modal: None,
+            confirm_delete: None,
             global_modal_open: false,
             global_tab: GlobalTab::General,
             stagger_secs: 5,
@@ -842,6 +844,35 @@ impl eframe::App for AetherApp {
             );
         }
 
+        if let Some((del_id, del_name)) = self.confirm_delete.clone() {
+            let mut close_del = false;
+            egui::Window::new("Confirm Device Deletion")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .fixed_size([420.0, 150.0])
+                .show(ctx, |ui| {
+                    ui.label(RichText::new(format!("Permanently delete \"{del_name}\"?")).strong().size(15.0));
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("This removes the device's CoW disk overlay and snapshots. This cannot be undone.").color(p.muted));
+                    ui.add_space(14.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            close_del = true;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if danger_btn(ui, &p, None, "Delete permanently").clicked() {
+                                self.spawn_delete(format!("/api/v1/instances/{del_id}"), format!("Deleted {del_name}"));
+                                close_del = true;
+                            }
+                        });
+                    });
+                });
+            if close_del {
+                self.confirm_delete = None;
+            }
+        }
+
         if let ModalAction::RunWhpxTest = show_global_settings_modal(
             ctx,
             &mut self.global_modal_open,
@@ -1021,7 +1052,7 @@ impl AetherApp {
                                     }
                                     ui.separator();
                                     if ui.button(RichText::new("Delete Device").color(p.danger)).clicked() {
-                                        self.spawn_delete(format!("/api/v1/instances/{}", inst.config.id), format!("Deleted {}", inst.config.name));
+                                        self.confirm_delete = Some((inst.config.id.to_string(), inst.config.name.clone()));
                                         ui.close_menu();
                                     }
                                 });
@@ -1058,7 +1089,7 @@ impl AetherApp {
                 "Processor",
                 cpu_name,
                 &if on {
-                    format!("{:.0}%", inst.metrics.cpu_percent.max(2.0))
+                    format!("{:.1}%", inst.metrics.cpu_percent)
                 } else {
                     "Idle".into()
                 },
@@ -1678,7 +1709,7 @@ impl AetherApp {
                 if ui.checkbox(&mut da, lbl).changed() {
                     self.spawn_post(
                         "/api/v1/link/config".into(),
-                        Some(json!({ "enabled": true, "full_desktop_mode_authorized": da })),
+                        Some(json!({ "enabled": enabled, "full_desktop_mode_authorized": da })),
                         if da {
                             "Desktop Mode authorized".into()
                         } else {
