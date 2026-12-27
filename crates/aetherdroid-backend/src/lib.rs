@@ -1,5 +1,10 @@
 //! Pluggable hypervisor/runtime backends (`AospWhpxBackend`, `WhpxNativeBackend`,
-//! `QemuWhpxBackend`), loopback ADB bridge, GPU verification, and APK/XAPK/Split-APK installer.
+//! `QemuWhpxBackend`), native gRPC `EmulatorController` bridge (<5ms input + 60 FPS RGBA frames),
+//! official Google ARM64 (`libndk_translation`) SDK image discovery/bootstrap, loopback ADB bridge,
+//! GPU verification, and APK/XAPK/Split-APK installer.
+
+pub mod grpc;
+pub use grpc::{EmulatorGrpcClient, RawFrame, Touch as GrpcTouch};
 
 use aetherdroid_core::{BackendKind, GraphicsBackend, InstanceConfig, SystemImage};
 use aetherdroid_input::TouchEvent;
@@ -139,10 +144,259 @@ fn find_binary(candidates: &[&str]) -> Option<PathBuf> {
     None
 }
 
-/// Live handle to a running AOSP WHPX + gfxstream Android instance.
+/// Official Android SDK system image descriptor (supports AOSP default + Google APIs / Play Store
+/// x86_64 images that ship Google's `libndk_translation` for ARM64/ARMv7 games out of the box).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SdkImageSpec {
+    pub id: String,
+    pub sdk_package: String,
+    pub display_name: String,
+    pub android_version: String,
+    pub api_level: u32,
+    pub tag_id: String,
+    pub tag_display: String,
+    pub play_store_enabled: bool,
+    pub arm64_translation: bool,
+    pub rel_sysdir: String,
+    pub installed: bool,
+}
+
+/// Catalog of official AOSP / Google x86_64 system images supported by AetherDroid's user-side bootstrapper.
+pub fn official_sdk_image_catalog(sdk_root: Option<&Path>) -> Vec<SdkImageSpec> {
+    let defs = [
+        (
+            "aosp-14-x86_64",
+            "system-images;android-34;default;x86_64",
+            "Android 14 (AOSP Default x86_64)",
+            "14",
+            34u32,
+            "default",
+            "Default Android System Image",
+            false,
+            false,
+            "system-images/android-34/default/x86_64/",
+        ),
+        (
+            "google-14-arm64",
+            "system-images;android-34;google_apis;x86_64",
+            "Android 14 (Google APIs · ARM64 Translation)",
+            "14",
+            34,
+            "google_apis",
+            "Google APIs",
+            false,
+            true,
+            "system-images/android-34/google_apis/x86_64/",
+        ),
+        (
+            "google-play-14-arm64",
+            "system-images;android-34;google_apis_playstore;x86_64",
+            "Android 14 (Google Play · ARM64 Translation)",
+            "14",
+            34,
+            "google_apis_playstore",
+            "Google Play",
+            true,
+            true,
+            "system-images/android-34/google_apis_playstore/x86_64/",
+        ),
+        (
+            "google-15-arm64",
+            "system-images;android-35;google_apis;x86_64",
+            "Android 15 (Google APIs · ARM64 Translation)",
+            "15",
+            35,
+            "google_apis",
+            "Google APIs",
+            false,
+            true,
+            "system-images/android-35/google_apis/x86_64/",
+        ),
+        (
+            "google-play-15-arm64",
+            "system-images;android-35;google_apis_playstore;x86_64",
+            "Android 15 (Google Play · ARM64 Translation)",
+            "15",
+            35,
+            "google_apis_playstore",
+            "Google Play",
+            true,
+            true,
+            "system-images/android-35/google_apis_playstore/x86_64/",
+        ),
+        (
+            "google-16-arm64",
+            "system-images;android-36;google_apis;x86_64",
+            "Android 16 (Google APIs · ARM64 Translation)",
+            "16",
+            36,
+            "google_apis",
+            "Google APIs",
+            false,
+            true,
+            "system-images/android-36/google_apis/x86_64/",
+        ),
+    ];
+
+    defs.into_iter()
+        .map(
+            |(id, pkg, name, ver, api, tag_id, tag_disp, ps, arm64, rel)| {
+                let installed = sdk_root.is_some_and(|r| {
+                    let p = r.join(rel.trim_end_matches('/'));
+                    p.join("system.img").exists() || p.join("source.properties").exists()
+                });
+                SdkImageSpec {
+                    id: id.into(),
+                    sdk_package: pkg.into(),
+                    display_name: name.into(),
+                    android_version: ver.into(),
+                    api_level: api,
+                    tag_id: tag_id.into(),
+                    tag_display: tag_disp.into(),
+                    play_store_enabled: ps,
+                    arm64_translation: arm64,
+                    rel_sysdir: rel.into(),
+                    installed,
+                }
+            },
+        )
+        .collect()
+}
+
+/// Resolve an `image_id` to an installed official SDK image, falling back to any installed image
+/// if the requested alias maps cleanly.
+pub fn resolve_sdk_image_spec(sdk_root: &Path, image_id: &str) -> Result<SdkImageSpec> {
+    let catalog = official_sdk_image_catalog(Some(sdk_root));
+    if let Some(exact) = catalog
+        .iter()
+        .find(|s| s.id == image_id || s.sdk_package == image_id)
+    {
+        if exact.installed {
+            return Ok(exact.clone());
+        }
+        return Err(BackendError::Unavailable(format!(
+            "System image '{}' ({}) is not installed. Run `aetherdroid-cli bootstrap --image {}` to install it legally via Android SDK.",
+            exact.id, exact.sdk_package, exact.id
+        )));
+    }
+    // Backwards-compatible fallback to any installed Android 14/15 image
+    catalog.into_iter().find(|s| s.installed).ok_or_else(|| {
+        BackendError::Unavailable(format!(
+            "No installed Android SDK system images found under {}",
+            sdk_root.display()
+        ))
+    })
+}
+
+/// Install an official Google/AOSP Android system image via local `sdkmanager` under the user's SDK license.
+pub fn install_sdk_image(sdk_root: &Path, image_id: &str) -> Result<SdkImageSpec> {
+    let catalog = official_sdk_image_catalog(Some(sdk_root));
+    let spec = catalog
+        .into_iter()
+        .find(|s| s.id == image_id || s.sdk_package == image_id)
+        .ok_or_else(|| BackendError::Unavailable(format!("Unknown image id: {image_id}")))?;
+    if spec.installed {
+        return Ok(spec);
+    }
+    let sm = sdk_root
+        .join("cmdline-tools")
+        .join("latest")
+        .join("bin")
+        .join(if cfg!(windows) {
+            "sdkmanager.bat"
+        } else {
+            "sdkmanager"
+        });
+    if !sm.exists() {
+        return Err(BackendError::Unavailable(format!(
+            "sdkmanager not found at {}",
+            sm.display()
+        )));
+    }
+    let mut cmd = if cfg!(windows) {
+        let mut c = Command::new("cmd");
+        c.args([
+            "/C",
+            &format!(
+                "(echo y& echo y& echo y& echo y) | \"{}\" --sdk_root=\"{}\" \"{}\"",
+                sm.display(),
+                sdk_root.display(),
+                spec.sdk_package
+            ),
+        ]);
+        c
+    } else {
+        let mut c = Command::new(&sm);
+        c.args([
+            &format!("--sdk_root={}", sdk_root.display()),
+            &spec.sdk_package,
+        ]);
+        c
+    };
+    let status = cmd.stdout(Stdio::null()).stderr(Stdio::null()).status()?;
+    if !status.success() {
+        return Err(BackendError::Unavailable(format!(
+            "sdkmanager failed installing {}",
+            spec.sdk_package
+        )));
+    }
+    resolve_sdk_image_spec(sdk_root, &spec.id)
+}
+
+/// Automatically install & set `AetherHome.apk` as the default tablet launcher on first boot
+/// (while preserving stock AOSP Launcher3 as an in-app fallback).
+pub fn provision_aether_home(adb_bin: &Path, serial: &str, apk_path: &Path) -> Result<bool> {
+    if !apk_path.exists() {
+        return Ok(false);
+    }
+    let pkg_check = Command::new(adb_bin)
+        .args(["-s", serial, "shell", "pm", "path", "dev.aetherdroid.home"])
+        .output()?;
+    let already_installed = String::from_utf8_lossy(&pkg_check.stdout).contains("package:");
+    if !already_installed {
+        let out = Command::new(adb_bin)
+            .args(["-s", serial, "install", "-r", &apk_path.to_string_lossy()])
+            .output()?;
+        if !out.status.success() {
+            return Err(BackendError::AdbFailed(
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            ));
+        }
+    }
+    let _ = Command::new(adb_bin)
+        .args([
+            "-s",
+            serial,
+            "shell",
+            "cmd",
+            "package",
+            "set-home-activity",
+            "dev.aetherdroid.home/.MainActivity",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = Command::new(adb_bin)
+        .args([
+            "-s",
+            serial,
+            "shell",
+            "am",
+            "start",
+            "-n",
+            "dev.aetherdroid.home/.MainActivity",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    Ok(!already_installed)
+}
+
+/// Live handle to a running AOSP WHPX + gfxstream Android instance with native gRPC control port.
 pub struct RunningAospInstance {
     pub child: Child,
     pub console_port: u16,
+    pub grpc_port: u16,
     pub adb_serial: String,
     pub adb_bin: PathBuf,
     pub avd_name: String,
@@ -170,6 +424,7 @@ impl RunningAospInstance {
         } else {
             raw_port.saturating_sub(1).max(5554)
         };
+        let grpc_port = 8554 + (console_port - 5554);
         let avd_name = format!(
             "aether_{}",
             cfg.id
@@ -183,24 +438,14 @@ impl RunningAospInstance {
         let avd_dir = avd_home.join(format!("{avd_name}.avd"));
         fs::create_dir_all(&avd_dir)?;
 
-        let sys_img_rel = "system-images/android-34/default/x86_64/";
-        let sys_img_abs = sdk_root
-            .join("system-images")
-            .join("android-34")
-            .join("default")
-            .join("x86_64");
-        if !sys_img_abs.exists() {
-            return Err(BackendError::Unavailable(format!(
-                "Android 14 x86_64 system image not found at {}",
-                sys_img_abs.display()
-            )));
-        }
+        let img_spec = resolve_sdk_image_spec(sdk_root, &cfg.image_id)?;
 
         // Write <avd_name>.ini
         let ini_content = format!(
-            "avd.ini.encoding=UTF-8\npath={}\npath.rel=avd/{}.avd\ntarget=android-34\n",
+            "avd.ini.encoding=UTF-8\npath={}\npath.rel=avd/{}.avd\ntarget=android-{}\n",
             avd_dir.display(),
-            avd_name
+            avd_name,
+            img_spec.api_level
         );
         fs::write(avd_home.join(format!("{avd_name}.ini")), ini_content)?;
 
@@ -218,7 +463,7 @@ impl RunningAospInstance {
         // Write <avd_name>.avd/config.ini (shared read-only system image + per-instance CoW userdata)
         let config_ini = format!(
             "AvdId={avd_name}\n\
-             PlayStore.enabled=false\n\
+             PlayStore.enabled={play_store}\n\
              abi.type=x86_64\n\
              avd.ini.displayname={name}\n\
              avd.ini.encoding=UTF-8\n\
@@ -251,9 +496,14 @@ impl RunningAospInstance {
              runtime.network.speed=full\n\
              sdcard.size=512M\n\
              showDeviceFrame=no\n\
-             tag.display=Default Android System Image\n\
-             tag.id=default\n\
+             tag.display={tag_disp}\n\
+             tag.id={tag_id}\n\
              vm.heapSize={vm_heap}\n",
+            play_store = if img_spec.play_store_enabled {
+                "true"
+            } else {
+                "false"
+            },
             name = cfg.name,
             disk = cfg.disk_size_gb.clamp(2, 128),
             vcpus = cfg.vcpus.clamp(1, 16),
@@ -263,6 +513,9 @@ impl RunningAospInstance {
             height = cfg.display.height,
             width = cfg.display.width,
             ram = cfg.ram_mb.clamp(1024, 16384),
+            sys_img_rel = img_spec.rel_sysdir,
+            tag_disp = img_spec.tag_display,
+            tag_id = img_spec.tag_id,
         );
         fs::write(avd_dir.join("config.ini"), config_ini)?;
 
@@ -280,6 +533,8 @@ impl RunningAospInstance {
             avd_name.clone(),
             "-port".into(),
             console_port.to_string(),
+            "-grpc".into(),
+            grpc_port.to_string(),
             "-gpu".into(),
             gpu_mode.into(),
             "-cores".into(),
@@ -314,6 +569,7 @@ impl RunningAospInstance {
         Ok(Self {
             child,
             console_port,
+            grpc_port,
             adb_serial: format!("emulator-{console_port}"),
             adb_bin,
             avd_name,

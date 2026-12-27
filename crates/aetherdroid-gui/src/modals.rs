@@ -275,8 +275,13 @@ pub fn create_payload_json(st: &CreateDeviceState, name: String) -> Value {
     } else {
         (st.width.min(st.height), st.width.max(st.height))
     };
+    let image_id = match st.android_version.as_str() {
+        "Android 15" => "google-15-arm64",
+        _ => "aosp-14-x86_64",
+    };
     json!({
         "name": name,
+        "image_id": image_id,
         "mode": st.mode,
         "vcpus": st.vcpus,
         "ram_mb": st.ram_gb * 1024,
@@ -337,7 +342,7 @@ pub fn show_create_device_modal(
         ui.separator();
         ui.add_space(10.0);
 
-        // Android version row (honestly marks installed vs downloadable images)
+        // Android version row (Android 14 AOSP + Android 15 Google APIs with ARM64 translation)
         ui.horizontal(|ui| {
             ui.allocate_ui(Vec2::new(136.0, 28.0), |ui| {
                 ui.label(RichText::new("Android version").size(13.5).color(p.text_sec));
@@ -345,9 +350,16 @@ pub fn show_create_device_modal(
             if segment_btn(ui, p, "Android 14", st.android_version == "Android 14").clicked() {
                 st.android_version = "Android 14".into();
             }
-            ui.add_enabled_ui(false, |ui| {
-                let _ = segment_btn(ui, p, "Android 15 (Not installed)", false);
-            });
+            if segment_btn(
+                ui,
+                p,
+                "Android 15 (ARM64)",
+                st.android_version == "Android 15",
+            )
+            .clicked()
+            {
+                st.android_version = "Android 15".into();
+            }
         });
         ui.add_space(8.0);
 
@@ -1250,7 +1262,7 @@ pub fn show_global_settings_modal(
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(
-                            "AetherDroid v0.6.0 — Native Rust Desktop + WHPX/AOSP Engine",
+                            "AetherDroid v0.7.0 — Native Rust Desktop + gRPC/WHPX/AOSP Engine",
                         )
                         .strong(),
                     );

@@ -12,12 +12,13 @@ use aetherdroid_automation::{
 use aetherdroid_backend::{
     adb_gfxinfo, adb_gpu_info, adb_guest_meminfo, adb_launch_package, adb_list_packages,
     adb_push_file, adb_screencap_png, adb_send_key, adb_send_touch, adb_set_clipboard, adb_swipe,
-    adb_vulkan_vkjson, capture_windows_desktop_png, install_android_package, BackendProbe,
+    adb_vulkan_vkjson, capture_windows_desktop_png, install_android_package, install_sdk_image,
+    official_sdk_image_catalog, provision_aether_home, BackendProbe, EmulatorGrpcClient, GrpcTouch,
     RunningAospInstance, RunningQemuInstance,
 };
 use aetherdroid_core::{
     BackendKind, GlobalConfig, GraphicsBackend, InstanceConfig, InstanceMetrics, InstanceState,
-    OperatingMode, SystemImage,
+    OperatingMode,
 };
 use aetherdroid_governor::{sample_system_profile_with_goal, HostResources, SchedulingGoal};
 use aetherdroid_input::{KeymapProfile, TouchEvent};
@@ -99,6 +100,10 @@ impl LiveRuntime {
             .map(|a| (a.adb_bin.clone(), a.adb_serial.clone()))
     }
 
+    fn grpc_port(&self) -> Option<u16> {
+        self.aosp.as_ref().map(|a| a.grpc_port)
+    }
+
     fn stop(&mut self) {
         if let Some(ref mut a) = self.aosp {
             let _ = a.stop();
@@ -117,6 +122,7 @@ struct DaemonState {
     link: AetherLinkService,
     instances: RwLock<BTreeMap<Uuid, InstanceConfig>>,
     runtimes: RwLock<BTreeMap<Uuid, LiveRuntime>>,
+    grpc_clients: tokio::sync::RwLock<BTreeMap<Uuid, EmulatorGrpcClient>>,
     keymaps: RwLock<Vec<KeymapProfile>>,
     macros: RwLock<Vec<MacroScript>>,
     plugins: RwLock<Vec<PluginManifest>>,
@@ -143,6 +149,46 @@ impl DaemonState {
         }
         port
     }
+
+    /// Return a persistent pooled gRPC client for `id`, connecting lazily on first call.
+    async fn get_or_connect_grpc(&self, id: Uuid) -> Option<EmulatorGrpcClient> {
+        if let Some(existing) = self.grpc_clients.read().await.get(&id).cloned() {
+            return Some(existing);
+        }
+        let port = self.runtimes.read().get(&id).and_then(|r| r.grpc_port())?;
+        let client = EmulatorGrpcClient::connect(port).await.ok()?;
+        self.grpc_clients.write().await.insert(id, client.clone());
+        Some(client)
+    }
+
+    async fn drop_grpc_client(&self, id: Uuid) {
+        self.grpc_clients.write().await.remove(&id);
+    }
+}
+
+fn find_aether_home_apk() -> Option<PathBuf> {
+    let mut cands = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            cands.push(dir.join("AetherHome.apk"));
+            if let Some(p1) = dir.parent() {
+                cands.push(p1.join("AetherHome.apk"));
+                if let Some(p2) = p1.parent() {
+                    cands.push(
+                        p2.join("aether-home")
+                            .join("app")
+                            .join("build")
+                            .join("outputs")
+                            .join("apk")
+                            .join("debug")
+                            .join("app-debug.apk"),
+                    );
+                    cands.push(p2.join("dist").join("AetherHome-0.6.0.apk"));
+                }
+            }
+        }
+    }
+    cands.into_iter().find(|p| p.is_file())
 }
 
 #[derive(Serialize)]
@@ -245,7 +291,8 @@ fn check_link_device_http_auth(
         || path.starts_with("/api/v1/settings")
         || path.starts_with("/api/v1/plugins")
         || path.starts_with("/api/v1/audit")
-        || path.starts_with("/api/v1/whpx");
+        || path.starts_with("/api/v1/whpx")
+        || path.starts_with("/api/v1/images/install");
     if host_admin_only {
         return Err((
             StatusCode::FORBIDDEN,
@@ -686,6 +733,9 @@ async fn start_instance(
             })?;
             let pid = running.pid();
             let serial = running.adb_serial.clone();
+            let grpc_port = running.grpc_port;
+            let adb_bin_bg = running.adb_bin.clone();
+            let serial_bg = serial.clone();
             let launch_ms = start.elapsed().as_millis() as u64;
             let live_state = if cfg.display.headless {
                 InstanceState::AfkHeadless
@@ -704,6 +754,41 @@ async fn start_instance(
                     recovery_count: 0,
                 },
             );
+            // Background post-boot hook: pre-warm persistent gRPC channel + auto-provision AetherHome.apk
+            let st_bg = state.clone();
+            tokio::spawn(async move {
+                for _ in 0..90 {
+                    if !st_bg.runtimes.read().contains_key(&id) {
+                        return;
+                    }
+                    // Pre-warm persistent gRPC channel as soon as emulator opens -grpc port
+                    let _ = st_bg.get_or_connect_grpc(id).await;
+                    let adb_c = adb_bin_bg.clone();
+                    let ser_c = serial_bg.clone();
+                    let booted = tokio::task::spawn_blocking(move || {
+                        std::process::Command::new(&adb_c)
+                            .args(["-s", &ser_c, "shell", "getprop", "sys.boot_completed"])
+                            .output()
+                            .ok()
+                            .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "1")
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if booted {
+                        let _ = st_bg.get_or_connect_grpc(id).await;
+                        if let Some(apk) = find_aether_home_apk() {
+                            let adb_p = adb_bin_bg.clone();
+                            let ser_p = serial_bg.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                provision_aether_home(&adb_p, &ser_p, &apk)
+                            })
+                            .await;
+                        }
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+            });
             state
                 .audit
                 .record("api", "instance_start", &id.to_string(), true, "aosp_whpx");
@@ -712,6 +797,7 @@ async fn start_instance(
                 "backend": "aosp_whpx",
                 "pid": pid,
                 "adb_serial": serial,
+                "grpc_port": grpc_port,
                 "launch_ms": launch_ms,
             })))
         }
@@ -825,6 +911,7 @@ async fn stop_instance(
     State(state): State<Arc<DaemonState>>,
     AxumPath(id): AxumPath<Uuid>,
 ) -> Json<serde_json::Value> {
+    state.drop_grpc_client(id).await;
     if let Some(mut rt) = state.runtimes.write().remove(&id) {
         rt.stop();
     }
@@ -873,11 +960,125 @@ async fn gpu_info(
     Ok(Json(info))
 }
 
+#[derive(Deserialize)]
+struct TouchPointInput {
+    pointer_id: Option<i32>,
+    x: i32,
+    y: i32,
+    action: Option<String>, // "down" | "move" | "up" | "tap"
+    pressure: Option<i32>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum TouchInputPayload {
+    /// Simultaneous multi-pointer touch batch over gRPC (`{ "touches": [ ... ] }`)
+    Multi { touches: Vec<TouchPointInput> },
+    /// Single pointer (`{ "pointer_id": 0, "x": 640, "y": 360, "action": "down"|"move"|"up"|"tap" }`)
+    Single(TouchPointInput),
+    /// Legacy tagged `TouchEvent` enum
+    Legacy(TouchEvent),
+}
+
 async fn send_touch(
     State(state): State<Arc<DaemonState>>,
     AxumPath(id): AxumPath<Uuid>,
-    Json(ev): Json<TouchEvent>,
+    Json(payload): Json<TouchInputPayload>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    // 1. Primary path: persistent loopback gRPC `EmulatorController::sendTouch` (<5 ms, true multi-touch!)
+    if let Some(mut grpc) = state.get_or_connect_grpc(id).await {
+        let grpc_res = match &payload {
+            TouchInputPayload::Multi { touches } => {
+                let list: Vec<GrpcTouch> = touches
+                    .iter()
+                    .map(|t| {
+                        let is_up = t.action.as_deref() == Some("up");
+                        GrpcTouch {
+                            x: t.x,
+                            y: t.y,
+                            identifier: t.pointer_id.unwrap_or(0).clamp(0, 9),
+                            pressure: if is_up { 0 } else { t.pressure.unwrap_or(1024) },
+                            touch_major: if is_up { 0 } else { 16 },
+                            touch_minor: if is_up { 0 } else { 16 },
+                            expiration: 0,
+                            orientation: 0,
+                        }
+                    })
+                    .collect();
+                grpc.send_touch(list).await
+            }
+            TouchInputPayload::Single(t) => match t.action.as_deref().unwrap_or("tap") {
+                "down" | "move" => {
+                    grpc.send_touch(vec![GrpcTouch {
+                        x: t.x,
+                        y: t.y,
+                        identifier: t.pointer_id.unwrap_or(0).clamp(0, 9),
+                        pressure: t.pressure.unwrap_or(1024),
+                        touch_major: 16,
+                        touch_minor: 16,
+                        expiration: 0,
+                        orientation: 0,
+                    }])
+                    .await
+                }
+                "up" => {
+                    grpc.send_touch(vec![GrpcTouch {
+                        x: t.x,
+                        y: t.y,
+                        identifier: t.pointer_id.unwrap_or(0).clamp(0, 9),
+                        pressure: 0,
+                        touch_major: 0,
+                        touch_minor: 0,
+                        expiration: 0,
+                        orientation: 0,
+                    }])
+                    .await
+                }
+                _ => grpc.send_tap(t.pointer_id.unwrap_or(0), t.x, t.y).await,
+            },
+            TouchInputPayload::Legacy(ev) => match *ev {
+                TouchEvent::Down { pointer_id, x, y } | TouchEvent::Move { pointer_id, x, y } => {
+                    grpc.send_touch(vec![GrpcTouch {
+                        x,
+                        y,
+                        identifier: (pointer_id as i32).clamp(0, 9),
+                        pressure: 1024,
+                        touch_major: 16,
+                        touch_minor: 16,
+                        expiration: 0,
+                        orientation: 0,
+                    }])
+                    .await
+                }
+                TouchEvent::Up { pointer_id, x, y } => {
+                    grpc.send_touch(vec![GrpcTouch {
+                        x,
+                        y,
+                        identifier: (pointer_id as i32).clamp(0, 9),
+                        pressure: 0,
+                        touch_major: 0,
+                        touch_minor: 0,
+                        expiration: 0,
+                        orientation: 0,
+                    }])
+                    .await
+                }
+                TouchEvent::Swipe {
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    duration_ms,
+                } => grpc.send_swipe(x1, y1, x2, y2, duration_ms).await,
+            },
+        };
+        if grpc_res.is_ok() {
+            return Ok(Json(serde_json::json!({ "ok": true, "transport": "grpc" })));
+        }
+        state.drop_grpc_client(id).await;
+    }
+
+    // 2. Fallback: ADB subprocess when gRPC is unavailable
     let pair = state.runtimes.read().get(&id).and_then(|r| r.adb_pair());
     let Some((adb_bin, serial)) = pair else {
         return Err((
@@ -885,13 +1086,40 @@ async fn send_touch(
             Json(serde_json::json!({ "error": "instance not running on ADB-capable backend" })),
         ));
     };
-    adb_send_touch(&adb_bin, &serial, &ev).map_err(|e| {
-        (
-            StatusCode::BAD_GATEWAY,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-    })?;
-    Ok(Json(serde_json::json!({ "ok": true })))
+    let ev = match payload {
+        TouchInputPayload::Legacy(e) => e,
+        TouchInputPayload::Single(t) => TouchEvent::Down {
+            pointer_id: t.pointer_id.unwrap_or(0) as u8,
+            x: t.x,
+            y: t.y,
+        },
+        TouchInputPayload::Multi { touches } => {
+            if let Some(first) = touches.first() {
+                TouchEvent::Down {
+                    pointer_id: first.pointer_id.unwrap_or(0) as u8,
+                    x: first.x,
+                    y: first.y,
+                }
+            } else {
+                return Ok(Json(serde_json::json!({ "ok": true, "transport": "noop" })));
+            }
+        }
+    };
+    tokio::task::spawn_blocking(move || adb_send_touch(&adb_bin, &serial, &ev))
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?
+        .map_err(|e| {
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
+    Ok(Json(serde_json::json!({ "ok": true, "transport": "adb" })))
 }
 
 async fn install_apk_handler(
@@ -1023,8 +1251,60 @@ fn run_whpx_selftest_payload() -> aetherdroid_whpx::Result<aetherdroid_whpx::VmR
     vm.run_vcpu0(256)
 }
 
-async fn list_images(State(state): State<Arc<DaemonState>>) -> Json<Vec<SystemImage>> {
-    Json(state.storage.list_images().unwrap_or_default())
+async fn list_images(State(state): State<Arc<DaemonState>>) -> Json<serde_json::Value> {
+    let probe = BackendProbe::detect();
+    let sdk_catalog = official_sdk_image_catalog(probe.aosp_sdk_root.as_deref());
+    let registered = state.storage.list_images().unwrap_or_default();
+    let mut out: Vec<serde_json::Value> = sdk_catalog
+        .into_iter()
+        .map(|s| serde_json::to_value(s).unwrap())
+        .collect();
+    for img in registered {
+        if !out
+            .iter()
+            .any(|v| v.get("id").and_then(|x| x.as_str()) == Some(img.id.as_str()))
+        {
+            out.push(serde_json::to_value(img).unwrap());
+        }
+    }
+    Json(serde_json::Value::Array(out))
+}
+
+#[derive(Deserialize)]
+struct InstallImageReq {
+    image_id: String,
+}
+
+async fn install_image_handler(
+    State(state): State<Arc<DaemonState>>,
+    Json(req): Json<InstallImageReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let probe = BackendProbe::detect();
+    let Some(sdk_root) = probe.aosp_sdk_root else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "Android SDK root not found" })),
+        ));
+    };
+    let img_id = req.image_id.clone();
+    let spec = tokio::task::spawn_blocking(move || install_sdk_image(&sdk_root, &img_id))
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
+    state
+        .audit
+        .record("api", "install_image", &spec.id, true, &spec.sdk_package);
+    Ok(Json(serde_json::to_value(spec).unwrap()))
 }
 
 async fn list_keymaps(State(state): State<Arc<DaemonState>>) -> Json<Vec<KeymapProfile>> {
@@ -1144,7 +1424,18 @@ async fn link_logs(State(state): State<Arc<DaemonState>>) -> Json<serde_json::Va
 
 #[derive(Deserialize)]
 struct KeyReq {
-    keycode: u32,
+    keycode: Option<u32>,
+    key: Option<String>,
+    text: Option<String>,
+    /// "keydown" | "keyup" | "keypress" (default)
+    event_type: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct MouseReq {
+    x: i32,
+    y: i32,
+    buttons: i32,
 }
 
 #[derive(Deserialize)]
@@ -1169,6 +1460,28 @@ async fn send_key_handler(
     AxumPath(id): AxumPath<Uuid>,
     Json(req): Json<KeyReq>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    // 1. Primary path: persistent gRPC `EmulatorController::sendKey` (<5 ms!)
+    if let Some(mut grpc) = state.get_or_connect_grpc(id).await {
+        let ev_type = match req.event_type.as_deref() {
+            Some("keydown") => 0,
+            Some("keyup") => 1,
+            _ => 2,
+        };
+        let sent = if let Some(ref k) = req.key {
+            grpc.send_key(k.clone(), ev_type).await.is_ok()
+        } else if let Some(ref t) = req.text {
+            grpc.send_text(t.clone()).await.is_ok()
+        } else if let Some(kc) = req.keycode {
+            grpc.send_android_keycode(kc).await.unwrap_or(false)
+        } else {
+            false
+        };
+        if sent {
+            return Ok(Json(serde_json::json!({ "ok": true, "transport": "grpc" })));
+        }
+    }
+
+    // 2. Fallback: ADB subprocess
     let pair = state.runtimes.read().get(&id).and_then(|r| r.adb_pair());
     let Some((adb_bin, serial)) = pair else {
         return Err((
@@ -1176,15 +1489,48 @@ async fn send_key_handler(
             Json(serde_json::json!({ "error": "instance not running on ADB-capable backend" })),
         ));
     };
-    adb_send_key(&adb_bin, &serial, req.keycode).map_err(|e| {
-        (
-            StatusCode::BAD_GATEWAY,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-    })?;
+    let kc = req.keycode.unwrap_or(0);
+    tokio::task::spawn_blocking(move || adb_send_key(&adb_bin, &serial, kc))
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?
+        .map_err(|e| {
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
     Ok(Json(
-        serde_json::json!({ "ok": true, "keycode": req.keycode }),
+        serde_json::json!({ "ok": true, "keycode": kc, "transport": "adb" }),
     ))
+}
+
+async fn send_mouse_handler(
+    State(state): State<Arc<DaemonState>>,
+    AxumPath(id): AxumPath<Uuid>,
+    Json(req): Json<MouseReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let Some(mut grpc) = state.get_or_connect_grpc(id).await else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(
+                serde_json::json!({ "error": "gRPC EmulatorController unavailable for instance" }),
+            ),
+        ));
+    };
+    grpc.send_mouse(req.x, req.y, req.buttons)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
+    Ok(Json(serde_json::json!({ "ok": true, "transport": "grpc" })))
 }
 
 async fn clipboard_handler(
@@ -1192,6 +1538,11 @@ async fn clipboard_handler(
     AxumPath(id): AxumPath<Uuid>,
     Json(req): Json<ClipboardReq>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    if let Some(mut grpc) = state.get_or_connect_grpc(id).await {
+        if grpc.set_clipboard(req.text.clone()).await.is_ok() {
+            return Ok(Json(serde_json::json!({ "ok": true, "transport": "grpc" })));
+        }
+    }
     let pair = state.runtimes.read().get(&id).and_then(|r| r.adb_pair());
     let Some((adb_bin, serial)) = pair else {
         return Err((
@@ -1632,6 +1983,16 @@ async fn swipe_instance(
     AxumPath(id): AxumPath<Uuid>,
     Json(req): Json<SwipeReq>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let dur = req.duration_ms.unwrap_or(180);
+    if let Some(mut grpc) = state.get_or_connect_grpc(id).await {
+        if grpc
+            .send_swipe(req.x1, req.y1, req.x2, req.y2, dur)
+            .await
+            .is_ok()
+        {
+            return Ok(Json(serde_json::json!({ "ok": true, "transport": "grpc" })));
+        }
+    }
     let pair = state.runtimes.read().get(&id).and_then(|r| r.adb_pair());
     let Some((adb_bin, serial)) = pair else {
         return Err((
@@ -1639,22 +2000,23 @@ async fn swipe_instance(
             Json(serde_json::json!({ "error": "instance not running on ADB-capable backend" })),
         ));
     };
-    adb_swipe(
-        &adb_bin,
-        &serial,
-        req.x1,
-        req.y1,
-        req.x2,
-        req.y2,
-        req.duration_ms.unwrap_or(180),
-    )
+    tokio::task::spawn_blocking(move || {
+        adb_swipe(&adb_bin, &serial, req.x1, req.y1, req.x2, req.y2, dur)
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?
     .map_err(|e| {
         (
             StatusCode::BAD_GATEWAY,
             Json(serde_json::json!({ "error": e.to_string() })),
         )
     })?;
-    Ok(Json(serde_json::json!({ "ok": true })))
+    Ok(Json(serde_json::json!({ "ok": true, "transport": "adb" })))
 }
 
 async fn desktop_screen_png(State(state): State<Arc<DaemonState>>) -> Response {
@@ -1708,20 +2070,64 @@ async fn ping_handler() -> Json<serde_json::Value> {
     }))
 }
 
+async fn stream_instance_rgba(
+    State(state): State<Arc<DaemonState>>,
+    Extension(sess_tok): Extension<AuthSessionToken>,
+    AxumPath(id): AxumPath<Uuid>,
+    Query(q): Query<StreamQuery>,
+) -> Response {
+    let Some(grpc_port) = state.runtimes.read().get(&id).and_then(|r| r.grpc_port()) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "instance gRPC display bridge not available" })),
+        )
+            .into_response();
+    };
+    let (def_w, def_h) = state
+        .instances
+        .read()
+        .get(&id)
+        .map(|c| (c.display.width, c.display.height))
+        .unwrap_or((1280, 720));
+    let w = q.width.unwrap_or(def_w);
+    let h = q.height.unwrap_or(def_h);
+    let st_chk = state.clone();
+    let tok_chk = sess_tok.0;
+    let is_still_authorized: Arc<dyn Fn() -> bool + Send + Sync> =
+        Arc::new(move || match &tok_chk {
+            None => true,
+            Some(t) => {
+                if !st_chk.link.config().enabled {
+                    return false;
+                }
+                match st_chk.link.verify_session_token(t) {
+                    Some(dev) => {
+                        (dev.role == LinkRole::Admin && dev.allowed_instances.is_empty())
+                            || dev.allowed_instances.contains(&id)
+                    }
+                    None => false,
+                }
+            }
+        });
+    let body = stream::stream_android_rgba_grpc(grpc_port, w, h, is_still_authorized);
+    (
+        [
+            (header::CONTENT_TYPE, "application/octet-stream"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
 async fn stream_instance_h264(
     State(state): State<Arc<DaemonState>>,
     Extension(sess_tok): Extension<AuthSessionToken>,
     AxumPath(id): AxumPath<Uuid>,
     Query(q): Query<StreamQuery>,
 ) -> Response {
+    let grpc_port = state.runtimes.read().get(&id).and_then(|r| r.grpc_port());
     let pair = state.runtimes.read().get(&id).and_then(|r| r.adb_pair());
-    let Some((adb_bin, serial)) = pair else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": "instance not running on ADB-capable backend" })),
-        )
-            .into_response();
-    };
     let st_chk = state.clone();
     let tok_chk = sess_tok.0;
     let is_still_authorized: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
@@ -1741,6 +2147,47 @@ async fn stream_instance_h264(
             }
         }
     });
+
+    // 1. Primary path: hitch-free host-GPU H.264 fed directly by EmulatorController gRPC RGBA stream!
+    if let Some(port) = grpc_port {
+        let (def_w, def_h) = state
+            .instances
+            .read()
+            .get(&id)
+            .map(|c| (c.display.width, c.display.height))
+            .unwrap_or((1280, 720));
+        let (req_w, req_h) = q
+            .size
+            .as_deref()
+            .and_then(|s| s.split_once('x'))
+            .and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)))
+            .unwrap_or((q.width.unwrap_or(def_w), q.height.unwrap_or(def_h)));
+        if let Some(body) = stream::stream_android_h264_from_grpc(
+            port,
+            req_w,
+            req_h,
+            q.bitrate.unwrap_or(6_000_000),
+            is_still_authorized.clone(),
+        ) {
+            return (
+                [
+                    (header::CONTENT_TYPE, "video/h264"),
+                    (header::CACHE_CONTROL, "no-store"),
+                ],
+                body,
+            )
+                .into_response();
+        }
+    }
+
+    // 2. Fallback: in-guest ADB screenrecord H.264 stream
+    let Some((adb_bin, serial)) = pair else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "instance not running on ADB-capable backend" })),
+        )
+            .into_response();
+    };
     let body = stream::stream_android_h264(
         adb_bin,
         serial,
@@ -1763,6 +2210,28 @@ async fn screen_jpg(
     AxumPath(id): AxumPath<Uuid>,
     Query(q): Query<StreamQuery>,
 ) -> Response {
+    let quality = q.q.unwrap_or(75);
+    // 1. Primary path: zero-PNG gRPC RGBA screenshot -> JPEG (~5x faster than adb screencap!)
+    if let Some(mut grpc) = state.get_or_connect_grpc(id).await {
+        if let Ok(frame) = grpc.get_screenshot_rgba(640, 360).await {
+            if let Some(jpg) = tokio::task::spawn_blocking(move || {
+                stream::rgba_to_jpeg(&frame.rgba, frame.width, frame.height, quality)
+            })
+            .await
+            .ok()
+            .flatten()
+            {
+                return (
+                    [
+                        (header::CONTENT_TYPE, "image/jpeg"),
+                        (header::CACHE_CONTROL, "no-store"),
+                    ],
+                    jpg,
+                )
+                    .into_response();
+            }
+        }
+    }
     let pair = state.runtimes.read().get(&id).and_then(|r| r.adb_pair());
     let Some((adb_bin, serial)) = pair else {
         return (
@@ -1782,7 +2251,6 @@ async fn screen_jpg(
                 .into_response();
         }
     };
-    let quality = q.q.unwrap_or(75);
     match stream::png_to_jpeg(&png, quality) {
         Some(jpg) => (
             [
@@ -2192,6 +2660,7 @@ async fn main() -> anyhow::Result<()> {
         link: AetherLinkService::new(LinkConfig::default()),
         instances: RwLock::new(loaded_instances),
         runtimes: RwLock::new(BTreeMap::new()),
+        grpc_clients: tokio::sync::RwLock::new(BTreeMap::new()),
         keymaps: RwLock::new(vec![KeymapProfile::default_fps_profile()]),
         macros: RwLock::new(Vec::new()),
         plugins: RwLock::new(Vec::new()),
@@ -2250,6 +2719,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/v1/instances/{id}/screen.png", get(screen_png))
         .route("/api/v1/instances/{id}/screen.jpg", get(screen_jpg))
         .route(
+            "/api/v1/instances/{id}/stream.rgba",
+            get(stream_instance_rgba),
+        )
+        .route(
             "/api/v1/instances/{id}/stream.h264",
             get(stream_instance_h264),
         )
@@ -2265,6 +2738,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/v1/instances/{id}/touch", post(send_touch))
         .route("/api/v1/instances/{id}/swipe", post(swipe_instance))
         .route("/api/v1/instances/{id}/key", post(send_key_handler))
+        .route("/api/v1/instances/{id}/mouse", post(send_mouse_handler))
         .route("/api/v1/instances/{id}/clipboard", post(clipboard_handler))
         .route("/api/v1/instances/{id}/files", post(push_file_handler))
         .route(
@@ -2287,6 +2761,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/v1/link/desktop/click", post(desktop_click_handler))
         .route("/api/v1/link/desktop/input", post(desktop_input_handler))
         .route("/api/v1/images", get(list_images))
+        .route("/api/v1/images/install", post(install_image_handler))
         .route("/api/v1/keymaps", get(list_keymaps).post(save_keymap))
         .route("/api/v1/macros", get(list_macros).post(save_macro))
         .route(

@@ -1,6 +1,6 @@
 //! AetherDroid CLI (`aetherdroid`) for headless control, diagnostics, and benchmarking.
 
-use aetherdroid_backend::BackendProbe;
+use aetherdroid_backend::{install_sdk_image, official_sdk_image_catalog, BackendProbe};
 use aetherdroid_core::OperatingMode;
 use aetherdroid_governor::HostResources;
 use clap::{Parser, Subcommand};
@@ -46,12 +46,21 @@ enum Commands {
     /// Create a new Android instance via the daemon.
     Create {
         name: String,
-        #[arg(long, default_value = "aosp-14-x86_64")]
+        #[arg(long, default_value = "google-15-arm64")]
         image: String,
         #[arg(long, default_value_t = 4)]
         vcpus: u32,
         #[arg(long, default_value_t = 4096)]
         ram_mb: u32,
+    },
+    /// List or install official AOSP / Google ARM64 (`libndk_translation`) Android 14–16 images.
+    Bootstrap {
+        /// Official image ID to install (e.g. `google-15-arm64`, `google-play-15-arm64`, `google-14-arm64`, `aosp-14-x86_64`)
+        #[arg(long)]
+        image: Option<String>,
+        /// List available and installed official Android SDK system images
+        #[arg(long)]
+        list: bool,
     },
 }
 
@@ -233,6 +242,21 @@ async fn main() -> anyhow::Result<()> {
                 .json()
                 .await?;
             println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        Commands::Bootstrap { image, list } => {
+            let probe = BackendProbe::detect();
+            let sdk_root = probe.aosp_sdk_root.as_deref();
+            if list || image.is_none() {
+                let catalog = official_sdk_image_catalog(sdk_root);
+                println!("{}", serde_json::to_string_pretty(&catalog)?);
+            } else if let Some(img_id) = image {
+                let root = sdk_root.ok_or_else(|| {
+                    anyhow::anyhow!("Android SDK root not found. Set AETHERDROID_SDK_ROOT or install runtime/android-sdk.")
+                })?;
+                println!("Installing official Android system image `{img_id}` via Android SDK...");
+                let installed = install_sdk_image(root, &img_id)?;
+                println!("{}", serde_json::to_string_pretty(&installed)?);
+            }
         }
     }
     Ok(())

@@ -1,15 +1,17 @@
 //! Low-latency H.264 video streaming (Android `screenrecord` & Windows Desktop AMF/NVENC/QSV),
 //! compact JPEG thumbnail encoding, monitor enumeration, and real Win32 window arrangement.
 
+use aetherdroid_backend::EmulatorGrpcClient;
 use axum::body::Body;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::StreamExt;
 
 static FFMPEG_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
 static HW_ENCODER: OnceLock<String> = OnceLock::new();
@@ -189,6 +191,218 @@ pub fn stream_android_h264(
     });
 
     Body::from_stream(ReceiverStream::new(rx))
+}
+
+/// Stream continuous uncompressed `RGBA8888` frames directly from `emulator.exe`'s built-in
+/// gRPC `EmulatorController::streamScreenshot` (60+ FPS, zero PNG overhead, zero FFmpeg!).
+/// Wire framing per frame: `[u32 LE width][u32 LE height][u32 LE seq][u32 LE payload_len][RGBA bytes]`.
+pub fn stream_android_rgba_grpc(
+    grpc_port: u16,
+    width: u32,
+    height: u32,
+    is_still_authorized: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+) -> Body {
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(8);
+    let req_w = width.clamp(240, 1920) & !1;
+    let req_h = height.clamp(240, 1920) & !1;
+
+    tokio::spawn(async move {
+        let Ok(mut client) = EmulatorGrpcClient::connect(grpc_port).await else {
+            return;
+        };
+        let Ok(mut stream) = client.stream_screenshot_rgba(req_w, req_h).await else {
+            return;
+        };
+        while is_still_authorized() && !tx.is_closed() {
+            match tokio::time::timeout(std::time::Duration::from_millis(500), stream.next()).await {
+                Ok(Some(Ok(frame))) => {
+                    let (w, h) = frame.resolved_dims();
+                    let expected = (w as usize) * (h as usize) * 4;
+                    if w == 0 || h == 0 || frame.image.len() < expected {
+                        continue;
+                    }
+                    let mut packet = Vec::with_capacity(16 + expected);
+                    packet.extend_from_slice(&w.to_le_bytes());
+                    packet.extend_from_slice(&h.to_le_bytes());
+                    packet.extend_from_slice(&frame.seq.to_le_bytes());
+                    packet.extend_from_slice(&(expected as u32).to_le_bytes());
+                    packet.extend_from_slice(&frame.image[..expected]);
+                    if tx.send(Ok(Bytes::from(packet))).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(Some(Err(_))) | Ok(None) => break,
+                Err(_) => continue,
+            }
+        }
+    });
+
+    Body::from_stream(ReceiverStream::new(rx))
+}
+
+/// Stream hitch-free hardware-encoded Annex-B H.264 for AetherLink by piping `EmulatorController`
+/// gRPC `RGBA8888` frames directly into the host GPU encoder (`h264_amf` / `h264_nvenc` / `h264_qsv`).
+/// Completely eliminates the 180-second `adb screenrecord` restart hitch!
+pub fn stream_android_h264_from_grpc(
+    grpc_port: u16,
+    width: u32,
+    height: u32,
+    bitrate_bps: u32,
+    is_still_authorized: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+) -> Option<Body> {
+    let ff = find_ffmpeg()?;
+    let enc = detect_hw_encoder();
+    if enc == "none" {
+        return None;
+    }
+
+    let safe_w = width.clamp(360, 1920) & !1;
+    let safe_h = height.clamp(360, 1920) & !1;
+    let safe_br = format!("{}k", (bitrate_bps / 1000).clamp(500, 20_000));
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+
+    tokio::spawn(async move {
+        let Ok(mut client) = EmulatorGrpcClient::connect(grpc_port).await else {
+            return;
+        };
+        let Ok(mut stream) = client.stream_screenshot_rgba(safe_w, safe_h).await else {
+            return;
+        };
+        let first =
+            match tokio::time::timeout(std::time::Duration::from_secs(3), stream.next()).await {
+                Ok(Some(Ok(f))) => f,
+                _ => return,
+            };
+        let (fw, fh) = first.resolved_dims();
+        let frame_bytes = (fw as usize) * (fh as usize) * 4;
+        if fw == 0 || fh == 0 || first.image.len() < frame_bytes {
+            return;
+        }
+
+        let mut cmd = tokio::process::Command::new(&ff);
+        cmd.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-video_size",
+            &format!("{fw}x{fh}"),
+            "-framerate",
+            "60",
+            "-i",
+            "pipe:0",
+            "-vf",
+            "format=nv12",
+            "-c:v",
+            enc,
+        ]);
+        match enc {
+            "h264_amf" => {
+                cmd.args(["-usage", "ultralowlatency", "-quality", "speed", "-g", "60"]);
+            }
+            "h264_nvenc" => {
+                cmd.args(["-preset", "p1", "-tune", "ull", "-g", "60"]);
+            }
+            "h264_qsv" => {
+                cmd.args(["-preset", "veryfast", "-low_power", "1", "-g", "60"]);
+            }
+            _ => {
+                cmd.args(["-preset", "ultrafast", "-tune", "zerolatency", "-g", "60"]);
+            }
+        }
+        cmd.args(["-b:v", &safe_br, "-f", "h264", "pipe:1"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000);
+
+        let Ok(mut child) = cmd.spawn() else {
+            return;
+        };
+        let Some(mut stdin) = child.stdin.take() else {
+            let _ = child.kill().await;
+            return;
+        };
+        let Some(mut stdout) = child.stdout.take() else {
+            let _ = child.kill().await;
+            return;
+        };
+
+        let auth_w = is_still_authorized.clone();
+        let writer = tokio::spawn(async move {
+            let mut last_rgba = first.image[..frame_bytes].to_vec();
+            if stdin.write_all(&last_rgba).await.is_err() {
+                return;
+            }
+            let mut keepalive = tokio::time::interval(std::time::Duration::from_millis(33));
+            loop {
+                if !auth_w() {
+                    break;
+                }
+                tokio::select! {
+                    next = stream.next() => {
+                        match next {
+                            Some(Ok(f)) if f.image.len() >= frame_bytes => {
+                                last_rgba.copy_from_slice(&f.image[..frame_bytes]);
+                                if stdin.write_all(&last_rgba).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Some(Ok(_)) => continue,
+                            _ => break,
+                        }
+                    }
+                    _ = keepalive.tick() => {
+                        if stdin.write_all(&last_rgba).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let mut buf = vec![0u8; 32 * 1024];
+        loop {
+            if !is_still_authorized() || tx.is_closed() {
+                break;
+            }
+            match tokio::time::timeout(std::time::Duration::from_millis(500), stdout.read(&mut buf))
+                .await
+            {
+                Ok(Ok(0)) | Ok(Err(_)) => break,
+                Ok(Ok(n)) => {
+                    if tx
+                        .send(Ok(Bytes::copy_from_slice(&buf[..n])))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(_) => continue,
+            }
+        }
+        writer.abort();
+        let _ = child.kill().await;
+    });
+
+    Some(Body::from_stream(ReceiverStream::new(rx)))
+}
+
+/// Encode raw RGBA8888 pixels directly into compact JPEG (bypasses `adb screencap` PNG!).
+pub fn rgba_to_jpeg(rgba: &[u8], width: u32, height: u32, quality: u8) -> Option<Vec<u8>> {
+    let img = image::RgbaImage::from_raw(width, height, rgba.to_vec())?;
+    let rgb = image::DynamicImage::ImageRgba8(img).to_rgb8();
+    let mut out = Vec::with_capacity((width * height) as usize / 6);
+    let mut enc =
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality.clamp(35, 95));
+    enc.encode_image(&rgb).ok()?;
+    Some(out)
 }
 
 /// Stream continuous hardware-encoded Annex-B H.264 of the Windows desktop using AMF/NVENC/QSV/x264.

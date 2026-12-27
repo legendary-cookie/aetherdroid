@@ -18,7 +18,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 license = "Apache-2.0"
 authors = ["AetherDroid Engineering"]
@@ -49,6 +49,10 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 parking_lot = "0.12"
 directories = "5.0"
 tempfile = "3.14"
+tonic = { version = "0.12", default-features = false, features = ["transport", "prost", "codegen"] }
+prost = "0.13"
+bytes = "1.9"
+tokio-stream = "0.1"
 
 [profile.release]
 opt-level = 3
