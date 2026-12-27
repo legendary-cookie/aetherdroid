@@ -4,16 +4,19 @@
 //! CoW storage, resource governor, AFK watchdogs, AetherLink remote companion host,
 //! and exposes a token-authenticated `127.0.0.1` REST API + desktop management UI.
 
-use aetherdroid_automation::MacroScript;
+use aetherdroid_automation::{
+    verify_plugin_sandbox, MacroScript, PluginManifest, PluginPermission,
+};
 use aetherdroid_backend::{
-    adb_gpu_info, adb_screencap_png, adb_send_touch, install_android_package, BackendProbe,
-    RunningAospInstance, RunningQemuInstance,
+    adb_gfxinfo, adb_gpu_info, adb_push_file, adb_screencap_png, adb_send_key, adb_send_touch,
+    adb_set_clipboard, install_android_package, BackendProbe, RunningAospInstance,
+    RunningQemuInstance,
 };
 use aetherdroid_core::{
     BackendKind, GlobalConfig, InstanceConfig, InstanceMetrics, InstanceState, OperatingMode,
     SystemImage,
 };
-use aetherdroid_governor::HostResources;
+use aetherdroid_governor::{sample_system_profile, HostResources};
 use aetherdroid_input::{KeymapProfile, TouchEvent};
 use aetherdroid_link::{AetherLinkService, LinkConfig, LinkRole, StreamQualityProfile};
 use aetherdroid_security::{validate_loopback_bind, ApiAuthToken, AuditLogger};
@@ -100,7 +103,7 @@ impl LiveRuntime {
 }
 
 struct DaemonState {
-    config: GlobalConfig,
+    config: RwLock<GlobalConfig>,
     token: ApiAuthToken,
     audit: AuditLogger,
     storage: StorageManager,
@@ -109,11 +112,12 @@ struct DaemonState {
     runtimes: RwLock<BTreeMap<Uuid, LiveRuntime>>,
     keymaps: RwLock<Vec<KeymapProfile>>,
     macros: RwLock<Vec<MacroScript>>,
+    plugins: RwLock<Vec<PluginManifest>>,
 }
 
 impl DaemonState {
     fn instances_file(&self) -> PathBuf {
-        self.config.data_dir.join("instances.json")
+        self.config.read().data_dir.join("instances.json")
     }
 
     fn save_instances(&self) -> anyhow::Result<()> {
@@ -252,16 +256,11 @@ async fn health_handler() -> Json<serde_json::Value> {
 async fn host_handler(State(state): State<Arc<DaemonState>>) -> Json<serde_json::Value> {
     let host = HostResources::probe();
     let probe = BackendProbe::detect();
-    let max_balanced = host.estimate_max_instances(
-        4096,
-        state.config.host_reserved_ram_mb,
-        OperatingMode::Balanced,
-    );
-    let max_multi = host.estimate_max_instances(
-        2048,
-        state.config.host_reserved_ram_mb,
-        OperatingMode::MultiInstance,
-    );
+    let cfg = state.config.read().clone();
+    let max_balanced =
+        host.estimate_max_instances(4096, cfg.host_reserved_ram_mb, OperatingMode::Balanced);
+    let max_multi =
+        host.estimate_max_instances(2048, cfg.host_reserved_ram_mb, OperatingMode::MultiInstance);
     let daemon_pid = std::process::id();
     let mut sys = System::new();
     sys.refresh_processes(ProcessesToUpdate::Some(&[Pid::from_u32(daemon_pid)]), true);
@@ -282,8 +281,9 @@ async fn host_handler(State(state): State<Arc<DaemonState>>) -> Json<serde_json:
         "aetherlink": state.link.config(),
         "security": {
             "loopback_only": true,
-            "telemetry_enabled": state.config.telemetry_enabled,
+            "telemetry_enabled": cfg.telemetry_enabled,
             "root_default": false,
+            "cors_localhost_only": true,
         }
     }))
 }
@@ -920,6 +920,192 @@ async fn link_logs(State(state): State<Arc<DaemonState>>) -> Json<serde_json::Va
     Json(serde_json::to_value(state.link.recent_logs()).unwrap())
 }
 
+#[derive(Deserialize)]
+struct KeyReq {
+    keycode: u32,
+}
+
+#[derive(Deserialize)]
+struct ClipboardReq {
+    text: String,
+}
+
+#[derive(Deserialize)]
+struct FilePushReq {
+    local_path: PathBuf,
+    remote_path: String,
+}
+
+#[derive(Deserialize)]
+struct PluginValidateReq {
+    manifest: PluginManifest,
+    granted: Vec<PluginPermission>,
+}
+
+async fn send_key_handler(
+    State(state): State<Arc<DaemonState>>,
+    AxumPath(id): AxumPath<Uuid>,
+    Json(req): Json<KeyReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let pair = state.runtimes.read().get(&id).and_then(|r| r.adb_pair());
+    let Some((adb_bin, serial)) = pair else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "instance not running on ADB-capable backend" })),
+        ));
+    };
+    adb_send_key(&adb_bin, &serial, req.keycode).map_err(|e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
+    Ok(Json(
+        serde_json::json!({ "ok": true, "keycode": req.keycode }),
+    ))
+}
+
+async fn clipboard_handler(
+    State(state): State<Arc<DaemonState>>,
+    AxumPath(id): AxumPath<Uuid>,
+    Json(req): Json<ClipboardReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let pair = state.runtimes.read().get(&id).and_then(|r| r.adb_pair());
+    let Some((adb_bin, serial)) = pair else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "instance not running" })),
+        ));
+    };
+    adb_set_clipboard(&adb_bin, &serial, &req.text).map_err(|e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn push_file_handler(
+    State(state): State<Arc<DaemonState>>,
+    AxumPath(id): AxumPath<Uuid>,
+    Json(req): Json<FilePushReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let pair = state.runtimes.read().get(&id).and_then(|r| r.adb_pair());
+    let Some((adb_bin, serial)) = pair else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "instance not running" })),
+        ));
+    };
+    let out = adb_push_file(&adb_bin, &serial, &req.local_path, &req.remote_path).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
+    Ok(Json(serde_json::json!({ "ok": true, "output": out })))
+}
+
+async fn gfxinfo_handler(
+    State(state): State<Arc<DaemonState>>,
+    AxumPath((id, pkg)): AxumPath<(Uuid, String)>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let pair = state.runtimes.read().get(&id).and_then(|r| r.adb_pair());
+    let Some((adb_bin, serial)) = pair else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "instance not running" })),
+        ));
+    };
+    let info = adb_gfxinfo(&adb_bin, &serial, &pkg).map_err(|e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
+    Ok(Json(info))
+}
+
+async fn profiler_handler(State(state): State<Arc<DaemonState>>) -> Json<serde_json::Value> {
+    let count = state.instances.read().len().max(1);
+    let snap = sample_system_profile(std::process::id(), count);
+    Json(serde_json::to_value(snap).unwrap())
+}
+
+async fn get_settings(State(state): State<Arc<DaemonState>>) -> Json<GlobalConfig> {
+    Json(state.config.read().clone())
+}
+
+async fn update_settings(
+    State(state): State<Arc<DaemonState>>,
+    Json(new_cfg): Json<GlobalConfig>,
+) -> Json<GlobalConfig> {
+    *state.config.write() = new_cfg.clone();
+    state
+        .audit
+        .record("api", "settings_update", "global", true, "updated");
+    Json(new_cfg)
+}
+
+async fn list_plugins(State(state): State<Arc<DaemonState>>) -> Json<Vec<PluginManifest>> {
+    Json(state.plugins.read().clone())
+}
+
+async fn validate_plugin_handler(
+    State(state): State<Arc<DaemonState>>,
+    Json(req): Json<PluginValidateReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    verify_plugin_sandbox(&req.manifest, &req.granted).map_err(|e| {
+        state.audit.record(
+            "api",
+            "plugin_reject",
+            &req.manifest.id,
+            false,
+            &e.to_string(),
+        );
+        (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "allowed": false, "error": e.to_string() })),
+        )
+    })?;
+    state.plugins.write().push(req.manifest.clone());
+    state.audit.record(
+        "api",
+        "plugin_register",
+        &req.manifest.id,
+        true,
+        "sandbox ok",
+    );
+    Ok(Json(
+        serde_json::json!({ "allowed": true, "id": req.manifest.id }),
+    ))
+}
+
+async fn audit_tail_handler(State(state): State<Arc<DaemonState>>) -> Json<serde_json::Value> {
+    let p = state.config.read().data_dir.join("audit.jsonl");
+    let lines: Vec<String> = fs::read_to_string(p)
+        .unwrap_or_default()
+        .lines()
+        .rev()
+        .take(50)
+        .map(String::from)
+        .collect();
+    Json(serde_json::json!({ "entries": lines }))
+}
+
+async fn bootstrap_status_handler() -> Json<serde_json::Value> {
+    let probe = BackendProbe::detect();
+    Json(serde_json::json!({
+        "whpx_available": probe.whpx_available,
+        "aosp_sdk_installed": probe.aosp_sdk_root.is_some(),
+        "emulator_ready": probe.aosp_emulator_path.is_some(),
+        "adb_ready": probe.adb_path.is_some(),
+        "estimated_full_download_mb": 1450,
+        "recommended_backend": probe.recommended_backend,
+    }))
+}
+
 async fn link_quality(Json(req): Json<QualityReq>) -> Json<StreamQualityProfile> {
     Json(StreamQualityProfile::adapt(req.rtt_ms, req.packet_loss))
 }
@@ -964,7 +1150,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let state = Arc::new(DaemonState {
-        config: cfg,
+        config: RwLock::new(cfg),
         token,
         audit,
         storage,
@@ -973,11 +1159,26 @@ async fn main() -> anyhow::Result<()> {
         runtimes: RwLock::new(BTreeMap::new()),
         keymaps: RwLock::new(vec![KeymapProfile::default_fps_profile()]),
         macros: RwLock::new(Vec::new()),
+        plugins: RwLock::new(Vec::new()),
     });
+
+    let cors = CorsLayer::new()
+        .allow_origin([
+            format!("http://127.0.0.1:{}", args.port).parse().unwrap(),
+            format!("http://localhost:{}", args.port).parse().unwrap(),
+        ])
+        .allow_methods(tower_http::cors::Any)
+        .allow_headers(tower_http::cors::Any);
 
     let mut app = Router::new()
         .route("/api/v1/health", get(health_handler))
         .route("/api/v1/host", get(host_handler))
+        .route("/api/v1/profiler", get(profiler_handler))
+        .route("/api/v1/settings", get(get_settings).post(update_settings))
+        .route("/api/v1/plugins", get(list_plugins))
+        .route("/api/v1/plugins/validate", post(validate_plugin_handler))
+        .route("/api/v1/audit", get(audit_tail_handler))
+        .route("/api/v1/bootstrap/status", get(bootstrap_status_handler))
         .route("/api/v1/whpx/selftest", post(whpx_selftest))
         .route(
             "/api/v1/instances",
@@ -992,7 +1193,11 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/v1/instances/{id}/trim", post(trim_instance))
         .route("/api/v1/instances/{id}/screen.png", get(screen_png))
         .route("/api/v1/instances/{id}/gpu", get(gpu_info))
+        .route("/api/v1/instances/{id}/gfxinfo/{pkg}", get(gfxinfo_handler))
         .route("/api/v1/instances/{id}/touch", post(send_touch))
+        .route("/api/v1/instances/{id}/key", post(send_key_handler))
+        .route("/api/v1/instances/{id}/clipboard", post(clipboard_handler))
+        .route("/api/v1/instances/{id}/files", post(push_file_handler))
         .route(
             "/api/v1/instances/{id}/install-apk",
             post(install_apk_handler),
@@ -1015,7 +1220,7 @@ async fn main() -> anyhow::Result<()> {
             state.clone(),
             auth_middleware,
         ))
-        .layer(CorsLayer::permissive())
+        .layer(cors)
         .with_state(state.clone());
 
     if let Some(ui_dir) = args.ui_dir {

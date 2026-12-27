@@ -10,13 +10,20 @@ $stage = Join-Path $OutDir "aetherdroid-$Version-windows-x86_64"
 $zipPath = Join-Path $OutDir "aetherdroid-$Version-windows-x86_64-portable.zip"
 
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
-New-Item -ItemType Directory -Force -Path "$stage\bin", "$stage\ui\dist", "$stage\docs" | Out-Null
+New-Item -ItemType Directory -Force -Path "$stage\bin", "$stage\ui\dist", "$stage\docs", "$stage\scripts", "$stage\companion" | Out-Null
 
 $release = Join-Path $root "target\release"
 Copy-Item (Join-Path $release "aetherdroidd.exe") "$stage\bin\"
 Copy-Item (Join-Path $release "aetherdroid.exe") "$stage\bin\"
 Copy-Item (Join-Path $root "ui\dist\index.html") "$stage\ui\dist\"
-foreach ($doc in @("README.md", "ARCHITECTURE.md", "SECURITY.md", "BENCHMARKS.md", "LICENSE_AUDIT.md")) {
+if (Test-Path "$PSScriptRoot\bootstrap_runtime.ps1") {
+    Copy-Item "$PSScriptRoot\bootstrap_runtime.ps1" "$stage\scripts\"
+}
+$linkApk = Join-Path $root "aetherlink-android\app\build\outputs\apk\debug\app-debug.apk"
+if (Test-Path $linkApk) {
+    Copy-Item $linkApk "$stage\companion\AetherLink-$Version.apk"
+}
+foreach ($doc in @("README.md", "ARCHITECTURE.md", "SECURITY.md", "BENCHMARKS.md", "LICENSE_AUDIT.md", "IMPLEMENTATION_AUDIT.md", "DESIGN_SYSTEM.md", "AETHERLINK_ARCHITECTURE.md", "APK_TEST_MATRIX.md", "DEPENDENCIES.md")) {
     $p = Join-Path $root $doc
     if (Test-Path $p) { Copy-Item $p "$stage\docs\" }
 }

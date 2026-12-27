@@ -391,6 +391,98 @@ fn adb_shell_trim(adb_bin: &Path, serial: &str, args: &[&str]) -> String {
         .unwrap_or_default()
 }
 
+/// Inject an Android keyevent (e.g. HOME=3, BACK=4, ENTER=66) via loopback ADB.
+pub fn adb_send_key(adb_bin: &Path, serial: &str, keycode: u32) -> Result<()> {
+    let out = Command::new(adb_bin)
+        .args([
+            "-s",
+            serial,
+            "shell",
+            "input",
+            "keyevent",
+            &keycode.to_string(),
+        ])
+        .output()?;
+    if !out.status.success() {
+        return Err(BackendError::AdbFailed(
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Push a host file into `/sdcard/Download/` inside the guest via loopback ADB.
+pub fn adb_push_file(adb_bin: &Path, serial: &str, local: &Path, remote: &str) -> Result<String> {
+    if remote.contains("..") {
+        return Err(BackendError::Package(
+            "remote path cannot contain `..`".into(),
+        ));
+    }
+    let out = Command::new(adb_bin)
+        .args(["-s", serial, "push", &local.to_string_lossy(), remote])
+        .output()?;
+    if !out.status.success() {
+        return Err(BackendError::AdbFailed(
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// Synchronize text into the guest input/clipboard via `adb shell cmd clipboard` or `input text`.
+pub fn adb_set_clipboard(adb_bin: &Path, serial: &str, text: &str) -> Result<()> {
+    let safe = text.replace('\'', "");
+    let _ = Command::new(adb_bin)
+        .args([
+            "-s",
+            serial,
+            "shell",
+            "cmd",
+            "clipboard",
+            "set",
+            "text",
+            &safe,
+        ])
+        .output()?;
+    Ok(())
+}
+
+/// Query real Android rendering frame-time percentiles (`dumpsys gfxinfo <pkg>`) for graphics validation.
+pub fn adb_gfxinfo(adb_bin: &Path, serial: &str, package: &str) -> Result<serde_json::Value> {
+    let raw = adb_shell_trim(adb_bin, serial, &["dumpsys", "gfxinfo", package]);
+    let mut total_frames: Option<u64> = None;
+    let mut janky_frames: Option<u64> = None;
+    let mut p50: Option<String> = None;
+    let mut p90: Option<String> = None;
+    let mut p95: Option<String> = None;
+    let mut p99: Option<String> = None;
+    for line in raw.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("Total frames rendered:") {
+            total_frames = rest.trim().parse().ok();
+        } else if let Some(rest) = t.strip_prefix("Janky frames:") {
+            janky_frames = rest.split_whitespace().next().and_then(|s| s.parse().ok());
+        } else if let Some(rest) = t.strip_prefix("50th percentile:") {
+            p50 = Some(rest.trim().to_string());
+        } else if let Some(rest) = t.strip_prefix("90th percentile:") {
+            p90 = Some(rest.trim().to_string());
+        } else if let Some(rest) = t.strip_prefix("95th percentile:") {
+            p95 = Some(rest.trim().to_string());
+        } else if let Some(rest) = t.strip_prefix("99th percentile:") {
+            p99 = Some(rest.trim().to_string());
+        }
+    }
+    Ok(serde_json::json!({
+        "package": package,
+        "total_frames": total_frames,
+        "janky_frames": janky_frames,
+        "p50": p50,
+        "p90": p90,
+        "p95": p95,
+        "p99": p99,
+    }))
+}
+
 /// Build the exact `qemu-system-x86_64` argument vector for a WHPX-accelerated Android instance.
 pub fn build_qemu_whpx_args(
     cfg: &InstanceConfig,

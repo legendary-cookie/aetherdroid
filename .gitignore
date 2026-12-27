@@ -3,5 +3,8 @@
 /runtime
 /test-apks
 /benchmarks/results
+/aetherlink-android/.gradle
+/aetherlink-android/app/build
+/aetherlink-android/local.properties
 *.log
 .aetherdroid-data/

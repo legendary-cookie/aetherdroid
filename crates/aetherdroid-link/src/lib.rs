@@ -14,7 +14,7 @@ use parking_lot::RwLock;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -171,6 +171,7 @@ pub struct AetherLinkService {
     pending: RwLock<Option<PendingPairing>>,
     devices: RwLock<BTreeMap<Uuid, PairedDevice>>,
     seen_nonces: RwLock<HashSet<String>>,
+    rate_windows: RwLock<HashMap<Uuid, VecDeque<DateTime<Utc>>>>,
     logs: RwLock<Vec<LinkAccessLog>>,
 }
 
@@ -181,6 +182,7 @@ impl AetherLinkService {
             pending: RwLock::new(None),
             devices: RwLock::new(BTreeMap::new()),
             seen_nonces: RwLock::new(HashSet::new()),
+            rate_windows: RwLock::new(HashMap::new()),
             logs: RwLock::new(Vec::new()),
         }
     }
@@ -293,6 +295,22 @@ impl AetherLinkService {
         if dev.revoked || Utc::now() > dev.expires_at {
             self.log(Some(dev.device_id), action, false, "revoked or expired");
             return Err(LinkError::Unauthorized);
+        }
+
+        // Enforce sliding-window per-device rate limit (60s window)
+        {
+            let now = Utc::now();
+            let cutoff = now - Duration::seconds(60);
+            let mut windows = self.rate_windows.write();
+            let q = windows.entry(dev.device_id).or_default();
+            while q.front().is_some_and(|t| *t < cutoff) {
+                q.pop_front();
+            }
+            if q.len() >= cfg.max_requests_per_min as usize {
+                self.log(Some(dev.device_id), action, false, "rate limit exceeded");
+                return Err(LinkError::RateLimited);
+            }
+            q.push_back(now);
         }
 
         if mode == AccessMode::FullDesktopMode

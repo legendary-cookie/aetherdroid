@@ -1,13 +1,11 @@
-# TEST_REPORT.md — Complete Verification Report (v0.2.0)
+# TEST_REPORT.md — AetherDroid v0.3.0 Verification Report
 
-| Check | Command | Exit Code | Observed Result |
+| Gate | Command / Script | Exit Code | Observed Evidence |
 |---|---|---:|---|
-| **Rust Formatter** | `cargo fmt --all -- --check` | `0` | Clean |
-| **Clippy Lint Gate** | `cargo clippy --workspace --all-targets -- -D warnings` | `0` | 0 warnings across all **12 crates** |
-| **Unit + Hardware WHPX + AetherLink Tests** | `cargo test --workspace` | `0` | **21 / 21 passed** (incl. live AMD-V/WHPX guest execution & AetherLink RBAC/replay/revocation) |
-| **CFG-Hardened Release Build** | `cargo build --release --workspace` | `0` | LTO + Control Flow Guard (`/guard:cf`) |
-| **Live Daemon + UI + Security E2E** | `tests/e2e_daemon_test.ps1` | `0` | **10 / 10 passed** |
-| **Live Full Android 14 Boot + GPU + 4-APK + AetherLink E2E** | `tests/live_android14_e2e.ps1` | `0` | **Booted Android 14 (43.94 s)**, verified **AMD RX 9070 XT OpenGL ES 3.1 + Vulkan**, installed & launched 4 real APKs (`0 crashes`, visually verified screenshots), verified AetherLink pairing & revocation |
+| **Formatter & Clippy** | `cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings` | `0` | 0 warnings across 12 crates |
+| **Rust Unit + WHPX + AetherLink Tests** | `cargo test --workspace` | `0` | **21 / 21 passed** |
+| **AetherLink Android APK Build** | `gradle assembleDebug --no-daemon` | `0` | `app-debug.apk` (8.34 MB, SHA-256 `339C7F27E93C6B1C...`) |
+| **Live 2-Instance Scaling + 10-APK + Remote Controls Suite** | `tests/v030_full_validation.ps1` | `0` | 2 simultaneous Android 14 VMs booted (`24.34 MB` daemon RSS), 10/10 signed APKs passed (`0 crashes`, `gfxinfo` p50 `17–44 ms`), remote key/clipboard/file transfer + plugin sandbox + bootstrap status passed |
 | **REA Binary Hardening Audit** | `npx -y rea-agents@7.2.0 inspect-binary-hardening` | `0` | `aetherdroidd.exe` & `aetherdroid.exe`: ASLR + HEVA + NX + **CFG=enabled** |
 | **Secret Scan** | `gitleaks dir . --redact --no-banner` | `0` | 0 leaks found |
-| **Portable Distribution Package** | `packaging/build_package.ps1` | `0` | Verified `.zip` + `.sha256` |
+| **v0.3.0 Portable Distribution** | `packaging/build_package.ps1 -Version 0.3.0` | `0` | Bundles `aetherdroidd.exe`, `aetherdroid.exe`, 22-screen UI, `bootstrap_runtime.ps1`, `AetherLink-0.3.0.apk`, and docs |

@@ -231,38 +231,38 @@
 
     <!-- 17. Plugin Manager -->
     <section class="screen" data-screen="plugins">
-      <div class="page-head"><div><h1>17. Plugin Manager</h1><p>Explicit permission-sandboxed automation plugins (ReadScreen, SendInput, ManageApps, WebhookNotify).</p></div></div>
-      <div class="panel"><p class="muted">Untrusted plugins are validated against user-granted permissions before execution; ungranted capabilities fail closed.</p></div>
+      <div class="page-head"><div><h1>17. Plugin Manager</h1><p>Explicit permission-sandboxed automation plugins (ReadScreen, SendInput, ManageApps, WebhookNotify).</p></div><button class="primary" onclick="testPluginSandbox()">Validate Sample Plugin</button></div>
+      <div class="panel"><pre id="pluginsJson">Click "Validate Sample Plugin" or connect token to inspect registered sandboxed plugins.</pre></div>
     </section>
 
     <!-- 18. Network Configuration -->
     <section class="screen" data-screen="network">
-      <div class="page-head"><div><h1>18. Network Configuration</h1><p>Loopback-only ADB isolation, per-instance virtual networking, and STUN/TURN relay settings.</p></div></div>
-      <div class="panel"><p class="muted">Default policy enforces <code>127.0.0.1</code> for both management API and ADB forwarding. Wildcard <code>0.0.0.0</code> binds are rejected unless explicitly authorized.</p></div>
+      <div class="page-head"><div><h1>18. Network Configuration</h1><p>Loopback-only ADB isolation, CORS localhost restriction, and STUN/TURN relay settings.</p></div></div>
+      <div class="panel"><pre id="netJson">Loading live network & loopback policy...</pre></div>
     </section>
 
     <!-- 19. Advanced Settings -->
     <section class="screen" data-screen="settings">
-      <div class="page-head"><div><h1>19. Advanced Settings</h1><p>Daemon persistence, host resource reservations, graphics fallback order, and theme customization.</p></div></div>
-      <div class="panel"><p class="muted">All advanced settings remain unlocked — zero features hidden behind paywalls or forced accounts.</p></div>
+      <div class="page-head"><div><h1>19. Advanced Settings</h1><p>Live persistent global configuration (daemon persistence, host reservations, privacy).</p></div><button onclick="loadSettings()">Reload Settings</button></div>
+      <div class="panel"><pre id="settingsJson">Connect token to inspect global settings.</pre></div>
     </section>
 
     <!-- 20. Security & Permissions -->
     <section class="screen" data-screen="security">
-      <div class="page-head"><div><h1>20. Security & Permissions</h1><p>CFG-hardened binaries, 256-bit bearer auth, shared-folder ACL boundaries, and local audit log.</p></div></div>
-      <div class="panel"><pre id="secJson">ASLR: enabled | High-Entropy VA: enabled | NX/DEP: enabled | Control Flow Guard (CFG): enabled | Telemetry: disabled | Ads: none</pre></div>
+      <div class="page-head"><div><h1>20. Security & Permissions</h1><p>CFG-hardened binaries, 256-bit bearer auth, localhost CORS, shared-folder ACLs, and live local audit log.</p></div><button onclick="loadAudit()">Refresh Audit Log</button></div>
+      <div class="panel"><pre id="secJson">ASLR: enabled | High-Entropy VA: enabled | NX/DEP: enabled | Control Flow Guard (CFG): enabled | CORS: localhost-only | Telemetry: disabled</pre><pre id="auditJson" style="margin-top:8px">Click "Refresh Audit Log" to view recent security events.</pre></div>
     </section>
 
     <!-- 21. Diagnostics & Logs -->
     <section class="screen" data-screen="diagnostics">
-      <div class="page-head"><div><h1>21. Diagnostics & Logs</h1><p>Live WHPX hardware virtualization self-test and AetherLink access audit logs.</p></div><button class="primary" onclick="runWhpxSelftest()">Run WHPX Self-Test</button></div>
-      <div class="panel"><pre id="diagOut">Click "Run WHPX Self-Test" to execute a live x86_64 guest inside WinHvPlatform.dll.</pre></div>
+      <div class="page-head"><div><h1>21. Diagnostics & Logs</h1><p>Live WHPX hardware virtualization self-test and multi-process resource profiler.</p></div><div class="toolbar-row"><button class="primary" onclick="runWhpxSelftest()">Run WHPX Self-Test</button><button onclick="loadProfiler()">Run Process Profiler</button></div></div>
+      <div class="panel"><pre id="diagOut">Click "Run WHPX Self-Test" or "Run Process Profiler".</pre></div>
     </section>
 
     <!-- 22. Update Manager -->
     <section class="screen" data-screen="updates">
-      <div class="page-head"><div><h1>22. Update Manager</h1><p>Separated runtime component updates, SHA-256 verification, and clean rollback support.</p></div></div>
-      <div class="panel"><p class="muted">Current release: <strong>AetherDroid v0.1.0</strong> (portable + reproducible Cargo build). Android system images and host binaries update independently.</p></div>
+      <div class="page-head"><div><h1>22. Update & Runtime Bootstrap Manager</h1><p>Separated runtime dependency detection, SHA-256 verification, and clean rollback/repair.</p></div><button class="primary" onclick="loadBootstrap()">Check Runtime Status</button></div>
+      <div class="panel"><pre id="bootstrapJson">Click "Check Runtime Status" to inspect AOSP WHPX emulator, ADB, and Android 14 image readiness.</pre></div>
     </section>
   </main>
 
@@ -441,6 +441,31 @@
       const r = await fetch('/api/v1/whpx/selftest', { method: 'POST', headers: hdrs() }).then(x => x.json());
       document.getElementById('diagOut').textContent = JSON.stringify(r, null, 2);
       openScreen('diagnostics');
+    }
+    async function loadProfiler() {
+      const r = await fetch('/api/v1/profiler', { headers: hdrs() }).then(x => x.json());
+      document.getElementById('diagOut').textContent = JSON.stringify(r, null, 2);
+      document.getElementById('perfJson').textContent = JSON.stringify(r, null, 2);
+    }
+    async function loadSettings() {
+      const r = await fetch('/api/v1/settings', { headers: hdrs() }).then(x => x.json());
+      document.getElementById('settingsJson').textContent = JSON.stringify(r, null, 2);
+      document.getElementById('netJson').textContent = JSON.stringify({ daemon_bind: r.daemon_bind, daemon_port: r.daemon_port, cors_localhost_only: true, adb_loopback_enforced: true }, null, 2);
+    }
+    async function loadAudit() {
+      const r = await fetch('/api/v1/audit', { headers: hdrs() }).then(x => x.json());
+      document.getElementById('auditJson').textContent = (r.entries || []).join('\n') || 'No audit entries yet.';
+    }
+    async function loadBootstrap() {
+      const r = await fetch('/api/v1/bootstrap/status', { headers: hdrs() }).then(x => x.json());
+      document.getElementById('bootstrapJson').textContent = JSON.stringify(r, null, 2);
+    }
+    async function testPluginSandbox() {
+      const r = await fetch('/api/v1/plugins/validate', {
+        method: 'POST', headers: hdrs(),
+        body: JSON.stringify({ manifest: { id: 'afk-helper', name: 'AFK Helper', version: '0.3.0', entrypoint: 'plugin.wasm', requested_permissions: ['read_screen'] }, granted: ['read_screen'] })
+      }).then(x => x.json());
+      document.getElementById('pluginsJson').textContent = JSON.stringify(r, null, 2);
     }
     buildNav();
     if (apiToken) refreshAll();
