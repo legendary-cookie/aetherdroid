@@ -34,7 +34,7 @@ use axum::{
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
-    Json, Router,
+    Extension, Json, Router,
 };
 use clap::Parser;
 use parking_lot::RwLock;
@@ -229,6 +229,97 @@ enum AuthPrincipal {
     LinkDevice(PairedDevice),
 }
 
+#[derive(Clone)]
+struct AuthSessionToken(Option<String>);
+
+/// Centralized HTTP RBAC & instance-isolation check for paired AetherLink devices (P0-01).
+fn check_link_device_http_auth(
+    dev: &PairedDevice,
+    method: &axum::http::Method,
+    path: &str,
+) -> Result<(), (StatusCode, &'static str)> {
+    // 1. Host-admin-only control plane endpoints are never accessible by paired remote devices
+    let host_admin_only = path.starts_with("/api/v1/link/config")
+        || path.starts_with("/api/v1/link/pair")
+        || path.starts_with("/api/v1/link/devices")
+        || path.starts_with("/api/v1/settings")
+        || path.starts_with("/api/v1/plugins")
+        || path.starts_with("/api/v1/audit")
+        || path.starts_with("/api/v1/whpx");
+    if host_admin_only {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "host administrator authorization required",
+        ));
+    }
+
+    // 2. Full Desktop Mode endpoints require explicit per-device desktop authorization
+    if path.starts_with("/api/v1/link/desktop/") && !dev.desktop_authorized {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "paired device is not authorized for Full Desktop Mode",
+        ));
+    }
+
+    // 3. Viewer role is strictly read-only across all endpoints
+    if dev.role == LinkRole::Viewer && *method != axum::http::Method::GET {
+        return Err((StatusCode::FORBIDDEN, "viewer role is read-only"));
+    }
+
+    // 4. Instance-level scoping & Admin-only destructive/administrative actions
+    if let Some(rest) = path.strip_prefix("/api/v1/instances") {
+        let is_admin_only_route = (rest.is_empty() && *method == axum::http::Method::POST)
+            || rest.starts_with("/batch/")
+            || rest.starts_with("/sync/")
+            || *method == axum::http::Method::DELETE
+            || rest.ends_with("/clone")
+            || rest.ends_with("/backup")
+            || rest.ends_with("/config")
+            || rest.ends_with("/mode")
+            || rest.ends_with("/group")
+            || rest.ends_with("/install-apk")
+            || rest.ends_with("/files")
+            || rest.ends_with("/snapshot")
+            || rest.ends_with("/restore");
+
+        if is_admin_only_route && dev.role != LinkRole::Admin {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "admin role required for destructive or administrative instance operations",
+            ));
+        }
+
+        // Enforce `allowed_instances` isolation on every `/api/v1/instances/{uuid}...` route
+        if let Some(seg) = rest.strip_prefix('/').and_then(|s| s.split('/').next()) {
+            if let Ok(target_id) = Uuid::parse_str(seg) {
+                let is_unscoped_admin =
+                    dev.role == LinkRole::Admin && dev.allowed_instances.is_empty();
+                if !is_unscoped_admin && !dev.allowed_instances.contains(&target_id) {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        "paired device is not authorized for this instance",
+                    ));
+                }
+            }
+        }
+    }
+
+    // 5. Window arrangement, macros, keymaps mutations require Admin role
+    if (*method != axum::http::Method::GET)
+        && (path.starts_with("/api/v1/windows/")
+            || path.starts_with("/api/v1/macros")
+            || path.starts_with("/api/v1/keymaps"))
+        && dev.role != LinkRole::Admin
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "admin role required for host management mutation",
+        ));
+    }
+
+    Ok(())
+}
+
 async fn auth_middleware(
     State(state): State<Arc<DaemonState>>,
     headers: HeaderMap,
@@ -246,10 +337,10 @@ async fn auth_middleware(
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "));
 
-    let principal = match bearer {
-        Some(tok) if state.token.verify(tok) => AuthPrincipal::HostAdmin,
+    let (principal, link_tok) = match bearer {
+        Some(tok) if state.token.verify(tok) => (AuthPrincipal::HostAdmin, None),
         Some(tok) => match state.link.verify_session_token(tok) {
-            Some(dev) => AuthPrincipal::LinkDevice(dev),
+            Some(dev) => (AuthPrincipal::LinkDevice(dev), Some(tok.to_string())),
             None => {
                 state.audit.record(
                     "http",
@@ -277,59 +368,22 @@ async fn auth_middleware(
         }
     };
 
-    // Enforce strict RBAC & host-admin boundaries for paired AetherLink devices (fixes C1)
+    // Enforce centralized RBAC & per-instance isolation for paired AetherLink devices (P0-01)
     if let AuthPrincipal::LinkDevice(ref dev) = principal {
-        let host_admin_only = path.starts_with("/api/v1/link/config")
-            || path.starts_with("/api/v1/link/pair")
-            || path.starts_with("/api/v1/link/devices")
-            || path.starts_with("/api/v1/settings")
-            || path.starts_with("/api/v1/plugins")
-            || path.starts_with("/api/v1/audit");
-        if host_admin_only {
+        if let Err((status, reason)) = check_link_device_http_auth(dev, &method, &path) {
             state.audit.record(
                 "aetherlink",
                 "rbac_deny",
                 &path,
                 false,
-                &format!("paired device {} denied host-admin endpoint", dev.device_id),
+                &format!("device {}: {reason}", dev.device_id),
             );
-            return (
-                StatusCode::FORBIDDEN,
-                Json(serde_json::json!({ "error": "host administrator authorization required" })),
-            )
-                .into_response();
-        }
-        if path.starts_with("/api/v1/link/desktop/") && !dev.desktop_authorized {
-            state.audit.record(
-                "aetherlink",
-                "desktop_deny",
-                &path,
-                false,
-                &format!("device {} lacks desktop_authorized", dev.device_id),
-            );
-            return (
-                StatusCode::FORBIDDEN,
-                Json(serde_json::json!({ "error": "paired device is not authorized for Full Desktop Mode" })),
-            )
-                .into_response();
-        }
-        if dev.role == LinkRole::Viewer && method != axum::http::Method::GET {
-            state.audit.record(
-                "aetherlink",
-                "rbac_deny",
-                &path,
-                false,
-                &format!("viewer device {} denied mutating request", dev.device_id),
-            );
-            return (
-                StatusCode::FORBIDDEN,
-                Json(serde_json::json!({ "error": "viewer role is read-only" })),
-            )
-                .into_response();
+            return (status, Json(serde_json::json!({ "error": reason }))).into_response();
         }
     }
 
     req.extensions_mut().insert(principal);
+    req.extensions_mut().insert(AuthSessionToken(link_tok));
     next.run(req).await
 }
 
@@ -423,7 +477,10 @@ fn measure_process_tree(sys: &System, root_pid: u32, adb_port: u16) -> (f32, f64
     (total_cpu, total_mem as f64 / (1024.0 * 1024.0))
 }
 
-async fn list_instances(State(state): State<Arc<DaemonState>>) -> Json<Vec<InstanceView>> {
+async fn list_instances(
+    State(state): State<Arc<DaemonState>>,
+    Extension(principal): Extension<AuthPrincipal>,
+) -> Json<Vec<InstanceView>> {
     let instances = state.instances.read();
     let runtimes = state.runtimes.read();
     let has_running = runtimes.values().any(|rt| rt.pid().is_some());
@@ -434,6 +491,13 @@ async fn list_instances(State(state): State<Arc<DaemonState>>) -> Json<Vec<Insta
 
     let mut out = Vec::with_capacity(instances.len());
     for (id, cfg) in instances.iter() {
+        // Enforce instance visibility isolation for scoped AetherLink devices (P0-01)
+        if let AuthPrincipal::LinkDevice(ref dev) = principal {
+            let unscoped_admin = dev.role == LinkRole::Admin && dev.allowed_instances.is_empty();
+            if !unscoped_admin && !dev.allowed_instances.contains(id) {
+                continue;
+            }
+        }
         let mut metrics = InstanceMetrics::default();
         if let Some(rt) = runtimes.get(id) {
             metrics.state = rt.state;
@@ -1646,6 +1710,7 @@ async fn ping_handler() -> Json<serde_json::Value> {
 
 async fn stream_instance_h264(
     State(state): State<Arc<DaemonState>>,
+    Extension(sess_tok): Extension<AuthSessionToken>,
     AxumPath(id): AxumPath<Uuid>,
     Query(q): Query<StreamQuery>,
 ) -> Response {
@@ -1657,7 +1722,32 @@ async fn stream_instance_h264(
         )
             .into_response();
     };
-    let body = stream::stream_android_h264(adb_bin, serial, q.bitrate.unwrap_or(6_000_000), q.size);
+    let st_chk = state.clone();
+    let tok_chk = sess_tok.0;
+    let is_still_authorized: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+        match &tok_chk {
+            None => true, // Local HostAdmin API token
+            Some(t) => {
+                if !st_chk.link.config().enabled {
+                    return false;
+                }
+                match st_chk.link.verify_session_token(t) {
+                    Some(dev) => {
+                        (dev.role == LinkRole::Admin && dev.allowed_instances.is_empty())
+                            || dev.allowed_instances.contains(&id)
+                    }
+                    None => false,
+                }
+            }
+        }
+    });
+    let body = stream::stream_android_h264(
+        adb_bin,
+        serial,
+        q.bitrate.unwrap_or(6_000_000),
+        q.size,
+        is_still_authorized,
+    );
     (
         [
             (header::CONTENT_TYPE, "video/h264"),
@@ -1708,6 +1798,7 @@ async fn screen_jpg(
 
 async fn desktop_stream_h264(
     State(state): State<Arc<DaemonState>>,
+    Extension(sess_tok): Extension<AuthSessionToken>,
     Query(q): Query<StreamQuery>,
 ) -> Response {
     let cfg = state.link.config();
@@ -1740,7 +1831,22 @@ async fn desktop_stream_h264(
     let h = q.height.unwrap_or(720);
     let fps = q.fps.unwrap_or(30);
     let mbps = (q.bitrate.unwrap_or(6_000_000) / 1_000_000).max(1);
-    match stream::stream_desktop_h264(w, h, fps, mbps, ox, oy, src_sz) {
+    let st_chk = state.clone();
+    let tok_chk = sess_tok.0;
+    let is_still_authorized: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+        let c = st_chk.link.config();
+        if !c.enabled || !c.full_desktop_mode_authorized {
+            return false;
+        }
+        match &tok_chk {
+            None => true,
+            Some(t) => st_chk
+                .link
+                .verify_session_token(t)
+                .is_some_and(|dev| dev.desktop_authorized),
+        }
+    });
+    match stream::stream_desktop_h264(w, h, fps, mbps, ox, oy, src_sz, is_still_authorized) {
         Some(body) => (
             [
                 (header::CONTENT_TYPE, "video/h264"),
@@ -1802,6 +1908,159 @@ async fn desktop_click_handler(
         .await
         .unwrap_or(false);
     Json(serde_json::json!({ "ok": ok, "x": x, "y": y })).into_response()
+}
+
+#[derive(Deserialize)]
+struct DesktopInputReq {
+    monitor: Option<usize>,
+    action: String, // "left_click" | "right_click" | "double_click" | "scroll" | "drag" | "keys"
+    nx: Option<f32>,
+    ny: Option<f32>,
+    nx2: Option<f32>,
+    ny2: Option<f32>,
+    #[serde(alias = "delta")]
+    wheel_delta: Option<i32>,
+    text: Option<String>,
+    #[serde(alias = "key")]
+    hotkey: Option<String>,
+}
+
+fn is_valid_desktop_mouse_action(action: &str) -> bool {
+    matches!(
+        action,
+        "left_click" | "right_click" | "double_click" | "scroll" | "drag"
+    )
+}
+
+async fn desktop_input_handler(
+    State(state): State<Arc<DaemonState>>,
+    Json(req): Json<DesktopInputReq>,
+) -> Response {
+    let cfg = state.link.config();
+    if !cfg.enabled || !cfg.full_desktop_mode_authorized {
+        state.audit.record(
+            "aetherlink",
+            "desktop_input",
+            "host",
+            false,
+            "full desktop mode not explicitly authorized",
+        );
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Full Desktop Mode not authorized" })),
+        )
+            .into_response();
+    }
+    if req.action == "keys" {
+        if req.text.is_none() && req.hotkey.is_none() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "keys action requires text or hotkey" })),
+            )
+                .into_response();
+        }
+        let ok = tokio::task::spawn_blocking(move || {
+            stream::desktop_send_keys(req.text.as_deref(), req.hotkey.as_deref())
+        })
+        .await
+        .unwrap_or(false);
+        return Json(serde_json::json!({ "ok": ok })).into_response();
+    }
+    // Strictly reject unknown actions (never default unknown action to left_click! — P1-03)
+    if !is_valid_desktop_mouse_action(&req.action) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": format!("unsupported desktop action: {}", req.action) })),
+        )
+            .into_response();
+    }
+    let monitors = stream::list_monitors();
+    let mon = monitors
+        .get(req.monitor.unwrap_or(0))
+        .or_else(|| monitors.first())
+        .cloned();
+    let map_pt = |nx: f32, ny: f32| match &mon {
+        Some(m) => (
+            m.x + (nx.clamp(0.0, 1.0) * m.width as f32) as i32,
+            m.y + (ny.clamp(0.0, 1.0) * m.height as f32) as i32,
+        ),
+        None => (
+            (nx.clamp(0.0, 1.0) * 1920.0) as i32,
+            (ny.clamp(0.0, 1.0) * 1080.0) as i32,
+        ),
+    };
+    let (x, y) = map_pt(req.nx.unwrap_or(0.5), req.ny.unwrap_or(0.5));
+    let (x2, y2) = map_pt(req.nx2.unwrap_or(0.5), req.ny2.unwrap_or(0.5));
+    let act = req.action.clone();
+    let delta = req.wheel_delta.unwrap_or(0);
+    let ok = tokio::task::spawn_blocking(move || {
+        stream::desktop_mouse_action(&act, x, y, x2, y2, delta)
+    })
+    .await
+    .unwrap_or(false);
+    Json(serde_json::json!({ "ok": ok, "x": x, "y": y })).into_response()
+}
+
+async fn batch_restart_handler(
+    State(state): State<Arc<DaemonState>>,
+    Json(req): Json<BatchStartReq>,
+) -> Json<serde_json::Value> {
+    let interval = req.interval_secs.unwrap_or(3).min(60);
+    let mut restarted = 0usize;
+    for (idx, id) in req.ids.into_iter().enumerate() {
+        if idx > 0 && interval > 0 {
+            tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
+        }
+        if restart_instance_handler(State(state.clone()), AxumPath(id))
+            .await
+            .is_ok()
+        {
+            restarted += 1;
+        }
+    }
+    Json(serde_json::json!({ "restarted": restarted }))
+}
+
+async fn backup_instance_handler(
+    State(state): State<Arc<DaemonState>>,
+    AxumPath(id): AxumPath<Uuid>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let backups_dir = state.config.read().data_dir.join("backups");
+    let _ = fs::create_dir_all(&backups_dir);
+    let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+    let out_zip = backups_dir.join(format!("instance_{id}_{ts}.zip"));
+    let st = state.clone();
+    let out_clone = out_zip.clone();
+    // Run recursive archive off Tokio async worker (P1-05)
+    let res =
+        tokio::task::spawn_blocking(move || st.storage.export_instance_backup(id, &out_clone))
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": e.to_string() })),
+                )
+            })?;
+    match res {
+        Ok(bytes) => {
+            state.audit.record(
+                "api",
+                "backup_instance",
+                &id.to_string(),
+                true,
+                &out_zip.display().to_string(),
+            );
+            Ok(Json(serde_json::json!({
+                "ok": true,
+                "path": out_zip.display().to_string(),
+                "bytes": bytes
+            })))
+        }
+        Err(e) => Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )),
+    }
 }
 
 async fn list_monitors_handler() -> Json<Vec<stream::MonitorInfo>> {
@@ -1983,6 +2242,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/v1/instances/{id}/group", post(set_instance_group))
         .route("/api/v1/instances/{id}/mode", post(set_mode))
         .route("/api/v1/instances/{id}/snapshot", post(snapshot_instance))
+        .route(
+            "/api/v1/instances/{id}/backup",
+            post(backup_instance_handler),
+        )
         .route("/api/v1/instances/{id}/trim", post(trim_instance))
         .route("/api/v1/instances/{id}/screen.png", get(screen_png))
         .route("/api/v1/instances/{id}/screen.jpg", get(screen_jpg))
@@ -2011,6 +2274,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/v1/instances/sync/touch", post(sync_touch_handler))
         .route("/api/v1/instances/sync/key", post(sync_key_handler))
         .route("/api/v1/instances/batch/start", post(batch_start_handler))
+        .route(
+            "/api/v1/instances/batch/restart",
+            post(batch_restart_handler),
+        )
         .route("/api/v1/instances/batch/stop", post(batch_stop))
         .route("/api/v1/windows/arrange", post(arrange_windows_handler))
         .route("/api/v1/link/monitors", get(list_monitors_handler))
@@ -2018,6 +2285,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/v1/link/desktop/screen.png", get(desktop_screen_png))
         .route("/api/v1/link/desktop/stream.h264", get(desktop_stream_h264))
         .route("/api/v1/link/desktop/click", post(desktop_click_handler))
+        .route("/api/v1/link/desktop/input", post(desktop_input_handler))
         .route("/api/v1/images", get(list_images))
         .route("/api/v1/keymaps", get(list_keymaps).post(save_keymap))
         .route("/api/v1/macros", get(list_macros).post(save_macro))
@@ -2058,4 +2326,113 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::Method;
+
+    fn sample_dev(role: LinkRole, allowed: Vec<Uuid>, desktop: bool) -> PairedDevice {
+        PairedDevice {
+            device_id: Uuid::new_v4(),
+            device_name: "TestPhone".into(),
+            platform: "android".into(),
+            role,
+            allowed_instances: allowed,
+            desktop_authorized: desktop,
+            token_hash: "deadbeef".into(),
+            paired_at: chrono::Utc::now(),
+            expires_at: chrono::Utc::now() + chrono::Duration::days(7),
+            revoked: false,
+        }
+    }
+
+    #[test]
+    fn http_rbac_enforces_instance_isolation_and_admin_only_destructive_ops() {
+        let allowed_id = Uuid::new_v4();
+        let other_id = Uuid::new_v4();
+        let ctrl = sample_dev(LinkRole::Controller, vec![allowed_id], false);
+
+        // Controller can touch allowed instance
+        assert!(check_link_device_http_auth(
+            &ctrl,
+            &Method::POST,
+            &format!("/api/v1/instances/{allowed_id}/touch")
+        )
+        .is_ok());
+
+        // Controller CANNOT touch or stream an unscoped instance (P0-01)
+        assert!(check_link_device_http_auth(
+            &ctrl,
+            &Method::POST,
+            &format!("/api/v1/instances/{other_id}/touch")
+        )
+        .is_err());
+        assert!(check_link_device_http_auth(
+            &ctrl,
+            &Method::GET,
+            &format!("/api/v1/instances/{other_id}/stream.h264")
+        )
+        .is_err());
+
+        // Controller CANNOT delete, backup, clone, or batch-stop even allowed instances (P0-01)
+        assert!(check_link_device_http_auth(
+            &ctrl,
+            &Method::DELETE,
+            &format!("/api/v1/instances/{allowed_id}")
+        )
+        .is_err());
+        assert!(check_link_device_http_auth(
+            &ctrl,
+            &Method::POST,
+            &format!("/api/v1/instances/{allowed_id}/backup")
+        )
+        .is_err());
+        assert!(
+            check_link_device_http_auth(&ctrl, &Method::POST, "/api/v1/instances/batch/stop")
+                .is_err()
+        );
+
+        // Viewer cannot mutate even allowed instance
+        let viewer = sample_dev(LinkRole::Viewer, vec![allowed_id], false);
+        assert!(check_link_device_http_auth(
+            &viewer,
+            &Method::GET,
+            &format!("/api/v1/instances/{allowed_id}/stream.h264")
+        )
+        .is_ok());
+        assert!(check_link_device_http_auth(
+            &viewer,
+            &Method::POST,
+            &format!("/api/v1/instances/{allowed_id}/touch")
+        )
+        .is_err());
+
+        // Unscoped Admin can delete/backup instances, but NEVER access host-admin config
+        let admin = sample_dev(LinkRole::Admin, vec![], false);
+        assert!(check_link_device_http_auth(
+            &admin,
+            &Method::DELETE,
+            &format!("/api/v1/instances/{other_id}")
+        )
+        .is_ok());
+        assert!(check_link_device_http_auth(&admin, &Method::POST, "/api/v1/link/config").is_err());
+        assert!(
+            check_link_device_http_auth(&admin, &Method::POST, "/api/v1/link/desktop/input")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn desktop_input_strictly_rejects_unknown_mouse_actions() {
+        assert!(is_valid_desktop_mouse_action("left_click"));
+        assert!(is_valid_desktop_mouse_action("right_click"));
+        assert!(is_valid_desktop_mouse_action("double_click"));
+        assert!(is_valid_desktop_mouse_action("scroll"));
+        assert!(is_valid_desktop_mouse_action("drag"));
+        assert!(!is_valid_desktop_mouse_action("key"));
+        assert!(!is_valid_desktop_mouse_action("keys"));
+        assert!(!is_valid_desktop_mouse_action("evil_unknown"));
+    }
 }

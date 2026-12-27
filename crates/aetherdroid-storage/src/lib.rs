@@ -219,7 +219,8 @@ impl StorageManager {
         Ok(())
     }
 
-    /// Export an instance directory (config + overlay metadata) to a portable `.zip` archive.
+    /// Recursively export an instance directory (config, CoW overlay, nested `avd/` userdata,
+    /// and `snapshots/`) to a portable `.zip` archive with normalized relative paths.
     pub fn export_instance_backup(&self, instance_id: Uuid, dest_zip: &Path) -> Result<u64> {
         let dir = self.instance_dir(instance_id);
         let file = File::create(dest_zip)?;
@@ -227,18 +228,65 @@ impl StorageManager {
         let options = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated);
 
-        for entry in fs::read_dir(&dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.is_file() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                zip.start_file(name, options)?;
-                let mut f = File::open(&path)?;
-                std::io::copy(&mut f, &mut zip)?;
+        fn add_dir_recursive(
+            root: &Path,
+            cur: &Path,
+            zip: &mut zip::ZipWriter<File>,
+            options: zip::write::SimpleFileOptions,
+        ) -> Result<()> {
+            for entry in fs::read_dir(cur)? {
+                let entry = entry?;
+                let meta = fs::symlink_metadata(entry.path())?;
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                let path = entry.path();
+                if meta.is_dir() {
+                    add_dir_recursive(root, &path, zip, options)?;
+                } else if meta.is_file() {
+                    let rel = path
+                        .strip_prefix(root)
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    zip.start_file(rel, options)?;
+                    let mut f = File::open(&path)?;
+                    std::io::copy(&mut f, zip)?;
+                }
             }
+            Ok(())
         }
+
+        add_dir_recursive(&dir, &dir, &mut zip, options)?;
         zip.finish()?;
         Ok(fs::metadata(dest_zip)?.len())
+    }
+
+    /// Restore an instance directory from a previously exported `.zip` backup with strict path containment.
+    pub fn restore_instance_backup(&self, instance_id: Uuid, src_zip: &Path) -> Result<usize> {
+        let dir = self.instance_dir(instance_id);
+        fs::create_dir_all(&dir)?;
+        let file = File::open(src_zip)?;
+        let mut archive = zip::ZipArchive::new(file)?;
+        let mut restored = 0usize;
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i)?;
+            let Some(rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+                continue;
+            };
+            let out = dir.join(&rel);
+            if entry.is_dir() {
+                fs::create_dir_all(&out)?;
+            } else {
+                if let Some(parent) = out.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let mut of = File::create(&out)?;
+                std::io::copy(&mut entry, &mut of)?;
+                restored += 1;
+            }
+        }
+        Ok(restored)
     }
 
     /// Measure total disk footprint (bytes) of an instance's overlay + snapshots.
@@ -376,8 +424,24 @@ mod tests {
         assert_eq!(ov2.base_image_id, "android-14-aosp");
 
         let backup = tmp.path().join("backup.zip");
+        // Add nested avd/ userdata file to prove recursive archiving + restoration (P1-05)
+        let avd_dir = mgr.instance_dir(id1).join("avd");
+        fs::create_dir_all(&avd_dir).unwrap();
+        fs::write(
+            avd_dir.join("userdata-qemu.img"),
+            b"android-userdata-payload",
+        )
+        .unwrap();
+
         let zip_bytes = mgr.export_instance_backup(id1, &backup).unwrap();
         assert!(zip_bytes > 0);
+
+        let id3 = Uuid::new_v4();
+        let restored_files = mgr.restore_instance_backup(id3, &backup).unwrap();
+        assert!(restored_files >= 3);
+        let restored_userdata =
+            fs::read(mgr.instance_dir(id3).join("avd").join("userdata-qemu.img")).unwrap();
+        assert_eq!(restored_userdata, b"android-userdata-payload");
     }
 
     #[test]

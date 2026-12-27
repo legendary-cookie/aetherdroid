@@ -1,8 +1,8 @@
-//! AetherDroid v0.5.0 — Native Pure-Rust Windows Desktop Application.
+//! AetherDroid v0.6.0 — Native Pure-Rust Windows Desktop Application.
 //! Built directly to the MuMuPlayer + LDPlayer 3-experience architecture:
-//!   1. Compact Device Manager (default window — zero telemetry gauges, zero fake graphs)
-//!   2. Independent Native OS Emulator Windows (`show_viewport_immediate`, H.264 stream, thin toolbar)
-//!   3. Clean Modal Dialogs (Create Device, 9-Category Device Settings, Arrange Windows, Global Settings) & Tools
+//!   1. Compact Single-Chrome Device Manager (default window — zero duplicate title bars, zero fake telemetry)
+//!   2. Independent Frameless Native OS Emulator Windows (`show_viewport_immediate`, H.264 stream, Fit/1:1/Int/Fill)
+//!   3. Consistent Modal Dialogs (Create Device, 9-Category Device Settings, Arrange Windows, Global Settings) & Tools
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -33,8 +33,87 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use theme::{apply_theme, install_native_fonts, palette, Palette, ThemeMode};
 use widgets::{
-    accent_btn, icon_ghost_btn, icon_square_btn, secondary_btn, segment_btn, setting_row,
+    accent_btn, compact_checkbox, handle_frameless_resize, icon_ghost_btn, icon_square_btn,
+    secondary_btn, segment_btn, setting_row, win_control_btn,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SortBy {
+    Name,
+    Status,
+    Memory,
+}
+
+impl SortBy {
+    fn label(self) -> &'static str {
+        match self {
+            SortBy::Name => "Name",
+            SortBy::Status => "Running first",
+            SortBy::Memory => "Memory",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            SortBy::Name => SortBy::Status,
+            SortBy::Status => SortBy::Memory,
+            SortBy::Memory => SortBy::Name,
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct PersistedUiState {
+    width: f32,
+    height: f32,
+    pos_x: Option<f32>,
+    pos_y: Option<f32>,
+    grid_view: bool,
+    sort_by: String,
+    theme: String,
+}
+
+impl Default for PersistedUiState {
+    fn default() -> Self {
+        Self {
+            width: 920.0,
+            height: 620.0,
+            pos_x: None,
+            pos_y: None,
+            grid_view: false,
+            sort_by: "name".into(),
+            theme: "dark".into(),
+        }
+    }
+}
+
+fn ui_state_path() -> std::path::PathBuf {
+    let base = std::env::var("AETHERDROID_DATA_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            std::env::var("LOCALAPPDATA")
+                .map(|p| std::path::PathBuf::from(p).join("AetherDroid"))
+                .unwrap_or_else(|_| std::path::PathBuf::from(".").join("AetherDroid"))
+        });
+    base.join("ui_state.json")
+}
+
+fn load_ui_state() -> PersistedUiState {
+    std::fs::read_to_string(ui_state_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_ui_state(st: &PersistedUiState) {
+    let path = ui_state_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(st) {
+        let _ = std::fs::write(path, json);
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RailTab {
@@ -100,11 +179,13 @@ struct AetherApp {
     rail: RailTab,
     tool_tab: ToolSubTab,
     grid_view: bool,
+    sort_by: SortBy,
     search_open: bool,
     search_query: String,
     active_group: Option<String>,
     selected_ids: BTreeSet<String>,
     show_notifications: bool,
+    last_saved_ui: Instant,
     brand_tex: Option<TextureHandle>,
     thumb_tex: BTreeMap<String, TextureHandle>,
     desktop_tex: Option<TextureHandle>,
@@ -137,7 +218,22 @@ impl AetherApp {
         let shared = Arc::new(Mutex::new(SharedState::default()));
 
         // Parse optional launch flags (--theme light | --modal create|settings|arrange | --tab tools | --open-emulator <name>)
-        let mut prefs = GlobalPrefs::default();
+        let saved_ui = load_ui_state();
+        let mut prefs = GlobalPrefs {
+            theme: match saved_ui.theme.as_str() {
+                "light" => ThemeMode::Light,
+                "system" => ThemeMode::System,
+                "hc" => ThemeMode::HighContrast,
+                _ => ThemeMode::Dark,
+            },
+            ..Default::default()
+        };
+        let sort_by = match saved_ui.sort_by.as_str() {
+            "status" => SortBy::Status,
+            "memory" => SortBy::Memory,
+            _ => SortBy::Name,
+        };
+        let grid_view = saved_ui.grid_view;
         let mut create_modal = CreateDeviceState::default();
         let mut arrange_modal = ArrangeWindowsState::default();
         let mut rail = RailTab::Devices;
@@ -302,12 +398,14 @@ impl AetherApp {
             shared,
             rail,
             tool_tab,
-            grid_view: false,
+            grid_view,
+            sort_by,
             search_open: false,
             search_query: String::new(),
             active_group: None,
             selected_ids: BTreeSet::new(),
             show_notifications: false,
+            last_saved_ui: Instant::now(),
             brand_tex,
             thumb_tex: BTreeMap::new(),
             desktop_tex: None,
@@ -390,6 +488,43 @@ impl eframe::App for AetherApp {
             self.prefs.font_scale,
             self.prefs.reduced_motion,
         );
+        handle_frameless_resize(ctx);
+
+        // Escape dismisses popovers and lightweight inline dialogs cleanly
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.show_notifications = false;
+            self.rename_modal = None;
+            self.group_modal = None;
+            self.manage_groups_open = false;
+        }
+
+        // Persist window geometry + preferences every 4s (or on close)
+        let closing = ctx.input(|i| i.viewport().close_requested());
+        if closing || self.last_saved_ui.elapsed().as_secs() >= 4 {
+            self.last_saved_ui = Instant::now();
+            let rect = ctx.input(|i| i.viewport().outer_rect);
+            let inner = ctx.screen_rect();
+            let theme_s = match self.prefs.theme {
+                ThemeMode::Light => "light",
+                ThemeMode::System => "system",
+                ThemeMode::HighContrast => "hc",
+                ThemeMode::Dark => "dark",
+            };
+            let sort_s = match self.sort_by {
+                SortBy::Name => "name",
+                SortBy::Status => "status",
+                SortBy::Memory => "memory",
+            };
+            save_ui_state(&PersistedUiState {
+                width: inner.width().max(720.0),
+                height: inner.height().max(480.0),
+                pos_x: rect.map(|r| r.left()),
+                pos_y: rect.map(|r| r.top()),
+                grid_view: self.grid_view,
+                sort_by: sort_s.into(),
+                theme: theme_s.into(),
+            });
+        }
 
         // Snapshot shared state once per frame
         let (
@@ -575,32 +710,32 @@ impl eframe::App for AetherApp {
             }
         }
 
-        // 1. COMPACT TOP HEADER BAR (`44px` — matches media_1798391161765_5ff1bbd9.png)
+        // 1. SINGLE CLEAN 40px FRAMELESS TITLE BAR (No duplicate OS title bar!)
         egui::TopBottomPanel::top("header_bar")
-            .exact_height(44.0)
+            .exact_height(40.0)
             .frame(
                 egui::Frame::new()
                     .fill(p.bg)
                     .stroke(Stroke::new(1.0, p.border))
-                    .inner_margin(egui::Margin::symmetric(14, 6)),
+                    .inner_margin(egui::Margin::symmetric(12, 4)),
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     if let Some(ref tex) = self.brand_tex {
                         ui.add(
                             egui::Image::new(tex)
-                                .fit_to_exact_size(Vec2::splat(24.0))
+                                .fit_to_exact_size(Vec2::splat(22.0))
                                 .corner_radius(CornerRadius::same(5)),
                         );
                     } else {
-                        let (r, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+                        let (r, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
                         paint_icon(ui.painter(), r, Icon::BrandA, p.accent);
                     }
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new("AetherDroid")
                             .strong()
-                            .size(15.5)
+                            .size(14.5)
                             .color(p.text),
                     );
                     if !daemon_online {
@@ -608,7 +743,32 @@ impl eframe::App for AetherApp {
                         ui.label(RichText::new("Connecting…").size(12.0).color(p.warn));
                     }
 
+                    // Native frameless drag-to-move & double-click maximize spacer
+                    let drag_w = (ui.available_width() - 210.0).max(24.0);
+                    let (_dr, drag_resp) =
+                        ui.allocate_exact_size(Vec2::new(drag_w, 30.0), Sense::click_and_drag());
+                    if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    }
+                    if drag_resp.double_clicked() {
+                        let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
+                    }
+
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if win_control_btn(ui, &p, Icon::Close, true, "Close").clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        if win_control_btn(ui, &p, Icon::Maximize, false, "Maximize / Restore")
+                            .clicked()
+                        {
+                            let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
+                        }
+                        if win_control_btn(ui, &p, Icon::Minimize, false, "Minimize").clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                        }
+                        ui.add_space(4.0);
                         if icon_ghost_btn(
                             ui,
                             &p,
@@ -1102,6 +1262,14 @@ impl AetherApp {
                         );
                         ui.close_menu();
                     }
+                    if ui.button("Restart selected").clicked() {
+                        self.spawn_post(
+                            "/api/v1/instances/batch/restart".into(),
+                            Some(json!({ "ids": ids, "interval_secs": self.prefs.batch_interval_secs })),
+                            format!("Restarting {count} device(s)…"),
+                        );
+                        ui.close_menu();
+                    }
                     if ui.button("Stop all running").clicked() {
                         self.spawn_post("/api/v1/instances/batch/stop".into(), None, "Stopping running devices…".into());
                         ui.close_menu();
@@ -1119,6 +1287,17 @@ impl AetherApp {
                 }
                 if icon_ghost_btn(ui, p, Icon::List, !self.grid_view, "List view").clicked() {
                     self.grid_view = false;
+                }
+                if icon_ghost_btn(
+                    ui,
+                    p,
+                    Icon::Sort,
+                    self.sort_by != SortBy::Name,
+                    &format!("Sort: {} (click to cycle)", self.sort_by.label()),
+                )
+                .clicked()
+                {
+                    self.sort_by = self.sort_by.next();
                 }
                 if icon_ghost_btn(ui, p, Icon::Search, self.search_open, "Search devices").clicked() {
                     self.search_open = !self.search_open;
@@ -1154,7 +1333,7 @@ impl AetherApp {
         ui.add_space(12.0);
 
         let q = self.search_query.to_lowercase();
-        let filtered: Vec<&InstanceView> = instances
+        let mut filtered: Vec<&InstanceView> = instances
             .iter()
             .filter(|i| {
                 let q_ok = q.is_empty() || i.config.name.to_lowercase().contains(&q);
@@ -1162,6 +1341,25 @@ impl AetherApp {
                 q_ok && g_ok
             })
             .collect();
+        match self.sort_by {
+            SortBy::Name => filtered.sort_by(|a, b| {
+                a.config
+                    .name
+                    .to_lowercase()
+                    .cmp(&b.config.name.to_lowercase())
+            }),
+            SortBy::Status => filtered.sort_by(|a, b| {
+                is_online(b.metrics.state)
+                    .cmp(&is_online(a.metrics.state))
+                    .then_with(|| {
+                        a.config
+                            .name
+                            .to_lowercase()
+                            .cmp(&b.config.name.to_lowercase())
+                    })
+            }),
+            SortBy::Memory => filtered.sort_by(|a, b| b.config.ram_mb.cmp(&a.config.ram_mb)),
+        }
 
         if filtered.is_empty() {
             ui.add_space(48.0);
@@ -1216,16 +1414,16 @@ impl AetherApp {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    // 1. Multi-select checkbox
+                    // 1. Custom crisp 16x16 multi-select checkbox
                     let mut checked = self.selected_ids.contains(&id);
-                    if ui.checkbox(&mut checked, "").changed() {
+                    if compact_checkbox(ui, p, &mut checked).clicked() {
                         if checked {
                             self.selected_ids.insert(id.clone());
                         } else {
                             self.selected_ids.remove(&id);
                         }
                     }
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
 
                     // 2. Clean 60x40 preview thumbnail or subtle device icon
                     let (trect, tresp) =
@@ -1483,6 +1681,14 @@ impl AetherApp {
                 format!("/api/v1/instances/{id}/snapshot"),
                 Some(json!({ "name": "manual" })),
                 format!("Snapshot created for {}", inst.config.name),
+            );
+            ui.close_menu();
+        }
+        if ui.button("Backup device").clicked() {
+            self.spawn_post(
+                format!("/api/v1/instances/{id}/backup"),
+                None,
+                format!("Backup created for {}", inst.config.name),
             );
             ui.close_menu();
         }
@@ -1898,10 +2104,20 @@ fn main() -> eframe::Result<()> {
             }
         });
 
+    let saved = load_ui_state();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("AetherDroid")
-        .with_inner_size([920.0, 620.0])
+        .with_decorations(false)
+        .with_inner_size([
+            saved.width.clamp(720.0, 1920.0),
+            saved.height.clamp(480.0, 1200.0),
+        ])
         .with_min_inner_size([720.0, 480.0]);
+    if let (Some(x), Some(y)) = (saved.pos_x, saved.pos_y) {
+        if (-50.0..=3000.0).contains(&x) && (-20.0..=1800.0).contains(&y) {
+            viewport = viewport.with_position([x, y]);
+        }
+    }
     if let Some(ic) = icon {
         viewport = viewport.with_icon(Arc::new(ic));
     }

@@ -1,12 +1,14 @@
 package dev.aetherdroid.home
 
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
-import android.graphics.Canvas
+import android.graphics.Canvas as AndroidCanvas
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
@@ -15,14 +17,21 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
@@ -31,16 +40,23 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
@@ -48,60 +64,100 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private val BgDark = Color(0xFF17191E)
-private val SurfaceDark = Color(0xFF22252B)
-private val BorderDark = Color(0xFF343840)
+private val BgDark = Color(0xFF14171D)
+private val SurfaceDark = Color(0xFF1F232B)
+private val SurfaceGlass = Color(0xB8171B22)
+private val BorderSubtle = Color(0x2EFFFFFF)
+private val BorderDark = Color(0xFF313640)
 private val AccentBlue = Color(0xFF36A9F4)
-private val TextPrimary = Color(0xFFF1F3F5)
-private val TextMuted = Color(0xFF9AA3B0)
+private val TextPrimary = Color(0xFFF3F5F8)
+private val TextMuted = Color(0xFFA2ABB8)
+
+private val SYSTEM_UTILITY_KEYWORDS = listOf(
+    "settings", "documentsui", "files", "gallery", "photos",
+    "contacts", "dialer", "messaging", "mms", "deskclock",
+    "clock", "calendar", "calculator", "camera", "soundrecorder",
+    "music", "quicksearchbox", "webview", "simtoolkit", "stk"
+)
+
+enum class WallpaperStyle(val id: String, val label: String, val swatchA: Color, val swatchB: Color) {
+    NordicObsidian("nordic", "Nordic Slate", Color(0xFF10151F), Color(0xFF284363)),
+    AuroraDusk("aurora", "Aurora Dusk", Color(0xFF0D1B1E), Color(0xFF1E5758)),
+    DuneDawn("dune", "Warm Horizon", Color(0xFF1C1720), Color(0xFF6B4258)),
+    CobaltMist("cobalt", "Cobalt Mist", Color(0xFF0E1426), Color(0xFF274A8A)),
+}
+
+enum class GridPreset(val id: String, val label: String, val cols: Int, val rows: Int) {
+    Compact5x4("5x4", "5 × 4", 5, 4),
+    Standard6x4("6x4", "6 × 4", 6, 4),
+    Dense7x4("7x4", "7 × 4", 7, 4),
+}
+
+enum class IconScale(val id: String, val label: String, val sizeDp: Dp) {
+    Small("small", "Compact", 44.dp),
+    Medium("medium", "Default", 50.dp),
+    Large("large", "Large", 56.dp),
+}
 
 data class LaunchableApp(
     val packageName: String,
     val label: String,
     val isGame: Boolean,
+    val isSystem: Boolean,
+    val isUtility: Boolean,
     val icon: ImageBitmap?,
 )
 
 class MainActivity : ComponentActivity() {
     private val drawerTrigger = mutableStateOf(false)
+    private val folderTrigger = mutableStateOf(false)
+    private val customizeTrigger = mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
-            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.parseColor("#CC0D1017")),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
         )
-        drawerTrigger.value = intent.getBooleanExtra("open_drawer", false)
+        applyIntentTriggers(intent)
         setContent {
             MaterialTheme(
                 colorScheme = darkColorScheme(
                     background = BgDark,
                     surface = SurfaceDark,
                     primary = AccentBlue,
-                    onPrimary = Color(0xFF0B1117),
+                    onPrimary = Color(0xFF0A1016),
                     onBackground = TextPrimary,
                     onSurface = TextPrimary,
                 )
             ) {
-                AetherHomeRoot(drawerTrigger = drawerTrigger)
+                AetherTabletHome(
+                    drawerTrigger = drawerTrigger,
+                    folderTrigger = folderTrigger,
+                    customizeTrigger = customizeTrigger,
+                )
             }
         }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (intent.getBooleanExtra("open_drawer", false)) {
-            drawerTrigger.value = true
-        }
+        applyIntentTriggers(intent)
+    }
+
+    private fun applyIntentTriggers(intent: Intent) {
+        if (intent.getBooleanExtra("open_drawer", false)) drawerTrigger.value = true
+        if (intent.getBooleanExtra("open_folder", false)) folderTrigger.value = true
+        if (intent.getBooleanExtra("open_customize", false)) customizeTrigger.value = true
     }
 }
 
-private fun drawableToBitmap(drawable: Drawable, sizePx: Int = 96): ImageBitmap? = runCatching {
+private fun drawableToBitmap(drawable: Drawable, sizePx: Int = 128): ImageBitmap? = runCatching {
     if (drawable is BitmapDrawable && drawable.bitmap != null) {
         return drawable.bitmap.asImageBitmap()
     }
     val bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
-    val canvas = Canvas(bmp)
+    val canvas = AndroidCanvas(bmp)
     drawable.setBounds(0, 0, canvas.width, canvas.height)
     drawable.draw(canvas)
     bmp.asImageBitmap()
@@ -114,32 +170,81 @@ private fun queryLaunchableApps(pm: PackageManager, selfPkg: String): List<Launc
         .filter { it.activityInfo.packageName != selfPkg }
         .distinctBy { it.activityInfo.packageName }
         .map { ri ->
+            val pkg = ri.activityInfo.packageName
             val appInfo = ri.activityInfo.applicationInfo
+            val isSystem = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
             val isGame = (Build.VERSION.SDK_INT >= 26 && appInfo.category == ApplicationInfo.CATEGORY_GAME) ||
                 @Suppress("DEPRECATION") ((appInfo.flags and ApplicationInfo.FLAG_IS_GAME) != 0) ||
-                ri.activityInfo.packageName.contains("game", ignoreCase = true) ||
-                ri.activityInfo.packageName.contains("pixeldungeon", ignoreCase = true)
+                pkg.contains("game", ignoreCase = true) ||
+                pkg.contains("pixeldungeon", ignoreCase = true) ||
+                pkg.contains("supercell", ignoreCase = true) ||
+                pkg.contains("minetest", ignoreCase = true) ||
+                pkg.contains("supertux", ignoreCase = true)
+            val isUtility = isSystem && SYSTEM_UTILITY_KEYWORDS.any { k -> pkg.contains(k, ignoreCase = true) }
             LaunchableApp(
-                packageName = ri.activityInfo.packageName,
+                packageName = pkg,
                 label = ri.loadLabel(pm).toString(),
                 isGame = isGame,
+                isSystem = isSystem,
+                isUtility = isUtility,
                 icon = drawableToBitmap(ri.loadIcon(pm)),
             )
         }
-        .sortedBy { it.label.lowercase(Locale.getDefault()) }
+        .sortedWith(
+            compareByDescending<LaunchableApp> { it.isGame }
+                .thenBy { it.isSystem }
+                .thenBy { it.label.lowercase(Locale.getDefault()) }
+        )
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun AetherHomeRoot(drawerTrigger: MutableState<Boolean>) {
+private fun AetherTabletHome(
+    drawerTrigger: MutableState<Boolean>,
+    folderTrigger: MutableState<Boolean>,
+    customizeTrigger: MutableState<Boolean>,
+) {
     val ctx = LocalContext.current
     val pm = ctx.packageManager
+    val prefs = remember { ctx.getSharedPreferences("aether_home_v6", Context.MODE_PRIVATE) }
+
     var apps by remember { mutableStateOf(queryLaunchableApps(pm, ctx.packageName)) }
+    var wallpaper by remember {
+        val saved = prefs.getString("wallpaper", WallpaperStyle.NordicObsidian.id)
+        mutableStateOf(WallpaperStyle.entries.find { it.id == saved } ?: WallpaperStyle.NordicObsidian)
+    }
+    var gridPreset by remember {
+        val saved = prefs.getString("grid", GridPreset.Standard6x4.id)
+        mutableStateOf(GridPreset.entries.find { it.id == saved } ?: GridPreset.Standard6x4)
+    }
+    var iconScale by remember {
+        val saved = prefs.getString("icon_scale", IconScale.Medium.id)
+        mutableStateOf(IconScale.entries.find { it.id == saved } ?: IconScale.Medium)
+    }
+    var customOrder by remember {
+        val saved = prefs.getString("app_order", "") ?: ""
+        mutableStateOf(saved.split(",").filter { it.isNotBlank() })
+    }
+    var dockPkgs by remember {
+        val saved = prefs.getString("dock_pkgs", null)
+        val initial = if (saved != null) {
+            saved.split(",").filter { it.isNotBlank() }
+        } else {
+            // Default clean tablet dock: Browser, Files, Gallery, Settings (resolved from real installed packages)
+            listOf("browser", "webview", "documentsui", "files", "gallery", "settings")
+                .mapNotNull { kw -> apps.firstOrNull { it.packageName.contains(kw, ignoreCase = true) }?.packageName }
+                .distinct()
+                .take(4)
+        }
+        mutableStateOf(initial)
+    }
     var recentPkgs by remember { mutableStateOf(listOf<String>()) }
-    var favoritePkgs by remember { mutableStateOf(setOf<String>()) }
     var showDrawer by drawerTrigger
-    var drawerFilter by remember { mutableStateOf("All") } // All | Games | Recent | Favorites
-    var showToolsFolder by remember { mutableStateOf(false) }
+    var showSystemFolder by folderTrigger
+    var showCustomize by customizeTrigger
+    var drawerFilter by remember { mutableStateOf("All") }
     var searchQuery by remember { mutableStateOf("") }
+    var contextMenuApp by remember { mutableStateOf<LaunchableApp?>(null) }
 
     var now by remember { mutableStateOf(Date()) }
     LaunchedEffect(Unit) {
@@ -150,148 +255,393 @@ private fun AetherHomeRoot(drawerTrigger: MutableState<Boolean>) {
     }
 
     val timeStr = remember(now) { SimpleDateFormat("HH:mm", Locale.getDefault()).format(now) }
-    val dateStr = remember(now) { SimpleDateFormat("EEEE, d MMMM", Locale.getDefault()).format(now) }
+    val dateStr = remember(now) { SimpleDateFormat("EEE, d MMMM", Locale.getDefault()).format(now) }
+
+    // Partition apps cleanly: System utility apps go into the translucent "System" folder;
+    // Games + User apps + non-dock primary apps sit directly on the clean tablet home grid (ZERO dock duplication!)
+    val dockSet = remember(dockPkgs) { dockPkgs.toSet() }
+    val systemFolderApps = remember(apps) {
+        apps.filter { it.isUtility }.sortedBy { it.label.lowercase(Locale.getDefault()) }
+    }
+    val systemFolderSet = remember(systemFolderApps) { systemFolderApps.map { it.packageName }.toSet() }
+
+    val homeApps = remember(apps, dockSet, systemFolderSet, customOrder) {
+        val raw = apps.filter { it.packageName !in dockSet && it.packageName !in systemFolderSet }
+        val orderMap = customOrder.withIndex().associate { (i, pkg) -> pkg to i }
+        raw.sortedWith(
+            compareBy<LaunchableApp> { orderMap[it.packageName] ?: Int.MAX_VALUE }
+                .thenByDescending { it.isGame }
+                .thenBy { it.label.lowercase(Locale.getDefault()) }
+        )
+    }
+
+    val dockApps = remember(apps, dockPkgs) {
+        dockPkgs.mapNotNull { pkg -> apps.find { it.packageName == pkg } }.take(5)
+    }
+
+    fun persistOrder(list: List<String>) {
+        customOrder = list
+        prefs.edit().putString("app_order", list.joinToString(",")).apply()
+    }
+
+    fun toggleDockPin(pkg: String) {
+        val next = if (pkg in dockPkgs) {
+            dockPkgs.filterNot { it == pkg }
+        } else {
+            (dockPkgs + pkg).distinct().take(5)
+        }
+        dockPkgs = next
+        prefs.edit().putString("dock_pkgs", next.joinToString(",")).apply()
+    }
+
+    fun moveHomeApp(pkg: String, delta: Int) {
+        val current = homeApps.map { it.packageName }.toMutableList()
+        val idx = current.indexOf(pkg)
+        if (idx == -1) return
+        val target = (idx + delta).coerceIn(0, current.lastIndex)
+        if (target != idx) {
+            val item = current.removeAt(idx)
+            current.add(target, item)
+            persistOrder(current)
+        }
+    }
 
     fun launchPkg(pkg: String) {
         pm.getLaunchIntentForPackage(pkg)?.let { launch ->
             launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             ctx.startActivity(launch)
-            recentPkgs = (listOf(pkg) + recentPkgs.filterNot { it == pkg }).take(8)
+            recentPkgs = (listOf(pkg) + recentPkgs.filterNot { it == pkg }).take(10)
             showDrawer = false
-            showToolsFolder = false
+            showSystemFolder = false
         }
     }
 
-    fun launchFirstMatching(keywords: List<String>, fallbackAction: String? = null) {
-        val hit = apps.firstOrNull { app ->
-            keywords.any { k ->
-                app.packageName.contains(k, ignoreCase = true) ||
-                    app.label.contains(k, ignoreCase = true)
-            }
-        }
-        if (hit != null) {
-            launchPkg(hit.packageName)
-        } else if (fallbackAction != null) {
-            runCatching {
-                ctx.startActivity(Intent(fallbackAction).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            }
+    fun openAppInfo(pkg: String) {
+        runCatching {
+            val i = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$pkg"))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            ctx.startActivity(i)
         }
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
-        // 1. Original Midnight-Blue Flowing Wave Wallpaper (zero watermarks, zero legacy clutter)
-        Image(
-            painter = painterResource(id = R.drawable.aether_home_wallpaper),
-            contentDescription = null,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier.fillMaxSize(),
-        )
+    fun requestUninstall(pkg: String) {
+        runCatching {
+            val i = Intent(Intent.ACTION_DELETE, Uri.parse("package:$pkg"))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            ctx.startActivity(i)
+        }
+    }
 
-        // 2. Clean Top-Left Clock (matches target blueprint)
+    // Build home screen pages: first slot on page 0 is the translucent "System" folder (if non-empty)
+    val itemsPerPage = (gridPreset.cols * (gridPreset.rows - 1)).coerceAtLeast(8)
+    val totalSlots = homeApps.size + if (systemFolderApps.isNotEmpty()) 1 else 0
+    val pageCount = ((totalSlots + itemsPerPage - 1) / itemsPerPage).coerceAtLeast(1)
+    val pagerState = rememberPagerState(pageCount = { pageCount })
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .pointerInput(Unit) {
+                detectVerticalDragGestures { _, dragAmount ->
+                    if (dragAmount < -36f && !showDrawer && !showSystemFolder && !showCustomize) {
+                        apps = queryLaunchableApps(pm, ctx.packageName)
+                        drawerFilter = "All"
+                        showDrawer = true
+                    }
+                }
+            }
+            .combinedClickable(
+                interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                indication = null,
+                onClick = {},
+                onLongClick = { showCustomize = true },
+            ),
+    ) {
+        // 1. Atmospheric Modern Tablet Wallpaper (Zero crude waves, zero kiosk gradients)
+        AtmosphericTabletWallpaper(style = wallpaper, modifier = Modifier.fillMaxSize())
+
+        // 2. Main Tablet Home Content (Top Glance Widget + Paged Real App Grid + Floating Dock)
         Column(
             modifier = Modifier
-                .align(Alignment.TopStart)
+                .fillMaxSize()
                 .statusBarsPadding()
-                .padding(start = 32.dp, top = 26.dp),
-        ) {
-            Text(
-                text = timeStr,
-                color = TextPrimary,
-                fontSize = 36.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = (-0.5).sp,
-            )
-            Text(
-                text = dateStr,
-                color = Color(0xFFD2DCE8),
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Normal,
-            )
-        }
-
-        // 3. Centered 4-Tile Clean Shortcut Grid (Apps, Games, Files, Tools)
-        Row(
-            modifier = Modifier
-                .align(Alignment.Center)
-                .padding(horizontal = 24.dp),
-            horizontalArrangement = Arrangement.spacedBy(26.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            HomeTile(
-                label = "Apps",
-                icon = Icons.Rounded.GridView,
-                tileBg = Color(0xFF3B82F6),
-                onClick = {
-                    apps = queryLaunchableApps(pm, ctx.packageName)
-                    drawerFilter = "All"
-                    showDrawer = true
-                },
-            )
-            HomeTile(
-                label = "Games",
-                icon = Icons.Rounded.SportsEsports,
-                tileBg = Color(0xFF7C3AED),
-                onClick = {
-                    apps = queryLaunchableApps(pm, ctx.packageName)
-                    drawerFilter = "Games"
-                    showDrawer = true
-                },
-            )
-            HomeTile(
-                label = "Files",
-                icon = Icons.Rounded.Folder,
-                tileBg = Color(0xFFB45309), // WCAG AA 5.02:1 with white icon
-                onClick = { launchFirstMatching(listOf("documentsui", "files", "file"), Settings.ACTION_INTERNAL_STORAGE_SETTINGS) },
-            )
-            HomeTile(
-                label = "Tools",
-                icon = Icons.Rounded.Build,
-                tileBg = Color(0xFF5A6577),
-                onClick = { showToolsFolder = true },
-            )
-        }
-
-        // 4. Translucent Floating Bottom Dock (Settings, Browser, Gallery, Files, App Drawer)
-        Row(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
-                .padding(bottom = 22.dp)
-                .clip(RoundedCornerShape(18.dp))
-                .background(Color(0xB317191E))
-                .border(1.dp, Color(0x28FFFFFF), RoundedCornerShape(18.dp))
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-            horizontalArrangement = Arrangement.spacedBy(14.dp),
-            verticalAlignment = Alignment.CenterVertically,
+                .padding(horizontal = 32.dp, vertical = 18.dp),
+            verticalArrangement = Arrangement.SpaceBetween,
         ) {
-            DockIcon(Icons.Rounded.Settings, "Settings", Color(0xFF6B7280)) {
-                runCatching { ctx.startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+            // Top Pixel-Tablet / MuMu 12 Glance Row
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.Top,
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = timeStr,
+                        color = TextPrimary,
+                        fontSize = 38.sp,
+                        fontWeight = FontWeight.Light,
+                        letterSpacing = (-1.0).sp,
+                        style = TextStyle(
+                            shadow = Shadow(
+                                color = Color(0x66000000),
+                                offset = Offset(0f, 2f),
+                                blurRadius = 8f,
+                            )
+                        ),
+                    )
+                    Text(
+                        text = dateStr,
+                        color = Color(0xD9E4E9F2),
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.Normal,
+                        style = TextStyle(
+                            shadow = Shadow(
+                                color = Color(0x55000000),
+                                offset = Offset(0f, 1f),
+                                blurRadius = 4f,
+                            )
+                        ),
+                    )
+                }
+
+                // Subtle top-right quick pills (Search + Customize) — quiet and refined
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Surface(
+                        color = SurfaceGlass,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, BorderSubtle),
+                        modifier = Modifier.clickable {
+                            apps = queryLaunchableApps(pm, ctx.packageName)
+                            drawerFilter = "All"
+                            showDrawer = true
+                        },
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(Icons.Rounded.Search, contentDescription = "Search apps", tint = TextMuted, modifier = Modifier.size(16.dp))
+                            Text("Search apps", color = TextMuted, fontSize = 12.5.sp)
+                        }
+                    }
+
+                    Surface(
+                        color = SurfaceGlass,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, BorderSubtle),
+                        modifier = Modifier.clickable { showCustomize = true },
+                    ) {
+                        Box(modifier = Modifier.padding(7.dp)) {
+                            Icon(Icons.Rounded.Tune, contentDescription = "Home settings", tint = TextPrimary, modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
             }
-            DockIcon(Icons.Rounded.Language, "Browser", Color(0xFF0EA5E9)) {
-                launchFirstMatching(listOf("webview", "browser", "chrome", "firefox"))
+
+            // Middle Multi-Page Real Tablet Icon Grid
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .padding(top = 18.dp, bottom = 10.dp),
+                verticalArrangement = Arrangement.SpaceBetween,
+            ) {
+                HorizontalPager(
+                    state = pagerState,
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                ) { page ->
+                    val startIdx = page * itemsPerPage
+                    val hasFolderFirst = systemFolderApps.isNotEmpty()
+                    val slotsOnPage = mutableListOf<LaunchableApp?>()
+                    for (slot in startIdx until (startIdx + itemsPerPage).coerceAtMost(totalSlots)) {
+                        if (hasFolderFirst && slot == 0) {
+                            slotsOnPage.add(null) // null represents the translucent 2x2 System folder
+                        } else {
+                            val appIdx = if (hasFolderFirst) slot - 1 else slot
+                            if (appIdx in homeApps.indices) {
+                                slotsOnPage.add(homeApps[appIdx])
+                            }
+                        }
+                    }
+
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(gridPreset.cols),
+                        verticalArrangement = Arrangement.spacedBy(18.dp),
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        modifier = Modifier.fillMaxSize(),
+                    ) {
+                        items(slotsOnPage.size) { idx ->
+                            val item = slotsOnPage[idx]
+                            if (item == null) {
+                                SystemFolderIcon(
+                                    previewApps = systemFolderApps.take(4),
+                                    iconSize = iconScale.sizeDp,
+                                    onClick = { showSystemFolder = true },
+                                )
+                            } else {
+                                TabletAppIcon(
+                                    app = item,
+                                    iconSize = iconScale.sizeDp,
+                                    onClick = { launchPkg(item.packageName) },
+                                    onLongClick = { contextMenuApp = item },
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Subtle page indicator dots when > 1 page
+                if (pageCount > 1) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                        horizontalArrangement = Arrangement.Center,
+                    ) {
+                        repeat(pageCount) { idx ->
+                            val active = pagerState.currentPage == idx
+                            Box(
+                                modifier = Modifier
+                                    .padding(horizontal = 4.dp)
+                                    .size(if (active) 7.dp else 5.dp)
+                                    .clip(CircleShape)
+                                    .background(if (active) TextPrimary else Color(0x66FFFFFF))
+                            )
+                        }
+                    }
+                }
             }
-            DockIcon(Icons.Rounded.PhotoLibrary, "Gallery", Color(0xFF8B5CF6)) {
-                launchFirstMatching(listOf("gallery", "photos", "media"))
-            }
-            DockIcon(Icons.Rounded.Folder, "Files", Color(0xFFB45309)) {
-                launchFirstMatching(listOf("documentsui", "files"))
-            }
-            DockIcon(Icons.Rounded.Apps, "All Apps", Color(0xFF3B82F6)) {
-                apps = queryLaunchableApps(pm, ctx.packageName)
-                drawerFilter = "All"
-                showDrawer = true
+
+            // Bottom Floating Translucent Tablet Dock (Real native icons + All Apps button — zero duplicates!)
+            Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                Surface(
+                    color = SurfaceGlass,
+                    shape = RoundedCornerShape(20.dp),
+                    border = BorderStroke(1.dp, BorderSubtle),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        dockApps.forEach { app ->
+                            DockNativeAppButton(
+                                app = app,
+                                onClick = { launchPkg(app.packageName) },
+                                onLongClick = { contextMenuApp = app },
+                            )
+                        }
+                        if (dockApps.isNotEmpty()) {
+                            Box(
+                                modifier = Modifier
+                                    .width(1.dp)
+                                    .height(28.dp)
+                                    .background(BorderSubtle)
+                            )
+                        }
+                        // All Apps Drawer trigger
+                        Box(
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Color(0x28FFFFFF))
+                                .clickable {
+                                    apps = queryLaunchableApps(pm, ctx.packageName)
+                                    drawerFilter = "All"
+                                    showDrawer = true
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                Icons.Rounded.Apps,
+                                contentDescription = "All apps",
+                                tint = TextPrimary,
+                                modifier = Modifier.size(22.dp),
+                            )
+                        }
+                    }
+                }
             }
         }
 
-        // 5. Full Searchable App Drawer Overlay
+        // 3. Translucent "System" Folder Popup (Inspired by MuMu 12 & Pixel Tablet folders)
+        if (showSystemFolder) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0x88080A0E))
+                    .clickable { showSystemFolder = false },
+                contentAlignment = Alignment.Center,
+            ) {
+                Surface(
+                    color = Color(0xEA1C2028),
+                    shape = RoundedCornerShape(18.dp),
+                    border = BorderStroke(1.dp, BorderSubtle),
+                    modifier = Modifier
+                        .widthIn(min = 340.dp, max = 480.dp)
+                        .heightIn(max = 420.dp)
+                        .clickable(enabled = false) {},
+                ) {
+                    Column(
+                        modifier = Modifier.padding(20.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text("System", color = TextPrimary, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                TextButton(
+                                    onClick = {
+                                        runCatching {
+                                            ctx.startActivity(
+                                                Intent(Settings.ACTION_HOME_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            )
+                                        }
+                                    }
+                                ) {
+                                    Text("Switch Launcher", color = AccentBlue, fontSize = 12.sp)
+                                }
+                                IconButton(onClick = { showSystemFolder = false }, modifier = Modifier.size(32.dp)) {
+                                    Icon(Icons.Rounded.Close, contentDescription = "Close folder", tint = TextMuted)
+                                }
+                            }
+                        }
+
+                        LazyVerticalGrid(
+                            columns = GridCells.Fixed(4),
+                            verticalArrangement = Arrangement.spacedBy(16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier.fillMaxWidth().heightIn(max = 310.dp),
+                        ) {
+                            items(systemFolderApps, key = { it.packageName }) { app ->
+                                TabletAppIcon(
+                                    app = app,
+                                    iconSize = 46.dp,
+                                    onClick = { launchPkg(app.packageName) },
+                                    onLongClick = { contextMenuApp = app },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Full Searchable App Drawer Overlay
         if (showDrawer) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color(0xEB13161C))
+                    .background(Color(0xF012151B))
                     .statusBarsPadding()
                     .navigationBarsPadding()
-                    .padding(24.dp),
+                    .padding(horizontal = 28.dp, vertical = 20.dp),
             ) {
                 Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                     Row(
@@ -300,10 +650,10 @@ private fun AetherHomeRoot(drawerTrigger: MutableState<Boolean>) {
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            if (drawerFilter == "Games") "Games" else "Applications",
+                            if (drawerFilter == "Games") "Games" else "All Apps",
                             color = TextPrimary,
-                            fontSize = 22.sp,
-                            fontWeight = FontWeight.Bold,
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.SemiBold,
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                             listOf("All", "Games", "Recent").forEach { tab ->
@@ -316,8 +666,8 @@ private fun AetherHomeRoot(drawerTrigger: MutableState<Boolean>) {
                                 ) {
                                     Text(
                                         tab,
-                                        color = if (active) Color(0xFF0B1117) else TextPrimary,
-                                        fontSize = 13.sp,
+                                        color = if (active) Color(0xFF0A1016) else TextPrimary,
+                                        fontSize = 12.5.sp,
                                         fontWeight = FontWeight.Medium,
                                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                                     )
@@ -339,7 +689,7 @@ private fun AetherHomeRoot(drawerTrigger: MutableState<Boolean>) {
                         modifier = Modifier.fillMaxWidth(),
                     )
 
-                    val filtered = remember(apps, drawerFilter, searchQuery, recentPkgs, favoritePkgs) {
+                    val filtered = remember(apps, drawerFilter, searchQuery, recentPkgs) {
                         val base = when (drawerFilter) {
                             "Games" -> apps.filter { it.isGame }
                             "Recent" -> recentPkgs.mapNotNull { pkg -> apps.find { it.packageName == pkg } }
@@ -363,45 +713,431 @@ private fun AetherHomeRoot(drawerTrigger: MutableState<Boolean>) {
                         }
                     } else {
                         LazyVerticalGrid(
-                            columns = GridCells.Adaptive(minSize = 112.dp),
+                            columns = GridCells.Adaptive(minSize = 104.dp),
                             verticalArrangement = Arrangement.spacedBy(16.dp),
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                             modifier = Modifier.fillMaxSize(),
                         ) {
                             items(filtered, key = { it.packageName }) { app ->
-                                Column(
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .clickable { launchPkg(app.packageName) }
-                                        .padding(8.dp),
-                                ) {
-                                    Box(
+                                TabletAppIcon(
+                                    app = app,
+                                    iconSize = iconScale.sizeDp,
+                                    onClick = { launchPkg(app.packageName) },
+                                    onLongClick = { contextMenuApp = app },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Home Settings & Wallpaper Picker Modal (Persistent via SharedPreferences)
+        if (showCustomize) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0x8A080A0E))
+                    .clickable { showCustomize = false },
+                contentAlignment = Alignment.Center,
+            ) {
+                Surface(
+                    color = SurfaceDark,
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, BorderDark),
+                    modifier = Modifier
+                        .width(460.dp)
+                        .clickable(enabled = false) {},
+                ) {
+                    Column(
+                        modifier = Modifier.padding(20.dp),
+                        verticalArrangement = Arrangement.spacedBy(16.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text("Home settings", color = TextPrimary, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                            IconButton(onClick = { showCustomize = false }, modifier = Modifier.size(32.dp)) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Close", tint = TextMuted)
+                            }
+                        }
+
+                        // Wallpaper selector
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("Wallpaper", color = TextMuted, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                WallpaperStyle.entries.forEach { st ->
+                                    val selected = wallpaper == st
+                                    Column(
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
                                         modifier = Modifier
-                                            .size(56.dp)
-                                            .clip(RoundedCornerShape(14.dp))
-                                            .background(SurfaceDark)
-                                            .border(1.dp, BorderDark, RoundedCornerShape(14.dp)),
-                                        contentAlignment = Alignment.Center,
+                                            .weight(1f)
+                                            .clickable {
+                                                wallpaper = st
+                                                prefs.edit().putString("wallpaper", st.id).apply()
+                                            },
                                     ) {
-                                        if (app.icon != null) {
-                                            Image(
-                                                bitmap = app.icon,
-                                                contentDescription = app.label,
-                                                modifier = Modifier.size(44.dp).clip(RoundedCornerShape(10.dp)),
-                                            )
-                                        } else {
-                                            Icon(Icons.Rounded.Android, contentDescription = app.label, tint = AccentBlue, modifier = Modifier.size(32.dp))
-                                        }
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(52.dp)
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(Brush.linearGradient(listOf(st.swatchA, st.swatchB)))
+                                                .border(
+                                                    width = if (selected) 2.dp else 1.dp,
+                                                    color = if (selected) AccentBlue else BorderDark,
+                                                    shape = RoundedCornerShape(10.dp),
+                                                ),
+                                        )
+                                        Text(
+                                            st.label,
+                                            color = if (selected) TextPrimary else TextMuted,
+                                            fontSize = 11.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
                                     }
-                                    Spacer(Modifier.height(6.dp))
-                                    Text(
-                                        app.label,
-                                        color = TextPrimary,
-                                        fontSize = 12.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        textAlign = TextAlign.Center,
+                                }
+                            }
+                        }
+
+                        // Grid size
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text("Home grid", color = TextPrimary, fontSize = 13.5.sp)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                GridPreset.entries.forEach { gp ->
+                                    val active = gridPreset == gp
+                                    Surface(
+                                        color = if (active) AccentBlue else BgDark,
+                                        shape = RoundedCornerShape(7.dp),
+                                        border = BorderStroke(1.dp, if (active) AccentBlue else BorderDark),
+                                        modifier = Modifier.clickable {
+                                            gridPreset = gp
+                                            prefs.edit().putString("grid", gp.id).apply()
+                                        },
+                                    ) {
+                                        Text(
+                                            gp.label,
+                                            color = if (active) Color(0xFF0A1016) else TextPrimary,
+                                            fontSize = 12.sp,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        // Icon size
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text("Icon size", color = TextPrimary, fontSize = 13.5.sp)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                IconScale.entries.forEach { sc ->
+                                    val active = iconScale == sc
+                                    Surface(
+                                        color = if (active) AccentBlue else BgDark,
+                                        shape = RoundedCornerShape(7.dp),
+                                        border = BorderStroke(1.dp, if (active) AccentBlue else BorderDark),
+                                        modifier = Modifier.clickable {
+                                            iconScale = sc
+                                            prefs.edit().putString("icon_scale", sc.id).apply()
+                                        },
+                                    ) {
+                                        Text(
+                                            sc.label,
+                                            color = if (active) Color(0xFF0A1016) else TextPrimary,
+                                            fontSize = 12.sp,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        HorizontalDivider(color = BorderDark)
+
+                        // Stock AOSP Launcher Fallback
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text("Default home app", color = TextMuted, fontSize = 13.sp)
+                            OutlinedButton(
+                                onClick = {
+                                    runCatching {
+                                        ctx.startActivity(
+                                            Intent(Settings.ACTION_HOME_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        )
+                                    }
+                                },
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(1.dp, BorderDark),
+                            ) {
+                                Text("Switch to Stock AOSP", color = TextPrimary, fontSize = 12.5.sp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 6. Long-Press App Context Menu (Open, Pin/Unpin Dock, Rearrange, App Info, Uninstall)
+        contextMenuApp?.let { app ->
+            val inDock = app.packageName in dockSet
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0x80080A0E))
+                    .clickable { contextMenuApp = null },
+                contentAlignment = Alignment.Center,
+            ) {
+                Surface(
+                    color = SurfaceDark,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, BorderDark),
+                    modifier = Modifier.width(290.dp).clickable(enabled = false) {},
+                ) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp),
+                        ) {
+                            if (app.icon != null) {
+                                Image(
+                                    bitmap = app.icon,
+                                    contentDescription = app.label,
+                                    modifier = Modifier.size(32.dp).clip(RoundedCornerShape(8.dp)),
+                                )
+                            }
+                            Column {
+                                Text(app.label, color = TextPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(app.packageName, color = TextMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                        HorizontalDivider(color = BorderDark)
+                        ContextMenuRow(Icons.Rounded.PlayArrow, "Open") {
+                            contextMenuApp = null
+                            launchPkg(app.packageName)
+                        }
+                        ContextMenuRow(
+                            if (inDock) Icons.Rounded.BookmarkRemove else Icons.Rounded.PushPin,
+                            if (inDock) "Remove from dock" else "Pin to dock"
+                        ) {
+                            toggleDockPin(app.packageName)
+                            contextMenuApp = null
+                        }
+                        if (!inDock && app.packageName !in systemFolderSet) {
+                            ContextMenuRow(Icons.Rounded.ArrowBack, "Move left") {
+                                moveHomeApp(app.packageName, -1)
+                                contextMenuApp = null
+                            }
+                            ContextMenuRow(Icons.Rounded.ArrowForward, "Move right") {
+                                moveHomeApp(app.packageName, +1)
+                                contextMenuApp = null
+                            }
+                        }
+                        ContextMenuRow(Icons.Rounded.Info, "App info") {
+                            contextMenuApp = null
+                            openAppInfo(app.packageName)
+                        }
+                        if (!app.isSystem) {
+                            ContextMenuRow(Icons.Rounded.DeleteOutline, "Uninstall", Color(0xFFF87171)) {
+                                contextMenuApp = null
+                                requestUninstall(app.packageName)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AtmosphericTabletWallpaper(style: WallpaperStyle, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val (baseTop, baseBot, glowA, glowB, arcTint) = when (style) {
+            WallpaperStyle.NordicObsidian -> listOf(
+                Color(0xFF0E131C), Color(0xFF151C28),
+                Color(0x552E5B88), Color(0x38203B5E), Color(0x16FFFFFF)
+            )
+            WallpaperStyle.AuroraDusk -> listOf(
+                Color(0xFF0B161A), Color(0xFF102026),
+                Color(0x551F7A70), Color(0x40264C78), Color(0x16A7F3D0)
+            )
+            WallpaperStyle.DuneDawn -> listOf(
+                Color(0xFF17131C), Color(0xFF231926),
+                Color(0x55A85568), Color(0x406D4C7D), Color(0x16FBCFE8)
+            )
+            WallpaperStyle.CobaltMist -> listOf(
+                Color(0xFF0A1020), Color(0xFF13203B),
+                Color(0x5536A9F4), Color(0x382B4C9B), Color(0x1893C5FD)
+            )
+        }
+
+        drawRect(Brush.verticalGradient(listOf(baseTop, baseBot)))
+
+        // Soft organic atmospheric light fields (Pixel Tablet / One UI depth)
+        drawCircle(
+            brush = Brush.radialGradient(
+                colors = listOf(glowA, Color.Transparent),
+                center = Offset(w * 0.78f, h * 0.24f),
+                radius = w * 0.58f,
+            ),
+            radius = w * 0.58f,
+            center = Offset(w * 0.78f, h * 0.24f),
+        )
+        drawCircle(
+            brush = Brush.radialGradient(
+                colors = listOf(glowB, Color.Transparent),
+                center = Offset(w * 0.18f, h * 0.82f),
+                radius = w * 0.52f,
+            ),
+            radius = w * 0.52f,
+            center = Offset(w * 0.18f, h * 0.82f),
+        )
+
+        // Delicate architectural topographic contour lines (very subtle, 1.2px)
+        for (i in 0..4) {
+            val yOff = h * (0.58f + i * 0.085f)
+            val path = Path().apply {
+                moveTo(0f, yOff)
+                cubicTo(
+                    w * 0.28f, yOff - h * (0.09f - i * 0.01f),
+                    w * 0.65f, yOff + h * (0.08f - i * 0.008f),
+                    w, yOff - h * 0.05f,
+                )
+            }
+            drawPath(
+                path = path,
+                color = arcTint,
+                style = Stroke(width = 1.4f, cap = StrokeCap.Round),
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun TabletAppIcon(
+    app: LaunchableApp,
+    iconSize: Dp,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = Modifier
+            .clip(RoundedCornerShape(12.dp))
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+            .padding(vertical = 4.dp, horizontal = 4.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(iconSize)
+                .clip(RoundedCornerShape(13.dp))
+                .background(Color(0x38202632))
+                .border(1.dp, Color(0x22FFFFFF), RoundedCornerShape(13.dp)),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (app.icon != null) {
+                Image(
+                    bitmap = app.icon,
+                    contentDescription = app.label,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize().clip(RoundedCornerShape(13.dp)),
+                )
+            } else {
+                Icon(
+                    Icons.Rounded.Android,
+                    contentDescription = app.label,
+                    tint = AccentBlue,
+                    modifier = Modifier.size(iconSize * 0.56f),
+                )
+            }
+        }
+        Text(
+            text = app.label,
+            color = TextPrimary,
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center,
+            style = TextStyle(
+                shadow = Shadow(
+                    color = Color(0x80000000),
+                    offset = Offset(0f, 1f),
+                    blurRadius = 3f,
+                )
+            ),
+        )
+    }
+}
+
+@Composable
+private fun SystemFolderIcon(
+    previewApps: List<LaunchableApp>,
+    iconSize: Dp,
+    onClick: () -> Unit,
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = Modifier
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .padding(vertical = 4.dp, horizontal = 4.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(iconSize)
+                .clip(RoundedCornerShape(13.dp))
+                .background(Color(0x661C222D))
+                .border(1.dp, BorderSubtle, RoundedCornerShape(13.dp))
+                .padding(5.dp),
+        ) {
+            Column(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                for (row in 0..1) {
+                    Row(
+                        modifier = Modifier.weight(1f).fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        for (col in 0..1) {
+                            val idx = row * 2 + col
+                            val mini = previewApps.getOrNull(idx)
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight()
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(Color(0x28FFFFFF)),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                if (mini?.icon != null) {
+                                    Image(
+                                        bitmap = mini.icon,
+                                        contentDescription = null,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize(),
                                     )
                                 }
                             }
@@ -410,84 +1146,68 @@ private fun AetherHomeRoot(drawerTrigger: MutableState<Boolean>) {
                 }
             }
         }
-
-        // 6. System Tools Folder Modal (includes Stock AOSP Launcher Fallback!)
-        if (showToolsFolder) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color(0x99000000))
-                    .clickable { showToolsFolder = false },
-                contentAlignment = Alignment.Center,
-            ) {
-                Surface(
-                    color = SurfaceDark,
-                    shape = RoundedCornerShape(14.dp),
-                    border = BorderStroke(1.dp, BorderDark),
-                    modifier = Modifier.width(380.dp).clickable(enabled = false) {},
-                ) {
-                    Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text("System Tools", color = TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-                            IconButton(onClick = { showToolsFolder = false }, modifier = Modifier.size(32.dp)) {
-                                Icon(Icons.Rounded.Close, contentDescription = "Close", tint = TextMuted)
-                            }
-                        }
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                            HomeTile("Settings", Icons.Rounded.Settings, Color(0xFF64748B)) {
-                                runCatching { ctx.startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
-                            }
-                            HomeTile("Files", Icons.Rounded.Folder, Color(0xFFB45309)) {
-                                launchFirstMatching(listOf("documentsui", "files"))
-                            }
-                            HomeTile("Launcher", Icons.Rounded.Home, AccentBlue) {
-                                runCatching { ctx.startActivity(Intent(Settings.ACTION_HOME_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        Text(
+            text = "System",
+            color = TextPrimary,
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            style = TextStyle(
+                shadow = Shadow(
+                    color = Color(0x80000000),
+                    offset = Offset(0f, 1f),
+                    blurRadius = 3f,
+                )
+            ),
+        )
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun HomeTile(label: String, icon: ImageVector, tileBg: Color, onClick: () -> Unit) {
-    Column(
-        horizontalAlignment = Alignment.CenterHorizontally,
-        modifier = Modifier
-            .clip(RoundedCornerShape(14.dp))
-            .clickable { onClick() }
-            .padding(6.dp),
-    ) {
-        Box(
-            modifier = Modifier
-                .size(62.dp)
-                .clip(RoundedCornerShape(16.dp))
-                .background(tileBg),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(icon, contentDescription = label, tint = Color.White, modifier = Modifier.size(30.dp))
-        }
-        Spacer(Modifier.height(8.dp))
-        Text(label, color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-    }
-}
-
-@Composable
-private fun DockIcon(icon: ImageVector, label: String, bg: Color, onClick: () -> Unit) {
+private fun DockNativeAppButton(
+    app: LaunchableApp,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+) {
     Box(
         modifier = Modifier
-            .size(46.dp)
+            .size(44.dp)
             .clip(RoundedCornerShape(12.dp))
-            .background(bg)
-            .clickable { onClick() },
+            .background(Color(0x24FFFFFF))
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick),
         contentAlignment = Alignment.Center,
     ) {
-        Icon(icon, contentDescription = label, tint = Color.White, modifier = Modifier.size(24.dp))
+        if (app.icon != null) {
+            Image(
+                bitmap = app.icon,
+                contentDescription = app.label,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize().clip(RoundedCornerShape(12.dp)),
+            )
+        } else {
+            Icon(Icons.Rounded.Apps, contentDescription = app.label, tint = TextPrimary, modifier = Modifier.size(22.dp))
+        }
+    }
+}
+
+@Composable
+private fun ContextMenuRow(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    tint: Color = TextPrimary,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(18.dp))
+        Text(label, color = tint, fontSize = 13.5.sp)
     }
 }

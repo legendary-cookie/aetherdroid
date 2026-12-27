@@ -9,6 +9,8 @@
 //!   separately authorized Full Desktop Mode (disabled by default).
 //! - Adaptive streaming quality controller (1080p60 / 720p30 / 540p15).
 
+pub mod annexb;
+
 use chrono::{DateTime, Duration, Utc};
 use parking_lot::RwLock;
 use rand::Rng;
@@ -518,5 +520,125 @@ mod tests {
         assert_eq!(StreamQualityProfile::adapt(15, 0.0).label, "1080p60");
         assert_eq!(StreamQualityProfile::adapt(80, 0.02).label, "720p30");
         assert_eq!(StreamQualityProfile::adapt(200, 0.08).label, "540p15");
+    }
+
+    #[test]
+    fn full_desktop_mode_requires_both_host_and_device_authorization() {
+        let svc = AetherLinkService::new(LinkConfig::default());
+        svc.set_enabled(true, true);
+
+        // Emulator-only paired device must NOT access FullDesktopMode even if host enables it
+        let p_emu = svc.start_pairing(LinkRole::Admin, vec![], false).unwrap();
+        let (_dev_emu, tok_emu) = svc
+            .complete_pairing(&p_emu.code, "Phone-Emu", "android")
+            .unwrap();
+        assert!(matches!(
+            svc.authorize(
+                &tok_emu,
+                "desk-1",
+                "desktop_input",
+                LinkRole::Controller,
+                None,
+                AccessMode::FullDesktopMode
+            ),
+            Err(LinkError::DesktopModeDenied)
+        ));
+
+        // Desktop-authorized paired device succeeds while host allows desktop mode
+        let p_desk = svc.start_pairing(LinkRole::Admin, vec![], true).unwrap();
+        let (_dev_desk, tok_desk) = svc
+            .complete_pairing(&p_desk.code, "Phone-Desk", "android")
+            .unwrap();
+        assert!(svc
+            .authorize(
+                &tok_desk,
+                "desk-2",
+                "desktop_input",
+                LinkRole::Controller,
+                None,
+                AccessMode::FullDesktopMode
+            )
+            .is_ok());
+
+        // Turning off host full_desktop_mode immediately blocks it again
+        svc.set_enabled(true, false);
+        assert!(matches!(
+            svc.authorize(
+                &tok_desk,
+                "desk-3",
+                "desktop_input",
+                LinkRole::Controller,
+                None,
+                AccessMode::FullDesktopMode
+            ),
+            Err(LinkError::DesktopModeDenied)
+        ));
+    }
+
+    #[test]
+    fn controller_role_allows_view_and_input_but_denies_admin_ops() {
+        let svc = AetherLinkService::new(LinkConfig::default());
+        svc.set_enabled(true, false);
+        let inst_id = Uuid::new_v4();
+        let p = svc
+            .start_pairing(LinkRole::Controller, vec![inst_id], false)
+            .unwrap();
+        let (_dev, tok) = svc.complete_pairing(&p.code, "S22U", "android").unwrap();
+
+        assert!(svc
+            .authorize(
+                &tok,
+                "ctrl-1",
+                "view",
+                LinkRole::Viewer,
+                Some(inst_id),
+                AccessMode::EmulatorMode
+            )
+            .is_ok());
+        assert!(svc
+            .authorize(
+                &tok,
+                "ctrl-2",
+                "touch",
+                LinkRole::Controller,
+                Some(inst_id),
+                AccessMode::EmulatorMode
+            )
+            .is_ok());
+        assert!(matches!(
+            svc.authorize(
+                &tok,
+                "ctrl-3",
+                "delete_instance",
+                LinkRole::Admin,
+                Some(inst_id),
+                AccessMode::EmulatorMode
+            ),
+            Err(LinkError::PermissionDenied { .. })
+        ));
+    }
+
+    #[test]
+    fn invalid_pairing_code_and_disabled_host_reject_cleanly() {
+        let svc = AetherLinkService::new(LinkConfig::default());
+        svc.set_enabled(true, false);
+        assert!(matches!(
+            svc.complete_pairing("000000", "Fake", "android"),
+            Err(LinkError::InvalidPairingCode)
+        ));
+        let p = svc.start_pairing(LinkRole::Viewer, vec![], false).unwrap();
+        let (_dev, tok) = svc.complete_pairing(&p.code, "Real", "android").unwrap();
+        svc.set_enabled(false, false);
+        assert!(matches!(
+            svc.authorize(
+                &tok,
+                "dis-1",
+                "view",
+                LinkRole::Viewer,
+                None,
+                AccessMode::EmulatorMode
+            ),
+            Err(LinkError::Disabled)
+        ));
     }
 }

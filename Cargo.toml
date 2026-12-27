@@ -14,10 +14,11 @@ members = [
     "crates/aetherdroid-cli",
     "crates/aetherdroid-renderer",
     "crates/aetherdroid-gui",
+    "crates/aetherdroid-setup",
 ]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 license = "Apache-2.0"
 authors = ["AetherDroid Engineering"]

@@ -45,6 +45,10 @@ pub enum Icon {
     Home,
     Recents,
     Close,
+    Minimize,
+    Maximize,
+    Pin,
+    Sort,
 }
 
 pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -567,6 +571,54 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             );
             painter.line_segment(
                 [Pos2::new(c.x + d, c.y - d), Pos2::new(c.x - d, c.y + d)],
+                stroke,
+            );
+        }
+        Icon::Minimize => {
+            let d = s * 0.28;
+            painter.line_segment([Pos2::new(c.x - d, c.y), Pos2::new(c.x + d, c.y)], stroke);
+        }
+        Icon::Maximize => {
+            let r = Rect::from_center_size(c, Vec2::splat(s * 0.50));
+            painter.rect_stroke(r, CornerRadius::same(1), stroke, egui::StrokeKind::Inside);
+        }
+        Icon::Pin => {
+            painter.circle_stroke(Pos2::new(c.x, c.y - s * 0.14), s * 0.20, stroke);
+            painter.line_segment(
+                [
+                    Pos2::new(c.x, c.y + s * 0.06),
+                    Pos2::new(c.x, c.y + s * 0.36),
+                ],
+                stroke,
+            );
+        }
+        Icon::Sort => {
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - s * 0.16, c.y - s * 0.26),
+                    Pos2::new(c.x - s * 0.16, c.y + s * 0.26),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - s * 0.28, c.y - s * 0.14),
+                    Pos2::new(c.x - s * 0.16, c.y - s * 0.26),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x + s * 0.16, c.y - s * 0.26),
+                    Pos2::new(c.x + s * 0.16, c.y + s * 0.26),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x + s * 0.28, c.y + s * 0.14),
+                    Pos2::new(c.x + s * 0.16, c.y + s * 0.26),
+                ],
                 stroke,
             );
         }

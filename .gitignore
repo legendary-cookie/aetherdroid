@@ -6,6 +6,9 @@
 /aetherlink-android/.gradle
 /aetherlink-android/app/build
 /aetherlink-android/local.properties
+/aether-home/.gradle
+/aether-home/app/build
+/aether-home/local.properties
 /desktop/node_modules
 /desktop/dist
 /desktop/src-tauri/target

@@ -84,12 +84,14 @@ pub fn detect_hw_encoder() -> &'static str {
 }
 
 /// Stream continuous Annex-B H.264 directly from an Android 14+ guest via `adb exec-out screenrecord`.
-/// Automatically chains 180s segments seamlessly and terminates the subprocess when the client disconnects.
+/// Automatically chains 180s segments seamlessly and terminates immediately on client disconnect OR
+/// session revocation / AetherLink disablement (`is_still_authorized`).
 pub fn stream_android_h264(
     adb_bin: PathBuf,
     serial: String,
     bitrate: u32,
     size: Option<String>,
+    is_still_authorized: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> Body {
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
     let safe_bitrate = bitrate.clamp(500_000, 20_000_000);
@@ -144,9 +146,18 @@ pub fn stream_android_h264(
             let mut client_closed = false;
             let mut any_bytes = false;
             loop {
-                match stdout.read(&mut buf).await {
-                    Ok(0) => break,
-                    Ok(n) => {
+                if !is_still_authorized() {
+                    client_closed = true;
+                    break;
+                }
+                match tokio::time::timeout(
+                    std::time::Duration::from_millis(500),
+                    stdout.read(&mut buf),
+                )
+                .await
+                {
+                    Ok(Ok(0)) => break,
+                    Ok(Ok(n)) => {
                         any_bytes = true;
                         if tx
                             .send(Ok(Bytes::copy_from_slice(&buf[..n])))
@@ -157,9 +168,16 @@ pub fn stream_android_h264(
                             break;
                         }
                     }
-                    Err(_) => {
+                    Ok(Err(_)) => {
                         client_closed = true;
                         break;
+                    }
+                    Err(_) => {
+                        // Read idle timeout -> loop immediately re-checks authorization & client liveness
+                        if tx.is_closed() {
+                            client_closed = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -174,6 +192,8 @@ pub fn stream_android_h264(
 }
 
 /// Stream continuous hardware-encoded Annex-B H.264 of the Windows desktop using AMF/NVENC/QSV/x264.
+/// Terminates capture immediately when `is_still_authorized()` returns false (revocation / desktop disable).
+#[allow(clippy::too_many_arguments)]
 pub fn stream_desktop_h264(
     width: u32,
     height: u32,
@@ -182,6 +202,7 @@ pub fn stream_desktop_h264(
     offset_x: i32,
     offset_y: i32,
     src_size: Option<(u32, u32)>,
+    is_still_authorized: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> Option<Body> {
     let ff = find_ffmpeg()?;
     let enc = detect_hw_encoder();
@@ -249,16 +270,24 @@ pub fn stream_desktop_h264(
             return;
         };
         let mut buf = vec![0u8; 32 * 1024];
-        while let Ok(n) = stdout.read(&mut buf).await {
-            if n == 0 {
+        loop {
+            if !is_still_authorized() || tx.is_closed() {
                 break;
             }
-            if tx
-                .send(Ok(Bytes::copy_from_slice(&buf[..n])))
+            match tokio::time::timeout(std::time::Duration::from_millis(500), stdout.read(&mut buf))
                 .await
-                .is_err()
             {
-                break;
+                Ok(Ok(0)) | Ok(Err(_)) => break,
+                Ok(Ok(n)) => {
+                    if tx
+                        .send(Ok(Bytes::copy_from_slice(&buf[..n])))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(_) => continue,
             }
         }
         let _ = child.kill().await;
@@ -472,22 +501,52 @@ pub fn adb_shake_device(adb_bin: &Path, serial: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-/// Inject a real Windows mouse left-click at absolute screen coordinates (only when Full Desktop Mode is authorized).
+/// Inject real Windows mouse & keyboard input (only when Full Desktop Mode is explicitly authorized).
 pub fn desktop_left_click(x: i32, y: i32) -> bool {
+    desktop_mouse_action("left_click", x, y, 0, 0, 0)
+}
+
+pub fn desktop_mouse_action(
+    action: &str,
+    x: i32,
+    y: i32,
+    x2: i32,
+    y2: i32,
+    wheel_delta: i32,
+) -> bool {
     #[cfg(target_os = "windows")]
     {
+        let body = match action {
+            "right_click" => format!(
+                "[DeskInput]::SetCursorPos({x}, {y}) | Out-Null; [DeskInput]::mouse_event(0x0008, 0, 0, 0, 0); [DeskInput]::mouse_event(0x0010, 0, 0, 0, 0)"
+            ),
+            "double_click" => format!(
+                "[DeskInput]::SetCursorPos({x}, {y}) | Out-Null; [DeskInput]::mouse_event(0x0002, 0, 0, 0, 0); [DeskInput]::mouse_event(0x0004, 0, 0, 0, 0); Start-Sleep -Milliseconds 60; [DeskInput]::mouse_event(0x0002, 0, 0, 0, 0); [DeskInput]::mouse_event(0x0004, 0, 0, 0, 0)"
+            ),
+            "scroll" => {
+                let d = wheel_delta.clamp(-1200, 1200);
+                format!(
+                    "[DeskInput]::SetCursorPos({x}, {y}) | Out-Null; [DeskInput]::mouse_event(0x0800, 0, 0, {d}, 0)"
+                )
+            }
+            "drag" => format!(
+                "[DeskInput]::SetCursorPos({x}, {y}) | Out-Null; [DeskInput]::mouse_event(0x0002, 0, 0, 0, 0); Start-Sleep -Milliseconds 40; [DeskInput]::SetCursorPos({x2}, {y2}) | Out-Null; Start-Sleep -Milliseconds 40; [DeskInput]::mouse_event(0x0004, 0, 0, 0, 0)"
+            ),
+            "left_click" => format!(
+                "[DeskInput]::SetCursorPos({x}, {y}) | Out-Null; [DeskInput]::mouse_event(0x0002, 0, 0, 0, 0); [DeskInput]::mouse_event(0x0004, 0, 0, 0, 0)"
+            ),
+            _ => return false,
+        };
         let script = format!(
             r#"
 Add-Type @"
 using System.Runtime.InteropServices;
 public class DeskInput {{
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
-    [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint cButtons, uint dwExtraInfo);
+    [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, int cButtons, uint dwExtraInfo);
 }}
 "@
-[DeskInput]::SetCursorPos({x}, {y}) | Out-Null
-[DeskInput]::mouse_event(0x0002, 0, 0, 0, 0)
-[DeskInput]::mouse_event(0x0004, 0, 0, 0, 0)
+{body}
 "#
         );
         Command::new("powershell")
@@ -499,7 +558,59 @@ public class DeskInput {{
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (x, y);
+        let _ = (action, x, y, x2, y2, wheel_delta);
+        false
+    }
+}
+
+/// Send safe sanitized ASCII text or named shortcut to Windows desktop (strictly allowlisted).
+pub fn desktop_send_keys(text: Option<&str>, hotkey: Option<&str>) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let seq = if let Some(hk) = hotkey {
+            match hk {
+                "enter" => "{ENTER}".to_string(),
+                "backspace" => "{BACKSPACE}".to_string(),
+                "esc" => "{ESC}".to_string(),
+                "tab" => "{TAB}".to_string(),
+                "alt_tab" => "%{TAB}".to_string(),
+                "ctrl_c" => "^c".to_string(),
+                "ctrl_v" => "^v".to_string(),
+                "win" => "^{ESC}".to_string(),
+                _ => return false,
+            }
+        } else if let Some(t) = text {
+            // Allow only printable ASCII without SendKeys meta-characters
+            let clean: String = t
+                .chars()
+                .take(128)
+                .filter(|c| c.is_ascii_graphic() || *c == ' ')
+                .map(|c| match c {
+                    '+' | '^' | '%' | '~' | '(' | ')' | '{' | '}' | '[' | ']' => ' ',
+                    other => other,
+                })
+                .collect();
+            if clean.is_empty() {
+                return false;
+            }
+            clean
+        } else {
+            return false;
+        };
+        let escaped = seq.replace('\'', "''");
+        let script = format!(
+            "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('{escaped}')"
+        );
+        Command::new("powershell")
+            .args(["-NoProfile", "-Command", &script])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (text, hotkey);
         false
     }
 }

@@ -250,4 +250,55 @@ mod tests {
         let (x, y) = apply_deadzone(1.0, 0.0, 0.12);
         assert!((x - 1.0).abs() < 1e-4 && y.abs() < 1e-4);
     }
+
+    #[test]
+    fn analog_deadzone_clamps_diagonal_magnitude_to_unit_circle() {
+        let (x, y) = apply_deadzone(1.0, 1.0, 0.10);
+        let mag = (x * x + y * y).sqrt();
+        assert!(
+            (mag - 1.0).abs() < 1e-4,
+            "expected unit magnitude, got {mag}"
+        );
+        assert!((x - y).abs() < 1e-4);
+    }
+
+    #[test]
+    fn norm_point_clamps_out_of_bounds_coordinates() {
+        assert_eq!(NormPoint { x: -0.5, y: 1.8 }.to_pixels(1280, 720), (0, 720));
+        assert_eq!(
+            NormPoint { x: 0.5, y: 0.5 }.to_pixels(1280, 720),
+            (640, 360)
+        );
+    }
+
+    #[test]
+    fn keymap_swipe_and_json_roundtrip_preserve_bindings() {
+        let mut prof = KeymapProfile::default_fps_profile();
+        prof.bindings.push(KeyBinding::Swipe {
+            key: "KeyQ".into(),
+            from: NormPoint { x: 0.2, y: 0.5 },
+            to: NormPoint { x: 0.8, y: 0.5 },
+            duration_ms: 150,
+        });
+        let ev = prof.translate_key("KeyQ", 1000, 500);
+        assert_eq!(ev.len(), 1);
+        match ev[0] {
+            TouchEvent::Swipe {
+                x1,
+                y1,
+                x2,
+                y2,
+                duration_ms,
+            } => {
+                assert_eq!((x1, y1, x2, y2, duration_ms), (200, 250, 800, 250, 150));
+            }
+            _ => panic!("expected Swipe"),
+        }
+        let tmp = std::env::temp_dir().join("aetherdroid_test_keymap.json");
+        prof.save_json(&tmp).unwrap();
+        let loaded = KeymapProfile::load_json(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(loaded.name, prof.name);
+        assert_eq!(loaded.bindings.len(), prof.bindings.len());
+    }
 }

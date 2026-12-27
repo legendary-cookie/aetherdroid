@@ -1,21 +1,29 @@
-//! Independent Native OS Emulator Window (`show_viewport_immediate`) matching MuMuPlayer / LDPlayer blueprint.
+//! Independent Native OS Emulator Window (`show_viewport_immediate`) — v0.6.0.
 //! Features:
-//! - Separate native Win32 OS window per running Android instance ("AetherDroid — <name>")
-//! - Real-time H.264 stream decoding via FFmpeg pipe to raw RGB frames (30-60 FPS, <30ms latency, zero PNG polling!)
-//! - Compact 32px header, thin 42px collapsible/repositionable right toolbar, two-column More Tools flyout,
-//!   drag-and-drop Keymapping Editor, and bottom Android nav bar (<  ●  □).
+//! - Single clean frameless native Win32 window per running Android instance (no duplicate OS title bar!)
+//! - Zero duplicate bottom Android navigation bar (Android display dominates ~95% of window)
+//! - Real-time H.264 stream decoding via FFmpeg pipe to raw RGBA frames (with instant JPEG bootstrap)
+//! - Scaling modes (Fit / Native 1:1 / Integer / Fill), Always-on-Top pin, collapsible/repositionable toolbar,
+//!   two-column More Tools flyout, and drag-and-drop Keymapping Editor.
 
 use crate::client::{ApiClient, InstanceView};
 use crate::icons::{paint_icon, Icon};
 use crate::theme::Palette;
-use crate::widgets::{accent_btn, icon_ghost_btn, secondary_btn};
+use crate::widgets::{
+    accent_btn, handle_frameless_resize, icon_ghost_btn, secondary_btn, win_control_btn,
+};
 use egui::{
     Color32, ColorImage, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, Vec2,
 };
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use std::io::Read;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -35,6 +43,54 @@ pub enum ToolbarSide {
     Hidden,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScaleMode {
+    Fit,
+    Native,
+    Integer,
+    Fill,
+}
+
+impl ScaleMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            ScaleMode::Fit => "Fit",
+            ScaleMode::Native => "1:1",
+            ScaleMode::Integer => "Int",
+            ScaleMode::Fill => "Fill",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            ScaleMode::Fit => ScaleMode::Native,
+            ScaleMode::Native => ScaleMode::Integer,
+            ScaleMode::Integer => ScaleMode::Fill,
+            ScaleMode::Fill => ScaleMode::Fit,
+        }
+    }
+}
+
+/// Exact aspect-preserving display rect computation for Fit / Native / Integer / Fill modes.
+pub fn compute_display_rect(avail: Rect, tex_size: Vec2, mode: ScaleMode) -> Rect {
+    let tw = tex_size.x.max(1.0);
+    let th = tex_size.y.max(1.0);
+    let scale = match mode {
+        ScaleMode::Fit => (avail.width() / tw).min(avail.height() / th),
+        ScaleMode::Native => 1.0_f32.min(avail.width() / tw).min(avail.height() / th),
+        ScaleMode::Integer => {
+            let s = (avail.width() / tw).min(avail.height() / th);
+            if s >= 1.0 {
+                s.floor().max(1.0)
+            } else {
+                s
+            }
+        }
+        ScaleMode::Fill => (avail.width() / tw).max(avail.height() / th),
+    };
+    Rect::from_center_size(avail.center(), Vec2::new(tw * scale, th * scale))
+}
+
 pub struct LiveStreamBuffer {
     pub latest_frame: Option<ColorImage>,
     pub fps: f32,
@@ -48,6 +104,8 @@ pub struct EmulatorWindowState {
     pub width: u32,
     pub height: u32,
     pub toolbar_side: ToolbarSide,
+    pub scale_mode: ScaleMode,
+    pub always_on_top: bool,
     pub show_more_tools: bool,
     pub keymap_mode: bool,
     pub fullscreen: bool,
@@ -107,6 +165,8 @@ impl EmulatorWindowState {
             width: inst.config.display.width,
             height: inst.config.display.height,
             toolbar_side: ToolbarSide::Right,
+            scale_mode: ScaleMode::Fit,
+            always_on_top: false,
             show_more_tools: false,
             keymap_mode: false,
             fullscreen: false,
@@ -155,11 +215,13 @@ impl EmulatorWindowState {
         };
         let builder = egui::ViewportBuilder::default()
             .with_title(format!("AetherDroid — {}", self.title))
+            .with_decorations(false)
             .with_inner_size([win_w, win_h])
             .with_min_inner_size([420.0, 320.0]);
 
         let mut action = EmulatorAction::None;
         ctx.show_viewport_immediate(vp_id, builder, |vctx, _class| {
+            handle_frameless_resize(vctx);
             if vctx.input(|i| i.viewport().close_requested()) {
                 action = EmulatorAction::CloseWindow;
                 return;
@@ -167,6 +229,13 @@ impl EmulatorWindowState {
             if vctx.input(|i| i.key_pressed(egui::Key::F11)) {
                 self.fullscreen = !self.fullscreen;
                 vctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+            }
+            if vctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                if self.show_more_tools {
+                    self.show_more_tools = false;
+                } else if self.keymap_mode {
+                    self.keymap_mode = false;
+                }
             }
 
             // Pull latest decoded frame from H.264/JPEG worker
@@ -190,28 +259,88 @@ impl EmulatorWindowState {
                 (g.fps, g.stream_mode.clone())
             };
 
-            // 1. Compact 34px Top Title/Status Bar
+            // 1. Single Clean 36px Frameless Title Bar (no duplicate OS chrome!)
             egui::TopBottomPanel::top("emu_top")
-                .exact_height(34.0)
+                .exact_height(36.0)
                 .frame(
                     egui::Frame::new()
                         .fill(p.rail)
                         .stroke(Stroke::new(1.0, p.border))
-                        .inner_margin(egui::Margin::symmetric(12, 4)),
+                        .inner_margin(egui::Margin::symmetric(10, 3)),
                 )
                 .show(vctx, |ui| {
                     ui.horizontal_centered(|ui| {
-                        let (ir, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
-                        paint_icon(ui.painter(), ir, Icon::Devices, p.accent);
-                        ui.label(RichText::new(&self.title).strong().size(13.5).color(p.text));
+                        let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                        paint_icon(ui.painter(), ir, Icon::BrandA, p.accent);
+                        ui.label(RichText::new(&self.title).strong().size(13.0).color(p.text));
+                        ui.add_space(6.0);
+                        let fps_txt = if fps > 0.5 {
+                            format!("{fps:.0} FPS · {mode}")
+                        } else {
+                            mode.clone()
+                        };
+                        ui.label(RichText::new(fps_txt).monospace().size(11.0).color(p.muted));
+
+                        // Draggable middle spacer (native window drag + double-click maximize)
+                        let drag_w = (ui.available_width() - 245.0).max(24.0);
+                        let (_dr, drag_resp) =
+                            ui.allocate_exact_size(Vec2::new(drag_w, 28.0), Sense::click_and_drag());
+                        if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                            vctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                        }
+                        if drag_resp.double_clicked() {
+                            let is_max = vctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                            vctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
+                        }
+
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let fps_txt = if fps > 0.5 {
-                                format!("{fps:.0} FPS · {mode}")
-                            } else {
-                                mode.clone()
-                            };
-                            ui.label(RichText::new(fps_txt).monospace().size(11.5).color(p.muted));
-                            ui.add_space(6.0);
+                            if win_control_btn(ui, p, Icon::Close, true, "Close window").clicked() {
+                                action = EmulatorAction::CloseWindow;
+                            }
+                            if win_control_btn(ui, p, Icon::Maximize, false, "Maximize / Restore")
+                                .clicked()
+                            {
+                                let is_max =
+                                    vctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                                vctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
+                            }
+                            if win_control_btn(ui, p, Icon::Minimize, false, "Minimize").clicked() {
+                                vctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                            }
+                            ui.add_space(4.0);
+                            if icon_ghost_btn(
+                                ui,
+                                p,
+                                Icon::Pin,
+                                self.always_on_top,
+                                "Always on top",
+                            )
+                            .clicked()
+                            {
+                                self.always_on_top = !self.always_on_top;
+                                vctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                                    if self.always_on_top {
+                                        egui::WindowLevel::AlwaysOnTop
+                                    } else {
+                                        egui::WindowLevel::Normal
+                                    },
+                                ));
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(self.scale_mode.label())
+                                            .size(11.0)
+                                            .color(p.text_sec),
+                                    )
+                                    .fill(p.surface)
+                                    .corner_radius(CornerRadius::same(5)),
+                                )
+                                .on_hover_text("Cycle display scaling (Fit / 1:1 / Integer / Fill)")
+                                .clicked()
+                            {
+                                self.scale_mode = self.scale_mode.next();
+                            }
                             if icon_ghost_btn(
                                 ui,
                                 p,
@@ -231,35 +360,7 @@ impl EmulatorWindowState {
                     });
                 });
 
-            // 2. Thin Bottom Android Nav Bar (<   ●   □) matching blueprint
-            egui::TopBottomPanel::bottom("emu_nav")
-                .exact_height(34.0)
-                .frame(
-                    egui::Frame::new()
-                        .fill(Color32::from_rgb(13, 15, 19))
-                        .stroke(Stroke::new(1.0, p.border)),
-                )
-                .show(vctx, |ui| {
-                    ui.columns(3, |cols| {
-                        cols[0].centered_and_justified(|ui| {
-                            if icon_ghost_btn(ui, p, Icon::Back, false, "Back (Esc)").clicked() {
-                                action = self.key_action(4, "Back");
-                            }
-                        });
-                        cols[1].centered_and_justified(|ui| {
-                            if icon_ghost_btn(ui, p, Icon::Home, false, "Home (Ctrl+H)").clicked() {
-                                action = self.key_action(3, "Home");
-                            }
-                        });
-                        cols[2].centered_and_justified(|ui| {
-                            if icon_ghost_btn(ui, p, Icon::Recents, false, "Recents").clicked() {
-                                action = self.key_action(187, "Recents");
-                            }
-                        });
-                    });
-                });
-
-            // 3. Thin 42px Collapsible & Repositionable Icon Toolbar (`media_1798391178563_a24809a6.jpg`)
+            // 2. Thin 42px Collapsible & Repositionable Icon Toolbar (NO duplicate bottom Android bar!)
             if self.toolbar_side != ToolbarSide::Hidden {
                 let side_panel = if self.toolbar_side == ToolbarSide::Right {
                     egui::SidePanel::right("emu_tools")
@@ -267,13 +368,13 @@ impl EmulatorWindowState {
                     egui::SidePanel::left("emu_tools")
                 };
                 side_panel
-                    .exact_width(44.0)
+                    .exact_width(42.0)
                     .resizable(false)
                     .frame(
                         egui::Frame::new()
                             .fill(p.rail)
                             .stroke(Stroke::new(1.0, p.border))
-                            .inner_margin(egui::Margin::symmetric(6, 8)),
+                            .inner_margin(egui::Margin::symmetric(5, 8)),
                     )
                     .show(vctx, |ui| {
                         ui.vertical_centered(|ui| {
@@ -316,12 +417,22 @@ impl EmulatorWindowState {
                                 if icon_ghost_btn(ui, p, Icon::More, self.show_more_tools, "More tools").clicked() {
                                     self.show_more_tools = !self.show_more_tools;
                                 }
+                                ui.add_space(4.0);
+                                if icon_ghost_btn(ui, p, Icon::Recents, false, "Android Recents").clicked() {
+                                    action = self.key_action(187, "Recents");
+                                }
+                                if icon_ghost_btn(ui, p, Icon::Home, false, "Android Home (Ctrl+H)").clicked() {
+                                    action = self.key_action(3, "Home");
+                                }
+                                if icon_ghost_btn(ui, p, Icon::Back, false, "Android Back").clicked() {
+                                    action = self.key_action(4, "Back");
+                                }
                             });
                         });
                     });
             }
 
-            // 4. Dominant Hardware-Rendered Android Display Canvas
+            // 3. Dominant Hardware-Rendered Android Display Canvas (~95% of window!)
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(Color32::BLACK).inner_margin(0))
                 .show(vctx, |ui| {
@@ -331,8 +442,7 @@ impl EmulatorWindowState {
 
                     if let Some(tex) = &self.tex {
                         let sz = tex.size_vec2();
-                        let scale = (rect.width() / sz.x).min(rect.height() / sz.y);
-                        let draw_rect = Rect::from_center_size(rect.center(), sz * scale);
+                        let draw_rect = compute_display_rect(rect, sz, self.scale_mode);
                         painter.image(
                             tex.id(),
                             draw_rect,
@@ -640,12 +750,13 @@ fn run_stream_worker(
     ]
     .into_iter()
     .find(|p| {
-        Command::new(p)
-            .arg("-version")
+        let mut cmd = Command::new(p);
+        cmd.arg("-version")
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok()
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.status().is_ok()
     });
 
     // Immediately fetch 1 fast JPEG frame so display appears in <200ms while H.264 starts!
@@ -658,37 +769,39 @@ fn run_stream_worker(
 
     if let Some(ff) = ffmpeg {
         while !stop.load(Ordering::Relaxed) {
-            let child = Command::new(ff)
-                .args([
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-fflags",
-                    "nobuffer",
-                    "-flags",
-                    "low_delay",
-                    "-probesize",
-                    "32768",
-                    "-analyzeduration",
-                    "0",
-                    "-headers",
-                    &auth_header,
-                    "-f",
-                    "h264",
-                    "-i",
-                    &url,
-                    "-vf",
-                    &format!("scale={dec_w}:{dec_h}"),
-                    "-f",
-                    "rawvideo",
-                    "-pix_fmt",
-                    "rgba",
-                    "pipe:1",
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn();
+            let mut cmd = Command::new(ff);
+            cmd.args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-fflags",
+                "nobuffer",
+                "-flags",
+                "low_delay",
+                "-probesize",
+                "32768",
+                "-analyzeduration",
+                "0",
+                "-headers",
+                &auth_header,
+                "-f",
+                "h264",
+                "-i",
+                &url,
+                "-vf",
+                &format!("scale={dec_w}:{dec_h}"),
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgba",
+                "pipe:1",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+            #[cfg(windows)]
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            let child = cmd.spawn();
 
             if let Ok(mut proc_h) = child {
                 if let Some(mut stdout) = proc_h.stdout.take() {
@@ -753,5 +866,41 @@ fn run_stream_worker(
             }
             std::thread::sleep(Duration::from_millis(120));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fit_mode_never_crops_on_ultrawide_or_tall_viewports() {
+        // 19.3:9 phone viewport displaying 16:9 game (1280x720)
+        let ultrawide = Rect::from_min_size(Pos2::ZERO, Vec2::new(1930.0, 900.0));
+        let fit = compute_display_rect(ultrawide, Vec2::new(1280.0, 720.0), ScaleMode::Fit);
+        assert!(fit.top() >= ultrawide.top() - 0.01);
+        assert!(fit.bottom() <= ultrawide.bottom() + 0.01);
+        assert!(fit.left() >= ultrawide.left() - 0.01);
+        assert!(fit.right() <= ultrawide.right() + 0.01);
+        assert!((fit.width() / fit.height() - (16.0 / 9.0)).abs() < 0.01);
+
+        // Tall portrait viewport displaying 16:9 game
+        let tall = Rect::from_min_size(Pos2::ZERO, Vec2::new(500.0, 1000.0));
+        let fit_tall = compute_display_rect(tall, Vec2::new(1280.0, 720.0), ScaleMode::Fit);
+        assert!(fit_tall.width() <= tall.width() + 0.01);
+        assert!(fit_tall.height() <= tall.height() + 0.01);
+    }
+
+    #[test]
+    fn fill_and_integer_modes_behave_accurately() {
+        let avail = Rect::from_min_size(Pos2::ZERO, Vec2::new(2000.0, 1100.0));
+        let tex = Vec2::new(640.0, 360.0);
+        let int_r = compute_display_rect(avail, tex, ScaleMode::Integer);
+        assert!((int_r.width() - 1920.0).abs() < 0.01);
+        assert!((int_r.height() - 1080.0).abs() < 0.01);
+
+        let fill_r = compute_display_rect(avail, tex, ScaleMode::Fill);
+        assert!(fill_r.width() >= avail.width() - 0.01);
+        assert!(fill_r.height() >= avail.height() - 0.01);
     }
 }

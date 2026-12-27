@@ -260,3 +260,128 @@ pub fn setting_row(ui: &mut Ui, p: &Palette, label: &str, right: impl FnOnce(&mu
         });
     ui.add_space(6.0);
 }
+
+/// Native-style Windows title-bar control button (Minimize / Maximize / Close).
+pub fn win_control_btn(
+    ui: &mut Ui,
+    p: &Palette,
+    icon: Icon,
+    is_close: bool,
+    tooltip: &str,
+) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(38.0, 30.0), Sense::click());
+    if resp.hovered() {
+        let bg = if is_close {
+            Color32::from_rgb(196, 43, 28)
+        } else {
+            p.surface_hover
+        };
+        ui.painter().rect_filled(rect, CornerRadius::same(5), bg);
+    }
+    let fg = if resp.hovered() && is_close {
+        Color32::WHITE
+    } else if resp.hovered() {
+        p.text
+    } else {
+        p.muted
+    };
+    paint_icon(ui.painter(), rect.shrink2(Vec2::new(11.0, 7.0)), icon, fg);
+    resp.on_hover_text(tooltip)
+}
+
+/// Clean custom 16x16 square checkbox with crisp vector checkmark (MuMu / LDPlayer polish).
+pub fn compact_checkbox(ui: &mut Ui, p: &Palette, checked: &mut bool) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
+    if resp.clicked() {
+        *checked = !*checked;
+    }
+    let bg = if *checked {
+        p.accent
+    } else if resp.hovered() {
+        p.surface_hover
+    } else {
+        p.bg
+    };
+    let border = if *checked {
+        p.accent
+    } else if resp.hovered() {
+        p.border_strong
+    } else {
+        p.border
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(4), bg);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(4),
+        Stroke::new(1.2, border),
+        egui::StrokeKind::Inside,
+    );
+    if *checked {
+        let s = Stroke::new(1.8, p.accent_fg);
+        let p1 = Pos2::new(rect.left() + 3.5, rect.center().y + 0.5);
+        let p2 = Pos2::new(rect.center().x - 1.0, rect.bottom() - 3.8);
+        let p3 = Pos2::new(rect.right() - 3.2, rect.top() + 4.2);
+        ui.painter().line_segment([p1, p2], s);
+        ui.painter().line_segment([p2, p3], s);
+    }
+    resp
+}
+
+/// Invisible 5px edge/corner resize handles for frameless `.with_decorations(false)` windows.
+pub fn handle_frameless_resize(ctx: &egui::Context) {
+    if ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
+        return;
+    }
+    let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
+        return;
+    };
+    let rect = ctx.screen_rect();
+    let m = 6.0;
+    let left = pos.x <= rect.left() + m;
+    let right = pos.x >= rect.right() - m;
+    let top = pos.y <= rect.top() + m;
+    let bottom = pos.y >= rect.bottom() - m;
+
+    let dir = match (left, right, top, bottom) {
+        (true, _, true, _) => Some((
+            egui::ResizeDirection::NorthWest,
+            egui::CursorIcon::ResizeNwSe,
+        )),
+        (_, true, true, _) => Some((
+            egui::ResizeDirection::NorthEast,
+            egui::CursorIcon::ResizeNeSw,
+        )),
+        (true, _, _, true) => Some((
+            egui::ResizeDirection::SouthWest,
+            egui::CursorIcon::ResizeNeSw,
+        )),
+        (_, true, _, true) => Some((
+            egui::ResizeDirection::SouthEast,
+            egui::CursorIcon::ResizeNwSe,
+        )),
+        (true, _, _, _) => Some((
+            egui::ResizeDirection::West,
+            egui::CursorIcon::ResizeHorizontal,
+        )),
+        (_, true, _, _) => Some((
+            egui::ResizeDirection::East,
+            egui::CursorIcon::ResizeHorizontal,
+        )),
+        (_, _, true, _) => Some((
+            egui::ResizeDirection::North,
+            egui::CursorIcon::ResizeVertical,
+        )),
+        (_, _, _, true) => Some((
+            egui::ResizeDirection::South,
+            egui::CursorIcon::ResizeVertical,
+        )),
+        _ => None,
+    };
+
+    if let Some((resize_dir, cursor)) = dir {
+        ctx.set_cursor_icon(cursor);
+        if ctx.input(|i| i.pointer.primary_pressed()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(resize_dir));
+        }
+    }
+}

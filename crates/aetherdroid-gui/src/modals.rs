@@ -321,7 +321,7 @@ pub fn show_create_device_modal(
         return ModalAction::None;
     }
     let mut action = ModalAction::None;
-    let mut close = false;
+    let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
 
     egui::Modal::new(egui::Id::new("create_device_modal")).show(ctx, |ui| {
         ui.set_width(470.0);
@@ -517,7 +517,7 @@ pub fn show_device_settings_modal(
         return ModalAction::None;
     }
     let mut action = ModalAction::None;
-    let mut close = false;
+    let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
 
     egui::Modal::new(egui::Id::new("device_settings_modal")).show(ctx, |ui| {
         ui.set_width(690.0);
@@ -577,8 +577,8 @@ pub fn show_device_settings_modal(
                 }
             });
 
-            // Fixed-height vertical divider (never stretches modal infinitely!)
-            let (div_rect, _) = ui.allocate_exact_size(Vec2::new(1.0, 360.0), Sense::hover());
+            // Fixed-height vertical divider (tall enough to avoid clipping any tab!)
+            let (div_rect, _) = ui.allocate_exact_size(Vec2::new(1.0, 416.0), Sense::hover());
             ui.painter()
                 .rect_filled(div_rect, CornerRadius::ZERO, p.border);
             ui.add_space(10.0);
@@ -587,7 +587,7 @@ pub fn show_device_settings_modal(
             ui.vertical(|ui| {
                 ui.set_width(512.0);
                 egui::ScrollArea::vertical()
-                    .max_height(372.0)
+                    .max_height(424.0)
                     .show(ui, |ui| {
                         let heading = DeviceTab::ALL
                             .iter()
@@ -921,7 +921,7 @@ pub fn show_arrange_windows_modal(
         return ModalAction::None;
     }
     let mut action = ModalAction::None;
-    let mut close = false;
+    let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
 
     egui::Modal::new(egui::Id::new("arrange_windows_modal")).show(ctx, |ui| {
         ui.set_width(450.0);
@@ -1108,7 +1108,7 @@ pub fn show_global_settings_modal(
         return ModalAction::None;
     }
     let mut action = ModalAction::None;
-    let mut close = false;
+    let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
 
     egui::Modal::new(egui::Id::new("global_settings_modal")).show(ctx, |ui| {
         ui.set_width(640.0);
@@ -1250,7 +1250,7 @@ pub fn show_global_settings_modal(
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(
-                            "AetherDroid v0.5.0 — Native Rust Desktop + WHPX/AOSP Engine",
+                            "AetherDroid v0.6.0 — Native Rust Desktop + WHPX/AOSP Engine",
                         )
                         .strong(),
                     );
@@ -1306,7 +1306,7 @@ pub fn show_delete_modal(
 ) -> Option<(String, String)> {
     let (del_id, del_name) = target.clone()?;
     let mut confirmed = None;
-    let mut close = false;
+    let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
 
     egui::Modal::new(egui::Id::new("confirm_delete_modal")).show(ctx, |ui| {
         ui.set_width(400.0);
@@ -1348,4 +1348,76 @@ pub fn show_delete_modal(
         *target = None;
     }
     confirmed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_payload_swaps_dimensions_for_portrait_and_marks_afk_headless() {
+        let st = CreateDeviceState {
+            landscape: false,
+            width: 1280,
+            height: 720,
+            mode: "afk".into(),
+            ram_gb: 3,
+            ..Default::default()
+        };
+        let payload = create_payload_json(&st, "AFK-1".into());
+        assert_eq!(payload["width"], 720);
+        assert_eq!(payload["height"], 1280);
+        assert_eq!(payload["ram_mb"], 3072);
+        assert_eq!(payload["headless"], true);
+    }
+
+    #[test]
+    fn restore_defaults_resets_device_settings_safely() {
+        let mut st = DeviceSettingsState {
+            open: true,
+            id: "id-1".into(),
+            name: "Dev".into(),
+            tab: DeviceTab::Performance,
+            graphics: "swiftshader".into(),
+            gpu_selection: "Integrated GPU".into(),
+            mode: "afk".into(),
+            vcpus: 1,
+            ram_gb: 2,
+            bg_fps: 5,
+            memory_opt: false,
+            shader_cache: false,
+            width: 800,
+            height: 600,
+            dpi: 160,
+            fps_limit: 15,
+            vsync: false,
+            auto_rotate: false,
+            headless: true,
+            audio_enabled: false,
+            mic_enabled: true,
+            bg_mute: false,
+            volume: 10,
+            net_mode: "Bridged".into(),
+            proxy_url: "http://x".into(),
+            profile_preset: "Custom".into(),
+            manufacturer: "X".into(),
+            model: "Y".into(),
+            disk_gb: 64,
+            small_disk: false,
+            adb_port: 5555,
+            root_enabled: true,
+            clipboard_sync: false,
+            auto_recover: false,
+        };
+        st.restore_defaults();
+        assert_eq!(st.mode, "balanced");
+        assert_eq!(st.vcpus, 4);
+        assert_eq!(st.ram_gb, 4);
+        assert_eq!(st.width, 1280);
+        assert_eq!(st.height, 720);
+        assert!(!st.root_enabled);
+        let cfg = update_config_json(&st);
+        assert_eq!(cfg["ram_mb"], 4096);
+        assert_eq!(cfg["root_enabled"], false);
+    }
 }

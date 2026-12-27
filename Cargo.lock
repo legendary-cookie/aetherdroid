@@ -153,7 +153,7 @@ dependencies = [
 
 [[package]]
 name = "aetherdroid-automation"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "image",
@@ -167,7 +167,7 @@ dependencies = [
 
 [[package]]
 name = "aetherdroid-backend"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "aetherdroid-core",
  "aetherdroid-governor",
@@ -186,7 +186,7 @@ dependencies = [
 
 [[package]]
 name = "aetherdroid-cli"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "aetherdroid-automation",
  "aetherdroid-backend",
@@ -208,7 +208,7 @@ dependencies = [
 
 [[package]]
 name = "aetherdroid-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "directories",
@@ -221,7 +221,7 @@ dependencies = [
 
 [[package]]
 name = "aetherdroid-daemon"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "aetherdroid-automation",
  "aetherdroid-backend",
@@ -253,7 +253,7 @@ dependencies = [
 
 [[package]]
 name = "aetherdroid-governor"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "aetherdroid-core",
  "serde",
@@ -264,7 +264,7 @@ dependencies = [
 
 [[package]]
 name = "aetherdroid-gui"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "aetherdroid-core",
  "directories",
@@ -280,7 +280,7 @@ dependencies = [
 
 [[package]]
 name = "aetherdroid-input"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -290,7 +290,7 @@ dependencies = [
 
 [[package]]
 name = "aetherdroid-link"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "aetherdroid-core",
  "chrono",
@@ -306,7 +306,7 @@ dependencies = [
 
 [[package]]
 name = "aetherdroid-renderer"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "aetherdroid-core",
  "serde",
@@ -314,7 +314,7 @@ dependencies = [
 
 [[package]]
 name = "aetherdroid-security"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "aetherdroid-core",
  "chrono",
@@ -327,8 +327,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "aetherdroid-setup"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "zip",
+]
+
+[[package]]
 name = "aetherdroid-storage"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "aes-gcm",
  "aetherdroid-core",
@@ -347,7 +361,7 @@ dependencies = [
 
 [[package]]
 name = "aetherdroid-whpx"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "serde",
  "thiserror 2.0.24",
