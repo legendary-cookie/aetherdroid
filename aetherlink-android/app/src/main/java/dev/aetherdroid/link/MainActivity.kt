@@ -8,29 +8,48 @@ import androidx.activity.compose.setContent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+
+// Unified Aether Brand Palette (matches AetherDroid Desktop 1-to-1)
+private val AetherBase = Color(0xFF0B0D12)
+private val AetherSurface = Color(0xFF161B25)
+private val AetherSurfaceElev = Color(0xFF1E2534)
+private val AetherBorder = Color(0xFF263044)
+private val AetherPrimary = Color(0xFF818CF8)   // Indigo
+private val AetherAccent = Color(0xFF38BDF8)    // Cyan
+private val AetherOnline = Color(0xFF34D399)    // Emerald
+private val AetherText = Color(0xFFF1F5F9)
+private val AetherMuted = Color(0xFF8E9BB0)
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -42,10 +61,13 @@ class MainActivity : ComponentActivity() {
         setContent {
             MaterialTheme(
                 colorScheme = darkColorScheme(
-                    primary = Color(0xFF0EA5E9),
-                    background = Color(0xFF0C0E12),
-                    surface = Color(0xFF13161D),
-                    onPrimary = Color(0xFF03131D),
+                    primary = AetherPrimary,
+                    secondary = AetherAccent,
+                    background = AetherBase,
+                    surface = AetherSurface,
+                    onPrimary = Color.White,
+                    onBackground = AetherText,
+                    onSurface = AetherText,
                 ),
             ) {
                 AetherLinkApp(initHost, initCode, initToken, autoStream)
@@ -64,41 +86,51 @@ fun AetherLinkApp(
     var hostUrl by remember { mutableStateOf(initHost) }
     var token by remember { mutableStateOf(initToken) }
     var pairingCode by remember { mutableStateOf(initCode) }
-    var statusMsg by remember { mutableStateOf("Ready — pair with 6-digit code or connect to host") }
-    var tab by remember { mutableStateOf(0) } // 0 = Instances, 1 = Desktop, 2 = Pair/Hosts
+    var hostOnline by remember { mutableStateOf(false) }
+    var statusNote by remember { mutableStateOf("Pair with AetherDroid Desktop to stream") }
+    var tab by remember { mutableStateOf(0) } // 0=Home, 1=Devices, 2=Desktop, 3=Settings
     var instances by remember { mutableStateOf<List<RemoteInstance>>(emptyList()) }
+    var featuredPreview by remember { mutableStateOf<Bitmap?>(null) }
     var activeInstance by remember { mutableStateOf<RemoteInstance?>(null) }
     var liveFrame by remember { mutableStateOf<Bitmap?>(null) }
     var desktopFrame by remember { mutableStateOf<Bitmap?>(null) }
     var frameLatencyMs by remember { mutableStateOf(0L) }
     var showGamepad by remember { mutableStateOf(true) }
+    var showToolbar by remember { mutableStateOf(true) }
+    var overlayAlpha by remember { mutableStateOf(0.75f) }
     val scope = rememberCoroutineScope()
 
     val client = remember(hostUrl, token) { AetherLinkClient(hostUrl.trimEnd('/'), token.trim()) }
 
-    // Auto-pair or auto-connect when launched with intent extras (or saved token)
+    // Auto-pair if launched with a 6-digit code
     LaunchedEffect(Unit) {
         if (pairingCode.length == 6 && token.isBlank()) {
             runCatching { client.completePairing(pairingCode, Build.MODEL) }
                 .onSuccess {
                     token = it.sessionToken
-                    statusMsg = "Paired (${it.role}) · ${it.deviceId.take(8)}"
+                    hostOnline = true
+                    statusNote = "Paired as ${it.role}"
                 }
-                .onFailure { statusMsg = "Pair failed: ${it.message}" }
+                .onFailure { statusNote = "Pairing failed: ${it.message}" }
         }
     }
 
+    // Fetch instances + optional live preview for the featured card
     LaunchedEffect(token) {
         if (token.isNotBlank()) {
             val c = AetherLinkClient(hostUrl.trimEnd('/'), token.trim())
             runCatching { c.listInstances() }.onSuccess { list ->
                 instances = list
-                statusMsg = "Connected · ${list.size} instance(s)"
-                if (autoStream && activeInstance == null) {
-                    activeInstance = list.firstOrNull { it.state == "running" || it.state == "afk_headless" }
-                        ?: list.firstOrNull()
+                hostOnline = true
+                statusNote = "${list.size} Android devices synced"
+                val onlineFirst = list.firstOrNull { it.state == "running" || it.state == "afk_headless" }
+                if (onlineFirst != null) {
+                    featuredPreview = runCatching { c.fetchFrame(onlineFirst.id) }.getOrNull()
+                    if (autoStream && activeInstance == null) {
+                        activeInstance = onlineFirst
+                    }
                 }
-            }
+            }.onFailure { hostOnline = false }
         }
     }
 
@@ -113,316 +145,757 @@ fun AetherLinkApp(
                 liveFrame = bmp
                 frameLatencyMs = System.currentTimeMillis() - t0
             }
-            delay(80)
+            delay(75)
         }
     }
 
-    // Full Windows Desktop Mode streaming loop (when tab == 1); clears stale frame on revocation (fixes M7)
+    // Full Windows Desktop Mode streaming loop (clears stale frame if revoked!)
     LaunchedEffect(tab, token) {
-        if (tab != 1 || token.isBlank()) {
+        if (tab != 2 || token.isBlank()) {
             desktopFrame = null
             return@LaunchedEffect
         }
         val c = AetherLinkClient(hostUrl.trimEnd('/'), token.trim())
-        while (tab == 1) {
+        while (tab == 2) {
             desktopFrame = runCatching { c.fetchDesktopFrame() }.getOrNull()
             delay(500)
         }
     }
 
-    Surface(modifier = Modifier.fillMaxSize(), color = Color(0xFF0C0E12)) {
+    Surface(modifier = Modifier.fillMaxSize(), color = AetherBase) {
         if (activeInstance != null) {
-            val inst = activeInstance!!
-            var dragStart by remember { mutableStateOf<Offset?>(null) }
-            var dragEnd by remember { mutableStateOf<Offset?>(null) }
-
-            Column(modifier = Modifier.fillMaxSize()) {
-                // Top Remote Control Bar
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(Color(0xFF13161D))
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column {
-                        Text(inst.name, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                        Text(
-                            "LIVE · ${frameLatencyMs}ms · ${inst.width}×${inst.height} · ${inst.mode}",
-                            color = Color(0xFF22C55E),
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 11.sp,
-                        )
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        OutlinedButton(onClick = { showGamepad = !showGamepad }, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
-                            Text(if (showGamepad) "Hide Pad" else "Gamepad", fontSize = 12.sp)
-                        }
-                        Button(onClick = { activeInstance = null; liveFrame = null }, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)) {
-                            Text("Exit", fontSize = 12.sp)
-                        }
-                    }
-                }
-
-                // Live Interactive Stream Canvas + Stardesk-Style Floating Gamepad Overlay
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .background(Color.Black)
-                        .pointerInput(inst.id) {
-                            detectTapGestures { offset ->
-                                val x = (offset.x / size.width * inst.width).toInt()
-                                val y = (offset.y / size.height * inst.height).toInt()
-                                scope.launch { runCatching { client.sendTap(inst.id, x, y) } }
-                            }
-                        }
-                        .pointerInput(inst.id) {
-                            detectDragGestures(
-                                onDragStart = { dragStart = it; dragEnd = it },
-                                onDrag = { change, _ -> dragEnd = change.position },
-                                onDragEnd = {
-                                    val s = dragStart
-                                    val e = dragEnd
-                                    if (s != null && e != null) {
-                                        val x1 = (s.x / size.width * inst.width).toInt()
-                                        val y1 = (s.y / size.height * inst.height).toInt()
-                                        val x2 = (e.x / size.width * inst.width).toInt()
-                                        val y2 = (e.y / size.height * inst.height).toInt()
-                                        scope.launch { runCatching { client.sendSwipe(inst.id, x1, y1, x2, y2) } }
-                                    }
-                                    dragStart = null
-                                    dragEnd = null
-                                },
-                            )
-                        },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    val bmp = liveFrame
-                    if (bmp != null) {
-                        Image(
-                            bitmap = bmp.asImageBitmap(),
-                            contentDescription = "Live Android Stream",
-                            modifier = Modifier.fillMaxSize(),
-                            contentScale = ContentScale.Fit,
-                        )
-                    } else {
-                        Text("Streaming ${inst.name}…", color = Color(0xFF94A3B8))
-                    }
-
-                    if (showGamepad) {
-                        // Left Virtual D-Pad
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.BottomStart)
-                                .padding(18.dp)
-                                .size(92.dp)
-                                .clip(CircleShape)
-                                .background(Color(0x550EA5E9)),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text("D-PAD", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 11.sp)
-                        }
-
-                        // Right Action Buttons (A/B)
-                        Row(
-                            modifier = Modifier.align(Alignment.BottomEnd).padding(18.dp),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            SmallFloatingActionButton(
-                                onClick = { scope.launch { runCatching { client.sendTap(inst.id, (inst.width * 0.78).toInt(), (inst.height * 0.78).toInt()) } } },
-                                containerColor = Color(0x880EA5E9),
-                                contentColor = Color.White,
-                            ) { Text("A", fontWeight = FontWeight.Bold) }
-                            SmallFloatingActionButton(
-                                onClick = { scope.launch { runCatching { client.sendTap(inst.id, (inst.width * 0.88).toInt(), (inst.height * 0.68).toInt()) } } },
-                                containerColor = Color(0x8822C55E),
-                                contentColor = Color.White,
-                            ) { Text("B", fontWeight = FontWeight.Bold) }
-                        }
-                    }
-                }
-
-                // Bottom Android Nav Rail
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(Color(0xFF13161D))
-                        .padding(vertical = 6.dp),
-                    horizontalArrangement = Arrangement.SpaceEvenly,
-                ) {
-                    TextButton(onClick = { scope.launch { runCatching { client.sendKey(inst.id, 4) } } }) { Text("◀ Back") }
-                    TextButton(onClick = { scope.launch { runCatching { client.sendKey(inst.id, 3) } } }) { Text("● Home") }
-                    TextButton(onClick = { scope.launch { runCatching { client.sendKey(inst.id, 187) } } }) { Text("■ Recents") }
-                }
-            }
+            ImmersiveStreamScreen(
+                inst = activeInstance!!,
+                frame = liveFrame,
+                latencyMs = frameLatencyMs,
+                showGamepad = showGamepad,
+                showToolbar = showToolbar,
+                overlayAlpha = overlayAlpha,
+                onToggleGamepad = { showGamepad = !showGamepad },
+                onToggleToolbar = { showToolbar = !showToolbar },
+                onTap = { x, y -> scope.launch { runCatching { client.sendTap(activeInstance!!.id, x, y) } } },
+                onSwipe = { x1, y1, x2, y2 -> scope.launch { runCatching { client.sendSwipe(activeInstance!!.id, x1, y1, x2, y2) } } },
+                onKey = { kc -> scope.launch { runCatching { client.sendKey(activeInstance!!.id, kc) } } },
+                onExit = { activeInstance = null; liveFrame = null },
+            )
         } else {
             Scaffold(
-                containerColor = Color(0xFF0C0E12),
-                bottomBar = {
-                    NavigationBar(containerColor = Color(0xFF13161D)) {
-                        NavigationBarItem(selected = tab == 0, onClick = { tab = 0 }, icon = { Text("📱") }, label = { Text("Devices") })
-                        NavigationBarItem(selected = tab == 1, onClick = { tab = 1 }, icon = { Text("🖥") }, label = { Text("Desktop") })
-                        NavigationBarItem(selected = tab == 2, onClick = { tab = 2 }, icon = { Text("🔗") }, label = { Text("Pair & Host") })
-                    }
-                },
-            ) { pad ->
-                Column(
-                    modifier = Modifier.fillMaxSize().padding(pad).padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
+                containerColor = AetherBase,
+                topBar = {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .statusBarsPadding()
+                            .padding(horizontal = 20.dp, vertical = 14.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Column {
-                            Text("AetherLink", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 20.sp)
-                            Text(statusMsg, color = Color(0xFF94A3B8), fontSize = 12.sp)
-                        }
-                        Button(onClick = {
-                            scope.launch {
-                                runCatching { client.listInstances() }
-                                    .onSuccess { instances = it; statusMsg = "Connected · ${it.size} device(s)" }
-                                    .onFailure { statusMsg = "Refresh failed: ${it.message}" }
-                            }
-                        }) { Text("Sync") }
-                    }
-
-                    if (tab == 0) {
-                        if (instances.isEmpty()) {
-                            Card(
-                                colors = CardDefaults.cardColors(containerColor = Color(0xFF13161D)),
-                                border = BorderStroke(1.dp, Color(0xFF252C3B)),
-                                modifier = Modifier.fillMaxWidth(),
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Box(
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .clip(RoundedCornerShape(9.dp))
+                                    .background(AetherSurface)
+                                    .border(1.dp, AetherBorder, RoundedCornerShape(9.dp)),
+                                contentAlignment = Alignment.Center,
                             ) {
-                                Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Text("No Android Instances Connected", color = Color.White, fontWeight = FontWeight.SemiBold)
-                                    Text("Go to Pair & Host to enter a 6-digit pairing code from AetherDroid Desktop.", color = Color(0xFF94A3B8), fontSize = 12.sp)
-                                    Button(onClick = { tab = 2 }) { Text("Pair with Host") }
-                                }
+                                Icon(Icons.Rounded.Link, contentDescription = null, tint = AetherPrimary, modifier = Modifier.size(20.dp))
                             }
-                        } else {
-                            LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.weight(1f)) {
-                                items(instances) { inst ->
-                                    val online = inst.state == "running" || inst.state == "afk_headless"
-                                    Card(
-                                        colors = CardDefaults.cardColors(containerColor = Color(0xFF13161D)),
-                                        border = BorderStroke(1.dp, if (online) Color(0xFF22C55E) else Color(0xFF252C3B)),
-                                        shape = RoundedCornerShape(10.dp),
-                                        modifier = Modifier.fillMaxWidth(),
-                                    ) {
-                                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                horizontalArrangement = Arrangement.SpaceBetween,
-                                            ) {
-                                                Text(inst.name, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                                                Text(
-                                                    if (online) "ONLINE" else "OFFLINE",
-                                                    color = if (online) Color(0xFF22C55E) else Color(0xFF94A3B8),
-                                                    fontFamily = FontFamily.Monospace,
-                                                    fontSize = 11.sp,
-                                                    fontWeight = FontWeight.Bold,
-                                                )
-                                            }
-                                            Text(
-                                                "${inst.mode} · ${inst.vcpus}C / ${inst.ramMb}MB · RSS ${inst.ramRssMb.toInt()}MB",
-                                                color = Color(0xFF94A3B8),
-                                                fontFamily = FontFamily.Monospace,
-                                                fontSize = 11.5.sp,
-                                            )
-                                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                                Button(
-                                                    onClick = { activeInstance = inst },
-                                                    enabled = online,
-                                                    modifier = Modifier.weight(1f),
-                                                ) { Text("Live Stream") }
-                                                OutlinedButton(
-                                                    onClick = {
-                                                        scope.launch {
-                                                            runCatching { client.controlInstance(inst.id, if (online) "stop" else "start") }
-                                                            delay(800)
-                                                            runCatching { client.listInstances() }.onSuccess { instances = it }
-                                                        }
-                                                    },
-                                                ) { Text(if (online) "Stop" else "Start") }
-                                            }
+                            Text("AetherLink", color = AetherText, fontWeight = FontWeight.Bold, fontSize = 20.sp)
+                        }
+
+                        // Subtle host status pill (no oversized pill buttons!)
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(20.dp))
+                                .background(AetherSurface)
+                                .border(1.dp, AetherBorder, RoundedCornerShape(20.dp))
+                                .clickable {
+                                    scope.launch {
+                                        runCatching { client.listInstances() }.onSuccess {
+                                            instances = it
+                                            hostOnline = true
                                         }
                                     }
                                 }
-                            }
-                        }
-                    } else if (tab == 1) {
-                        Card(
-                            colors = CardDefaults.cardColors(containerColor = Color(0xFF13161D)),
-                            border = BorderStroke(1.dp, Color(0xFF252C3B)),
-                            modifier = Modifier.fillMaxWidth().weight(1f),
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(7.dp),
                         ) {
-                            Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
-                                val bmp = desktopFrame
-                                if (bmp != null) {
-                                    Image(
-                                        bitmap = bmp.asImageBitmap(),
-                                        contentDescription = "Windows Remote Desktop",
-                                        modifier = Modifier.fillMaxSize(),
-                                        contentScale = ContentScale.Fit,
-                                    )
-                                } else {
-                                    Text(
-                                        "Full Windows Desktop Mode is disabled by default.\nAuthorize it in AetherDroid Desktop → AetherLink.",
-                                        color = Color(0xFF94A3B8),
-                                        fontSize = 12.5.sp,
-                                    )
-                                }
-                            }
+                            Box(
+                                modifier = Modifier
+                                    .size(8.dp)
+                                    .clip(CircleShape)
+                                    .background(if (hostOnline) AetherOnline else AetherMuted),
+                            )
+                            Text(
+                                if (hostOnline) "Host Online" else "Offline",
+                                color = AetherText,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
                         }
-                    } else {
-                        OutlinedTextField(
-                            value = hostUrl,
-                            onValueChange = {
-                                if (it != hostUrl) {
-                                    hostUrl = it
-                                    // Clear credentials & cached frames when switching hosts (fixes H4)
+                    }
+                },
+                bottomBar = {
+                    AetherBottomBar(selected = tab, onSelect = { tab = it })
+                },
+            ) { pad ->
+                Box(modifier = Modifier.fillMaxSize().padding(pad)) {
+                    when (tab) {
+                        0 -> HomeDashboard(
+                            instances = instances,
+                            featuredPreview = featuredPreview,
+                            onStream = { activeInstance = it },
+                            onStartStop = { inst, isOnline ->
+                                scope.launch {
+                                    runCatching { client.controlInstance(inst.id, if (isOnline) "stop" else "start") }
+                                    delay(900)
+                                    runCatching { client.listInstances() }.onSuccess { instances = it }
+                                }
+                            },
+                            onOpenDesktop = { tab = 2 },
+                            onOpenPair = { tab = 3 },
+                        )
+                        1 -> DevicesListScreen(
+                            instances = instances,
+                            onStream = { activeInstance = it },
+                            onStartStop = { inst, isOnline ->
+                                scope.launch {
+                                    runCatching { client.controlInstance(inst.id, if (isOnline) "stop" else "start") }
+                                    delay(900)
+                                    runCatching { client.listInstances() }.onSuccess { instances = it }
+                                }
+                            },
+                        )
+                        2 -> RemoteDesktopScreen(frame = desktopFrame)
+                        3 -> PairAndSettingsScreen(
+                            hostUrl = hostUrl,
+                            pairingCode = pairingCode,
+                            token = token,
+                            statusNote = statusNote,
+                            onHostChange = { newUrl ->
+                                if (newUrl != hostUrl) {
+                                    hostUrl = newUrl
+                                    // Clear credentials & cached previews on host change (security H4)
                                     token = ""
+                                    hostOnline = false
                                     instances = emptyList()
-                                    activeInstance = null
-                                    liveFrame = null
+                                    featuredPreview = null
                                     desktopFrame = null
                                 }
                             },
-                            label = { Text("AetherDroid Host URL") },
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                            OutlinedTextField(
-                                value = pairingCode,
-                                onValueChange = { pairingCode = it },
-                                label = { Text("6-Digit Pair Code") },
-                                modifier = Modifier.weight(1f),
-                            )
-                            Button(onClick = {
+                            onCodeChange = { pairingCode = it },
+                            onTokenChange = { token = it },
+                            onPair = {
                                 scope.launch {
                                     runCatching { client.completePairing(pairingCode.trim(), Build.MODEL) }
                                         .onSuccess {
                                             token = it.sessionToken
-                                            statusMsg = "Paired (${it.role}) · ${it.deviceId.take(8)}"
+                                            hostOnline = true
+                                            statusNote = "Paired as ${it.role}"
                                             tab = 0
                                         }
-                                        .onFailure { statusMsg = "Pair failed: ${it.message}" }
+                                        .onFailure { statusNote = "Pairing failed: ${it.message}" }
                                 }
-                            }) { Text("Pair") }
-                        }
-                        OutlinedTextField(
-                            value = token,
-                            onValueChange = { token = it },
-                            label = { Text("Session Token (auto-filled after pairing)") },
-                            modifier = Modifier.fillMaxWidth(),
+                            },
                         )
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun AetherBottomBar(selected: Int, onSelect: (Int) -> Unit) {
+    val items = listOf(
+        Triple(0, "Home", Icons.Rounded.Home),
+        Triple(1, "Devices", Icons.Rounded.SportsEsports),
+        Triple(2, "Desktop", Icons.Rounded.DesktopWindows),
+        Triple(3, "Settings", Icons.Rounded.Settings),
+    )
+    Column(modifier = Modifier.fillMaxWidth().background(AetherSurface).navigationBarsPadding()) {
+        HorizontalDivider(color = AetherBorder, thickness = 1.dp)
+        Row(
+            modifier = Modifier.fillMaxWidth().height(64.dp),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            items.forEach { (idx, label, icon) ->
+                val isSel = selected == idx
+                val tint = if (isSel) AetherPrimary else AetherMuted
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .clickable { onSelect(idx) },
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    if (isSel) {
+                        Box(
+                            modifier = Modifier
+                                .width(28.dp)
+                                .height(3.dp)
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(AetherPrimary),
+                        )
+                        Spacer(Modifier.height(6.dp))
+                    } else {
+                        Spacer(Modifier.height(9.dp))
+                    }
+                    Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(22.dp))
+                    Spacer(Modifier.height(3.dp))
+                    Text(label, color = tint, fontSize = 11.sp, fontWeight = if (isSel) FontWeight.SemiBold else FontWeight.Normal)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HomeDashboard(
+    instances: List<RemoteInstance>,
+    featuredPreview: Bitmap?,
+    onStream: (RemoteInstance) -> Unit,
+    onStartStop: (RemoteInstance, Boolean) -> Unit,
+    onOpenDesktop: () -> Unit,
+    onOpenPair: () -> Unit,
+) {
+    val featured = instances.firstOrNull { it.state == "running" || it.state == "afk_headless" }
+        ?: instances.firstOrNull()
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize().padding(horizontal = 20.dp),
+        verticalArrangement = Arrangement.spacedBy(20.dp),
+        contentPadding = PaddingValues(top = 6.dp, bottom = 24.dp),
+    ) {
+        // 1. HERO FEATURED DEVICE CARD (matches concept_mobile_aetherlink 1-to-1!)
+        item {
+            if (featured != null) {
+                val online = featured.state == "running" || featured.state == "afk_headless"
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = AetherSurface),
+                    border = BorderStroke(1.dp, AetherBorder),
+                    shape = RoundedCornerShape(20.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                        // 16:10 Live Preview Surface with centered circular Play CTA
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(16f / 10f)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(
+                                    Brush.linearGradient(
+                                        listOf(Color(0xFF141B2D), Color(0xFF1E1B4B), Color(0xFF0F172A)),
+                                    ),
+                                )
+                                .clickable {
+                                    if (online) onStream(featured) else onStartStop(featured, false)
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (featuredPreview != null && online) {
+                                Image(
+                                    bitmap = featuredPreview.asImageBitmap(),
+                                    contentDescription = "Live Device Preview",
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentScale = ContentScale.Crop,
+                                )
+                                Box(modifier = Modifier.fillMaxSize().background(Color(0x440B0D12)))
+                            }
+
+                            // Top-left live status badge
+                            Row(
+                                modifier = Modifier
+                                    .align(Alignment.TopStart)
+                                    .padding(12.dp)
+                                    .clip(RoundedCornerShape(20.dp))
+                                    .background(Color(0xBB0B0D12))
+                                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(if (online) AetherOnline else AetherMuted),
+                                )
+                                Text(
+                                    if (online) "Live · ${featured.width}×${featured.height}" else "Standby",
+                                    color = AetherText,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
+
+                            // Centered Circular Play Button with Indigo Ring
+                            Box(
+                                modifier = Modifier
+                                    .size(68.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0xAA161B25))
+                                    .border(2.5.dp, AetherPrimary, CircleShape),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    Icons.Rounded.PlayArrow,
+                                    contentDescription = "Play",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(36.dp),
+                                )
+                            }
+                        }
+
+                        // Device Title & Human-Readable Subtitle (no raw RSS/enum jargon!)
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text(featured.name, color = AetherText, fontWeight = FontWeight.Bold, fontSize = 20.sp)
+                                    Box(
+                                        modifier = Modifier
+                                            .size(8.dp)
+                                            .clip(CircleShape)
+                                            .background(if (online) AetherOnline else AetherMuted),
+                                    )
+                                }
+                                Text(
+                                    if (online) "Ready to stream · Android 14 · ${featured.mode.replaceFirstChar { it.uppercase() }}"
+                                    else "Tap Play to power on · Android 14",
+                                    color = AetherMuted,
+                                    fontSize = 13.sp,
+                                )
+                            }
+                            FilledTonalIconButton(
+                                onClick = { onStartStop(featured, online) },
+                                colors = IconButtonDefaults.filledTonalIconButtonColors(containerColor = AetherSurfaceElev),
+                            ) {
+                                Icon(
+                                    if (online) Icons.Rounded.Stop else Icons.Rounded.PowerSettingsNew,
+                                    contentDescription = "Power",
+                                    tint = if (online) Color(0xFFF87171) else AetherPrimary,
+                                )
+                            }
+                        }
+                    }
+                }
+            } else {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = AetherSurface),
+                    border = BorderStroke(1.dp, AetherBorder),
+                    shape = RoundedCornerShape(18.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(28.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Icon(Icons.Rounded.PhonelinkSetup, contentDescription = null, tint = AetherPrimary, modifier = Modifier.size(40.dp))
+                        Text("Connect Your AetherDroid PC", color = AetherText, fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                        Text("Enter a 6-digit pairing code from AetherDroid Desktop to stream Android games anywhere.", color = AetherMuted, fontSize = 13.sp)
+                        Spacer(Modifier.height(4.dp))
+                        Button(
+                            onClick = onOpenPair,
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = AetherPrimary),
+                        ) {
+                            Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Pair with Host", fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. HORIZONTAL DEVICE CAROUSEL ("ALL DEVICES" — matches concept_mobile_aetherlink!)
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text("ALL DEVICES", color = AetherMuted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 1.sp)
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    items(instances) { inst ->
+                        val online = inst.state == "running" || inst.state == "afk_headless"
+                        CarouselDeviceCard(
+                            title = inst.name,
+                            subtitle = if (online) "Online · ${inst.mode}" else "Standby",
+                            online = online,
+                            icon = Icons.Rounded.PhoneAndroid,
+                            onClick = { if (online) onStream(inst) else onStartStop(inst, false) },
+                        )
+                    }
+                    item {
+                        CarouselDeviceCard(
+                            title = "Windows Desktop",
+                            subtitle = "Remote desktop",
+                            online = true,
+                            icon = Icons.Rounded.DesktopWindows,
+                            onClick = onOpenDesktop,
+                        )
+                    }
+                    item {
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = AetherSurface.copy(alpha = 0.6f)),
+                            border = BorderStroke(1.dp, AetherPrimary.copy(alpha = 0.45f)),
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier.width(146.dp).height(152.dp).clickable { onOpenPair() },
+                        ) {
+                            Column(
+                                modifier = Modifier.fillMaxSize().padding(14.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.Center,
+                            ) {
+                                Icon(Icons.Rounded.Add, contentDescription = null, tint = AetherPrimary, modifier = Modifier.size(30.dp))
+                                Spacer(Modifier.height(8.dp))
+                                Text("Pair Host", color = AetherPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CarouselDeviceCard(
+    title: String,
+    subtitle: String,
+    online: Boolean,
+    icon: ImageVector,
+    onClick: () -> Unit,
+) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = AetherSurface),
+        border = BorderStroke(1.dp, AetherBorder),
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.width(156.dp).height(152.dp).clickable { onClick() },
+    ) {
+        Column(modifier = Modifier.fillMaxSize().padding(12.dp), verticalArrangement = Arrangement.SpaceBetween) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(74.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(AetherSurfaceElev),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(icon, contentDescription = null, tint = if (online) AetherAccent else AetherMuted, modifier = Modifier.size(28.dp))
+            }
+            Column {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(title, color = AetherText, fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(if (online) AetherOnline else AetherMuted))
+                }
+                Text(subtitle, color = AetherMuted, fontSize = 11.5.sp, maxLines = 1)
+            }
+        }
+    }
+}
+
+@Composable
+private fun DevicesListScreen(
+    instances: List<RemoteInstance>,
+    onStream: (RemoteInstance) -> Unit,
+    onStartStop: (RemoteInstance, Boolean) -> Unit,
+) {
+    LazyColumn(
+        modifier = Modifier.fillMaxSize().padding(horizontal = 20.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        contentPadding = PaddingValues(top = 6.dp, bottom = 24.dp),
+    ) {
+        items(instances) { inst ->
+            val online = inst.state == "running" || inst.state == "afk_headless"
+            Card(
+                colors = CardDefaults.cardColors(containerColor = AetherSurface),
+                border = BorderStroke(1.dp, if (online) AetherPrimary.copy(alpha = 0.6f) else AetherBorder),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(16.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(if (online) AetherOnline else AetherMuted))
+                            Text(inst.name, color = AetherText, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                        }
+                        Text(
+                            "${if (online) "Running" else "Standby"} · ${inst.width}×${inst.height} · ${inst.mode.replaceFirstChar { it.uppercase() }}",
+                            color = AetherMuted,
+                            fontSize = 12.5.sp,
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilledTonalButton(
+                            onClick = { onStartStop(inst, online) },
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.filledTonalButtonColors(containerColor = AetherSurfaceElev),
+                        ) { Text(if (online) "Stop" else "Start", color = AetherText, fontSize = 13.sp) }
+                        if (online) {
+                            Button(
+                                onClick = { onStream(inst) },
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = AetherPrimary),
+                            ) { Text("Play", fontWeight = FontWeight.SemiBold, fontSize = 13.sp) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RemoteDesktopScreen(frame: Bitmap?) {
+    Box(
+        modifier = Modifier.fillMaxSize().padding(16.dp).clip(RoundedCornerShape(16.dp)).background(Color.Black).border(1.dp, AetherBorder, RoundedCornerShape(16.dp)),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (frame != null) {
+            Image(
+                bitmap = frame.asImageBitmap(),
+                contentDescription = "Windows Desktop",
+                modifier = Modifier.fillMaxSize(),
+                contentScale = ContentScale.Fit,
+            )
+        } else {
+            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.padding(24.dp)) {
+                Icon(Icons.Rounded.Lock, contentDescription = null, tint = AetherPrimary, modifier = Modifier.size(36.dp))
+                Text("Full Desktop Mode Protected", color = AetherText, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                Text("Disabled by default. Authorize Full Desktop Mode in AetherDroid Desktop → AetherLink.", color = AetherMuted, fontSize = 13.sp)
+            }
+        }
+    }
+}
+
+@Composable
+private fun PairAndSettingsScreen(
+    hostUrl: String,
+    pairingCode: String,
+    token: String,
+    statusNote: String,
+    onHostChange: (String) -> Unit,
+    onCodeChange: (String) -> Unit,
+    onTokenChange: (String) -> Unit,
+    onPair: () -> Unit,
+) {
+    Column(
+        modifier = Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Text("Host & Pairing", color = AetherText, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+        Text(statusNote, color = AetherMuted, fontSize = 13.sp)
+
+        OutlinedTextField(
+            value = hostUrl,
+            onValueChange = onHostChange,
+            label = { Text("AetherDroid Host URL") },
+            shape = RoundedCornerShape(12.dp),
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+            OutlinedTextField(
+                value = pairingCode,
+                onValueChange = onCodeChange,
+                label = { Text("6-Digit Pairing Code") },
+                shape = RoundedCornerShape(12.dp),
+                singleLine = true,
+                modifier = Modifier.weight(1f),
+            )
+            Button(
+                onClick = onPair,
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = AetherPrimary),
+                modifier = Modifier.height(54.dp),
+            ) {
+                Text("Pair", fontWeight = FontWeight.SemiBold)
+            }
+        }
+        OutlinedTextField(
+            value = token,
+            onValueChange = onTokenChange,
+            label = { Text("Active Session Token") },
+            shape = RoundedCornerShape(12.dp),
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
+}
+
+@Composable
+private fun ImmersiveStreamScreen(
+    inst: RemoteInstance,
+    frame: Bitmap?,
+    latencyMs: Long,
+    showGamepad: Boolean,
+    showToolbar: Boolean,
+    overlayAlpha: Float,
+    onToggleGamepad: () -> Unit,
+    onToggleToolbar: () -> Unit,
+    onTap: (Int, Int) -> Unit,
+    onSwipe: (Int, Int, Int, Int) -> Unit,
+    onKey: (Int) -> Unit,
+    onExit: () -> Unit,
+) {
+    var dragStart by remember { mutableStateOf<Offset?>(null) }
+    var dragEnd by remember { mutableStateOf<Offset?>(null) }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+            .pointerInput(inst.id) {
+                detectTapGestures { offset ->
+                    val x = (offset.x / size.width * inst.width).toInt()
+                    val y = (offset.y / size.height * inst.height).toInt()
+                    onTap(x, y)
+                }
+            }
+            .pointerInput(inst.id) {
+                detectDragGestures(
+                    onDragStart = { dragStart = it; dragEnd = it },
+                    onDrag = { change, _ -> dragEnd = change.position },
+                    onDragEnd = {
+                        val s = dragStart
+                        val e = dragEnd
+                        if (s != null && e != null) {
+                            onSwipe(
+                                (s.x / size.width * inst.width).toInt(),
+                                (s.y / size.height * inst.height).toInt(),
+                                (e.x / size.width * inst.width).toInt(),
+                                (e.y / size.height * inst.height).toInt(),
+                            )
+                        }
+                        dragStart = null
+                        dragEnd = null
+                    },
+                )
+            },
+    ) {
+        if (frame != null) {
+            Image(
+                bitmap = frame.asImageBitmap(),
+                contentDescription = "Live Android Stream",
+                modifier = Modifier.fillMaxSize(),
+                contentScale = ContentScale.Fit,
+            )
+        } else {
+            Text("Connecting to ${inst.name}…", color = AetherMuted, modifier = Modifier.align(Alignment.Center))
+        }
+
+        // Top Floating Frosted Pill (Stardesk / Remote Gaming reference!)
+        if (showToolbar) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(top = 10.dp)
+                    .clip(RoundedCornerShape(24.dp))
+                    .background(Color(0xCC161B25))
+                    .border(1.dp, AetherBorder, RoundedCornerShape(24.dp))
+                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(AetherOnline))
+                Text("${inst.name} · ${latencyMs}ms", color = AetherText, fontFamily = FontFamily.Monospace, fontSize = 11.5.sp)
+                IconButton(onClick = onToggleGamepad, modifier = Modifier.size(28.dp)) {
+                    Icon(Icons.Rounded.SportsEsports, contentDescription = "Gamepad", tint = if (showGamepad) AetherPrimary else AetherMuted, modifier = Modifier.size(18.dp))
+                }
+                IconButton(onClick = { onKey(4) }, modifier = Modifier.size(28.dp)) {
+                    Icon(Icons.Rounded.ArrowBack, contentDescription = "Back", tint = AetherText, modifier = Modifier.size(18.dp))
+                }
+                IconButton(onClick = { onKey(3) }, modifier = Modifier.size(28.dp)) {
+                    Icon(Icons.Rounded.Home, contentDescription = "Home", tint = AetherText, modifier = Modifier.size(18.dp))
+                }
+                IconButton(onClick = onExit, modifier = Modifier.size(28.dp)) {
+                    Icon(Icons.Rounded.Close, contentDescription = "Exit", tint = Color(0xFFF87171), modifier = Modifier.size(18.dp))
+                }
+            }
+        }
+
+        // Translucent Pro Gaming Overlay (L/R sticks + A/B/X/Y diamond + LT/RT triggers)
+        if (showGamepad) {
+            // Left Virtual Analog Stick
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .navigationBarsPadding()
+                    .padding(start = 24.dp, bottom = 28.dp)
+                    .size(96.dp)
+                    .clip(CircleShape)
+                    .background(Color.White.copy(alpha = 0.12f * overlayAlpha))
+                    .border(1.5.dp, Color.White.copy(alpha = 0.35f * overlayAlpha), CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(
+                    modifier = Modifier.size(40.dp).clip(CircleShape).background(AetherPrimary.copy(alpha = 0.55f * overlayAlpha)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("L", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                }
+            }
+
+            // Right A/B/X/Y Diamond Cluster
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .navigationBarsPadding()
+                    .padding(end = 22.dp, bottom = 26.dp)
+                    .size(124.dp),
+            ) {
+                PadButton("Y", Alignment.TopCenter, overlayAlpha) { onTap((inst.width * 0.82).toInt(), (inst.height * 0.58).toInt()) }
+                PadButton("X", Alignment.CenterStart, overlayAlpha) { onTap((inst.width * 0.74).toInt(), (inst.height * 0.68).toInt()) }
+                PadButton("B", Alignment.CenterEnd, overlayAlpha) { onTap((inst.width * 0.90).toInt(), (inst.height * 0.68).toInt()) }
+                PadButton("A", Alignment.BottomCenter, overlayAlpha) { onTap((inst.width * 0.82).toInt(), (inst.height * 0.78).toInt()) }
+            }
+        }
+
+        // Subtle toolbar hide/show handle (when toolbar is hidden, show floating restore chip)
+        if (!showToolbar) {
+            IconButton(
+                onClick = onToggleToolbar,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .statusBarsPadding()
+                    .padding(10.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xAA161B25)),
+            ) {
+                Icon(Icons.Rounded.Tune, contentDescription = "Show Controls", tint = AetherText, modifier = Modifier.size(20.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun BoxScope.PadButton(label: String, align: Alignment, alpha: Float, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .align(align)
+            .size(40.dp)
+            .clip(CircleShape)
+            .background(Color(0xFF161B25).copy(alpha = 0.7f * alpha))
+            .border(1.5.dp, AetherPrimary.copy(alpha = 0.8f * alpha), CircleShape)
+            .clickable { onClick() },
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(label, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
     }
 }

@@ -1,7 +1,7 @@
 //! MuMuPlayer 12 & LDPlayer 14 inspired native modals (Create Device, 7-Tab Device Settings, Global Preferences).
 
 use crate::client::{open_data_folder, InstanceView};
-use crate::theme::{pill, DensityMode, Palette, ThemeMode, ACCENT_PRESETS};
+use crate::theme::{pill, DensityMode, Palette, ThemeMode, PRIMARY_PRESETS};
 use egui::{Color32, CornerRadius, RichText, Stroke};
 use serde_json::{json, Value};
 
@@ -249,7 +249,7 @@ pub fn show_create_device_modal(
                         } else {
                             "Create Device".into()
                         })
-                        .color(p.accent_fg)
+                        .color(p.primary_fg)
                         .strong(),
                     )
                     .fill(p.accent);
@@ -467,7 +467,7 @@ pub fn show_device_settings_modal(
                                 "Zero-Driver User-Mode NAT",
                                 "No unsigned NDIS kernel driver required",
                                 |ui| {
-                                    pill(ui, "LOOPBACK SAFE", p.ok, p.ok_soft);
+                                    pill(ui, "LOOPBACK SAFE", p.online, p.online_soft);
                                 },
                             );
                             setting_card(
@@ -581,7 +581,7 @@ pub fn show_device_settings_modal(
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let save_btn = egui::Button::new(
-                        RichText::new("Save Settings").color(p.accent_fg).strong(),
+                        RichText::new("Save Settings").color(p.primary_fg).strong(),
                     )
                     .fill(p.accent);
                     if ui.add(save_btn).clicked() {
@@ -652,7 +652,7 @@ pub fn show_global_settings_modal(
                                 "Headless Background Daemon",
                                 "Closing this native GUI keeps running AFK instances alive",
                                 |ui| {
-                                    pill(ui, "HEADLESS SAFE", p.ok, p.ok_soft);
+                                    pill(ui, "HEADLESS SAFE", p.online, p.online_soft);
                                 },
                             );
                             setting_card(
@@ -704,7 +704,7 @@ pub fn show_global_settings_modal(
                                 "Single cohesive highlight across active controls",
                                 |ui| {
                                     ui.horizontal(|ui| {
-                                        for (name, col) in ACCENT_PRESETS {
+                                        for (name, col) in PRIMARY_PRESETS {
                                             let btn = egui::Button::new(" ")
                                                 .fill(*col)
                                                 .stroke(if *accent == *col {
@@ -790,7 +790,7 @@ pub fn show_global_settings_modal(
                                 "Zero Ads · Zero Telemetry · Zero Kernel Drivers",
                                 "Signed Microsoft WHPX + CFG (/guard:cf) hardened binaries",
                                 |ui| {
-                                    pill(ui, "VERIFIED", p.ok, p.ok_soft);
+                                    pill(ui, "VERIFIED", p.online, p.online_soft);
                                 },
                             );
                             egui::ScrollArea::vertical()
@@ -846,7 +846,7 @@ pub fn setting_card(
     right: impl FnOnce(&mut egui::Ui),
 ) {
     egui::Frame::new()
-        .fill(p.surface_2)
+        .fill(p.surface_elev)
         .stroke(Stroke::new(1.0, p.border))
         .corner_radius(CornerRadius::same(7))
         .inner_margin(egui::Margin::symmetric(12, 9))
