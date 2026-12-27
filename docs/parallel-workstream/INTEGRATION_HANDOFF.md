@@ -10,16 +10,15 @@
 
 ## 1. Commit Series on `feature/parallel-research-integration`
 
-*(Exact short SHAs populated in the final handoff commit immediately after cutting Commits 1–7.)*
-
-1. `docs(parallel): add open-source, version, ABI, AndroidBox, REPlayer, ReDroid, launcher, streaming, design, and license audits`
-2. `feat(contracts): add backend-agnostic integration traits and runtime capability contracts`
-3. `feat(gaming): port and harden AndroidBox keymap, XInput gamepad, visual macros, sync, and device utilities`
-4. `feat(catalog): add Android 9-16 manifest catalog and streaming APK/ELF ABI compatibility suite`
-5. `feat(agent): add opt-in Aether Agent MCP/REST/WS subsystem, visual workflows, safety controls, and Python SDK`
-6. `feat(redroid,remote): add experimental ReDroid container backend and clean-room AetherLink streaming prototype`
-7. `feat(prototypes): add modular AetherHome Next launcher prototype and interactive Fluent/M3 design showcase`
-8. `docs(parallel): finalize commit hashes, verification evidence, cross-family review results, and handoff`
+1. `566ad35` — `docs(parallel): add open-source, version, ABI, AndroidBox, REPlayer, ReDroid, launcher, streaming, design, and license audits`
+2. `26b4436` — `feat(contracts): add backend-agnostic integration traits and runtime capability contracts`
+3. `5bf1325` — `feat(gaming): port and harden AndroidBox keymap, XInput gamepad, visual macros, sync, and device utilities`
+4. `de2bc80` — `feat(catalog): add Android 9-16 manifest catalog and streaming APK/ELF ABI compatibility suite`
+5. `301bcaa` — `feat(agent): add opt-in Aether Agent MCP/REST/WS subsystem, visual workflows, safety controls, and Python SDK`
+6. `515560c` — `feat(redroid,remote): add experimental ReDroid container backend and clean-room AetherLink streaming prototype`
+7. `325fd20` — `feat(prototypes): add modular AetherHome Next launcher prototype and interactive Fluent/M3 design showcase`
+8. `ae57de6` — `fix(parallel): close Round 2 cross-family risk-gate findings (stop isolation, worker-owned lock, atomic catalog commit, ELF class check)`
+9. *(This final docs commit)* — `docs(parallel): finalize commit hashes, Round 2 review log, and primary-agent integration handoff`
 
 ---
 
@@ -36,7 +35,7 @@ cargo test --workspace -j 2
 - **`aetherdroid-contracts`** (2/2 tests): 9 backend-agnostic traits (`RuntimeBackend`, `RuntimeCapabilities`, `AndroidImageManifest`, `InputProvider`, `DisplayProvider`, `AutomationProvider`, `GuestIntegrationProvider`, `ResourceGovernor`, `RemoteSessionProvider`) + deterministic `MockRuntimeHarness`.
 - **`aetherdroid-gaming`** (20/20 tests): 10-kind keymapping (`Tap`, `Joystick`, `Aim` auto-recenter, `Look`, `Skill` MOBA cursor vector, `Turbo`, `Swipe`, `Toggle`, `Tilt`, `Macro`), dynamic non-colliding pointer slot allocator (`10..=25`), 5 genre templates, AndroidBox & QtScrcpy JSON importers, `System32`-locked Windows XInput poller (1 Hz disconnected-slot throttle, `OnceLock` cache), visual macro player (guaranteed `let_go()` cleanup even on error, 20 ms cancellable sleep), `SyncInputBroadcaster` (emergency release reaches paused followers too), proxy redactor (`Debug` & `Serialize` redact passwords), GSM 11.11 `EF_MSISDN` BCD encoder, hardware warnings, GPU early-crash fallback, staging-isolated symlink/reparse/zip-bomb-hardened profile ZIP import/export.
 - **`aetherdroid-catalog`** (3/3 tests + `aetherdroid-abi-audit` CLI): Android 9–16 manifests (`sdk-9` through `aetheros-16` + `redroid`), launch validator (3072 MB 32-bit clamp, Android 11 `GLESDynamicVersion`, EOL warnings), transactional staging offline ZIP import with bijective ID validation, root-confined removal (never trusting JSON `install_dir`), persisted offline manifests across restarts, streaming `BufReader` ELF32/ELF64 APK ABI auditor rejecting missing `AndroidManifest.xml`, unreadable ELF headers, and directory/arch mismatches.
-- **`aetherdroid-agent`** (7/7 tests + `aetherdroid-agent-mcp` & `aetherdroid-agent-server` binaries): Opt-in (`enabled: false` default), fail-closed `approved_apk_root` with canonical & reparse-point containment + ZIP magic check, per-instance serialized `DeviceControl` + concurrent `Observe` executed via `tokio::task::spawn_blocking`, fail-closed `CommandPolicy`, `SecretGuard`, rate limiter, JSONL audit ledger, instance-scoped audit/WebSocket/emergency-stop authorization, monotonic `EmergencyStop` generation aborting sleeping workflows even across stop+reset cycles, atomic press+release input sequences, header-only WebSocket auth, 18-tool MCP JSON-RPC 2.0 server, loopback Axum REST+WS server.
+- **`aetherdroid-agent`** (8/8 tests + `aetherdroid-agent-mcp` & `aetherdroid-agent-server` binaries): Opt-in (`enabled: false` default), authorize-before-probe fail-closed `approved_apk_root` with canonical & reparse-point containment + ZIP magic check, per-instance serialized `DeviceControl` + concurrent `Observe` with worker-owned lock/permit inside `tokio::task::spawn_blocking`, fail-closed `CommandPolicy`, `SecretGuard`, rate limiter, JSONL audit ledger, instance-scoped audit/WebSocket/emergency-stop authorization, separated global vs per-instance `EmergencyStop` generations (stopping instance A never aborts instance B), truthful emergency-stop release failure reporting, atomic press+release input sequences, header-only WebSocket auth, 18-tool MCP JSON-RPC 2.0 server, loopback Axum REST+WS server.
 - **`aetherdroid-redroid`** (2/2 tests): Experimental optional `RuntimeBackend` for ReDroid Docker/Podman containers, read-only host probe, explicit `allow_privileged` opt-in, loopback-only ADB guard, OCI image prefix allowlist, rejects `--network=host` / container namespace sharing, observed `docker inspect`/`stats`/`getprop` live health, safe `stop()` keeping tracking on removal failure.
 - **`aetherdroid-remote-proto`** (6/6 tests): Clean-room Apache-2.0 `RemoteSessionProvider`: AIMD congestion & throttled IDR controller, RFC 1982 wraparound bounded 48 kHz Opus jitter buffer with PLC gap signaling, decoder recovery state machine, 20-byte binary gamepad codec, fail-closed public-IP anti-SSRF relay allowlist enforced in `start_relayed_session()`, explicit `ContractError::Unsupported` for unimplemented live input forwarding.
 
@@ -66,7 +65,7 @@ gradle --no-daemon --max-workers=2 testDebugUnitTest assembleDebug
 |---|---|---|
 | `cargo fmt --all -- --check` | **PASS (exit 0)** | All 6 parallel crates formatted |
 | `cargo clippy --workspace --all-targets -j 2 -- -D warnings` | **PASS (exit 0)** | 0 warnings, 0 errors |
-| `cargo test --workspace -j 2` | **PASS (40 / 40)** | agent 7 + catalog 3 + contracts 2 + gaming 20 + redroid 2 + remote-proto 6 |
+| `cargo test --workspace -j 2` | **PASS (41 / 41)** | agent 8 + catalog 3 + contracts 2 + gaming 20 + redroid 2 + remote-proto 6 |
 | Python SDK `unittest` | **PASS (3 / 3)** | `1.218s`, covers redirect/SSRF/auth/roundtrip |
 | Live E2E (`aetherdroid-agent-server.exe` + Python SDK + JSONL audit) | **PASS (exit 0)** | Bound `http://127.0.0.1:25247` (ephemeral), 4 audit JSONL lines verified, 0 leaked tokens, process cleanly stopped |
 | Live E2E (`aetherdroid-agent-mcp.exe` stdio JSON-RPC 2.0) | **PASS (exit 0)** | Verified `initialize`, `tools/list` (18 tools), `read_accessibility_tree`, `tap_text`, `emergency_stop` |
@@ -82,8 +81,12 @@ gradle --no-daemon --max-workers=2 testDebugUnitTest assembleDebug
 ## 4. Independent Cross-Family Risk-Gate Review Log
 
 - **Reviewer:** OpenAI `codex gpt-6.3-astra` (read-only sandbox, `medium` effort, Standard speed; Antigravity third-party Claude pool was quota-exhausted for 87h47m).
-- **Round 1 Findings:** `3 P0`, `14 P1` (13 parallel + 1 primary-engine `shm_fb.rs` P1-14), `7 P2`.
-- **Remediation Status:** **ALL 3 P0, ALL 13 parallel P1, and ALL 7 P2 findings fixed with dedicated regression tests** (every single gate re-verified green above). Round 2 verification review queued immediately after cutting Commits 1–7.
+- **Round 1 Audit (`5e05547` + working tree):** Raised `3 P0`, `14 P1` (13 parallel + 1 primary-engine `shm_fb.rs` P1-14), `7 P2` -> **NO-GO**. Remediated in Commits `26b4436`–`325fd20`.
+- **Round 2 Verification Audit (`325fd20`):** Confirmed **0 new P0 regressions** and **0 Open P0/P1 findings**, upgrading verdict to **GO for isolated branch handoff & selective integration** (`contracts`, `gaming` keymap/macro/sync, `sdk/python`, docs, prototypes cleared `GO`), while flagging 4 concrete P1 hardening edge cases (`R2-01` shared stop generation cancelling unrelated instance workflows, `R2-02` async-dropped device lock on cancellation, `R2-03` reserved/case-colliding catalog IDs & pre-commit backup deletion, `R2-04` unverified emergency-stop success reporting) plus partial polish on `P0-03` auth ordering, `P1-08` ELF class/machine check + AXML magic + I/O error propagation, `P1-09` container ownership label check before `rm -f`, and `P1-10` positive IANA `2000::/3` IPv6 allowlist.
+- **Round 2 Hardening Commit (`ae57de6`):** Closed `R2-01`–`R2-04` and all partial polish items above, re-verified with `cargo fmt`, `cargo clippy -D warnings`, **41/41 Rust unit tests**, binary AXML check on real APKs (`VeyraBench.apk`, `app-debug.apk`), and `gitleaks` (0 leaks).
+- **Transparent Residual Risks for Primary Integration:**
+  - `aetherdroid-gaming` profile ZIP import and `aetherdroid-agent` `install_apk` enforce staging, canonical containment, and symlink/reparse checks, though OS-level concurrent local directory swaps (TOCTOU) between validation and external `adb install` reopen remain inherent until live `adb` consumes an open file descriptor or immutable temp copy.
+  - Round 2 follow-up commit `ae57de6` has passed all local automated verification gates (`41/41`), and awaits primary-agent final review prior to wiring live daemon/runtime backends.
 
 ---
 
