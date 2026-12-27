@@ -1,0 +1,16 @@
+[package]
+name = "aetherdroid-remote-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Clean-room Apache-2.0 remote streaming enhancements for AetherLink: AIMD congestion & IDR throttling, 48kHz Opus jitter buffer, decoder recovery state machine, compact binary gamepad/input wire protocol, and anti-SSRF relay allowlist."
+
+[dependencies]
+aetherdroid-contracts = { path = "../aetherdroid-contracts" }
+aetherdroid-link = { workspace = true }
+chrono = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
