@@ -1,16 +1,19 @@
 //! Native Rust `tonic` gRPC client for AOSP `emulator.exe`'s built-in `EmulatorController` service.
 //!
-//! Replaces `adb shell input` subprocess spawning (~60–120 ms) and `adb exec-out screencap` PNG
-//! polling (~75 ms) with a persistent loopback HTTP/2 gRPC channel (`-grpc <port>`):
+//! v0.8.0 capabilities:
+//! - Persistent loopback HTTP/2 gRPC channel (`-grpc <port>`, `TCP_NODELAY`)
 //! - Sub-5 ms true multi-pointer touch (`sendTouch`), hardware keyboard (`sendKey`), mouse (`sendMouse`),
-//!   and clipboard (`setClipboard`).
-//! - Continuous 60+ FPS zero-PNG raw `RGBA8888` frame streaming (`streamScreenshot`) directly from
-//!   QEMU/gfxstream for native desktop rendering AND hitch-free host-GPU H.264 encoding.
+//!   scroll (`injectWheel`), clipboard (`setClipboard`), and stuck-input release (`release_all_touches`)
+//! - **MMAP Shared-Memory Frame Transport (`ImageTransport::MMAP`)**: pre-allocated memory-mapped
+//!   backing file passed via `file:///` so `emulator.exe` writes RGBA pixels directly into shared memory
+//!   with ZERO protobuf pixel serialization (automatic fallback to inline gRPC RGBA if MMAP unavailable).
 //!
 //! Wire structs match `android.emulation.control.EmulatorController` from AOSP
 //! `emulator/lib/emulator_controller.proto` with zero external `protoc` build dependency.
 
 use prost::Message;
+use std::fs::OpenOptions;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use thiserror::Error;
 use tonic::client::Grpc;
@@ -25,6 +28,8 @@ pub enum GrpcError {
     Status(#[from] tonic::Status),
     #[error("invalid endpoint: {0}")]
     InvalidEndpoint(String),
+    #[error("mmap error: {0}")]
+    Mmap(String),
 }
 
 pub type Result<T> = std::result::Result<T, GrpcError>;
@@ -94,6 +99,17 @@ pub struct MouseEvent {
     #[prost(int32, tag = "3")]
     pub buttons: i32,
     #[prost(int32, tag = "4")]
+    pub display: i32,
+}
+
+/// `android.emulation.control.WheelEvent`
+#[derive(Clone, PartialEq, Message)]
+pub struct WheelEvent {
+    #[prost(int32, tag = "1")]
+    pub dx: i32,
+    #[prost(int32, tag = "2")]
+    pub dy: i32,
+    #[prost(int32, tag = "3")]
     pub display: i32,
 }
 
@@ -183,6 +199,200 @@ pub struct RawFrame {
     pub timestamp_us: u64,
 }
 
+/// Reusable shared-memory backing buffer for `EmulatorController`'s `ImageTransport::MMAP`.
+/// On Windows, maps the file view directly via Win32 `CreateFileMappingW` / `MapViewOfFile`
+/// with zero external crate dependencies; cleans up handles and temp file automatically on drop.
+pub struct MmapFrameBuffer {
+    path: PathBuf,
+    handle_url: String,
+    len: usize,
+    #[cfg(windows)]
+    view_ptr: *mut u8,
+    #[cfg(windows)]
+    mapping_handle: *mut std::ffi::c_void,
+    #[cfg(windows)]
+    _file: Option<std::fs::File>,
+}
+
+// Safety: MmapFrameBuffer owns its dedicated Win32 file mapping view exclusively;
+// single reader accesses immutable slice between gRPC frame notifications.
+unsafe impl Send for MmapFrameBuffer {}
+unsafe impl Sync for MmapFrameBuffer {}
+
+impl MmapFrameBuffer {
+    #[allow(clippy::result_large_err)]
+    pub fn create(port: u16, width: u32, height: u32) -> Result<Self> {
+        let len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|p| p.checked_mul(4))
+            .ok_or_else(|| GrpcError::Mmap("frame buffer dimensions overflow".into()))?;
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "aetherdroid_mmap_{port}_{width}x{height}_{nonce}.rgba"
+        ));
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .map_err(|e| GrpcError::Mmap(format!("create backing file: {e}")))?;
+        file.set_len(len as u64)
+            .map_err(|e| GrpcError::Mmap(format!("size backing file: {e}")))?;
+
+        let posix = path.to_string_lossy().replace('\\', "/");
+        let handle_url = format!("file:///{posix}");
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            const PAGE_READWRITE: u32 = 0x04;
+            const FILE_MAP_READ: u32 = 0x0004;
+
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn CreateFileMappingW(
+                    h_file: *mut std::ffi::c_void,
+                    attrs: *const std::ffi::c_void,
+                    protect: u32,
+                    max_high: u32,
+                    max_low: u32,
+                    name: *const u16,
+                ) -> *mut std::ffi::c_void;
+                fn MapViewOfFile(
+                    h_map: *mut std::ffi::c_void,
+                    access: u32,
+                    off_high: u32,
+                    off_low: u32,
+                    bytes: usize,
+                ) -> *mut std::ffi::c_void;
+                fn CloseHandle(h: *mut std::ffi::c_void) -> i32;
+            }
+
+            let raw_file = file.as_raw_handle();
+            let mapping_handle = unsafe {
+                CreateFileMappingW(
+                    raw_file,
+                    std::ptr::null(),
+                    PAGE_READWRITE,
+                    ((len as u64) >> 32) as u32,
+                    (len as u64 & 0xFFFF_FFFF) as u32,
+                    std::ptr::null(),
+                )
+            };
+            if mapping_handle.is_null() {
+                let _ = std::fs::remove_file(&path);
+                return Err(GrpcError::Mmap("CreateFileMappingW returned null".into()));
+            }
+            let view_ptr = unsafe { MapViewOfFile(mapping_handle, FILE_MAP_READ, 0, 0, len) };
+            if view_ptr.is_null() {
+                unsafe {
+                    CloseHandle(mapping_handle);
+                }
+                let _ = std::fs::remove_file(&path);
+                return Err(GrpcError::Mmap("MapViewOfFile returned null".into()));
+            }
+
+            Ok(Self {
+                path,
+                handle_url,
+                len,
+                view_ptr: view_ptr as *mut u8,
+                mapping_handle,
+                _file: Some(file),
+            })
+        }
+
+        #[cfg(not(windows))]
+        {
+            let _ = file;
+            Ok(Self {
+                path,
+                handle_url,
+                len,
+            })
+        }
+    }
+
+    pub fn handle_url(&self) -> &str {
+        &self.handle_url
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Copy the latest RGBA frame bytes directly from the mapped memory view into `dst`
+    /// using relaxed atomic byte loads (`AtomicU8`) — avoids UB from forming `&[u8]` over
+    /// shared memory concurrently written by `emulator.exe` (P1-02 remediation).
+    pub fn read_into(&self, dst: &mut Vec<u8>, byte_len: usize) -> bool {
+        let n = byte_len.min(self.len);
+        if n == 0 {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            use std::sync::atomic::{AtomicU8, Ordering};
+            dst.clear();
+            dst.reserve(n);
+            let ptr = self.view_ptr as *const AtomicU8;
+            // SAFETY: view_ptr points to `self.len >= n` mapped bytes valid for `&self` lifetime;
+            // relaxed atomic reads avoid data-race UB under concurrent emulator writes.
+            unsafe {
+                for i in 0..n {
+                    dst.push((*ptr.add(i)).load(Ordering::Relaxed));
+                }
+            }
+            true
+        }
+        #[cfg(not(windows))]
+        {
+            if let Ok(bytes) = std::fs::read(&self.path) {
+                if bytes.len() >= n {
+                    dst.clear();
+                    dst.extend_from_slice(&bytes[..n]);
+                    return true;
+                }
+            }
+            false
+        }
+    }
+}
+
+impl Drop for MmapFrameBuffer {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn UnmapViewOfFile(base: *const std::ffi::c_void) -> i32;
+                fn CloseHandle(h: *mut std::ffi::c_void) -> i32;
+            }
+            unsafe {
+                if !self.view_ptr.is_null() {
+                    UnmapViewOfFile(self.view_ptr as *const std::ffi::c_void);
+                }
+                if !self.mapping_handle.is_null() {
+                    CloseHandle(self.mapping_handle);
+                }
+            }
+            let _ = self._file.take();
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 /// Persistent loopback HTTP/2 gRPC client for a single running AOSP `emulator.exe` instance.
 #[derive(Clone)]
 pub struct EmulatorGrpcClient {
@@ -234,6 +444,23 @@ impl EmulatorGrpcClient {
             )
             .await?;
         Ok(())
+    }
+
+    /// Release all 10 touch slots (`0..9`) cleanly — prevents stuck touches on focus loss or disconnect.
+    pub async fn release_all_touches(&mut self) -> Result<()> {
+        let lifts = (0..10)
+            .map(|id| Touch {
+                x: 0,
+                y: 0,
+                identifier: id,
+                pressure: 0,
+                touch_major: 0,
+                touch_minor: 0,
+                expiration: 0,
+                orientation: 0,
+            })
+            .collect();
+        self.send_touch(lifts).await
     }
 
     /// Instant low-latency single tap (`pressure=1024` followed by `pressure=0`).
@@ -453,12 +680,39 @@ impl EmulatorGrpcClient {
         })
     }
 
-    /// Open a continuous server-streaming `RGBA8888` frame feed (`streamScreenshot`) directly
-    /// from QEMU/gfxstream — zero PNG encoding, zero 180 s `screenrecord` restart hitch!
+    /// Open a continuous server-streaming `RGBA8888` frame feed (`streamScreenshot`) via inline gRPC.
     pub async fn stream_screenshot_rgba(
         &mut self,
         width: u32,
         height: u32,
+    ) -> Result<tonic::Streaming<Image>> {
+        self.stream_screenshot_with_transport(width, height, None)
+            .await
+    }
+
+    /// Open a continuous `RGBA8888` frame feed backed by **MMAP shared memory** (`ImageTransport::MMAP`).
+    /// Eliminates per-frame protobuf pixel serialization & HTTP/2 payload copies!
+    pub async fn stream_screenshot_mmap(
+        &mut self,
+        width: u32,
+        height: u32,
+    ) -> Result<(MmapFrameBuffer, tonic::Streaming<Image>)> {
+        let mmap = MmapFrameBuffer::create(self.port, width, height)?;
+        let transport = ImageTransport {
+            channel: 1, // MMAP
+            handle: mmap.handle_url().to_string(),
+        };
+        let stream = self
+            .stream_screenshot_with_transport(width, height, Some(transport))
+            .await?;
+        Ok((mmap, stream))
+    }
+
+    async fn stream_screenshot_with_transport(
+        &mut self,
+        width: u32,
+        height: u32,
+        transport: Option<ImageTransport>,
     ) -> Result<tonic::Streaming<Image>> {
         self.grpc.ready().await.map_err(|e| {
             GrpcError::Status(tonic::Status::unavailable(format!(
@@ -478,7 +732,7 @@ impl EmulatorGrpcClient {
                     width,
                     height,
                     display: 0,
-                    transport: None,
+                    transport,
                 }),
                 path,
                 codec,
@@ -556,6 +810,26 @@ mod tests {
         };
         let kbytes = key_ev.encode_to_vec();
         assert_eq!(KeyboardEvent::decode(kbytes.as_slice()).unwrap(), key_ev);
+    }
+
+    #[test]
+    fn mmap_frame_buffer_roundtrip_reads_written_pixels_and_cleans_up() {
+        use std::io::Write;
+        let buf = MmapFrameBuffer::create(19999, 16, 16).unwrap();
+        assert!(buf.handle_url().starts_with("file:///"));
+        assert_eq!(buf.len(), 16 * 16 * 4);
+        let path = buf.path().to_path_buf();
+        // Write in-place without truncating (matches how emulator.exe updates the mapped region)
+        let mut f = OpenOptions::new().write(true).open(&path).unwrap();
+        f.write_all(&vec![0xABu8; 16 * 16 * 4]).unwrap();
+        f.flush().unwrap();
+        drop(f);
+        let mut dst = Vec::new();
+        assert!(buf.read_into(&mut dst, 64));
+        assert_eq!(dst.len(), 64);
+        assert!(dst.iter().all(|&b| b == 0xAB));
+        drop(buf);
+        assert!(!path.exists());
     }
 
     #[test]

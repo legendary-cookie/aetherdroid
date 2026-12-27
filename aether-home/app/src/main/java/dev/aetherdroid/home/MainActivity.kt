@@ -65,13 +65,31 @@ import java.util.Date
 import java.util.Locale
 
 private val BgDark = Color(0xFF14171D)
-private val SurfaceDark = Color(0xFF1F232B)
-private val SurfaceGlass = Color(0xB8171B22)
-private val BorderSubtle = Color(0x2EFFFFFF)
-private val BorderDark = Color(0xFF313640)
+private val SurfaceDark = Color(0xFF1E222A)
+private val SurfaceGlass = Color(0xB4151920)
+private val SurfaceGlassLight = Color(0xCCF4F7FB)
+private val BorderSubtle = Color(0x26FFFFFF)
+private val BorderDark = Color(0xFF2D333E)
 private val AccentBlue = Color(0xFF36A9F4)
 private val TextPrimary = Color(0xFFF3F5F8)
 private val TextMuted = Color(0xFFA2ABB8)
+
+// Legacy AOSP telephony/search clutter hidden by default on tablet Gaming/Lite desktops (always unhideable!)
+private val LEGACY_HIDDEN_PACKAGES = setOf(
+    "com.android.quicksearchbox",
+    "com.android.dialer",
+    "com.google.android.dialer",
+    "com.android.phone",
+    "com.android.messaging",
+    "com.android.mms",
+    "com.google.android.apps.messaging",
+    "com.android.contacts",
+    "com.google.android.contacts",
+    "com.android.stk",
+    "com.android.simappdialog",
+    "org.chromium.webview_shell",
+    "com.android.providers.downloads.ui",
+)
 
 private val SYSTEM_UTILITY_KEYWORDS = listOf(
     "settings", "documentsui", "files", "gallery", "photos",
@@ -80,11 +98,18 @@ private val SYSTEM_UTILITY_KEYWORDS = listOf(
     "music", "quicksearchbox", "webview", "simtoolkit", "stk"
 )
 
-enum class WallpaperStyle(val id: String, val label: String, val swatchA: Color, val swatchB: Color) {
-    NordicObsidian("nordic", "Nordic Slate", Color(0xFF10151F), Color(0xFF284363)),
-    AuroraDusk("aurora", "Aurora Dusk", Color(0xFF0D1B1E), Color(0xFF1E5758)),
-    DuneDawn("dune", "Warm Horizon", Color(0xFF1C1720), Color(0xFF6B4258)),
-    CobaltMist("cobalt", "Cobalt Mist", Color(0xFF0E1426), Color(0xFF274A8A)),
+enum class WallpaperStyle(
+    val id: String,
+    val label: String,
+    val drawableRes: Int?,
+    val isLight: Boolean,
+    val swatchA: Color,
+    val swatchB: Color,
+) {
+    ObsidianSilk("obsidian", "Obsidian Silk", R.drawable.wallpaper_aether_obsidian, false, Color(0xFF101319), Color(0xFF3A4B63)),
+    AlpineDusk("alpine", "Alpine Dusk", R.drawable.wallpaper_aether_alpine, false, Color(0xFF1A2840), Color(0xFF476484)),
+    StudioFold("studio", "Studio Fold", R.drawable.wallpaper_aether_studio, false, Color(0xFF1E2126), Color(0xFF3B4049)),
+    DaylightMist("daylight", "Daylight Mist", null, true, Color(0xFFEAF0F7), Color(0xFFC8DCF0)),
 }
 
 enum class GridPreset(val id: String, val label: String, val cols: Int, val rows: Int) {
@@ -209,9 +234,10 @@ private fun AetherTabletHome(
     val prefs = remember { ctx.getSharedPreferences("aether_home_v6", Context.MODE_PRIVATE) }
 
     var apps by remember { mutableStateOf(queryLaunchableApps(pm, ctx.packageName)) }
+    var showHiddenLegacy by remember { mutableStateOf(prefs.getBoolean("show_hidden_legacy", false)) }
     var wallpaper by remember {
-        val saved = prefs.getString("wallpaper", WallpaperStyle.NordicObsidian.id)
-        mutableStateOf(WallpaperStyle.entries.find { it.id == saved } ?: WallpaperStyle.NordicObsidian)
+        val saved = prefs.getString("wallpaper", WallpaperStyle.ObsidianSilk.id)
+        mutableStateOf(WallpaperStyle.entries.find { it.id == saved } ?: WallpaperStyle.ObsidianSilk)
     }
     var gridPreset by remember {
         val saved = prefs.getString("grid", GridPreset.Standard6x4.id)
@@ -230,9 +256,14 @@ private fun AetherTabletHome(
         val initial = if (saved != null) {
             saved.split(",").filter { it.isNotBlank() }
         } else {
-            // Default clean tablet dock: Browser, Files, Gallery, Settings (resolved from real installed packages)
-            listOf("browser", "webview", "documentsui", "files", "gallery", "settings")
-                .mapNotNull { kw -> apps.firstOrNull { it.packageName.contains(kw, ignoreCase = true) }?.packageName }
+            // Default clean tablet dock: Play Store (Gaming Edition), Chrome/Browser, Files, Settings
+            listOf("com.android.vending", "chrome", "browser", "documentsui", "files", "settings")
+                .mapNotNull { kw ->
+                    apps.firstOrNull {
+                        it.packageName == kw ||
+                            (it.packageName.contains(kw, ignoreCase = true) && it.packageName !in LEGACY_HIDDEN_PACKAGES)
+                    }?.packageName
+                }
                 .distinct()
                 .take(4)
         }
@@ -257,19 +288,28 @@ private fun AetherTabletHome(
     val timeStr = remember(now) { SimpleDateFormat("HH:mm", Locale.getDefault()).format(now) }
     val dateStr = remember(now) { SimpleDateFormat("EEE, d MMMM", Locale.getDefault()).format(now) }
 
-    // Partition apps cleanly: System utility apps go into the translucent "System" folder;
-    // Games + User apps + non-dock primary apps sit directly on the clean tablet home grid (ZERO dock duplication!)
+    // Partition apps cleanly:
+    // - Legacy telephony/search clutter hidden by default (toggleable in Home settings)
+    // - Play Store (com.android.vending) stays prominent on Gaming Edition (never buried in System folder)
+    // - Clean system utilities sit inside the translucent "System" folder
+    val visibleApps = remember(apps, showHiddenLegacy) {
+        if (showHiddenLegacy) apps else apps.filterNot { it.packageName in LEGACY_HIDDEN_PACKAGES }
+    }
+    val hasPlayStore = remember(apps) { apps.any { it.packageName == "com.android.vending" } }
     val dockSet = remember(dockPkgs) { dockPkgs.toSet() }
-    val systemFolderApps = remember(apps) {
-        apps.filter { it.isUtility }.sortedBy { it.label.lowercase(Locale.getDefault()) }
+    val systemFolderApps = remember(visibleApps, dockSet) {
+        visibleApps
+            .filter { it.isUtility && it.packageName != "com.android.vending" && it.packageName !in dockSet }
+            .sortedBy { it.label.lowercase(Locale.getDefault()) }
     }
     val systemFolderSet = remember(systemFolderApps) { systemFolderApps.map { it.packageName }.toSet() }
 
-    val homeApps = remember(apps, dockSet, systemFolderSet, customOrder) {
-        val raw = apps.filter { it.packageName !in dockSet && it.packageName !in systemFolderSet }
+    val homeApps = remember(visibleApps, dockSet, systemFolderSet, customOrder) {
+        val raw = visibleApps.filter { it.packageName !in dockSet && it.packageName !in systemFolderSet }
         val orderMap = customOrder.withIndex().associate { (i, pkg) -> pkg to i }
         raw.sortedWith(
-            compareBy<LaunchableApp> { orderMap[it.packageName] ?: Int.MAX_VALUE }
+            compareByDescending<LaunchableApp> { it.packageName == "com.android.vending" }
+                .thenBy { orderMap[it.packageName] ?: Int.MAX_VALUE }
                 .thenByDescending { it.isGame }
                 .thenBy { it.label.lowercase(Locale.getDefault()) }
         )
@@ -689,11 +729,11 @@ private fun AetherTabletHome(
                         modifier = Modifier.fillMaxWidth(),
                     )
 
-                    val filtered = remember(apps, drawerFilter, searchQuery, recentPkgs) {
+                    val filtered = remember(visibleApps, drawerFilter, searchQuery, recentPkgs) {
                         val base = when (drawerFilter) {
-                            "Games" -> apps.filter { it.isGame }
-                            "Recent" -> recentPkgs.mapNotNull { pkg -> apps.find { it.packageName == pkg } }
-                            else -> apps
+                            "Games" -> visibleApps.filter { it.isGame }
+                            "Recent" -> recentPkgs.mapNotNull { pkg -> visibleApps.find { it.packageName == pkg } }
+                            else -> visibleApps
                         }
                         if (searchQuery.isBlank()) base
                         else base.filter {
@@ -866,13 +906,36 @@ private fun AetherTabletHome(
 
                         HorizontalDivider(color = BorderDark)
 
+                        // Show/hide legacy telephony & search clutter
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Show hidden legacy apps", color = TextPrimary, fontSize = 13.5.sp)
+                                Text("Phone, Messaging, Contacts, legacy Search", color = TextMuted, fontSize = 11.5.sp)
+                            }
+                            Switch(
+                                checked = showHiddenLegacy,
+                                onCheckedChange = {
+                                    showHiddenLegacy = it
+                                    prefs.edit().putBoolean("show_hidden_legacy", it).apply()
+                                },
+                            )
+                        }
+
                         // Stock AOSP Launcher Fallback
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text("Default home app", color = TextMuted, fontSize = 13.sp)
+                            Text(
+                                if (hasPlayStore) "AetherOS · Gaming Edition" else "Default home app",
+                                color = TextMuted,
+                                fontSize = 13.sp,
+                            )
                             OutlinedButton(
                                 onClick = {
                                     runCatching {
@@ -967,67 +1030,103 @@ private fun AetherTabletHome(
 
 @Composable
 private fun AtmosphericTabletWallpaper(style: WallpaperStyle, modifier: Modifier = Modifier) {
+    if (style.drawableRes != null) {
+        Box(modifier = modifier) {
+            Image(
+                painter = androidx.compose.ui.res.painterResource(id = style.drawableRes),
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+            // Subtle top/bottom vignette so clock, app labels, and dock always maintain crisp AA contrast
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.verticalGradient(
+                            0.0f to Color(0x400A0D12),
+                            0.25f to Color.Transparent,
+                            0.75f to Color.Transparent,
+                            1.0f to Color(0x520A0D12),
+                        )
+                    )
+            )
+        }
+        return
+    }
+    // Daylight Mist clean alabaster-pearl light tablet wallpaper
     Canvas(modifier = modifier) {
         val w = size.width
         val h = size.height
-        val (baseTop, baseBot, glowA, glowB, arcTint) = when (style) {
-            WallpaperStyle.NordicObsidian -> listOf(
-                Color(0xFF0E131C), Color(0xFF151C28),
-                Color(0x552E5B88), Color(0x38203B5E), Color(0x16FFFFFF)
-            )
-            WallpaperStyle.AuroraDusk -> listOf(
-                Color(0xFF0B161A), Color(0xFF102026),
-                Color(0x551F7A70), Color(0x40264C78), Color(0x16A7F3D0)
-            )
-            WallpaperStyle.DuneDawn -> listOf(
-                Color(0xFF17131C), Color(0xFF231926),
-                Color(0x55A85568), Color(0x406D4C7D), Color(0x16FBCFE8)
-            )
-            WallpaperStyle.CobaltMist -> listOf(
-                Color(0xFF0A1020), Color(0xFF13203B),
-                Color(0x5536A9F4), Color(0x382B4C9B), Color(0x1893C5FD)
-            )
-        }
-
-        drawRect(Brush.verticalGradient(listOf(baseTop, baseBot)))
-
-        // Soft organic atmospheric light fields (Pixel Tablet / One UI depth)
+        drawRect(Brush.verticalGradient(listOf(Color(0xFFEAF0F7), Color(0xFFD8E4F2))))
         drawCircle(
             brush = Brush.radialGradient(
-                colors = listOf(glowA, Color.Transparent),
-                center = Offset(w * 0.78f, h * 0.24f),
-                radius = w * 0.58f,
+                colors = listOf(Color(0x99FFFFFF), Color.Transparent),
+                center = Offset(w * 0.25f, h * 0.22f),
+                radius = w * 0.62f,
             ),
-            radius = w * 0.58f,
-            center = Offset(w * 0.78f, h * 0.24f),
+            radius = w * 0.62f,
+            center = Offset(w * 0.25f, h * 0.22f),
         )
         drawCircle(
             brush = Brush.radialGradient(
-                colors = listOf(glowB, Color.Transparent),
-                center = Offset(w * 0.18f, h * 0.82f),
-                radius = w * 0.52f,
+                colors = listOf(Color(0x558CC8F5), Color.Transparent),
+                center = Offset(w * 0.80f, h * 0.78f),
+                radius = w * 0.56f,
             ),
-            radius = w * 0.52f,
-            center = Offset(w * 0.18f, h * 0.82f),
+            radius = w * 0.56f,
+            center = Offset(w * 0.80f, h * 0.78f),
         )
+    }
+}
 
-        // Delicate architectural topographic contour lines (very subtle, 1.2px)
-        for (i in 0..4) {
-            val yOff = h * (0.58f + i * 0.085f)
-            val path = Path().apply {
-                moveTo(0f, yOff)
-                cubicTo(
-                    w * 0.28f, yOff - h * (0.09f - i * 0.01f),
-                    w * 0.65f, yOff + h * (0.08f - i * 0.008f),
-                    w, yOff - h * 0.05f,
-                )
-            }
-            drawPath(
-                path = path,
-                color = arcTint,
-                style = Stroke(width = 1.4f, cap = StrokeCap.Round),
-            )
+/**
+ * Modern One UI / Pixel-Tablet adaptive icon override ONLY for dated stock AOSP utilities
+ * (Settings, Files, Gallery, Clock, Calculator, Camera, Music). Never alters Google Play, Chrome,
+ * YouTube, or third-party game icons!
+ */
+@Composable
+private fun ModernAppIconContent(app: LaunchableApp, iconSize: Dp) {
+    val pkg = app.packageName.lowercase(Locale.getDefault())
+    val modernOverride: Pair<androidx.compose.ui.graphics.vector.ImageVector, List<Color>>? =
+        if (!app.isSystem || pkg.startsWith("com.google.") || pkg == "com.android.vending" || pkg == "com.android.chrome") {
+            null
+        } else when {
+            pkg.contains("settings") -> Icons.Rounded.Settings to listOf(Color(0xFF475569), Color(0xFF334155))
+            pkg.contains("documentsui") || pkg.contains("files") -> Icons.Rounded.Folder to listOf(Color(0xFF38BDF8), Color(0xFF0284C7))
+            pkg.contains("gallery") -> Icons.Rounded.PhotoLibrary to listOf(Color(0xFFF472B6), Color(0xFFDB2777))
+            pkg.contains("deskclock") || pkg.contains("clock") -> Icons.Rounded.Schedule to listOf(Color(0xFF60A5FA), Color(0xFF2563EB))
+            pkg.contains("calculator") -> Icons.Rounded.Calculate to listOf(Color(0xFF34D399), Color(0xFF059669))
+            pkg.contains("camera") -> Icons.Rounded.PhotoCamera to listOf(Color(0xFF64748B), Color(0xFF1E293B))
+            pkg.contains("music") -> Icons.Rounded.MusicNote to listOf(Color(0xFFA78BFA), Color(0xFF7C3AED))
+            pkg.contains("calendar") -> Icons.Rounded.CalendarToday to listOf(Color(0xFF38BDF8), Color(0xFF0369A1))
+            else -> null
         }
+
+    if (modernOverride != null) {
+        val (vec, grad) = modernOverride
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Brush.linearGradient(grad)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(vec, contentDescription = app.label, tint = Color.White, modifier = Modifier.size(iconSize * 0.52f))
+        }
+    } else if (app.icon != null) {
+        Image(
+            bitmap = app.icon,
+            contentDescription = app.label,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize(),
+        )
+    } else {
+        Icon(
+            Icons.Rounded.Android,
+            contentDescription = app.label,
+            tint = AccentBlue,
+            modifier = Modifier.size(iconSize * 0.56f),
+        )
     }
 }
 
@@ -1050,26 +1149,11 @@ private fun TabletAppIcon(
         Box(
             modifier = Modifier
                 .size(iconSize)
-                .clip(RoundedCornerShape(13.dp))
-                .background(Color(0x38202632))
-                .border(1.dp, Color(0x22FFFFFF), RoundedCornerShape(13.dp)),
+                .clip(RoundedCornerShape(14.dp))
+                .background(Color(0x30202632)),
             contentAlignment = Alignment.Center,
         ) {
-            if (app.icon != null) {
-                Image(
-                    bitmap = app.icon,
-                    contentDescription = app.label,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize().clip(RoundedCornerShape(13.dp)),
-                )
-            } else {
-                Icon(
-                    Icons.Rounded.Android,
-                    contentDescription = app.label,
-                    tint = AccentBlue,
-                    modifier = Modifier.size(iconSize * 0.56f),
-                )
-            }
+            ModernAppIconContent(app = app, iconSize = iconSize)
         }
         Text(
             text = app.label,
@@ -1173,21 +1257,12 @@ private fun DockNativeAppButton(
     Box(
         modifier = Modifier
             .size(44.dp)
-            .clip(RoundedCornerShape(12.dp))
+            .clip(RoundedCornerShape(13.dp))
             .background(Color(0x24FFFFFF))
             .combinedClickable(onClick = onClick, onLongClick = onLongClick),
         contentAlignment = Alignment.Center,
     ) {
-        if (app.icon != null) {
-            Image(
-                bitmap = app.icon,
-                contentDescription = app.label,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize().clip(RoundedCornerShape(12.dp)),
-            )
-        } else {
-            Icon(Icons.Rounded.Apps, contentDescription = app.label, tint = TextPrimary, modifier = Modifier.size(22.dp))
-        }
+        ModernAppIconContent(app = app, iconSize = 44.dp)
     }
 }
 

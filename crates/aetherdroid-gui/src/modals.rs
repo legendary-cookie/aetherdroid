@@ -1,21 +1,74 @@
-//! Native modals faithfully following MuMuPlayer & LDPlayer blueprints:
-//! 1. Create Device Dialog (Android 14/15, Orientation, Count stepper, 4 Operating Modes, Collapsible Advanced)
-//! 2. 9-Category Device Settings Modal (Performance, Display, Sound, Network, Model, Disk, Developer, Shortcuts, Other)
-//! 3. Arrange Windows Modal (Grid/Cascade visual preview, per-row stepper, batch interval, monitor picker)
-//! 4. Global Application Settings Modal (General, Appearance, Remote & Privacy, Diagnostics & About)
+//! AetherDroid v0.8.0 — Fluent-Refined Native Modals (MuMuPlayer & LDPlayer structure + Windows 11 Settings polish).
+//! Zero boxes-in-boxes, zero default egui controls, consistent header/footer geometry & real SDK Edition support.
 
 use crate::client::InstanceView;
+use crate::components::{
+    danger_button, dialog_footer, dialog_header, error_banner, fluent_dropdown, fluent_radio_row,
+    fluent_slider_f32, fluent_slider_u32, fluent_text_field, loading_spinner, metadata_tag,
+    numeric_stepper, primary_button, secondary_button, section_label, segmented_control,
+    settings_group, settings_group_row, subtle_button, tab_strip, toggle_switch,
+};
 use crate::icons::{paint_icon, Icon};
-use crate::theme::{AccentChoice, Density, Palette, ThemeMode};
-use crate::widgets::{accent_btn, danger_btn, secondary_btn, segment_btn, setting_row};
-use egui::{Color32, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+use crate::theme::{semibold_font, AccentChoice, Density, Palette, ThemeMode};
+use egui::{Align, CornerRadius, Layout, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
 use serde_json::{json, Value};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AndroidEdition {
+    Gaming,
+    Lite,
+    Developer,
+}
+
+impl AndroidEdition {
+    pub fn summary(self) -> &'static str {
+        match self {
+            AndroidEdition::Gaming => "Google Play Store + ARM64 games",
+            AndroidEdition::Lite => "Minimal AOSP · lowest RAM (no Play)",
+            AndroidEdition::Developer => "Google APIs + ARM64 + ADB root",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AndroidVer {
+    A14,
+    A15,
+    A16,
+}
+
+impl AndroidVer {
+    pub fn label(self) -> &'static str {
+        match self {
+            AndroidVer::A14 => "Android 14",
+            AndroidVer::A15 => "Android 15",
+            AndroidVer::A16 => "Android 16",
+        }
+    }
+}
+
+/// Resolve canonical SDK image ID for an (AndroidVer, AndroidEdition, landscape) selection.
+pub fn resolve_image_id(ver: AndroidVer, edition: AndroidEdition, landscape: bool) -> &'static str {
+    match (ver, edition) {
+        (AndroidVer::A15, AndroidEdition::Gaming) if landscape => "google-play-15-tablet",
+        (AndroidVer::A15, AndroidEdition::Gaming) => "google-play-15-arm64",
+        (AndroidVer::A14, AndroidEdition::Gaming) => "google-play-14-arm64",
+        (AndroidVer::A16, AndroidEdition::Gaming) => "google-play-16-tablet",
+        (AndroidVer::A14, AndroidEdition::Lite) => "aosp-14-x86_64",
+        (AndroidVer::A15, AndroidEdition::Lite) => "aosp-15-x86_64",
+        (AndroidVer::A16, AndroidEdition::Lite) => "aosp-16-x86_64",
+        (AndroidVer::A14, AndroidEdition::Developer) => "google-14-arm64",
+        (AndroidVer::A15, AndroidEdition::Developer) => "google-15-arm64",
+        (AndroidVer::A16, AndroidEdition::Developer) => "google-16-arm64",
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct CreateDeviceState {
     pub open: bool,
     pub name: String,
-    pub android_version: String, // "Android 14" | "Android 15"
+    pub edition: AndroidEdition,
+    pub android_ver: AndroidVer,
     pub landscape: bool,
     pub count: u32,
     pub mode: String, // "performance" | "balanced" | "eco" | "afk"
@@ -36,8 +89,9 @@ impl Default for CreateDeviceState {
     fn default() -> Self {
         Self {
             open: false,
-            name: "Android-Device".into(),
-            android_version: "Android 14".into(),
+            name: "Android-Gaming".into(),
+            edition: AndroidEdition::Gaming,
+            android_ver: AndroidVer::A15,
             landscape: true,
             count: 1,
             mode: "balanced".into(),
@@ -88,6 +142,7 @@ pub struct DeviceSettingsState {
     pub open: bool,
     pub id: String,
     pub name: String,
+    pub image_id: String,
     pub tab: DeviceTab,
     // Performance
     pub graphics: String,
@@ -115,7 +170,6 @@ pub struct DeviceSettingsState {
     pub net_mode: String,
     pub proxy_url: String,
     // Model
-    pub profile_preset: String,
     pub manufacturer: String,
     pub model: String,
     // Disk
@@ -139,6 +193,7 @@ impl DeviceSettingsState {
             open: true,
             id: inst.config.id.to_string(),
             name: inst.config.name.clone(),
+            image_id: inst.config.image_id.clone(),
             tab: DeviceTab::Performance,
             graphics,
             gpu_selection: "Auto-select optimal".into(),
@@ -161,7 +216,6 @@ impl DeviceSettingsState {
             volume: 80,
             net_mode: "NAT (Isolated)".into(),
             proxy_url: String::new(),
-            profile_preset: "Custom".into(),
             manufacturer: inst.config.device.manufacturer.clone(),
             model: inst.config.device.model.clone(),
             disk_gb: inst.config.disk_size_gb,
@@ -199,7 +253,8 @@ pub struct ArrangeWindowsState {
     pub open: bool,
     pub cascade: bool,
     pub per_row: u32,
-    pub batch_interval_secs: u64,
+    pub spacing: u32,
+    pub batch_interval_secs: u32,
     pub auto_resize: bool,
     pub keep_in_bounds: bool,
     pub monitor_idx: usize,
@@ -211,6 +266,7 @@ impl Default for ArrangeWindowsState {
             open: false,
             cascade: false,
             per_row: 3,
+            spacing: 8,
             batch_interval_secs: 5,
             auto_resize: true,
             keep_in_bounds: true,
@@ -232,8 +288,8 @@ pub struct GlobalPrefs {
     pub launch_on_startup: bool,
     pub close_to_tray: bool,
     pub keep_daemon_running: bool,
-    pub default_android: String,
-    pub default_mode: String,
+    pub default_edition: AndroidEdition,
+    pub default_android: AndroidVer,
     pub theme: ThemeMode,
     pub accent: AccentChoice,
     pub density: Density,
@@ -248,8 +304,8 @@ impl Default for GlobalPrefs {
             launch_on_startup: false,
             close_to_tray: true,
             keep_daemon_running: false,
-            default_android: "Android 14".into(),
-            default_mode: "balanced".into(),
+            default_edition: AndroidEdition::Gaming,
+            default_android: AndroidVer::A15,
             theme: ThemeMode::Dark,
             accent: AccentChoice::AetherBlue,
             density: Density::Compact,
@@ -260,9 +316,11 @@ impl Default for GlobalPrefs {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum ModalAction {
     None,
     CreateDevices(CreateDeviceState),
+    DownloadImage(String),
     SaveDeviceSettings(DeviceSettingsState),
     TrimMemory(String),
     ApplyArrange(ArrangeWindowsState),
@@ -275,10 +333,8 @@ pub fn create_payload_json(st: &CreateDeviceState, name: String) -> Value {
     } else {
         (st.width.min(st.height), st.width.max(st.height))
     };
-    let image_id = match st.android_version.as_str() {
-        "Android 15" => "google-15-arm64",
-        _ => "aosp-14-x86_64",
-    };
+    let image_id = resolve_image_id(st.android_ver, st.edition, st.landscape);
+    let root = st.edition != AndroidEdition::Gaming && st.root_enabled;
     json!({
         "name": name,
         "image_id": image_id,
@@ -292,6 +348,7 @@ pub fn create_payload_json(st: &CreateDeviceState, name: String) -> Value {
         "fps_limit": st.fps_limit,
         "graphics": st.graphics,
         "headless": st.mode == "afk",
+        "root_enabled": root,
     })
 }
 
@@ -314,10 +371,13 @@ pub fn update_config_json(st: &DeviceSettingsState) -> Value {
     })
 }
 
-/// 1. MuMuPlayer-Inspired Create Device Modal (`media_1798391168098_a6f8f411.png`)
+/// 1. Compact Fluent Create Device Modal (with Gaming / Lite / Developer Editions + Live Download)
+#[allow(clippy::too_many_arguments)]
 pub fn show_create_device_modal(
     ctx: &egui::Context,
     st: &mut CreateDeviceState,
+    images: &[Value],
+    installing_image: Option<&str>,
     p: &Palette,
     host_cores: u32,
     host_ram_gb: u32,
@@ -328,185 +388,225 @@ pub fn show_create_device_modal(
     let mut action = ModalAction::None;
     let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
 
+    let target_img_id = resolve_image_id(st.android_ver, st.edition, st.landscape);
+    let img_meta = images
+        .iter()
+        .find(|v| v.get("id").and_then(|x| x.as_str()) == Some(target_img_id));
+    let is_installed = img_meta
+        .and_then(|v| v.get("installed"))
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    let size_mb = img_meta
+        .and_then(|v| v.get("download_size_mb"))
+        .and_then(|x| x.as_u64())
+        .unwrap_or(1500);
+    let is_downloading = installing_image == Some(target_img_id);
+
     egui::Modal::new(egui::Id::new("create_device_modal")).show(ctx, |ui| {
-        ui.set_width(470.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Create device").strong().size(17.0).color(p.text));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("X").clicked() {
-                    close = true;
-                }
-            });
-        });
-        ui.add_space(6.0);
-        ui.separator();
-        ui.add_space(10.0);
-
-        // Android version row (Android 14 AOSP + Android 15 Google APIs with ARM64 translation)
-        ui.horizontal(|ui| {
-            ui.allocate_ui(Vec2::new(136.0, 28.0), |ui| {
-                ui.label(RichText::new("Android version").size(13.5).color(p.text_sec));
-            });
-            if segment_btn(ui, p, "Android 14", st.android_version == "Android 14").clicked() {
-                st.android_version = "Android 14".into();
-            }
-            if segment_btn(
-                ui,
-                p,
-                "Android 15 (ARM64)",
-                st.android_version == "Android 15",
-            )
-            .clicked()
-            {
-                st.android_version = "Android 15".into();
-            }
-        });
-        ui.add_space(8.0);
-
-        // Orientation row
-        ui.horizontal(|ui| {
-            ui.allocate_ui(Vec2::new(136.0, 28.0), |ui| {
-                ui.label(RichText::new("Orientation").size(13.5).color(p.text_sec));
-            });
-            if segment_btn(ui, p, "Landscape", st.landscape).clicked() {
-                st.landscape = true;
-            }
-            if segment_btn(ui, p, "Portrait", !st.landscape).clicked() {
-                st.landscape = false;
-            }
-        });
-        ui.add_space(8.0);
-
-        // Number of devices stepper
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Number of devices").size(13.5).color(p.text_sec));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if secondary_btn(ui, p, None, "+").clicked() && st.count < 8 {
-                    st.count += 1;
-                }
-                ui.add_space(8.0);
-                ui.label(RichText::new(st.count.to_string()).strong().size(14.0));
-                ui.add_space(8.0);
-                if secondary_btn(ui, p, None, "-").clicked() && st.count > 1 {
-                    st.count -= 1;
-                }
-            });
-        });
-        ui.add_space(12.0);
-
-        // Operating mode radios
-        ui.label(RichText::new("Operating mode").size(13.5).color(p.text_sec));
-        ui.add_space(6.0);
-        for (val, title, desc, def_c, def_r, def_fps) in [
-            ("performance", "Performance", "high FPS gaming", 4u32, 4u32, 120u32),
-            ("balanced", "Balanced", "recommended for general use", 4, 4, 60),
-            ("eco", "Power saving", "lower resource consumption", 2, 2, 30),
-            ("afk", "AFK", "unattended background operation", 2, 2, 15),
-        ] {
-            let selected = st.mode == val;
-            let resp = ui.horizontal(|ui| {
-                if ui.radio(selected, "").clicked() {
-                    st.mode = val.into();
-                    st.vcpus = def_c.min(host_cores.max(2));
-                    st.ram_gb = def_r.min((host_ram_gb / 4).max(2));
-                    st.fps_limit = def_fps;
-                }
-                ui.label(RichText::new(title).strong().size(13.5).color(p.text));
-                ui.label(RichText::new(format!("— {desc}")).size(13.0).color(p.muted));
-            });
-            if resp.response.clicked() {
-                st.mode = val.into();
-            }
-            ui.add_space(3.0);
+        ui.set_width(510.0);
+        if dialog_header(
+            ui,
+            p,
+            "Create Android device",
+            Some("Choose an edition, Android version, and operating profile."),
+        ) {
+            close = true;
         }
 
-        ui.add_space(8.0);
-        // Collapsible Advanced options
-        let adv_lbl = if st.show_advanced {
-            "Advanced options ^"
-        } else {
-            "Advanced options v"
-        };
-        if ui
-            .add(egui::Button::new(RichText::new(adv_lbl).color(p.accent).size(13.0)).frame(false))
-            .clicked()
-        {
-            st.show_advanced = !st.show_advanced;
-        }
+        egui::ScrollArea::vertical()
+            .max_height(385.0)
+            .show(ui, |ui| {
+                settings_group(ui, p, |ui| {
+                    settings_group_row(ui, p, "Device name", None, false, |ui| {
+                        fluent_text_field(ui, p, &mut st.name, "Android-Gaming", 220.0);
+                    });
 
-        if st.show_advanced {
-            ui.add_space(6.0);
-            egui::Frame::new()
-                .fill(p.bg)
-                .stroke(Stroke::new(1.0, p.border))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(egui::Margin::same(12))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Device name");
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.add(egui::TextEdit::singleline(&mut st.name).desired_width(220.0));
-                        });
+                    settings_group_row(
+                        ui,
+                        p,
+                        "Android edition",
+                        Some(st.edition.summary()),
+                        false,
+                        |ui| {
+                            if segmented_control(
+                                ui,
+                                p,
+                                &mut st.edition,
+                                &[
+                                    (AndroidEdition::Gaming, "Gaming"),
+                                    (AndroidEdition::Lite, "Lite"),
+                                    (AndroidEdition::Developer, "Developer"),
+                                ],
+                            ) && st.edition == AndroidEdition::Gaming
+                            {
+                                st.root_enabled = false;
+                            }
+                        },
+                    );
+
+                    settings_group_row(ui, p, "Android version", None, false, |ui| {
+                        segmented_control(
+                            ui,
+                            p,
+                            &mut st.android_ver,
+                            &[
+                                (AndroidVer::A14, "Android 14"),
+                                (AndroidVer::A15, "Android 15"),
+                                (AndroidVer::A16, "Android 16"),
+                            ],
+                        );
                     });
-                    ui.horizontal(|ui| {
-                        ui.label("CPU cores");
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.add(egui::Slider::new(&mut st.vcpus, 1..=host_cores.clamp(2, 16)));
-                        });
+
+                    // Live image availability + download action
+                    let img_sub = if is_installed {
+                        format!("Ready locally · ~{:.1} GB base image", size_mb as f32 / 1024.0)
+                    } else if is_downloading {
+                        "Downloading official Android SDK image…".into()
+                    } else {
+                        format!(
+                            "Official SDK download required (~{:.1} GB)",
+                            size_mb as f32 / 1024.0
+                        )
+                    };
+                    settings_group_row(ui, p, "System image", Some(&img_sub), false, |ui| {
+                        if is_installed {
+                            metadata_tag(ui, p, "Installed", Some((p.online_soft, p.online)));
+                        } else if is_downloading {
+                            ui.label(RichText::new("Downloading…").size(12.0).color(p.accent));
+                            loading_spinner(ui, p, 16.0);
+                        } else if secondary_button(ui, p, Some(Icon::Download), "Download", true)
+                            .clicked()
+                        {
+                            action = ModalAction::DownloadImage(target_img_id.into());
+                        }
                     });
-                    ui.horizontal(|ui| {
-                        ui.label("Memory (GB)");
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.add(egui::Slider::new(&mut st.ram_gb, 2..=12));
-                        });
+
+                    settings_group_row(ui, p, "Orientation", None, false, |ui| {
+                        segmented_control(
+                            ui,
+                            p,
+                            &mut st.landscape,
+                            &[(true, "Landscape"), (false, "Portrait")],
+                        );
                     });
-                    ui.horizontal(|ui| {
-                        ui.label("FPS limit");
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            for f in [15u32, 30, 60, 120] {
-                                if ui.selectable_label(st.fps_limit == f, format!("{f}")).clicked()
-                                {
-                                    st.fps_limit = f;
+
+                    settings_group_row(ui, p, "Device count", None, true, |ui| {
+                        numeric_stepper(ui, p, &mut st.count, 1, 8, "");
+                    });
+                });
+
+                section_label(ui, p, "Operating mode");
+                settings_group(ui, p, |ui| {
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin::symmetric(8, 4))
+                        .show(ui, |ui| {
+                            for (val, title, desc, def_c, def_r, def_fps) in [
+                                ("performance", "Performance", "Maximum FPS for 3D gaming", 4u32, 4u32, 120u32),
+                                ("balanced", "Balanced", "Recommended for everyday apps & games", 4, 4, 60),
+                                ("eco", "Power saving", "Reduced CPU & RAM usage", 2, 2, 30),
+                                ("afk", "AFK", "Unattended low-power background runs", 2, 2, 15),
+                            ] {
+                                if fluent_radio_row(ui, p, st.mode == val, title, desc).clicked() {
+                                    st.mode = val.into();
+                                    st.vcpus = def_c.min(host_cores.max(2));
+                                    st.ram_gb = def_r.min((host_ram_gb / 4).max(2));
+                                    st.fps_limit = def_fps;
                                 }
                             }
                         });
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Disk allocation");
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.checkbox(&mut st.small_disk, "Small disk (CoW)");
-                            ui.add(egui::DragValue::new(&mut st.disk_gb).range(4..=128).suffix(" GB"));
-                        });
-                    });
-                    ui.checkbox(&mut st.root_enabled, "Enable root access (disabled by default)");
                 });
-        }
 
-        ui.add_space(8.0);
-        let est_gb = st.count as f32 * if st.small_disk { 0.45 } else { st.disk_gb as f32 };
-        ui.label(
-            RichText::new(format!(
-                "Recommended for host ({host_cores} threads, {host_ram_gb} GB RAM) · Est. storage: ~{est_gb:.1} GB CoW"
-            ))
-            .size(11.5)
-            .color(p.muted),
-        );
+                // Collapsible Advanced Configuration
+                let adv_icon = if st.show_advanced {
+                    Icon::ChevronDown
+                } else {
+                    Icon::ChevronRight
+                };
+                if subtle_button(ui, p, Some(adv_icon), "Advanced hardware options").clicked() {
+                    st.show_advanced = !st.show_advanced;
+                }
 
-        ui.add_space(10.0);
-        ui.separator();
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if st.show_advanced {
+                    ui.add_space(6.0);
+                    settings_group(ui, p, |ui| {
+                        settings_group_row(ui, p, "CPU cores", None, false, |ui| {
+                            ui.label(
+                                RichText::new(format!("{} cores", st.vcpus))
+                                    .size(12.5)
+                                    .color(p.text_sec),
+                            );
+                            fluent_slider_u32(
+                                ui,
+                                p,
+                                "cd_cpu",
+                                &mut st.vcpus,
+                                1..=host_cores.clamp(2, 16),
+                                150.0,
+                            );
+                        });
+                        settings_group_row(ui, p, "Memory", None, false, |ui| {
+                            ui.label(
+                                RichText::new(format!("{} GB", st.ram_gb))
+                                    .size(12.5)
+                                    .color(p.text_sec),
+                            );
+                            fluent_slider_u32(ui, p, "cd_ram", &mut st.ram_gb, 2..=12, 150.0);
+                        });
+                        settings_group_row(ui, p, "FPS limit", None, false, |ui| {
+                            segmented_control(
+                                ui,
+                                p,
+                                &mut st.fps_limit,
+                                &[(15, "15"), (30, "30"), (60, "60"), (120, "120")],
+                            );
+                        });
+                        settings_group_row(
+                            ui,
+                            p,
+                            "Copy-on-Write small disk",
+                            Some("Shares read-only base image across instances"),
+                            st.edition == AndroidEdition::Gaming,
+                            |ui| {
+                                toggle_switch(ui, p, &mut st.small_disk);
+                            },
+                        );
+                        if st.edition != AndroidEdition::Gaming {
+                            settings_group_row(
+                                ui,
+                                p,
+                                "Root access (su)",
+                                Some("Only available on Lite and Developer Editions"),
+                                true,
+                                |ui| {
+                                    toggle_switch(ui, p, &mut st.root_enabled);
+                                },
+                            );
+                        }
+                    });
+                }
+
+                let est_gb = st.count as f32 * if st.small_disk { 0.45 } else { st.disk_gb as f32 };
+                ui.label(
+                    RichText::new(format!(
+                        "Host capacity: {host_cores} threads · {host_ram_gb} GB RAM · Est. overlay storage: ~{est_gb:.1} GB"
+                    ))
+                    .size(11.5)
+                    .color(p.muted),
+                );
+            });
+
+        dialog_footer(ui, p, |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let lbl = if st.count > 1 {
                     format!("Create {} devices", st.count)
                 } else {
                     "Create device".into()
                 };
-                if accent_btn(ui, p, None, &lbl).clicked() {
+                if primary_button(ui, p, None, &lbl, is_installed && !is_downloading).clicked() {
                     action = ModalAction::CreateDevices(st.clone());
                     close = true;
                 }
-                if secondary_btn(ui, p, None, "Cancel").clicked() {
+                if secondary_button(ui, p, None, "Cancel", true).clicked() {
                     close = true;
                 }
             });
@@ -519,7 +619,7 @@ pub fn show_create_device_modal(
     action
 }
 
-/// 2. MuMuPlayer/LDPlayer-Inspired 9-Category Device Settings Modal (`media_1798391172749_50b70a4e.png`)
+/// 2. Windows 11 Settings-Inspired 9-Category Device Settings Modal (ZERO boxes inside boxes!)
 pub fn show_device_settings_modal(
     ctx: &egui::Context,
     st: &mut DeviceSettingsState,
@@ -530,56 +630,52 @@ pub fn show_device_settings_modal(
     }
     let mut action = ModalAction::None;
     let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    let is_play_store_img =
+        st.image_id.contains("playstore") || st.image_id.contains("google-play");
 
     egui::Modal::new(egui::Id::new("device_settings_modal")).show(ctx, |ui| {
-        ui.set_width(690.0);
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(format!("Device settings — {}", st.name))
-                    .strong()
-                    .size(16.5)
-                    .color(p.text),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("X").clicked() {
-                    close = true;
-                }
-            });
-        });
-        ui.add_space(6.0);
-        ui.separator();
-        ui.add_space(8.0);
+        ui.set_width(720.0);
+        if dialog_header(ui, p, &format!("Settings — {}", st.name), None) {
+            close = true;
+        }
 
         ui.horizontal_top(|ui| {
-            // Left 9-category navigation rail
+            // Left navigation list with Windows 11 Fluent 3px blue accent indicator
             ui.vertical(|ui| {
-                ui.set_width(142.0);
+                ui.set_width(148.0);
                 for (tab, label, icon) in DeviceTab::ALL {
                     let active = st.tab == tab;
                     let (rect, resp) =
-                        ui.allocate_exact_size(Vec2::new(138.0, 34.0), Sense::click());
+                        ui.allocate_exact_size(Vec2::new(144.0, 34.0), Sense::click());
                     if active || resp.hovered() {
                         ui.painter().rect_filled(
                             rect,
                             CornerRadius::same(6),
-                            if active { p.surface_hover } else { p.surface },
+                            if active { p.surface } else { p.surface_hover },
                         );
+                    }
+                    if active {
+                        let bar = Rect::from_min_size(
+                            Pos2::new(rect.left() + 2.0, rect.center().y - 8.0),
+                            Vec2::new(3.0, 16.0),
+                        );
+                        ui.painter().rect_filled(bar, CornerRadius::same(2), p.accent);
                     }
                     let fg = if active { p.accent } else { p.muted };
                     paint_icon(
                         ui.painter(),
                         Rect::from_center_size(
-                            Pos2::new(rect.left() + 18.0, rect.center().y),
-                            Vec2::splat(15.0),
+                            Pos2::new(rect.left() + 20.0, rect.center().y),
+                            Vec2::splat(14.5),
                         ),
                         icon,
                         fg,
                     );
                     ui.painter().text(
-                        Pos2::new(rect.left() + 34.0, rect.center().y),
+                        Pos2::new(rect.left() + 36.0, rect.center().y),
                         egui::Align2::LEFT_CENTER,
                         label,
-                        egui::FontId::proportional(13.0),
+                        if active { semibold_font(13.0) } else { egui::FontId::proportional(13.0) },
                         if active { p.text } else { p.text_sec },
                     );
                     if resp.clicked() {
@@ -589,327 +685,356 @@ pub fn show_device_settings_modal(
                 }
             });
 
-            // Fixed-height vertical divider (tall enough to avoid clipping any tab!)
-            let (div_rect, _) = ui.allocate_exact_size(Vec2::new(1.0, 416.0), Sense::hover());
+            // Quiet 1px vertical hairline
+            let (div_rect, _) = ui.allocate_exact_size(Vec2::new(1.0, 384.0), Sense::hover());
             ui.painter()
-                .rect_filled(div_rect, CornerRadius::ZERO, p.border);
-            ui.add_space(10.0);
+                .rect_filled(div_rect, CornerRadius::ZERO, p.divider);
+            ui.add_space(12.0);
 
-            // Right category panel
+            // Right grouped Fluent settings area
             ui.vertical(|ui| {
-                ui.set_width(512.0);
+                ui.set_width(536.0);
                 egui::ScrollArea::vertical()
-                    .max_height(424.0)
+                    .max_height(388.0)
                     .show(ui, |ui| {
                         let heading = DeviceTab::ALL
                             .iter()
                             .find(|(t, _, _)| *t == st.tab)
                             .map(|(_, l, _)| *l)
                             .unwrap_or("Settings");
-                        ui.label(RichText::new(heading).strong().size(17.0).color(p.text));
+                        ui.label(RichText::new(heading).font(semibold_font(16.0)).color(p.text));
                         ui.add_space(10.0);
 
                         match st.tab {
                             DeviceTab::Performance => {
-                                setting_row(ui, p, "Graphics renderer", |ui| {
-                                    egui::ComboBox::from_id_salt("ds_gfx")
-                                        .selected_text(match st.graphics.as_str() {
-                                            "vulkan" => "Vulkan",
-                                            "direct3d11" => "Direct3D 11",
-                                            "opengles" => "OpenGL ES",
-                                            "swiftshader" => "Software (SwiftShader)",
-                                            _ => "Automatic",
-                                        })
-                                        .show_ui(ui, |ui| {
-                                            for (v, l) in [
-                                                ("auto", "Automatic"),
-                                                ("vulkan", "Vulkan"),
-                                                ("direct3d11", "Direct3D 11"),
-                                                ("opengles", "OpenGL ES"),
-                                                ("swiftshader", "Software (SwiftShader)"),
-                                            ] {
-                                                ui.selectable_value(&mut st.graphics, v.into(), l);
-                                            }
-                                        });
+                                section_label(ui, p, "Graphics & Compute");
+                                settings_group(ui, p, |ui| {
+                                    settings_group_row(ui, p, "Graphics renderer", None, false, |ui| {
+                                        fluent_dropdown(
+                                            ui,
+                                            p,
+                                            "ds_gfx",
+                                            &mut st.graphics,
+                                            &[
+                                                ("auto".into(), "Automatic"),
+                                                ("vulkan".into(), "Vulkan"),
+                                                ("direct3d11".into(), "Direct3D 11"),
+                                                ("opengles".into(), "OpenGL ES"),
+                                                ("swiftshader".into(), "Software (SwiftShader)"),
+                                            ],
+                                            190.0,
+                                        );
+                                    });
+                                    settings_group_row(ui, p, "GPU preference", None, false, |ui| {
+                                        fluent_dropdown(
+                                            ui,
+                                            p,
+                                            "ds_gpu",
+                                            &mut st.gpu_selection,
+                                            &[
+                                                ("Auto-select optimal".into(), "Auto-select optimal"),
+                                                ("Discrete GPU".into(), "Discrete GPU"),
+                                                ("Integrated GPU".into(), "Integrated GPU"),
+                                            ],
+                                            190.0,
+                                        );
+                                    });
+                                    settings_group_row(ui, p, "Performance preset", None, false, |ui| {
+                                        fluent_dropdown(
+                                            ui,
+                                            p,
+                                            "ds_mode",
+                                            &mut st.mode,
+                                            &[
+                                                ("performance".into(), "Performance"),
+                                                ("balanced".into(), "Balanced"),
+                                                ("eco".into(), "Power saving"),
+                                                ("afk".into(), "AFK"),
+                                            ],
+                                            190.0,
+                                        );
+                                    });
+                                    settings_group_row(ui, p, "CPU cores", None, false, |ui| {
+                                        numeric_stepper(ui, p, &mut st.vcpus, 1, 12, "cores");
+                                    });
+                                    settings_group_row(ui, p, "Memory allocation", None, true, |ui| {
+                                        numeric_stepper(ui, p, &mut st.ram_gb, 2, 16, "GB");
+                                    });
                                 });
-                                setting_row(ui, p, "GPU selection", |ui| {
-                                    egui::ComboBox::from_id_salt("ds_gpu")
-                                        .selected_text(&st.gpu_selection)
-                                        .show_ui(ui, |ui| {
-                                            for g in [
-                                                "Auto-select optimal",
-                                                "Discrete GPU",
-                                                "Integrated GPU",
-                                            ] {
-                                                ui.selectable_value(
-                                                    &mut st.gpu_selection,
-                                                    g.into(),
-                                                    g,
-                                                );
+
+                                section_label(ui, p, "Background & Memory");
+                                settings_group(ui, p, |ui| {
+                                    settings_group_row(ui, p, "Background FPS cap", None, false, |ui| {
+                                        segmented_control(
+                                            ui,
+                                            p,
+                                            &mut st.bg_fps,
+                                            &[(5, "5"), (10, "10"), (15, "15"), (30, "30")],
+                                        );
+                                    });
+                                    settings_group_row(
+                                        ui,
+                                        p,
+                                        "Memory optimization",
+                                        Some("Reclaim idle guest pages without disrupting apps"),
+                                        true,
+                                        |ui| {
+                                            toggle_switch(ui, p, &mut st.memory_opt);
+                                            ui.add_space(6.0);
+                                            if secondary_button(ui, p, None, "Trim now", true)
+                                                .clicked()
+                                            {
+                                                action = ModalAction::TrimMemory(st.id.clone());
                                             }
-                                        });
-                                });
-                                setting_row(ui, p, "Performance preset", |ui| {
-                                    egui::ComboBox::from_id_salt("ds_mode")
-                                        .selected_text(match st.mode.as_str() {
-                                            "performance" => "Performance",
-                                            "eco" => "Power saving",
-                                            "afk" => "AFK",
-                                            _ => "Balanced",
-                                        })
-                                        .show_ui(ui, |ui| {
-                                            for (v, l) in [
-                                                ("performance", "Performance"),
-                                                ("balanced", "Balanced"),
-                                                ("eco", "Power saving"),
-                                                ("afk", "AFK"),
-                                            ] {
-                                                ui.selectable_value(&mut st.mode, v.into(), l);
-                                            }
-                                        });
-                                });
-                                setting_row(ui, p, "CPU allocation", |ui| {
-                                    egui::ComboBox::from_id_salt("ds_cpu")
-                                        .selected_text(format!("{} cores", st.vcpus))
-                                        .show_ui(ui, |ui| {
-                                            for c in [1u32, 2, 4, 6, 8] {
-                                                ui.selectable_value(
-                                                    &mut st.vcpus,
-                                                    c,
-                                                    format!("{c} cores"),
-                                                );
-                                            }
-                                        });
-                                });
-                                setting_row(ui, p, "Memory allocation", |ui| {
-                                    egui::ComboBox::from_id_salt("ds_ram")
-                                        .selected_text(format!("{} GB", st.ram_gb))
-                                        .show_ui(ui, |ui| {
-                                            for r in [2u32, 3, 4, 6, 8, 12] {
-                                                ui.selectable_value(
-                                                    &mut st.ram_gb,
-                                                    r,
-                                                    format!("{r} GB"),
-                                                );
-                                            }
-                                        });
-                                });
-                                setting_row(ui, p, "Background FPS", |ui| {
-                                    egui::ComboBox::from_id_salt("ds_bgfps")
-                                        .selected_text(format!("{} FPS", st.bg_fps))
-                                        .show_ui(ui, |ui| {
-                                            for f in [5u32, 10, 15, 30] {
-                                                ui.selectable_value(
-                                                    &mut st.bg_fps,
-                                                    f,
-                                                    format!("{f} FPS"),
-                                                );
-                                            }
-                                        });
-                                });
-                                setting_row(ui, p, "Memory optimization", |ui| {
-                                    if secondary_btn(ui, p, None, "Trim now").clicked() {
-                                        action = ModalAction::TrimMemory(st.id.clone());
-                                    }
-                                    ui.checkbox(&mut st.memory_opt, "Enabled");
+                                        },
+                                    );
                                 });
                             }
                             DeviceTab::Display => {
-                                setting_row(ui, p, "Resolution preset", |ui| {
-                                    for (lbl, w, h, dpi) in [
-                                        ("720p", 1280u32, 720u32, 240u32),
-                                        ("1080p", 1920, 1080, 320),
-                                        ("Phone", 720, 1280, 280),
-                                    ] {
-                                        if ui
-                                            .selectable_label(st.width == w && st.height == h, lbl)
-                                            .clicked()
-                                        {
-                                            st.width = w;
-                                            st.height = h;
-                                            st.dpi = dpi;
+                                settings_group(ui, p, |ui| {
+                                    let mut preset = match (st.width, st.height) {
+                                        (1280, 720) => 0u8,
+                                        (1920, 1080) => 1u8,
+                                        (720, 1280) => 2u8,
+                                        _ => 3u8,
+                                    };
+                                    settings_group_row(ui, p, "Resolution preset", None, false, |ui| {
+                                        if segmented_control(
+                                            ui,
+                                            p,
+                                            &mut preset,
+                                            &[(0, "720p"), (1, "1080p"), (2, "Phone")],
+                                        ) {
+                                            match preset {
+                                                0 => { st.width = 1280; st.height = 720; st.dpi = 240; }
+                                                1 => { st.width = 1920; st.height = 1080; st.dpi = 320; }
+                                                2 => { st.width = 720; st.height = 1280; st.dpi = 280; }
+                                                _ => {}
+                                            }
                                         }
-                                    }
-                                });
-                                setting_row(ui, p, "Custom resolution", |ui| {
-                                    ui.add(
-                                        egui::DragValue::new(&mut st.height)
-                                            .range(480..=2160)
-                                            .prefix("H "),
+                                    });
+                                    settings_group_row(ui, p, "DPI scaling", None, false, |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{} DPI", st.dpi))
+                                                .size(12.5)
+                                                .color(p.text_sec),
+                                        );
+                                        fluent_slider_u32(ui, p, "ds_dpi", &mut st.dpi, 160..=480, 160.0);
+                                    });
+                                    settings_group_row(ui, p, "Maximum FPS", None, false, |ui| {
+                                        segmented_control(
+                                            ui,
+                                            p,
+                                            &mut st.fps_limit,
+                                            &[(30, "30"), (60, "60"), (90, "90"), (120, "120")],
+                                        );
+                                    });
+                                    settings_group_row(ui, p, "VSync", None, false, |ui| {
+                                        toggle_switch(ui, p, &mut st.vsync);
+                                    });
+                                    settings_group_row(ui, p, "Auto-rotate display", None, false, |ui| {
+                                        toggle_switch(ui, p, &mut st.auto_rotate);
+                                    });
+                                    settings_group_row(
+                                        ui,
+                                        p,
+                                        "Headless AFK mode",
+                                        Some("Run instance without creating a host OS window"),
+                                        true,
+                                        |ui| {
+                                            toggle_switch(ui, p, &mut st.headless);
+                                        },
                                     );
-                                    ui.add(
-                                        egui::DragValue::new(&mut st.width)
-                                            .range(480..=3840)
-                                            .prefix("W "),
-                                    );
-                                });
-                                setting_row(ui, p, "DPI", |ui| {
-                                    ui.add(egui::DragValue::new(&mut st.dpi).range(120..=640));
-                                });
-                                setting_row(ui, p, "Maximum FPS", |ui| {
-                                    for f in [30u32, 60, 90, 120] {
-                                        if ui
-                                            .selectable_label(st.fps_limit == f, format!("{f}"))
-                                            .clicked()
-                                        {
-                                            st.fps_limit = f;
-                                        }
-                                    }
-                                });
-                                setting_row(ui, p, "VSync & Rotation", |ui| {
-                                    ui.checkbox(&mut st.auto_rotate, "Auto-rotate");
-                                    ui.checkbox(&mut st.vsync, "VSync");
-                                });
-                                setting_row(ui, p, "Headless AFK mode", |ui| {
-                                    ui.checkbox(&mut st.headless, "Run without OS window");
                                 });
                             }
                             DeviceTab::Sound => {
-                                setting_row(ui, p, "Audio output", |ui| {
-                                    ui.checkbox(&mut st.audio_enabled, "Enabled");
-                                });
-                                setting_row(ui, p, "Microphone input", |ui| {
-                                    ui.checkbox(&mut st.mic_enabled, "Pass through host mic");
-                                });
-                                setting_row(ui, p, "Mute when minimized", |ui| {
-                                    ui.checkbox(&mut st.bg_mute, "Background mute");
-                                });
-                                setting_row(ui, p, "Volume", |ui| {
-                                    ui.add(egui::Slider::new(&mut st.volume, 0..=100).suffix("%"));
+                                settings_group(ui, p, |ui| {
+                                    settings_group_row(ui, p, "Audio output", None, false, |ui| {
+                                        toggle_switch(ui, p, &mut st.audio_enabled);
+                                    });
+                                    settings_group_row(ui, p, "Microphone passthrough", None, false, |ui| {
+                                        toggle_switch(ui, p, &mut st.mic_enabled);
+                                    });
+                                    settings_group_row(ui, p, "Mute when minimized", None, false, |ui| {
+                                        toggle_switch(ui, p, &mut st.bg_mute);
+                                    });
+                                    settings_group_row(ui, p, "Volume", None, true, |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{}%", st.volume))
+                                                .size(12.5)
+                                                .color(p.text_sec),
+                                        );
+                                        fluent_slider_u32(ui, p, "ds_vol", &mut st.volume, 0..=100, 170.0);
+                                    });
                                 });
                             }
                             DeviceTab::Network => {
-                                setting_row(ui, p, "Network mode", |ui| {
-                                    egui::ComboBox::from_id_salt("ds_net")
-                                        .selected_text(&st.net_mode)
-                                        .show_ui(ui, |ui| {
-                                            for m in ["NAT (Isolated)", "Bridged (Host LAN)"] {
-                                                ui.selectable_value(&mut st.net_mode, m.into(), m);
-                                            }
-                                        });
-                                });
-                                setting_row(ui, p, "HTTP Proxy (optional)", |ui| {
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut st.proxy_url)
-                                            .hint_text("http://127.0.0.1:8080")
-                                            .desired_width(220.0),
-                                    );
+                                settings_group(ui, p, |ui| {
+                                    settings_group_row(ui, p, "Network mode", None, false, |ui| {
+                                        fluent_dropdown(
+                                            ui,
+                                            p,
+                                            "ds_net",
+                                            &mut st.net_mode,
+                                            &[
+                                                ("NAT (Isolated)".into(), "NAT (Isolated)"),
+                                                ("Bridged (Host LAN)".into(), "Bridged (Host LAN)"),
+                                            ],
+                                            190.0,
+                                        );
+                                    });
+                                    settings_group_row(ui, p, "HTTP proxy", Some("Optional outbound proxy URL"), true, |ui| {
+                                        fluent_text_field(
+                                            ui,
+                                            p,
+                                            &mut st.proxy_url,
+                                            "http://127.0.0.1:8080",
+                                            210.0,
+                                        );
+                                    });
                                 });
                             }
                             DeviceTab::Model => {
-                                setting_row(ui, p, "Device profile preset", |ui| {
-                                    for (lbl, mfg, mdl) in [
-                                        ("Pixel 8 Pro", "Google", "Pixel 8 Pro"),
-                                        ("Galaxy S24", "Samsung", "SM-S928B"),
-                                        ("ROG Phone 8", "ASUS", "AI2401"),
-                                    ] {
-                                        if ui.selectable_label(st.model == mdl, lbl).clicked() {
-                                            st.profile_preset = lbl.into();
-                                            st.manufacturer = mfg.into();
-                                            st.model = mdl.into();
+                                settings_group(ui, p, |ui| {
+                                    let mut prof = match st.model.as_str() {
+                                        "Pixel 8 Pro" => 0u8,
+                                        "SM-S928B" => 1u8,
+                                        "AI2401" => 2u8,
+                                        _ => 3u8,
+                                    };
+                                    settings_group_row(ui, p, "Preset profile", None, false, |ui| {
+                                        if segmented_control(
+                                            ui,
+                                            p,
+                                            &mut prof,
+                                            &[(0, "Pixel 8 Pro"), (1, "Galaxy S24"), (2, "ROG 8")],
+                                        ) {
+                                            match prof {
+                                                0 => { st.manufacturer = "Google".into(); st.model = "Pixel 8 Pro".into(); }
+                                                1 => { st.manufacturer = "Samsung".into(); st.model = "SM-S928B".into(); }
+                                                2 => { st.manufacturer = "ASUS".into(); st.model = "AI2401".into(); }
+                                                _ => {}
+                                            }
                                         }
-                                    }
-                                });
-                                setting_row(ui, p, "Manufacturer", |ui| {
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut st.manufacturer)
-                                            .desired_width(210.0),
-                                    );
-                                });
-                                setting_row(ui, p, "Model", |ui| {
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut st.model)
-                                            .desired_width(210.0),
-                                    );
+                                    });
+                                    settings_group_row(ui, p, "Manufacturer", None, false, |ui| {
+                                        fluent_text_field(ui, p, &mut st.manufacturer, "Google", 200.0);
+                                    });
+                                    settings_group_row(ui, p, "Model identifier", None, true, |ui| {
+                                        fluent_text_field(ui, p, &mut st.model, "Pixel 8 Pro", 200.0);
+                                    });
                                 });
                             }
                             DeviceTab::Disk => {
-                                setting_row(ui, p, "Disk capacity", |ui| {
-                                    ui.add(
-                                        egui::Slider::new(&mut st.disk_gb, 4..=128).suffix(" GB"),
-                                    );
-                                });
-                                setting_row(ui, p, "Small disk mode", |ui| {
-                                    ui.checkbox(
-                                        &mut st.small_disk,
-                                        "Dynamic CoW overlay (shared base image)",
+                                settings_group(ui, p, |ui| {
+                                    settings_group_row(ui, p, "Virtual disk capacity", None, false, |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{} GB", st.disk_gb))
+                                                .size(12.5)
+                                                .color(p.text_sec),
+                                        );
+                                        fluent_slider_u32(ui, p, "ds_dsk", &mut st.disk_gb, 4..=128, 170.0);
+                                    });
+                                    settings_group_row(
+                                        ui,
+                                        p,
+                                        "Dynamic CoW overlay",
+                                        Some("Share read-only Android base image across devices"),
+                                        true,
+                                        |ui| {
+                                            toggle_switch(ui, p, &mut st.small_disk);
+                                        },
                                     );
                                 });
                             }
                             DeviceTab::Developer => {
-                                setting_row(ui, p, "ADB loopback endpoint", |ui| {
-                                    ui.label(
-                                        RichText::new(format!("127.0.0.1:{}", st.adb_port))
-                                            .monospace()
-                                            .color(p.text_sec),
-                                    );
-                                });
-                                setting_row(ui, p, "Root access", |ui| {
-                                    ui.checkbox(
-                                        &mut st.root_enabled,
-                                        "Allow su (disabled by default)",
+                                settings_group(ui, p, |ui| {
+                                    settings_group_row(ui, p, "ADB loopback endpoint", None, false, |ui| {
+                                        ui.label(
+                                            RichText::new(format!("127.0.0.1:{}", st.adb_port))
+                                                .monospace()
+                                                .size(12.5)
+                                                .color(p.text_sec),
+                                        );
+                                    });
+                                    settings_group_row(
+                                        ui,
+                                        p,
+                                        "Root access (su)",
+                                        Some(if is_play_store_img {
+                                            "Not available on release-signed Google Play Gaming Edition"
+                                        } else {
+                                            "Disabled by default for security"
+                                        }),
+                                        true,
+                                        |ui| {
+                                            if is_play_store_img {
+                                                metadata_tag(ui, p, "Release-signed", None);
+                                            } else {
+                                                toggle_switch(ui, p, &mut st.root_enabled);
+                                            }
+                                        },
                                     );
                                 });
                             }
                             DeviceTab::Shortcuts => {
-                                for (act, key) in [
-                                    ("Screenshot", "F9"),
-                                    ("Fullscreen toggle", "F11"),
-                                    ("Android Back", "Esc"),
-                                    ("Android Home", "Ctrl + H"),
-                                    ("Keymapping overlay", "Ctrl + K"),
-                                    ("Hide / show toolbar", "Ctrl + T"),
-                                ] {
-                                    setting_row(ui, p, act, |ui| {
-                                        ui.label(RichText::new(key).monospace().color(p.accent));
-                                    });
-                                }
+                                settings_group(ui, p, |ui| {
+                                    let rows = [
+                                        ("Screenshot", "F9"),
+                                        ("Fullscreen toggle", "F11"),
+                                        ("Android Back", "Esc"),
+                                        ("Android Home", "Ctrl + H"),
+                                        ("Keymapping overlay", "Ctrl + K"),
+                                        ("Hide / show toolbar", "Ctrl + T"),
+                                    ];
+                                    for (idx, (act, key)) in rows.iter().enumerate() {
+                                        settings_group_row(ui, p, act, None, idx + 1 == rows.len(), |ui| {
+                                            metadata_tag(ui, p, key, Some((p.accent_soft, p.accent)));
+                                        });
+                                    }
+                                });
                             }
                             DeviceTab::Other => {
-                                setting_row(ui, p, "Device name", |ui| {
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut st.name)
-                                            .desired_width(220.0),
-                                    );
-                                });
-                                setting_row(ui, p, "Clipboard sync", |ui| {
-                                    ui.checkbox(
-                                        &mut st.clipboard_sync,
-                                        "Sync Windows and Android clipboard",
-                                    );
-                                });
-                                setting_row(ui, p, "Auto-recovery", |ui| {
-                                    ui.checkbox(
-                                        &mut st.auto_recover,
-                                        "Automatically restart on crash",
+                                settings_group(ui, p, |ui| {
+                                    settings_group_row(ui, p, "Device name", None, false, |ui| {
+                                        fluent_text_field(ui, p, &mut st.name, "Android-Device", 210.0);
+                                    });
+                                    settings_group_row(ui, p, "Clipboard synchronization", None, false, |ui| {
+                                        toggle_switch(ui, p, &mut st.clipboard_sync);
+                                    });
+                                    settings_group_row(
+                                        ui,
+                                        p,
+                                        "Automatic crash recovery",
+                                        Some("Restart Android VM automatically if it exits unexpectedly"),
+                                        true,
+                                        |ui| {
+                                            toggle_switch(ui, p, &mut st.auto_recover);
+                                        },
                                     );
                                 });
                             }
                         }
 
-                        ui.add_space(6.0);
                         ui.label(
-                            RichText::new("Some changes may require restarting the device.")
-                                .size(12.0)
+                            RichText::new("Hardware changes apply the next time the device starts.")
+                                .size(11.5)
                                 .color(p.muted),
                         );
                     });
             });
         });
 
-        ui.add_space(10.0);
-        ui.separator();
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            if secondary_btn(ui, p, None, "Restore defaults").clicked() {
+        dialog_footer(ui, p, |ui| {
+            if secondary_button(ui, p, None, "Restore defaults", true).clicked() {
                 st.restore_defaults();
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if accent_btn(ui, p, None, "Save settings").clicked() {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if primary_button(ui, p, None, "Save settings", true).clicked() {
                     action = ModalAction::SaveDeviceSettings(st.clone());
                     close = true;
                 }
-                if secondary_btn(ui, p, None, "Cancel").clicked() {
+                if secondary_button(ui, p, None, "Cancel", true).clicked() {
                     close = true;
                 }
             });
@@ -922,7 +1047,7 @@ pub fn show_device_settings_modal(
     action
 }
 
-/// 3. LDPlayer-Inspired Arrange Windows Modal (`media_1798391198834_c8097f48.png`)
+/// 3. LDPlayer-Inspired Arrange Windows Modal with Fluent Live Preview & Custom Sliders
 pub fn show_arrange_windows_modal(
     ctx: &egui::Context,
     st: &mut ArrangeWindowsState,
@@ -936,63 +1061,64 @@ pub fn show_arrange_windows_modal(
     let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
 
     egui::Modal::new(egui::Id::new("arrange_windows_modal")).show(ctx, |ui| {
-        ui.set_width(450.0);
+        ui.set_width(464.0);
+        if dialog_header(ui, p, "Arrange windows", None) {
+            close = true;
+        }
+
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Arrange windows")
-                    .strong()
-                    .size(16.5)
-                    .color(p.text),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("X").clicked() {
-                    close = true;
-                }
+            ui.label(RichText::new("Layout mode").size(13.0).color(p.text_sec));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                segmented_control(
+                    ui,
+                    p,
+                    &mut st.cascade,
+                    &[(false, "Grid"), (true, "Cascade")],
+                );
             });
         });
         ui.add_space(10.0);
 
-        ui.horizontal(|ui| {
-            if segment_btn(ui, p, "Grid", !st.cascade).clicked() {
-                st.cascade = false;
-            }
-            if segment_btn(ui, p, "Cascade", st.cascade).clicked() {
-                st.cascade = true;
-            }
-        });
-        ui.add_space(10.0);
-
-        // Interactive visual layout preview box
-        let (preview_rect, _) = ui.allocate_exact_size(Vec2::new(426.0, 178.0), Sense::hover());
+        // Live numbered layout preview (exact full modal width, fits 620px window cleanly)
+        let preview_w = ui.available_width();
+        let (preview_rect, _) = ui.allocate_exact_size(Vec2::new(preview_w, 120.0), Sense::hover());
         let painter = ui.painter_at(preview_rect);
-        painter.rect_filled(preview_rect, CornerRadius::same(8), p.bg);
+        painter.rect_filled(preview_rect, CornerRadius::same(8), p.input_bg);
         painter.rect_stroke(
             preview_rect,
             CornerRadius::same(8),
-            Stroke::new(1.0, p.border),
-            egui::StrokeKind::Inside,
+            Stroke::new(1.0, p.divider),
+            StrokeKind::Inside,
         );
-        let fill = Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 38);
-        let stroke = Stroke::new(1.2, p.accent);
+        let fill = p.accent_soft;
+        let stroke = Stroke::new(1.1, p.accent);
         if st.cascade {
             for i in 0..4 {
                 let r = Rect::from_min_size(
                     Pos2::new(
-                        preview_rect.left() + 20.0 + i as f32 * 38.0,
-                        preview_rect.top() + 18.0 + i as f32 * 18.0,
+                        preview_rect.left() + 18.0 + i as f32 * 40.0,
+                        preview_rect.top() + 12.0 + i as f32 * 12.0,
                     ),
-                    Vec2::new(190.0, 96.0),
+                    Vec2::new(188.0, 66.0),
                 );
-                painter.rect_filled(r, CornerRadius::same(6), fill);
-                painter.rect_stroke(r, CornerRadius::same(6), stroke, egui::StrokeKind::Inside);
+                painter.rect_filled(r, CornerRadius::same(5), fill);
+                painter.rect_stroke(r, CornerRadius::same(5), stroke, StrokeKind::Inside);
+                painter.text(
+                    Pos2::new(r.left() + 8.0, r.top() + 12.0),
+                    egui::Align2::LEFT_CENTER,
+                    format!("#{}", i + 1),
+                    semibold_font(11.0),
+                    p.accent,
+                );
             }
         } else {
             let cols = st.per_row.clamp(1, 4) as usize;
             let rows = 2usize;
-            let pad = 16.0;
-            let gap = 8.0;
+            let pad = 12.0;
+            let gap = (st.spacing as f32 * 0.5).clamp(3.0, 14.0);
             let cw = (preview_rect.width() - pad * 2.0 - gap * (cols - 1) as f32) / cols as f32;
             let ch = (preview_rect.height() - pad * 2.0 - gap * (rows - 1) as f32) / rows as f32;
+            let mut num = 1;
             for r in 0..rows {
                 for c in 0..cols {
                     let rect = Rect::from_min_size(
@@ -1002,100 +1128,78 @@ pub fn show_arrange_windows_modal(
                         ),
                         Vec2::new(cw, ch),
                     );
-                    painter.rect_filled(rect, CornerRadius::same(6), fill);
-                    painter.rect_stroke(
-                        rect,
-                        CornerRadius::same(6),
-                        stroke,
-                        egui::StrokeKind::Inside,
+                    painter.rect_filled(rect, CornerRadius::same(5), fill);
+                    painter.rect_stroke(rect, CornerRadius::same(5), stroke, StrokeKind::Inside);
+                    painter.text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        format!("#{num}"),
+                        semibold_font(11.5),
+                        p.accent,
                     );
+                    num += 1;
                 }
             }
         }
-        ui.add_space(12.0);
+        ui.add_space(10.0);
 
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Windows per row")
-                    .size(13.5)
-                    .color(p.text_sec),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add_sized(
-                        [30.0, 28.0],
-                        egui::Button::new("+").corner_radius(CornerRadius::same(6)),
-                    )
-                    .clicked()
-                    && st.per_row < 6
-                {
-                    st.per_row += 1;
-                }
-                ui.add_space(6.0);
-                ui.label(RichText::new(st.per_row.to_string()).strong().size(14.0));
-                ui.add_space(6.0);
-                if ui
-                    .add_sized(
-                        [30.0, 28.0],
-                        egui::Button::new("-").corner_radius(CornerRadius::same(6)),
-                    )
-                    .clicked()
-                    && st.per_row > 1
-                {
-                    st.per_row -= 1;
-                }
-            });
-        });
-        ui.add_space(8.0);
-
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Batch startup interval")
-                    .size(13.5)
-                    .color(p.text_sec),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    RichText::new(format!("{} seconds", st.batch_interval_secs)).color(p.text),
-                );
-            });
-        });
-        ui.spacing_mut().slider_width = 418.0;
-        ui.add(egui::Slider::new(&mut st.batch_interval_secs, 0..=30).show_value(false));
-        ui.add_space(6.0);
-
-        ui.checkbox(&mut st.auto_resize, "Automatically resize windows");
-        ui.checkbox(
-            &mut st.keep_in_bounds,
-            "Keep windows within screen boundaries",
-        );
-        ui.add_space(8.0);
-
-        let mon_lbl = monitors
-            .get(st.monitor_idx)
-            .cloned()
-            .unwrap_or_else(|| "Primary monitor".into());
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Monitor").size(13.5).color(p.text_sec));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                egui::ComboBox::from_id_salt("arr_mon")
-                    .selected_text(mon_lbl)
-                    .width(280.0)
-                    .show_ui(ui, |ui| {
-                        for (idx, name) in monitors.iter().enumerate() {
-                            ui.selectable_value(&mut st.monitor_idx, idx, name);
-                        }
+        egui::ScrollArea::vertical()
+            .max_height(254.0)
+            .show(ui, |ui| {
+                settings_group(ui, p, |ui| {
+                    settings_group_row(ui, p, "Windows per row", None, false, |ui| {
+                        numeric_stepper(ui, p, &mut st.per_row, 1, 6, "");
                     });
+                    settings_group_row(ui, p, "Window spacing", None, false, |ui| {
+                        ui.label(
+                            RichText::new(format!("{} px", st.spacing))
+                                .size(12.5)
+                                .color(p.text_sec),
+                        );
+                        fluent_slider_u32(ui, p, "arr_sp", &mut st.spacing, 0..=24, 150.0);
+                    });
+                    settings_group_row(ui, p, "Batch startup interval", None, false, |ui| {
+                        ui.label(
+                            RichText::new(format!("{} s", st.batch_interval_secs))
+                                .size(12.5)
+                                .color(p.text_sec),
+                        );
+                        fluent_slider_u32(
+                            ui,
+                            p,
+                            "arr_int",
+                            &mut st.batch_interval_secs,
+                            0..=30,
+                            150.0,
+                        );
+                    });
+                    settings_group_row(ui, p, "Automatically resize windows", None, false, |ui| {
+                        toggle_switch(ui, p, &mut st.auto_resize);
+                    });
+                    settings_group_row(ui, p, "Keep inside screen bounds", None, false, |ui| {
+                        toggle_switch(ui, p, &mut st.keep_in_bounds);
+                    });
+                    let mon_opts: Vec<(usize, &str)> = monitors
+                        .iter()
+                        .enumerate()
+                        .map(|(i, s)| (i, s.as_str()))
+                        .collect();
+                    settings_group_row(ui, p, "Target monitor", None, true, |ui| {
+                        fluent_dropdown(ui, p, "arr_mon", &mut st.monitor_idx, &mon_opts, 210.0);
+                    });
+                });
             });
-        });
-        ui.add_space(14.0);
 
-        // Full-width Apply arrangement button
-        ui.vertical_centered_justified(|ui| {
-            if accent_btn(ui, p, None, "Apply arrangement").clicked() {
-                action = ModalAction::ApplyArrange(st.clone());
-                close = true;
-            }
+        dialog_footer(ui, p, |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if primary_button(ui, p, None, "Apply arrangement", true).clicked() {
+                    action = ModalAction::ApplyArrange(st.clone());
+                    close = true;
+                }
+                if secondary_button(ui, p, None, "Cancel", true).clicked() {
+                    close = true;
+                }
+            });
         });
     });
 
@@ -1105,7 +1209,7 @@ pub fn show_arrange_windows_modal(
     action
 }
 
-/// 4. Global Application Settings Modal
+/// 4. Global Application Settings Modal (Fluent Tabs + Grouped Rows)
 #[allow(clippy::too_many_arguments)]
 pub fn show_global_settings_modal(
     ctx: &egui::Context,
@@ -1124,180 +1228,210 @@ pub fn show_global_settings_modal(
 
     egui::Modal::new(egui::Id::new("global_settings_modal")).show(ctx, |ui| {
         ui.set_width(640.0);
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Application settings")
-                    .strong()
-                    .size(16.5)
-                    .color(p.text),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("X").clicked() {
-                    close = true;
-                }
-            });
-        });
-        ui.add_space(6.0);
-        ui.separator();
-        ui.add_space(8.0);
+        if dialog_header(ui, p, "Application settings", None) {
+            close = true;
+        }
 
-        ui.horizontal(|ui| {
-            for (t, lbl) in [
+        tab_strip(
+            ui,
+            p,
+            tab,
+            &[
                 (GlobalTab::General, "General"),
                 (GlobalTab::Appearance, "Appearance"),
                 (GlobalTab::Remote, "Privacy & Remote"),
                 (GlobalTab::Diagnostics, "Diagnostics & About"),
-            ] {
-                if segment_btn(ui, p, lbl, *tab == t).clicked() {
-                    *tab = t;
-                }
-            }
-        });
+            ],
+        );
         ui.add_space(12.0);
 
         match *tab {
             GlobalTab::General => {
-                setting_row(ui, p, "Launch on Windows startup", |ui| {
-                    ui.checkbox(&mut prefs.launch_on_startup, "Optional");
-                });
-                setting_row(ui, p, "Close button behavior", |ui| {
-                    ui.checkbox(&mut prefs.close_to_tray, "Minimize to system tray");
-                });
-                setting_row(ui, p, "When all instances are stopped", |ui| {
-                    ui.checkbox(
-                        &mut prefs.keep_daemon_running,
-                        "Keep background daemon running",
+                settings_group(ui, p, |ui| {
+                    settings_group_row(ui, p, "Launch on Windows startup", None, false, |ui| {
+                        toggle_switch(ui, p, &mut prefs.launch_on_startup);
+                    });
+                    settings_group_row(
+                        ui,
+                        p,
+                        "Minimize to system tray on close",
+                        None,
+                        false,
+                        |ui| {
+                            toggle_switch(ui, p, &mut prefs.close_to_tray);
+                        },
                     );
-                });
-                setting_row(ui, p, "Default Android version", |ui| {
-                    for v in ["Android 14", "Android 15"] {
-                        if ui.selectable_label(prefs.default_android == v, v).clicked() {
-                            prefs.default_android = v.into();
-                        }
-                    }
-                });
-                setting_row(ui, p, "Default operating mode", |ui| {
-                    for (v, l) in [
-                        ("performance", "Performance"),
-                        ("balanced", "Balanced"),
-                        ("eco", "Eco"),
-                        ("afk", "AFK"),
-                    ] {
-                        if ui.selectable_label(prefs.default_mode == v, l).clicked() {
-                            prefs.default_mode = v.into();
-                        }
-                    }
-                });
-                setting_row(ui, p, "Batch startup interval", |ui| {
-                    ui.add(egui::Slider::new(&mut prefs.batch_interval_secs, 0..=30).suffix(" s"));
+                    settings_group_row(
+                        ui,
+                        p,
+                        "Keep daemon running when idle",
+                        Some("Allows AetherLink remote wake while the desktop UI is closed"),
+                        false,
+                        |ui| {
+                            toggle_switch(ui, p, &mut prefs.keep_daemon_running);
+                        },
+                    );
+                    settings_group_row(ui, p, "Default Android edition", None, false, |ui| {
+                        segmented_control(
+                            ui,
+                            p,
+                            &mut prefs.default_edition,
+                            &[
+                                (AndroidEdition::Gaming, "Gaming"),
+                                (AndroidEdition::Lite, "Lite"),
+                                (AndroidEdition::Developer, "Developer"),
+                            ],
+                        );
+                    });
+                    settings_group_row(ui, p, "Default Android version", None, true, |ui| {
+                        segmented_control(
+                            ui,
+                            p,
+                            &mut prefs.default_android,
+                            &[
+                                (AndroidVer::A14, "Android 14"),
+                                (AndroidVer::A15, "Android 15"),
+                                (AndroidVer::A16, "Android 16"),
+                            ],
+                        );
+                    });
                 });
             }
             GlobalTab::Appearance => {
-                setting_row(ui, p, "Theme", |ui| {
-                    for (m, lbl) in [
-                        (ThemeMode::Dark, "Dark"),
-                        (ThemeMode::Light, "Light"),
-                        (ThemeMode::System, "System"),
-                        (ThemeMode::HighContrast, "High Contrast"),
-                    ] {
-                        if ui.selectable_label(prefs.theme == m, lbl).clicked() {
-                            prefs.theme = m;
+                settings_group(ui, p, |ui| {
+                    settings_group_row(ui, p, "Theme", None, false, |ui| {
+                        segmented_control(
+                            ui,
+                            p,
+                            &mut prefs.theme,
+                            &[
+                                (ThemeMode::Dark, "Dark"),
+                                (ThemeMode::Light, "Light"),
+                                (ThemeMode::System, "System"),
+                                (ThemeMode::HighContrast, "Contrast"),
+                            ],
+                        );
+                    });
+                    settings_group_row(ui, p, "Accent color", None, false, |ui| {
+                        for a in AccentChoice::ALL {
+                            let c = a.color(p.is_light);
+                            let (r, resp) =
+                                ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+                            ui.painter().circle_filled(r.center(), 8.5, c);
+                            if prefs.accent == a {
+                                ui.painter().circle_stroke(
+                                    r.center(),
+                                    10.5,
+                                    Stroke::new(1.8, p.text),
+                                );
+                            }
+                            if resp.on_hover_text(a.label()).clicked() {
+                                prefs.accent = a;
+                            }
                         }
-                    }
-                });
-                setting_row(ui, p, "Accent color", |ui| {
-                    for a in AccentChoice::ALL {
-                        let c = a.color(p.is_light);
-                        let (r, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
-                        ui.painter().circle_filled(r.center(), 9.0, c);
-                        if prefs.accent == a {
-                            ui.painter()
-                                .circle_stroke(r.center(), 11.0, Stroke::new(1.8, p.text));
-                        }
-                        if resp.on_hover_text(a.label()).clicked() {
-                            prefs.accent = a;
-                        }
-                    }
-                });
-                setting_row(ui, p, "Interface density", |ui| {
-                    if ui
-                        .selectable_label(prefs.density == Density::Compact, "Compact")
-                        .clicked()
-                    {
-                        prefs.density = Density::Compact;
-                    }
-                    if ui
-                        .selectable_label(prefs.density == Density::Comfortable, "Comfortable")
-                        .clicked()
-                    {
-                        prefs.density = Density::Comfortable;
-                    }
-                });
-                setting_row(ui, p, "Font scale", |ui| {
-                    ui.add(egui::Slider::new(&mut prefs.font_scale, 0.9..=1.3).step_by(0.05));
-                });
-                setting_row(ui, p, "Reduced motion", |ui| {
-                    ui.checkbox(
-                        &mut prefs.reduced_motion,
-                        "Disable UI transition animations",
-                    );
+                    });
+                    settings_group_row(ui, p, "Interface density", None, false, |ui| {
+                        segmented_control(
+                            ui,
+                            p,
+                            &mut prefs.density,
+                            &[
+                                (Density::Compact, "Compact"),
+                                (Density::Comfortable, "Comfortable"),
+                            ],
+                        );
+                    });
+                    settings_group_row(ui, p, "Font scale", None, false, |ui| {
+                        ui.label(
+                            RichText::new(format!("{:.0}%", prefs.font_scale * 100.0))
+                                .size(12.5)
+                                .color(p.text_sec),
+                        );
+                        fluent_slider_f32(ui, p, "g_fs", &mut prefs.font_scale, 0.9..=1.25, 160.0);
+                    });
+                    settings_group_row(ui, p, "Reduced motion", None, true, |ui| {
+                        toggle_switch(ui, p, &mut prefs.reduced_motion);
+                    });
                 });
             }
             GlobalTab::Remote => {
-                setting_row(ui, p, "Telemetry & ads", |ui| {
-                    ui.label(RichText::new("Disabled (Zero telemetry, zero ads)").color(p.online));
-                });
-                setting_row(ui, p, "Local API binding", |ui| {
-                    ui.label(
-                        RichText::new("127.0.0.1:17420 (Bearer token required)")
-                            .monospace()
-                            .color(p.text_sec),
-                    );
-                });
-                setting_row(ui, p, "Hardware video encoder", |ui| {
-                    ui.label(RichText::new(hw_encoder).monospace().color(p.accent));
+                settings_group(ui, p, |ui| {
+                    settings_group_row(ui, p, "Telemetry & advertising", None, false, |ui| {
+                        metadata_tag(ui, p, "Disabled (None)", Some((p.online_soft, p.online)));
+                    });
+                    settings_group_row(ui, p, "Local daemon API", None, false, |ui| {
+                        ui.label(
+                            RichText::new("127.0.0.1:47290 · Bearer auth")
+                                .monospace()
+                                .size(12.0)
+                                .color(p.text_sec),
+                        );
+                    });
+                    settings_group_row(ui, p, "Hardware video encoder", None, true, |ui| {
+                        metadata_tag(ui, p, hw_encoder, Some((p.accent_soft, p.accent)));
+                    });
                 });
             }
             GlobalTab::Diagnostics => {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(
-                            "AetherDroid v0.7.0 — Native Rust Desktop + gRPC/WHPX/AOSP Engine",
+                            "AetherDroid v0.8.0 · Native Rust Desktop + MMAP/gRPC Engine",
                         )
-                        .strong(),
+                        .font(semibold_font(13.5))
+                        .color(p.text),
                     );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if secondary_btn(ui, p, None, "Run WHPX Self-Test").clicked() {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if secondary_button(ui, p, None, "Run WHPX Self-Test", true).clicked() {
                             action = ModalAction::RunWhpxTest;
                         }
                     });
                 });
                 ui.add_space(8.0);
-                egui::ScrollArea::vertical()
-                    .max_height(210.0)
+                egui::Frame::new()
+                    .fill(p.input_bg)
+                    .stroke(Stroke::new(1.0, p.divider))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(egui::Margin::same(10))
                     .show(ui, |ui| {
-                        for entry in audit_logs.iter().rev().take(25) {
-                            let line = format!(
-                                "{} · {} · {}",
-                                entry
-                                    .get("actor")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("daemon"),
-                                entry.get("action").and_then(|v| v.as_str()).unwrap_or("-"),
-                                entry.get("detail").and_then(|v| v.as_str()).unwrap_or(""),
-                            );
-                            ui.label(RichText::new(line).monospace().size(11.5).color(p.muted));
-                        }
+                        egui::ScrollArea::vertical()
+                            .max_height(200.0)
+                            .show(ui, |ui| {
+                                if audit_logs.is_empty() {
+                                    error_banner(ui, p, false, "No audit events recorded yet.");
+                                } else {
+                                    for entry in audit_logs.iter().rev().take(25) {
+                                        let line = format!(
+                                            "{} · {} · {}",
+                                            entry
+                                                .get("actor")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("daemon"),
+                                            entry
+                                                .get("action")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("-"),
+                                            entry
+                                                .get("detail")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or(""),
+                                        );
+                                        ui.label(
+                                            RichText::new(line)
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(p.muted),
+                                        );
+                                    }
+                                }
+                            });
                     });
             }
         }
 
-        ui.add_space(12.0);
-        ui.separator();
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if accent_btn(ui, p, None, "Done").clicked() {
+        dialog_footer(ui, p, |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if primary_button(ui, p, None, "Done", true).clicked() {
                     close = true;
                 }
             });
@@ -1322,33 +1456,28 @@ pub fn show_delete_modal(
 
     egui::Modal::new(egui::Id::new("confirm_delete_modal")).show(ctx, |ui| {
         ui.set_width(400.0);
+        if dialog_header(ui, p, "Delete device", None) {
+            close = true;
+        }
         ui.label(
-            RichText::new("Delete device")
-                .strong()
-                .size(16.5)
+            RichText::new(format!("Permanently delete \"{del_name}\"?"))
+                .font(semibold_font(14.0))
                 .color(p.text),
         );
         ui.add_space(6.0);
         ui.label(
-            RichText::new(format!("Permanently delete \"{del_name}\"?"))
-                .strong()
-                .size(14.0),
-        );
-        ui.add_space(4.0);
-        ui.label(
             RichText::new(
-                "This removes its CoW disk overlay and snapshots. This action cannot be undone.",
+                "This removes its disk overlay and snapshots. This action cannot be undone.",
             )
-            .size(13.0)
+            .size(12.5)
             .color(p.muted),
         );
-        ui.add_space(16.0);
-        ui.horizontal(|ui| {
-            if secondary_btn(ui, p, None, "Cancel").clicked() {
+        dialog_footer(ui, p, |ui| {
+            if secondary_button(ui, p, None, "Cancel", true).clicked() {
                 close = true;
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if danger_btn(ui, p, Some(Icon::Trash), "Delete").clicked() {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if danger_button(ui, p, Some(Icon::Trash), "Delete").clicked() {
                     confirmed = Some((del_id.clone(), del_name.clone()));
                     close = true;
                 }
@@ -1367,13 +1496,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn create_payload_swaps_dimensions_for_portrait_and_marks_afk_headless() {
+    fn create_payload_swaps_dimensions_for_portrait_and_resolves_editions() {
         let st = CreateDeviceState {
+            edition: AndroidEdition::Gaming,
+            android_ver: AndroidVer::A15,
             landscape: false,
             width: 1280,
             height: 720,
             mode: "afk".into(),
             ram_gb: 3,
+            root_enabled: true, // Gaming Edition must never enable root
             ..Default::default()
         };
         let payload = create_payload_json(&st, "AFK-1".into());
@@ -1381,6 +1513,8 @@ mod tests {
         assert_eq!(payload["height"], 1280);
         assert_eq!(payload["ram_mb"], 3072);
         assert_eq!(payload["headless"], true);
+        assert_eq!(payload["image_id"], "google-play-15-arm64");
+        assert_eq!(payload["root_enabled"], false);
     }
 
     #[test]
@@ -1389,6 +1523,7 @@ mod tests {
             open: true,
             id: "id-1".into(),
             name: "Dev".into(),
+            image_id: "google-15-arm64".into(),
             tab: DeviceTab::Performance,
             graphics: "swiftshader".into(),
             gpu_selection: "Integrated GPU".into(),
@@ -1411,7 +1546,6 @@ mod tests {
             volume: 10,
             net_mode: "Bridged".into(),
             proxy_url: "http://x".into(),
-            profile_preset: "Custom".into(),
             manufacturer: "X".into(),
             model: "Y".into(),
             disk_gb: 64,

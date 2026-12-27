@@ -1,12 +1,13 @@
-//! AetherDroid v0.6.0 — Native Pure-Rust Windows Desktop Application.
-//! Built directly to the MuMuPlayer + LDPlayer 3-experience architecture:
-//!   1. Compact Single-Chrome Device Manager (default window — zero duplicate title bars, zero fake telemetry)
-//!   2. Independent Frameless Native OS Emulator Windows (`show_viewport_immediate`, H.264 stream, Fit/1:1/Int/Fill)
-//!   3. Consistent Modal Dialogs (Create Device, 9-Category Device Settings, Arrange Windows, Global Settings) & Tools
+//! AetherDroid v0.8.0 — Native Pure-Rust Windows Desktop Application.
+//! Built directly to the MuMuPlayer + LDPlayer 3-experience architecture with Windows 11 Fluent polish:
+//!   1. Compact Single-Chrome Device Manager (flat subtle rows, zero duplicate title bars, zero boxes-in-boxes)
+//!   2. Independent Frameless Native OS Emulator Windows (`show_viewport_immediate`, MMAP/gRPC 60 FPS RGBA)
+//!   3. Consistent Fluent Modal Dialogs (Create Device with 3 Editions, Grouped Device Settings, Arrange Windows, Global Settings)
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod client;
+mod components;
 mod emulator_window;
 mod icons;
 mod modals;
@@ -15,6 +16,12 @@ mod widgets;
 
 use aetherdroid_core::InstanceState;
 use client::{list_local_apks, DaemonClient, InstanceView, LocalApk};
+use components::{
+    circle_action_button, context_menu_item, dialog_footer, dialog_header, empty_state,
+    fluent_checkbox, fluent_search_field, fluent_text_field, loading_spinner, metadata_tag,
+    primary_button, rail_nav_item, render_component_showcase, secondary_button, section_label,
+    settings_group, settings_group_row, subtle_button, tab_strip, toggle_switch, ShowcaseState,
+};
 use egui::{
     Color32, ColorImage, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, Vec2,
 };
@@ -31,10 +38,10 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use theme::{apply_theme, install_native_fonts, palette, Palette, ThemeMode};
+use theme::{apply_theme, install_native_fonts, palette, semibold_font, Palette, ThemeMode};
 use widgets::{
     accent_btn, compact_checkbox, handle_frameless_resize, icon_ghost_btn, icon_square_btn,
-    secondary_btn, segment_btn, setting_row, win_control_btn,
+    secondary_btn, win_control_btn,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,6 +216,13 @@ struct AetherApp {
     // Auto-open flags for QA / shortcuts
     auto_open_emu: Option<String>,
     auto_open_done: bool,
+    // Standalone QA Component Showcase (`--component-showcase` CLI flag ONLY)
+    showcase_mode: bool,
+    showcase_state: ShowcaseState,
+    // Active background SDK image download ID
+    installing_image: Arc<Mutex<Option<String>>>,
+    // Strictly ordered FIFO input queue (prevents down/move/up/release-inputs reordering — P1-03!)
+    input_tx: std::sync::mpsc::SyncSender<(String, Option<Value>)>,
 }
 
 impl AetherApp {
@@ -242,6 +256,7 @@ impl AetherApp {
         let mut open_settings_first = false;
 
         let args: Vec<String> = std::env::args().collect();
+        let showcase_mode = args.iter().any(|a| a == "--component-showcase");
         for w in args.windows(2) {
             match w[0].as_str() {
                 "--theme" => match w[1].as_str() {
@@ -393,6 +408,17 @@ impl AetherApp {
             });
         }
 
+        // Dedicated single-threaded FIFO worker for ordered touch/key/mouse/release-inputs (P1-03)
+        let (input_tx, input_rx) = std::sync::mpsc::sync_channel::<(String, Option<Value>)>(64);
+        {
+            let c = client.clone();
+            std::thread::spawn(move || {
+                while let Ok((ep, body)) = input_rx.recv() {
+                    let _ = c.post_json(&ep, body);
+                }
+            });
+        }
+
         Self {
             client,
             shared,
@@ -428,7 +454,41 @@ impl AetherApp {
             ],
             auto_open_emu,
             auto_open_done: false,
+            showcase_mode,
+            showcase_state: ShowcaseState::default(),
+            installing_image: Arc::new(Mutex::new(None)),
+            input_tx,
         }
+    }
+
+    fn spawn_install_image(&self, image_id: String) {
+        let mut guard = self.installing_image.lock();
+        if guard.is_some() {
+            return;
+        }
+        *guard = Some(image_id.clone());
+        drop(guard);
+        let c = self.client.clone();
+        let s = self.shared.clone();
+        let inst_arc = self.installing_image.clone();
+        std::thread::spawn(move || {
+            let msg = match c.post_json(
+                "/api/v1/images/install",
+                Some(json!({ "image_id": image_id })),
+            ) {
+                Ok(_) => format!("Installed Android image {image_id}"),
+                Err(e) => format!("Image install failed: {e}"),
+            };
+            if let Ok(imgs) = c.get_json("/api/v1/images") {
+                if let Some(arr) = imgs.as_array() {
+                    s.lock().images = arr.clone();
+                }
+            }
+            *inst_arc.lock() = None;
+            let mut g = s.lock();
+            g.notifications.push(msg.clone());
+            g.toast = Some((msg, Instant::now()));
+        });
     }
 
     fn spawn_post(&self, path: String, body: Option<Value>, ok_msg: String) {
@@ -678,7 +738,16 @@ impl eframe::App for AetherApp {
             self.open_emulators.remove(&id);
         }
         for (ep, body, msg) in emu_posts {
-            self.spawn_post(ep, body, msg);
+            if ep.ends_with("/touch")
+                || ep.ends_with("/swipe")
+                || ep.ends_with("/key")
+                || ep.ends_with("/mouse")
+                || ep.ends_with("/release-inputs")
+            {
+                let _ = self.input_tx.try_send((ep, body));
+            } else {
+                self.spawn_post(ep, body, msg);
+            }
         }
         if let Some(sid) = emu_open_settings {
             if let Some(inst) = instances.iter().find(|i| i.config.id.to_string() == sid) {
@@ -710,32 +779,38 @@ impl eframe::App for AetherApp {
             }
         }
 
-        // 1. SINGLE CLEAN 40px FRAMELESS TITLE BAR (No duplicate OS title bar!)
+        // 1. SINGLE CLEAN 42px FRAMELESS TITLE BAR (whisper hairline bottom divider, NO 4-sided box!)
         egui::TopBottomPanel::top("header_bar")
-            .exact_height(40.0)
+            .exact_height(42.0)
             .frame(
                 egui::Frame::new()
                     .fill(p.bg)
-                    .stroke(Stroke::new(1.0, p.border))
-                    .inner_margin(egui::Margin::symmetric(12, 4)),
+                    .inner_margin(egui::Margin::symmetric(14, 4)),
             )
             .show(ctx, |ui| {
+                let hr = ui.max_rect();
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(hr.left() - 14.0, hr.bottom() + 4.0),
+                        Pos2::new(hr.right() + 14.0, hr.bottom() + 4.0),
+                    ],
+                    Stroke::new(1.0, p.divider),
+                );
                 ui.horizontal_centered(|ui| {
                     if let Some(ref tex) = self.brand_tex {
                         ui.add(
                             egui::Image::new(tex)
-                                .fit_to_exact_size(Vec2::splat(22.0))
+                                .fit_to_exact_size(Vec2::splat(20.0))
                                 .corner_radius(CornerRadius::same(5)),
                         );
                     } else {
                         let (r, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
                         paint_icon(ui.painter(), r, Icon::BrandA, p.accent);
                     }
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
                     ui.label(
                         RichText::new("AetherDroid")
-                            .strong()
-                            .size(14.5)
+                            .font(semibold_font(14.0))
                             .color(p.text),
                     );
                     if !daemon_online {
@@ -746,7 +821,7 @@ impl eframe::App for AetherApp {
                     // Native frameless drag-to-move & double-click maximize spacer
                     let drag_w = (ui.available_width() - 210.0).max(24.0);
                     let (_dr, drag_resp) =
-                        ui.allocate_exact_size(Vec2::new(drag_w, 30.0), Sense::click_and_drag());
+                        ui.allocate_exact_size(Vec2::new(drag_w, 32.0), Sense::click_and_drag());
                     if drag_resp.drag_started_by(egui::PointerButton::Primary) {
                         ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                     }
@@ -795,76 +870,58 @@ impl eframe::App for AetherApp {
                 });
             });
 
-        // 2. NARROW LEFT RAIL (`68px` — 3 clean items: Devices, Remote, Tools)
-        egui::SidePanel::left("nav_rail")
-            .exact_width(68.0)
-            .resizable(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(p.rail)
-                    .stroke(Stroke::new(1.0, p.border))
-                    .inner_margin(egui::Margin::symmetric(6, 12)),
-            )
-            .show(ctx, |ui| {
-                ui.vertical_centered(|ui| {
-                    for (tab, icon, label) in [
-                        (RailTab::Devices, Icon::Devices, "Devices"),
-                        (RailTab::Remote, Icon::Remote, "Remote"),
-                        (RailTab::Tools, Icon::Tools, "Tools"),
-                    ] {
-                        let active = self.rail == tab;
-                        let (rect, resp) =
-                            ui.allocate_exact_size(Vec2::new(54.0, 52.0), Sense::click());
-                        if active || resp.hovered() {
-                            ui.painter().rect_filled(
-                                rect,
-                                CornerRadius::same(8),
-                                if active { p.surface } else { p.surface_hover },
-                            );
+        // 2. NARROW WINDOWS 11 FLUENT LEFT RAIL (`68px`, 3px blue active accent pill, single right hairline)
+        if !self.showcase_mode {
+            egui::SidePanel::left("nav_rail")
+                .exact_width(68.0)
+                .resizable(false)
+                .frame(
+                    egui::Frame::new()
+                        .fill(p.rail)
+                        .inner_margin(egui::Margin::symmetric(6, 10)),
+                )
+                .show(ctx, |ui| {
+                    let rr = ui.max_rect();
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(rr.right() + 6.0, rr.top() - 10.0),
+                            Pos2::new(rr.right() + 6.0, rr.bottom() + 10.0),
+                        ],
+                        Stroke::new(1.0, p.divider),
+                    );
+                    ui.vertical_centered(|ui| {
+                        for (tab, icon, label) in [
+                            (RailTab::Devices, Icon::Devices, "Devices"),
+                            (RailTab::Remote, Icon::Remote, "Remote"),
+                            (RailTab::Tools, Icon::Tools, "Tools"),
+                        ] {
+                            if rail_nav_item(ui, &p, icon, label, self.rail == tab, 54.0).clicked()
+                            {
+                                self.rail = tab;
+                            }
+                            ui.add_space(4.0);
                         }
-                        if active {
-                            ui.painter().rect_stroke(
-                                rect,
-                                CornerRadius::same(8),
-                                Stroke::new(1.0, p.border),
-                                egui::StrokeKind::Inside,
-                            );
-                        }
-                        let fg = if active { p.accent } else { p.muted };
-                        paint_icon(
-                            ui.painter(),
-                            Rect::from_center_size(
-                                Pos2::new(rect.center().x, rect.top() + 19.0),
-                                Vec2::splat(18.0),
-                            ),
-                            icon,
-                            fg,
-                        );
-                        ui.painter().text(
-                            Pos2::new(rect.center().x, rect.bottom() - 12.0),
-                            egui::Align2::CENTER_CENTER,
-                            label,
-                            egui::FontId::proportional(11.0),
-                            if active { p.text } else { p.muted },
-                        );
-                        if resp.clicked() {
-                            self.rail = tab;
-                        }
-                        ui.add_space(6.0);
-                    }
+                    });
                 });
-            });
+        }
 
-        // 3. FOOTER STATUS BAR (`34px` — "3 devices · 1 running" | "Manage groups")
+        // 3. QUIET FOOTER STATUS BAR (`32px`, single top hairline — NO 4-sided box!)
         egui::TopBottomPanel::bottom("footer_bar")
-            .exact_height(34.0)
+            .exact_height(32.0)
             .frame(
                 egui::Frame::new()
                     .fill(p.bg)
-                    .stroke(Stroke::new(1.0, p.border))
-                    .inner_margin(egui::Margin::symmetric(16, 6)),
+                    .inner_margin(egui::Margin::symmetric(16, 4)),
             )
             .show(ctx, |ui| {
+                let fr = ui.max_rect();
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(fr.left() - 16.0, fr.top() - 4.0),
+                        Pos2::new(fr.right() + 16.0, fr.top() - 4.0),
+                    ],
+                    Stroke::new(1.0, p.divider),
+                );
                 ui.horizontal_centered(|ui| {
                     let running_cnt = instances
                         .iter()
@@ -880,19 +937,11 @@ impl eframe::App for AetherApp {
                             "{} {dev_word} · {running_cnt} running",
                             instances.len()
                         ))
-                        .size(12.5)
+                        .size(12.0)
                         .color(p.muted),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("Manage groups").size(12.5).color(p.text_sec),
-                                )
-                                .frame(false),
-                            )
-                            .clicked()
-                        {
+                        if subtle_button(ui, &p, None, "Manage groups").clicked() {
                             self.manage_groups_open = true;
                         }
                     });
@@ -904,15 +953,21 @@ impl eframe::App for AetherApp {
             .frame(
                 egui::Frame::new()
                     .fill(p.bg)
-                    .inner_margin(egui::Margin::same(16)),
+                    .inner_margin(egui::Margin::same(18)),
             )
-            .show(ctx, |ui| match self.rail {
-                RailTab::Devices => self.render_device_manager(ui, &p, &instances),
-                RailTab::Remote => {
-                    self.render_remote(ui, &p, &link_cfg, &link_devices, &pairing_code)
+            .show(ctx, |ui| {
+                if self.showcase_mode {
+                    render_component_showcase(ui, &p, &mut self.showcase_state);
+                    return;
                 }
-                RailTab::Tools => {
-                    self.render_tools(ui, &p, &instances, &host, &images, &audit_logs)
+                match self.rail {
+                    RailTab::Devices => self.render_device_manager(ui, &p, &instances),
+                    RailTab::Remote => {
+                        self.render_remote(ui, &p, &link_cfg, &link_devices, &pairing_code)
+                    }
+                    RailTab::Tools => {
+                        self.render_tools(ui, &p, &instances, &host, &images, &audit_logs)
+                    }
                 }
             });
 
@@ -968,38 +1023,51 @@ impl eframe::App for AetherApp {
             .unwrap_or(16384) as u32
             / 1024;
 
-        if let ModalAction::CreateDevices(st) =
-            show_create_device_modal(ctx, &mut self.create_modal, &p, host_cores, host_ram_gb)
-        {
-            let c = self.client.clone();
-            let s = self.shared.clone();
-            std::thread::spawn(move || {
-                let mut ok = 0u32;
-                let mut err = None;
-                for idx in 0..st.count {
-                    let base = if st.name.trim().is_empty() {
-                        &st.android_version
-                    } else {
-                        st.name.trim()
-                    };
-                    let nm = if st.count > 1 {
-                        format!("{base}-{}", idx + 1)
-                    } else {
-                        base.to_string()
-                    };
-                    match c.post_json("/api/v1/instances", Some(create_payload_json(&st, nm))) {
-                        Ok(_) => ok += 1,
-                        Err(e) => err = Some(e),
+        let active_dl = self.installing_image.lock().clone();
+        match show_create_device_modal(
+            ctx,
+            &mut self.create_modal,
+            &images,
+            active_dl.as_deref(),
+            &p,
+            host_cores,
+            host_ram_gb,
+        ) {
+            ModalAction::CreateDevices(st) => {
+                let c = self.client.clone();
+                let s = self.shared.clone();
+                std::thread::spawn(move || {
+                    let mut ok = 0u32;
+                    let mut err = None;
+                    for idx in 0..st.count {
+                        let base = if st.name.trim().is_empty() {
+                            st.android_ver.label()
+                        } else {
+                            st.name.trim()
+                        };
+                        let nm = if st.count > 1 {
+                            format!("{base}-{}", idx + 1)
+                        } else {
+                            base.to_string()
+                        };
+                        match c.post_json("/api/v1/instances", Some(create_payload_json(&st, nm))) {
+                            Ok(_) => ok += 1,
+                            Err(e) => err = Some(e),
+                        }
                     }
-                }
-                let msg = match err {
-                    None => format!("Created {ok} device(s)"),
-                    Some(e) => format!("Created {ok}/{}; error: {e}", st.count),
-                };
-                let mut g = s.lock();
-                g.notifications.push(msg.clone());
-                g.toast = Some((msg, Instant::now()));
-            });
+                    let msg = match err {
+                        None => format!("Created {ok} device(s)"),
+                        Some(e) => format!("Created {ok}/{}; error: {e}", st.count),
+                    };
+                    let mut g = s.lock();
+                    g.notifications.push(msg.clone());
+                    g.toast = Some((msg, Instant::now()));
+                });
+            }
+            ModalAction::DownloadImage(img_id) => {
+                self.spawn_install_image(img_id);
+            }
+            _ => {}
         }
 
         let mut pending_trim: Option<String> = None;
@@ -1045,7 +1113,7 @@ impl eframe::App for AetherApp {
         if let ModalAction::ApplyArrange(st) =
             show_arrange_windows_modal(ctx, &mut self.arrange_modal, &monitors, &p)
         {
-            self.prefs.batch_interval_secs = st.batch_interval_secs;
+            self.prefs.batch_interval_secs = st.batch_interval_secs as u64;
             let layout = if st.cascade { "cascade" } else { "grid" };
             self.spawn_post(
                 "/api/v1/windows/arrange".into(),
@@ -1055,7 +1123,7 @@ impl eframe::App for AetherApp {
                     "auto_resize": st.auto_resize,
                     "keep_in_bounds": st.keep_in_bounds,
                     "monitor": st.monitor_idx,
-                    "spacing": 8
+                    "spacing": st.spacing
                 })),
                 format!("Arranged emulator windows ({layout})"),
             );
@@ -1071,19 +1139,20 @@ impl eframe::App for AetherApp {
         }
 
         if let Some((ren_id, mut new_name)) = self.rename_modal.clone() {
-            let mut close = false;
+            let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
             egui::Modal::new(egui::Id::new("rename_modal")).show(ctx, |ui| {
-                ui.set_width(360.0);
-                ui.label(RichText::new("Rename device").strong().size(16.0));
-                ui.add_space(8.0);
-                ui.add(egui::TextEdit::singleline(&mut new_name).desired_width(330.0));
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    if secondary_btn(ui, &p, None, "Cancel").clicked() {
+                ui.set_width(370.0);
+                if dialog_header(ui, &p, "Rename device", None) {
+                    close = true;
+                }
+                fluent_text_field(ui, &p, &mut new_name, "Device name", 346.0);
+                dialog_footer(ui, &p, |ui| {
+                    if secondary_button(ui, &p, None, "Cancel", true).clicked() {
                         close = true;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if accent_btn(ui, &p, None, "Save").clicked() && !new_name.trim().is_empty()
+                        if primary_button(ui, &p, None, "Save", !new_name.trim().is_empty())
+                            .clicked()
                         {
                             self.spawn_post(
                                 format!("/api/v1/instances/{ren_id}/config"),
@@ -1103,23 +1172,19 @@ impl eframe::App for AetherApp {
         }
 
         if let Some((gid, mut gname)) = self.group_modal.clone() {
-            let mut close = false;
+            let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
             egui::Modal::new(egui::Id::new("group_modal")).show(ctx, |ui| {
-                ui.set_width(360.0);
-                ui.label(RichText::new("Move to group").strong().size(16.0));
-                ui.add_space(8.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut gname)
-                        .hint_text("e.g. Gaming, AFK Farm")
-                        .desired_width(330.0),
-                );
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    if secondary_btn(ui, &p, None, "Cancel").clicked() {
+                ui.set_width(370.0);
+                if dialog_header(ui, &p, "Move to group", None) {
+                    close = true;
+                }
+                fluent_text_field(ui, &p, &mut gname, "e.g. Gaming, AFK Farm", 346.0);
+                dialog_footer(ui, &p, |ui| {
+                    if secondary_button(ui, &p, None, "Cancel", true).clicked() {
                         close = true;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if accent_btn(ui, &p, None, "Save").clicked() {
+                        if primary_button(ui, &p, None, "Save", true).clicked() {
                             let val = if gname.trim().is_empty() {
                                 Value::Null
                             } else {
@@ -1139,11 +1204,12 @@ impl eframe::App for AetherApp {
         }
 
         if self.manage_groups_open {
-            let mut close = false;
+            let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
             egui::Modal::new(egui::Id::new("manage_groups_modal")).show(ctx, |ui| {
                 ui.set_width(380.0);
-                ui.label(RichText::new("Device groups").strong().size(16.0));
-                ui.add_space(8.0);
+                if dialog_header(ui, &p, "Device groups", None) {
+                    close = true;
+                }
                 let mut groups: BTreeSet<String> = BTreeSet::new();
                 for i in &instances {
                     if let Some(ref g) = i.config.group {
@@ -1152,33 +1218,29 @@ impl eframe::App for AetherApp {
                 }
                 if groups.is_empty() {
                     ui.label(
-                        RichText::new(
-                            "No groups yet. Use the ... menu on any device -> Move to group.",
-                        )
-                        .color(p.muted),
+                        RichText::new("No groups yet. Use a device's ... menu to assign one.")
+                            .size(12.5)
+                            .color(p.muted),
                     );
                 } else {
-                    if ui
-                        .selectable_label(self.active_group.is_none(), "All devices")
-                        .clicked()
-                    {
+                    if subtle_button(ui, &p, None, "All devices").clicked() {
                         self.active_group = None;
                         close = true;
                     }
                     for g in groups {
-                        if ui
-                            .selectable_label(self.active_group.as_deref() == Some(g.as_str()), &g)
-                            .clicked()
-                        {
+                        if subtle_button(ui, &p, None, &g).clicked() {
                             self.active_group = Some(g);
                             close = true;
                         }
                     }
                 }
-                ui.add_space(12.0);
-                if accent_btn(ui, &p, None, "Done").clicked() {
-                    close = true;
-                }
+                dialog_footer(ui, &p, |ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if primary_button(ui, &p, None, "Done", true).clicked() {
+                            close = true;
+                        }
+                    });
+                });
             });
             if close {
                 self.manage_groups_open = false;
@@ -1306,11 +1368,7 @@ impl AetherApp {
                     }
                 }
                 if self.search_open {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.search_query)
-                            .hint_text("Search devices…")
-                            .desired_width(170.0),
-                    );
+                    fluent_search_field(ui, p, &mut self.search_query, "Search devices…", 190.0);
                 }
             });
         });
@@ -1319,18 +1377,19 @@ impl AetherApp {
         if let Some(ref grp) = self.active_group.clone() {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!("Group: {grp}"))
-                        .size(12.5)
-                        .color(p.accent),
+                metadata_tag(
+                    ui,
+                    p,
+                    &format!("Group: {grp}"),
+                    Some((p.accent_soft, p.accent)),
                 );
-                if ui.small_button("Show all").clicked() {
+                if subtle_button(ui, p, None, "Show all").clicked() {
                     self.active_group = None;
                 }
             });
         }
 
-        ui.add_space(12.0);
+        ui.add_space(14.0);
 
         let q = self.search_query.to_lowercase();
         let mut filtered: Vec<&InstanceView> = instances
@@ -1362,60 +1421,71 @@ impl AetherApp {
         }
 
         if filtered.is_empty() {
-            ui.add_space(48.0);
-            ui.vertical_centered(|ui| {
-                ui.label(RichText::new("No Android devices yet").strong().size(16.0));
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new("Create an Android 14 device to start playing or automating.")
-                        .color(p.muted),
-                );
-                ui.add_space(14.0);
-                if accent_btn(ui, p, Some(Icon::Plus), "New device").clicked() {
-                    self.create_modal.open = true;
-                }
-            });
+            if empty_state(
+                ui,
+                p,
+                Icon::Devices,
+                "No Android devices yet",
+                "Create a Gaming, Lite, or Developer Edition device to get started.",
+                Some("New device"),
+            ) {
+                self.create_modal.open = true;
+            }
             return;
         }
 
         egui::ScrollArea::vertical().show(ui, |ui| {
             if self.grid_view {
-                let cols = ((ui.available_width() / 270.0) as usize).clamp(2, 4);
+                let cols = ((ui.available_width() / 264.0) as usize).clamp(2, 4);
                 egui::Grid::new("dev_grid")
                     .num_columns(cols)
                     .spacing([12.0, 12.0])
                     .show(ui, |ui| {
                         for (idx, inst) in filtered.iter().enumerate() {
-                            self.render_device_grid_card(ui, p, inst);
+                            self.render_device_grid_card(ui, p, idx, inst);
                             if (idx + 1) % cols == 0 {
                                 ui.end_row();
                             }
                         }
                     });
             } else {
-                for inst in &filtered {
-                    self.render_device_row(ui, p, inst);
-                    ui.add_space(self.prefs.density.item_gap());
+                // MuMuPlayer + Windows 11 Fluent flat list container (subtle surface, NO boxed cards!)
+                for (idx, inst) in filtered.iter().enumerate() {
+                    self.render_device_row(ui, p, idx, inst, idx + 1 == filtered.len());
                 }
             }
         });
     }
 
-    fn render_device_row(&mut self, ui: &mut egui::Ui, p: &Palette, inst: &InstanceView) {
+    fn render_device_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        idx: usize,
+        inst: &InstanceView,
+        is_last: bool,
+    ) {
         let id = inst.config.id.to_string();
         let running = is_online(inst.metrics.state);
+        let selected = self.selected_ids.contains(&id);
         let pad = self.prefs.density.row_pad();
 
-        egui::Frame::new()
-            .fill(p.surface)
-            .stroke(Stroke::new(1.0, p.border))
+        let (android_tag, edition_tag) = edition_badges(&inst.config.image_id);
+
+        let frame_fill = if selected {
+            p.surface_hover
+        } else {
+            Color32::TRANSPARENT
+        };
+        let resp = egui::Frame::new()
+            .fill(frame_fill)
             .corner_radius(CornerRadius::same(8))
-            .inner_margin(egui::Margin::symmetric(12, pad))
+            .inner_margin(egui::Margin::symmetric(10, pad))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    // 1. Custom crisp 16x16 multi-select checkbox
-                    let mut checked = self.selected_ids.contains(&id);
+                    // 1. Clean Fluent 18x18 checkbox
+                    let mut checked = selected;
                     if compact_checkbox(ui, p, &mut checked).clicked() {
                         if checked {
                             self.selected_ids.insert(id.clone());
@@ -1423,30 +1493,28 @@ impl AetherApp {
                             self.selected_ids.remove(&id);
                         }
                     }
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
 
-                    // 2. Clean 60x40 preview thumbnail or subtle device icon
+                    // 2. MuMuPlayer-proportioned 124x70 16:9 thumbnail with `# idx` badge & bottom status bar
                     let (trect, tresp) =
-                        ui.allocate_exact_size(Vec2::new(60.0, 40.0), Sense::click());
-                    ui.painter().rect_filled(trect, CornerRadius::same(6), p.bg);
-                    ui.painter().rect_stroke(
-                        trect,
-                        CornerRadius::same(6),
-                        Stroke::new(1.0, p.border),
-                        egui::StrokeKind::Inside,
-                    );
+                        ui.allocate_exact_size(Vec2::new(124.0, 70.0), Sense::click());
+                    ui.painter()
+                        .rect_filled(trect, CornerRadius::same(7), p.surface);
                     if running {
                         if let Some(tex) = self.thumb_tex.get(&id) {
                             ui.painter().image(
                                 tex.id(),
-                                trect.shrink(1.0),
+                                trect,
                                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                                 Color32::WHITE,
                             );
                         } else {
                             paint_icon(
                                 ui.painter(),
-                                Rect::from_center_size(trect.center(), Vec2::splat(18.0)),
+                                Rect::from_center_size(
+                                    trect.center() - Vec2::new(0.0, 6.0),
+                                    Vec2::splat(20.0),
+                                ),
                                 Icon::Devices,
                                 p.accent,
                             );
@@ -1454,45 +1522,105 @@ impl AetherApp {
                     } else {
                         paint_icon(
                             ui.painter(),
-                            Rect::from_center_size(trect.center(), Vec2::splat(18.0)),
+                            Rect::from_center_size(
+                                trect.center() - Vec2::new(0.0, 8.0),
+                                Vec2::splat(20.0),
+                            ),
                             Icon::Devices,
                             p.muted,
                         );
                     }
+                    // Subtle `# 0` index badge in top-left of thumbnail (exact MuMu detail)
+                    let idx_badge =
+                        Rect::from_min_size(trect.min + Vec2::new(5.0, 5.0), Vec2::new(26.0, 16.0));
+                    ui.painter().rect_filled(
+                        idx_badge,
+                        CornerRadius::same(4),
+                        Color32::from_black_alpha(150),
+                    );
+                    ui.painter().text(
+                        idx_badge.center(),
+                        egui::Align2::CENTER_CENTER,
+                        format!("#{idx}"),
+                        egui::FontId::proportional(10.0),
+                        Color32::from_gray(235),
+                    );
+                    // Bottom translucent status ribbon inside thumbnail
+                    let bar = Rect::from_min_max(
+                        Pos2::new(trect.left(), trect.bottom() - 20.0),
+                        trect.max,
+                    );
+                    ui.painter().rect_filled(
+                        bar,
+                        CornerRadius {
+                            nw: 0,
+                            ne: 0,
+                            sw: 7,
+                            se: 7,
+                        },
+                        Color32::from_black_alpha(if running { 145 } else { 175 }),
+                    );
+                    ui.painter().text(
+                        bar.center(),
+                        egui::Align2::CENTER_CENTER,
+                        if running { "Running" } else { "Powered Off" },
+                        semibold_font(10.5),
+                        if running {
+                            Color32::from_rgb(87, 217, 163)
+                        } else {
+                            Color32::from_gray(225)
+                        },
+                    );
+                    ui.painter().rect_stroke(
+                        trect,
+                        CornerRadius::same(7),
+                        Stroke::new(1.0, p.divider),
+                        egui::StrokeKind::Inside,
+                    );
                     if tresp.clicked() && running {
                         self.open_emulator_window(inst);
                     }
 
-                    ui.add_space(10.0);
+                    ui.add_space(14.0);
 
-                    // 3. Name + concise specs + honest status (ZERO fake metrics when stopped!)
+                    // 3. Semibold title + flat MuMuPlayer metadata tags + crisp resolution · DPI line
                     ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 5.0;
                         ui.label(
                             RichText::new(&inst.config.name)
-                                .strong()
-                                .size(14.5)
+                                .font(semibold_font(15.0))
                                 .color(p.text),
                         );
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let badge_fg = if p.is_light {
+                                Color32::from_rgb(3, 105, 161)
+                            } else {
+                                Color32::from_rgb(125, 211, 252) // >7.2:1 WCAG AAA on dark surface
+                            };
+                            metadata_tag(ui, p, android_tag, Some((p.accent_soft, badge_fg)));
+                            if let Some(ed) = edition_tag {
+                                metadata_tag(ui, p, ed, None);
+                            }
+                            metadata_tag(ui, p, &format!("{} Cores", inst.config.vcpus), None);
+                            metadata_tag(ui, p, &format!("{} GB", inst.config.ram_mb / 1024), None);
+                        });
                         ui.label(
                             RichText::new(format!(
-                                "{} cores · {} GB · Android 14",
-                                inst.config.vcpus,
-                                inst.config.ram_mb / 1024
+                                "{} × {}  |  {} DPI",
+                                inst.config.display.width,
+                                inst.config.display.height,
+                                inst.config.display.dpi
                             ))
                             .size(12.0)
                             .color(p.muted),
                         );
-                        ui.label(
-                            RichText::new(if running { "Running" } else { "Stopped" })
-                                .size(12.0)
-                                .color(if running { p.online } else { p.muted }),
-                        );
                     });
 
-                    // 4. Right primary Open/Start icon button + `...` Context Menu
+                    // 4. Right MuMu-style circular Play / Open button + `...` vector context menu
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let menu_resp = icon_ghost_btn(ui, p, Icon::More, false, "More actions");
-                        menu_resp.context_menu(|ui| self.render_device_context_menu(ui, inst));
+                        menu_resp.context_menu(|ui| self.render_device_context_menu(ui, p, inst));
                         if menu_resp.clicked() {
                             ui.memory_mut(|m| m.open_popup(menu_resp.id));
                         }
@@ -1502,14 +1630,14 @@ impl AetherApp {
                             &menu_resp,
                             egui::PopupCloseBehavior::CloseOnClick,
                             |ui| {
-                                ui.set_min_width(176.0);
-                                self.render_device_context_menu(ui, inst);
+                                ui.set_min_width(184.0);
+                                self.render_device_context_menu(ui, p, inst);
                             },
                         );
 
-                        ui.add_space(4.0);
+                        ui.add_space(6.0);
                         if running {
-                            if icon_square_btn(
+                            if circle_action_button(
                                 ui,
                                 p,
                                 Icon::Monitor,
@@ -1521,12 +1649,16 @@ impl AetherApp {
                             {
                                 self.open_emulator_window(inst);
                             }
-                        } else if icon_square_btn(
+                        } else if circle_action_button(
                             ui,
                             p,
                             Icon::Play,
-                            p.accent_soft,
-                            p.accent,
+                            if p.is_light {
+                                Color32::from_rgb(226, 232, 240)
+                            } else {
+                                p.surface_hover
+                            },
+                            p.text,
                             "Start device",
                         )
                         .clicked()
@@ -1540,21 +1672,39 @@ impl AetherApp {
                     });
                 });
             });
+        let _ = resp;
+        if !is_last {
+            let r = ui.available_rect_before_wrap();
+            ui.painter().line_segment(
+                [
+                    Pos2::new(r.left() + 8.0, r.top()),
+                    Pos2::new(r.right() - 8.0, r.top()),
+                ],
+                Stroke::new(1.0, p.divider),
+            );
+        }
     }
 
-    fn render_device_grid_card(&mut self, ui: &mut egui::Ui, p: &Palette, inst: &InstanceView) {
+    fn render_device_grid_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        idx: usize,
+        inst: &InstanceView,
+    ) {
         let id = inst.config.id.to_string();
         let running = is_online(inst.metrics.state);
         egui::Frame::new()
             .fill(p.surface)
-            .stroke(Stroke::new(1.0, p.border))
+            .stroke(Stroke::new(1.0, p.divider))
             .corner_radius(CornerRadius::same(8))
             .inner_margin(egui::Margin::same(10))
             .show(ui, |ui| {
-                ui.set_width(240.0);
+                ui.set_width(236.0);
                 let (trect, tresp) =
-                    ui.allocate_exact_size(Vec2::new(220.0, 124.0), Sense::click());
-                ui.painter().rect_filled(trect, CornerRadius::same(6), p.bg);
+                    ui.allocate_exact_size(Vec2::new(216.0, 122.0), Sense::click());
+                ui.painter()
+                    .rect_filled(trect, CornerRadius::same(6), p.input_bg);
                 if running {
                     if let Some(tex) = self.thumb_tex.get(&id) {
                         ui.painter().image(
@@ -1566,7 +1716,7 @@ impl AetherApp {
                     } else {
                         paint_icon(
                             ui.painter(),
-                            Rect::from_center_size(trect.center(), Vec2::splat(26.0)),
+                            Rect::from_center_size(trect.center(), Vec2::splat(24.0)),
                             Icon::Devices,
                             p.accent,
                         );
@@ -1574,20 +1724,38 @@ impl AetherApp {
                 } else {
                     paint_icon(
                         ui.painter(),
-                        Rect::from_center_size(trect.center(), Vec2::splat(26.0)),
+                        Rect::from_center_size(trect.center(), Vec2::splat(24.0)),
                         Icon::Devices,
                         p.muted,
                     );
                 }
+                let idx_badge =
+                    Rect::from_min_size(trect.min + Vec2::new(6.0, 6.0), Vec2::new(26.0, 16.0));
+                ui.painter().rect_filled(
+                    idx_badge,
+                    CornerRadius::same(4),
+                    Color32::from_black_alpha(150),
+                );
+                ui.painter().text(
+                    idx_badge.center(),
+                    egui::Align2::CENTER_CENTER,
+                    format!("#{idx}"),
+                    egui::FontId::proportional(10.0),
+                    Color32::from_gray(235),
+                );
                 if tresp.clicked() && running {
                     self.open_emulator_window(inst);
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
-                        ui.label(RichText::new(&inst.config.name).strong().size(13.5));
                         ui.label(
-                            RichText::new(if running { "Running" } else { "Stopped" })
+                            RichText::new(&inst.config.name)
+                                .font(semibold_font(13.5))
+                                .color(p.text),
+                        );
+                        ui.label(
+                            RichText::new(if running { "Running" } else { "Powered Off" })
                                 .size(11.5)
                                 .color(if running { p.online } else { p.muted }),
                         );
@@ -1610,8 +1778,8 @@ impl AetherApp {
                             ui,
                             p,
                             Icon::Play,
-                            p.accent_soft,
-                            p.accent,
+                            p.surface_hover,
+                            p.text,
                             "Start",
                         )
                         .clicked()
@@ -1627,14 +1795,22 @@ impl AetherApp {
             });
     }
 
-    fn render_device_context_menu(&mut self, ui: &mut egui::Ui, inst: &InstanceView) {
+    fn render_device_context_menu(&mut self, ui: &mut egui::Ui, p: &Palette, inst: &InstanceView) {
         let id = inst.config.id.to_string();
         let running = is_online(inst.metrics.state);
-        if running && ui.button("Open window").clicked() {
+        if running && context_menu_item(ui, p, Icon::Monitor, "Open window", false).clicked() {
             self.open_emulator_window(inst);
             ui.close_menu();
         }
-        if ui.button(if running { "Stop" } else { "Start" }).clicked() {
+        if context_menu_item(
+            ui,
+            p,
+            if running { Icon::Stop } else { Icon::Play },
+            if running { "Shut down" } else { "Start" },
+            false,
+        )
+        .clicked()
+        {
             if running {
                 self.open_emulators.remove(&id);
                 self.spawn_post(
@@ -1651,7 +1827,7 @@ impl AetherApp {
             }
             ui.close_menu();
         }
-        if running && ui.button("Restart").clicked() {
+        if running && context_menu_item(ui, p, Icon::Restart, "Restart", false).clicked() {
             self.spawn_post(
                 format!("/api/v1/instances/{id}/restart"),
                 None,
@@ -1660,15 +1836,15 @@ impl AetherApp {
             ui.close_menu();
         }
         ui.separator();
-        if ui.button("Settings").clicked() {
+        if context_menu_item(ui, p, Icon::Settings, "Device settings", false).clicked() {
             self.device_modal = Some(DeviceSettingsState::from_instance(inst));
             ui.close_menu();
         }
-        if ui.button("Rename").clicked() {
+        if context_menu_item(ui, p, Icon::Sliders, "Rename", false).clicked() {
             self.rename_modal = Some((id.clone(), inst.config.name.clone()));
             ui.close_menu();
         }
-        if ui.button("Clone").clicked() {
+        if context_menu_item(ui, p, Icon::Clone, "Clone", false).clicked() {
             self.spawn_post(
                 format!("/api/v1/instances/{id}/clone"),
                 Some(json!({ "new_name": format!("{}-Copy", inst.config.name) })),
@@ -1676,7 +1852,7 @@ impl AetherApp {
             );
             ui.close_menu();
         }
-        if ui.button("Snapshot").clicked() {
+        if context_menu_item(ui, p, Icon::Layers, "Snapshot", false).clicked() {
             self.spawn_post(
                 format!("/api/v1/instances/{id}/snapshot"),
                 Some(json!({ "name": "manual" })),
@@ -1684,7 +1860,7 @@ impl AetherApp {
             );
             ui.close_menu();
         }
-        if ui.button("Backup device").clicked() {
+        if context_menu_item(ui, p, Icon::Disk, "Backup device", false).clicked() {
             self.spawn_post(
                 format!("/api/v1/instances/{id}/backup"),
                 None,
@@ -1692,26 +1868,23 @@ impl AetherApp {
             );
             ui.close_menu();
         }
-        if ui.button("Move to group").clicked() {
+        if context_menu_item(ui, p, Icon::Folder, "Move to group", false).clicked() {
             self.group_modal = Some((id.clone(), inst.config.group.clone().unwrap_or_default()));
             ui.close_menu();
         }
-        if ui.button("Open storage location").clicked() {
+        if context_menu_item(ui, p, Icon::Folder, "Open folder", false).clicked() {
             let dir = self.client.data_dir.join("instances").join(&id);
             let _ = std::process::Command::new("explorer").arg(dir).spawn();
             ui.close_menu();
         }
         ui.separator();
-        if ui
-            .button(RichText::new("Delete").color(Color32::from_rgb(248, 113, 113)))
-            .clicked()
-        {
+        if context_menu_item(ui, p, Icon::Trash, "Delete", true).clicked() {
             self.confirm_delete = Some((id, inst.config.name.clone()));
             ui.close_menu();
         }
     }
 
-    /// B. Clean AetherLink Remote Control Tab
+    /// B. Clean Fluent AetherLink Remote Control Tab
     fn render_remote(
         &mut self,
         ui: &mut egui::Ui,
@@ -1731,58 +1904,59 @@ impl AetherApp {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
-        ui.label(RichText::new("AetherLink Remote").strong().size(18.0));
-        ui.label(RichText::new("Stream Android instances or your Windows desktop to AetherLink on Android over LAN or Tailscale.").size(13.0).color(p.muted));
-        ui.add_space(12.0);
-
-        setting_row(ui, p, "Enable AetherLink remote access", |ui| {
-            let mut en = enabled;
-            if ui
-                .checkbox(&mut en, if enabled { "Active" } else { "Off" })
-                .changed()
-            {
-                self.spawn_post(
-                    "/api/v1/link/config".into(),
-                    Some(json!({ "enabled": en, "full_desktop_mode_authorized": desktop_auth })),
-                    if en {
-                        "AetherLink enabled".into()
-                    } else {
-                        "AetherLink disabled".into()
-                    },
-                );
-            }
-        });
-        setting_row(
-            ui,
-            p,
-            "Full Windows Desktop Mode (separate authorization)",
-            |ui| {
-                let mut da = desktop_auth;
-                if ui
-                    .checkbox(
-                        &mut da,
-                        if desktop_auth {
-                            "Authorized"
-                        } else {
-                            "Protected"
-                        },
-                    )
-                    .changed()
-                {
-                    self.spawn_post(
-                        "/api/v1/link/config".into(),
-                        Some(json!({ "enabled": enabled, "full_desktop_mode_authorized": da })),
-                        if da {
-                            "Desktop Mode authorized".into()
-                        } else {
-                            "Desktop Mode revoked".into()
-                        },
-                    );
-                }
-            },
+        ui.label(
+            RichText::new("AetherLink Remote")
+                .font(semibold_font(17.0))
+                .color(p.text),
         );
+        ui.label(
+            RichText::new("Connect AetherLink on Android over local Wi-Fi, USB, or Tailscale.")
+                .size(12.5)
+                .color(p.muted),
+        );
+        ui.add_space(14.0);
 
-        ui.add_space(8.0);
+        settings_group(ui, p, |ui| {
+            settings_group_row(
+                ui,
+                p,
+                "AetherLink remote access",
+                Some("Allow paired mobile devices to view and control running instances"),
+                false,
+                |ui| {
+                    let mut en = enabled;
+                    if toggle_switch(ui, p, &mut en).clicked() {
+                        self.spawn_post(
+                            "/api/v1/link/config".into(),
+                            Some(json!({ "enabled": en, "full_desktop_mode_authorized": desktop_auth })),
+                            if en { "AetherLink enabled".into() } else { "AetherLink disabled".into() },
+                        );
+                    }
+                },
+            );
+            settings_group_row(
+                ui,
+                p,
+                "Full Windows desktop mode",
+                Some("Separately authorized remote desktop streaming and input"),
+                true,
+                |ui| {
+                    let mut da = desktop_auth;
+                    if toggle_switch(ui, p, &mut da).clicked() {
+                        self.spawn_post(
+                            "/api/v1/link/config".into(),
+                            Some(json!({ "enabled": enabled, "full_desktop_mode_authorized": da })),
+                            if da {
+                                "Desktop Mode authorized".into()
+                            } else {
+                                "Desktop Mode revoked".into()
+                            },
+                        );
+                    }
+                },
+            );
+        });
+
         ui.horizontal(|ui| {
             if accent_btn(ui, p, Some(Icon::Remote), "Generate pairing code").clicked() {
                 let c = self.client.clone();
@@ -1815,56 +1989,62 @@ impl AetherApp {
         });
 
         if let Some(code) = pairing_code {
-            ui.add_space(10.0);
-            egui::Frame::new()
-                .fill(p.surface)
-                .stroke(Stroke::new(1.0, p.accent))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(egui::Margin::symmetric(14, 10))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("6-digit pairing code:").color(p.muted));
+            ui.add_space(12.0);
+            settings_group(ui, p, |ui| {
+                settings_group_row(
+                    ui,
+                    p,
+                    "One-time pairing code",
+                    Some("Enter this 6-digit code in AetherLink on Android"),
+                    true,
+                    |ui| {
                         ui.label(
                             RichText::new(code)
                                 .monospace()
                                 .strong()
-                                .size(18.0)
+                                .size(20.0)
                                 .color(p.accent),
                         );
-                    });
-                });
+                    },
+                );
+            });
         }
 
         ui.add_space(14.0);
-        ui.label(
-            RichText::new(format!("Paired devices ({})", devices.len()))
-                .strong()
-                .size(14.5),
-        );
-        ui.add_space(6.0);
-        for d in devices {
-            let name = d
-                .get("device_name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Android Device");
-            let role = d
-                .get("role")
-                .and_then(|v| v.as_str())
-                .unwrap_or("controller");
-            let dev_id = d.get("device_id").and_then(|v| v.as_str()).unwrap_or("");
-            setting_row(ui, p, &format!("{name}  ({role})"), |ui| {
-                if secondary_btn(ui, p, None, "Revoke").clicked() {
-                    self.spawn_post(
-                        format!("/api/v1/link/devices/{dev_id}/revoke"),
-                        None,
-                        format!("Revoked {name}"),
-                    );
+        section_label(ui, p, &format!("Paired devices ({})", devices.len()));
+        if devices.is_empty() {
+            ui.label(
+                RichText::new("No mobile devices paired yet.")
+                    .size(12.5)
+                    .color(p.muted),
+            );
+        } else {
+            settings_group(ui, p, |ui| {
+                for (i, d) in devices.iter().enumerate() {
+                    let name = d
+                        .get("device_name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Android Device");
+                    let role = d
+                        .get("role")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("controller");
+                    let dev_id = d.get("device_id").and_then(|v| v.as_str()).unwrap_or("");
+                    settings_group_row(ui, p, name, Some(role), i + 1 == devices.len(), |ui| {
+                        if secondary_btn(ui, p, None, "Revoke").clicked() {
+                            self.spawn_post(
+                                format!("/api/v1/link/devices/{dev_id}/revoke"),
+                                None,
+                                format!("Revoked {name}"),
+                            );
+                        }
+                    });
                 }
             });
         }
     }
 
-    /// C. Advanced Tools Workspace (LDMultiplayer Table, Performance Monitor, Macros, Storage, APKs, Logs, Plugins)
+    /// C. Advanced Tools Workspace (Clean Fluent Underline Tabs + Full 3-Edition Android Image Manager)
     fn render_tools(
         &mut self,
         ui: &mut egui::Ui,
@@ -1874,127 +2054,112 @@ impl AetherApp {
         images: &[Value],
         audit_logs: &[Value],
     ) {
-        ui.horizontal_wrapped(|ui| {
-            for (t, lbl) in [
+        tab_strip(
+            ui,
+            p,
+            &mut self.tool_tab,
+            &[
                 (ToolSubTab::MultiInstance, "Multi-instance"),
+                (ToolSubTab::ImagesApks, "Images & APKs"),
                 (ToolSubTab::Performance, "Performance"),
                 (ToolSubTab::Macros, "Macros"),
                 (ToolSubTab::Storage, "Storage"),
-                (ToolSubTab::ImagesApks, "Images & APKs"),
                 (ToolSubTab::Logs, "Logs"),
                 (ToolSubTab::Plugins, "Plugins"),
-            ] {
-                if segment_btn(ui, p, lbl, self.tool_tab == t).clicked() {
-                    self.tool_tab = t;
-                }
-            }
-        });
-        ui.add_space(12.0);
+            ],
+        );
+        ui.add_space(14.0);
 
         egui::ScrollArea::vertical().show(ui, |ui| match self.tool_tab {
-            // Exact LDMultiplayer-style table (`media_1798391189062_7233c6f6.png`)
             ToolSubTab::MultiInstance => {
                 ui.horizontal(|ui| {
                     if accent_btn(ui, p, Some(Icon::Plus), "Add instance").clicked() {
                         self.create_modal.open = true;
                     }
-                    if secondary_btn(ui, p, None, "Arrange windows").clicked() {
+                    if secondary_btn(ui, p, Some(Icon::Arrange), "Arrange windows").clicked() {
                         self.arrange_modal.open = true;
                     }
-                    if secondary_btn(ui, p, None, "Stop all").clicked() {
+                    if secondary_btn(ui, p, Some(Icon::Stop), "Stop all").clicked() {
                         self.spawn_post("/api/v1/instances/batch/stop".into(), None, "Stopping all running instances".into());
                     }
                 });
                 ui.add_space(12.0);
 
-                egui::Frame::new()
-                    .fill(p.surface)
-                    .stroke(Stroke::new(1.0, p.border))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(egui::Margin::same(12))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        egui::Grid::new("ld_multi_tbl")
-                            .num_columns(5)
-                            .min_col_width(120.0)
-                            .striped(false)
-                            .spacing([20.0, 10.0])
-                            .show(ui, |ui| {
-                                ui.label(RichText::new("").strong());
-                                ui.label(RichText::new("Instance").strong().color(p.muted));
-                                ui.label(RichText::new("Resources").strong().color(p.muted));
-                                ui.label(RichText::new("Status").strong().color(p.muted));
-                                ui.label(RichText::new("Action").strong().color(p.muted));
-                                ui.end_row();
-
-                                for inst in instances {
-                                    let id = inst.config.id.to_string();
-                                    let running = is_online(inst.metrics.state);
-                                    let mut chk = self.selected_ids.contains(&id);
-                                    if ui.checkbox(&mut chk, "").changed() {
-                                        if chk { self.selected_ids.insert(id.clone()); } else { self.selected_ids.remove(&id); }
-                                    }
-                                    ui.vertical(|ui| {
-                                        ui.label(RichText::new(&inst.config.name).strong().color(p.text));
-                                        ui.label(RichText::new("Android 14").size(11.5).color(p.muted));
-                                    });
-                                    ui.label(format!("{}C / {} GB", inst.config.vcpus, inst.config.ram_mb / 1024));
-                                    ui.label(
-                                        RichText::new(if running { "Running" } else { "Stopped" })
-                                            .color(if running { p.online } else { p.muted }),
-                                    );
-                                    ui.horizontal(|ui| {
-                                        if running {
-                                            if icon_ghost_btn(ui, p, Icon::Stop, false, "Stop").clicked() {
-                                                self.open_emulators.remove(&id);
-                                                self.spawn_post(format!("/api/v1/instances/{id}/stop"), None, format!("Stopped {}", inst.config.name));
-                                            }
-                                            if icon_ghost_btn(ui, p, Icon::Monitor, false, "Open window").clicked() {
-                                                self.open_emulator_window(inst);
-                                            }
-                                        } else if icon_ghost_btn(ui, p, Icon::Play, false, "Start").clicked() {
-                                            self.spawn_post(format!("/api/v1/instances/{id}/start"), None, format!("Starting {}…", inst.config.name));
-                                        }
-                                        if icon_ghost_btn(ui, p, Icon::Settings, false, "Settings").clicked() {
-                                            self.device_modal = Some(DeviceSettingsState::from_instance(inst));
-                                        }
-                                    });
-                                    ui.end_row();
+                settings_group(ui, p, |ui| {
+                    for (idx, inst) in instances.iter().enumerate() {
+                        let id = inst.config.id.to_string();
+                        let running = is_online(inst.metrics.state);
+                        let (ver_tag, ed_tag) = edition_badges(&inst.config.image_id);
+                        let sub = format!(
+                            "{ver_tag}{} · {} cores · {} GB",
+                            ed_tag.map(|e| format!(" {e}")).unwrap_or_default(),
+                            inst.config.vcpus,
+                            inst.config.ram_mb / 1024
+                        );
+                        settings_group_row(ui, p, &inst.config.name, Some(&sub), idx + 1 == instances.len(), |ui| {
+                            if icon_ghost_btn(ui, p, Icon::Settings, false, "Settings").clicked() {
+                                self.device_modal = Some(DeviceSettingsState::from_instance(inst));
+                            }
+                            if running {
+                                if icon_ghost_btn(ui, p, Icon::Monitor, false, "Open window").clicked() {
+                                    self.open_emulator_window(inst);
                                 }
-                            });
-                    });
+                                if icon_ghost_btn(ui, p, Icon::Stop, false, "Stop").clicked() {
+                                    self.open_emulators.remove(&id);
+                                    self.spawn_post(format!("/api/v1/instances/{id}/stop"), None, format!("Stopped {}", inst.config.name));
+                                }
+                            } else if icon_ghost_btn(ui, p, Icon::Play, false, "Start").clicked() {
+                                self.spawn_post(format!("/api/v1/instances/{id}/start"), None, format!("Starting {}…", inst.config.name));
+                            }
+                            metadata_tag(
+                                ui,
+                                p,
+                                if running { "Running" } else { "Stopped" },
+                                if running { Some((p.online_soft, p.online)) } else { None },
+                            );
+                            let mut chk = self.selected_ids.contains(&id);
+                            if fluent_checkbox(ui, p, &mut chk, None).clicked() {
+                                if chk { self.selected_ids.insert(id.clone()); } else { self.selected_ids.remove(&id); }
+                            }
+                        });
+                    }
+                });
             }
-            // Honest live performance monitor (tucked cleanly under Tools, never cluttering Device Manager!)
             ToolSubTab::Performance => {
                 let cpu = host.as_ref().and_then(|v| v.pointer("/host/cpu_brand")).and_then(|v| v.as_str()).unwrap_or("Host CPU");
                 let daemon_rss = host.as_ref().and_then(|v| v.get("daemon_rss_mb")).and_then(|v| v.as_f64()).unwrap_or(0.0);
-                setting_row(ui, p, "Host processor", |ui| {
-                    ui.label(RichText::new(cpu).color(p.text_sec));
-                });
-                setting_row(ui, p, "Daemon memory footprint", |ui| {
-                    ui.label(RichText::new(format!("{daemon_rss:.1} MB")).monospace().color(p.online));
-                });
-                ui.add_space(6.0);
-                for inst in instances {
-                    let running = is_online(inst.metrics.state);
-                    let detail = if running {
-                        format!(
-                            "CPU {:.1}% · VM RAM {:.2} GB · Overlay {:.0} MB",
-                            inst.metrics.cpu_percent,
-                            inst.metrics.ram_rss_mb / 1024.0,
-                            inst.metrics.disk_overlay_mb
-                        )
-                    } else {
-                        "Stopped".into()
-                    };
-                    setting_row(ui, p, &inst.config.name, |ui| {
-                        ui.label(RichText::new(detail).monospace().color(if running { p.text } else { p.muted }));
+                section_label(ui, p, "Host");
+                settings_group(ui, p, |ui| {
+                    settings_group_row(ui, p, "Processor", None, false, |ui| {
+                        ui.label(RichText::new(cpu).size(12.5).color(p.text_sec));
                     });
-                }
+                    settings_group_row(ui, p, "Daemon memory", None, true, |ui| {
+                        ui.label(RichText::new(format!("{daemon_rss:.1} MB")).monospace().size(12.5).color(p.online));
+                    });
+                });
+                section_label(ui, p, "Instances");
+                settings_group(ui, p, |ui| {
+                    for (idx, inst) in instances.iter().enumerate() {
+                        let running = is_online(inst.metrics.state);
+                        let detail = if running {
+                            format!(
+                                "CPU {:.1}% · VM RAM {:.2} GB · Overlay {:.0} MB",
+                                inst.metrics.cpu_percent,
+                                inst.metrics.ram_rss_mb / 1024.0,
+                                inst.metrics.disk_overlay_mb
+                            )
+                        } else {
+                            "Offline".into()
+                        };
+                        settings_group_row(ui, p, &inst.config.name, None, idx + 1 == instances.len(), |ui| {
+                            ui.label(RichText::new(detail).monospace().size(12.0).color(if running { p.text } else { p.muted }));
+                        });
+                    }
+                });
             }
             ToolSubTab::Macros => {
                 ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.macro_name).desired_width(220.0));
+                    fluent_text_field(ui, p, &mut self.macro_name, "Macro name", 210.0);
                     if secondary_btn(ui, p, None, "+ Tap").clicked() {
                         self.macro_steps.push(("Tap".into(), "640, 360".into(), 500));
                     }
@@ -2018,78 +2183,148 @@ impl AetherApp {
                     }
                 });
                 ui.add_space(10.0);
-                for (i, (act, det, ms)) in self.macro_steps.iter().enumerate() {
-                    setting_row(ui, p, &format!("Step {} — {act} ({det})", i + 1), |ui| {
-                        ui.label(RichText::new(format!("{ms} ms")).monospace().color(p.muted));
-                    });
-                }
+                settings_group(ui, p, |ui| {
+                    for (i, (act, det, ms)) in self.macro_steps.iter().enumerate() {
+                        settings_group_row(ui, p, &format!("Step {} — {act}", i + 1), Some(det), i + 1 == self.macro_steps.len(), |ui| {
+                            ui.label(RichText::new(format!("{ms} ms")).monospace().size(12.0).color(p.muted));
+                        });
+                    }
+                });
             }
             ToolSubTab::Storage => {
-                for inst in instances {
-                    let id = inst.config.id.to_string();
-                    setting_row(
-                        ui,
-                        p,
-                        &format!("{} — {:.0} MB CoW overlay / {} GB max", inst.config.name, inst.metrics.disk_overlay_mb, inst.config.disk_size_gb),
-                        |ui| {
+                settings_group(ui, p, |ui| {
+                    for (idx, inst) in instances.iter().enumerate() {
+                        let id = inst.config.id.to_string();
+                        let sub = format!("{:.0} MB CoW overlay / {} GB max", inst.metrics.disk_overlay_mb, inst.config.disk_size_gb);
+                        settings_group_row(ui, p, &inst.config.name, Some(&sub), idx + 1 == instances.len(), |ui| {
                             if secondary_btn(ui, p, None, "Snapshot").clicked() {
                                 self.spawn_post(format!("/api/v1/instances/{id}/snapshot"), Some(json!({ "name": "manual" })), "Snapshot saved".into());
                             }
-                        },
-                    );
-                }
+                        });
+                    }
+                });
             }
             ToolSubTab::ImagesApks => {
-                ui.label(RichText::new("Android system images").strong().size(14.5));
-                ui.add_space(6.0);
-                for img in images {
-                    let id = img.get("id").and_then(|v| v.as_str()).unwrap_or("aosp-14-x86_64");
-                    let ver = img.get("android_version").and_then(|v| v.as_str()).unwrap_or("14");
-                    setting_row(ui, p, &format!("{id} (Android {ver})"), |ui| {
-                        ui.label(RichText::new("Installed").color(p.online));
-                    });
-                }
-                ui.add_space(12.0);
-                ui.label(RichText::new("Local APK packages (drag & drop onto window to install)").strong().size(14.5));
-                ui.add_space(6.0);
-                let running = instances.iter().find(|i| is_online(i.metrics.state));
-                for apk in &self.local_apks {
-                    let path = apk.path.clone();
-                    let name = apk.name.clone();
-                    setting_row(ui, p, &name, |ui| {
-                        if let Some(inst) = running {
-                            if secondary_btn(ui, p, Some(Icon::Apk), "Install").clicked() {
-                                self.spawn_post(
-                                    format!("/api/v1/instances/{}/install-apk", inst.config.id),
-                                    Some(json!({ "apk_path": path })),
-                                    format!("Installed {name} on {}", inst.config.name),
-                                );
+                let active_dl = self.installing_image.lock().clone();
+                section_label(ui, p, "Official Android System Images (Gaming · Lite · Developer)");
+                settings_group(ui, p, |ui| {
+                    for (idx, img) in images.iter().enumerate() {
+                        let id = img.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                        let name = img.get("display_name").and_then(|v| v.as_str()).unwrap_or(id);
+                        let desc = img.get("description").and_then(|v| v.as_str()).unwrap_or("");
+                        let installed = img.get("installed").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let play = img.get("play_store_enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let arm64 = img.get("arm64_translation").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let size_mb = img.get("download_size_mb").and_then(|v| v.as_u64()).unwrap_or(1400);
+                        let is_dl = active_dl.as_deref() == Some(id);
+
+                        let sub = format!("{desc} (~{:.1} GB)", size_mb as f32 / 1024.0);
+                        settings_group_row(ui, p, name, Some(&sub), idx + 1 == images.len(), |ui| {
+                            if is_dl {
+                                ui.label(RichText::new("Downloading…").size(12.0).color(p.accent));
+                                loading_spinner(ui, p, 15.0);
+                            } else if installed {
+                                if secondary_button(ui, p, None, "Remove", true).clicked() {
+                                    self.spawn_post(
+                                        "/api/v1/images/uninstall".into(),
+                                        Some(json!({ "image_id": id })),
+                                        format!("Removed image {id}"),
+                                    );
+                                }
+                                metadata_tag(ui, p, "Installed", Some((p.online_soft, p.online)));
+                            } else if secondary_button(ui, p, Some(Icon::Download), "Download", active_dl.is_none()).clicked() {
+                                self.spawn_install_image(id.to_string());
                             }
-                        } else {
-                            ui.label(RichText::new("Start a device to install").color(p.muted));
+                            if play {
+                                metadata_tag(ui, p, "Play Store", Some((p.accent_soft, p.accent)));
+                            }
+                            if arm64 {
+                                metadata_tag(ui, p, "ARM64", None);
+                            }
+                        });
+                    }
+                });
+
+                section_label(ui, p, "Local APK Packages (drag & drop onto window to install)");
+                let running = instances.iter().find(|i| is_online(i.metrics.state));
+                if self.local_apks.is_empty() {
+                    ui.label(RichText::new("No local APK files found in test-apks/.").size(12.5).color(p.muted));
+                } else {
+                    settings_group(ui, p, |ui| {
+                        for (idx, apk) in self.local_apks.iter().enumerate() {
+                            let path = apk.path.clone();
+                            let name = apk.name.clone();
+                            settings_group_row(ui, p, &name, None, idx + 1 == self.local_apks.len(), |ui| {
+                                if let Some(inst) = running {
+                                    if secondary_btn(ui, p, Some(Icon::Apk), "Install").clicked() {
+                                        self.spawn_post(
+                                            format!("/api/v1/instances/{}/install-apk", inst.config.id),
+                                            Some(json!({ "apk_path": path })),
+                                            format!("Installed {name} on {}", inst.config.name),
+                                        );
+                                    }
+                                } else {
+                                    ui.label(RichText::new("Start a device to install").size(12.0).color(p.muted));
+                                }
+                            });
                         }
                     });
                 }
             }
             ToolSubTab::Logs => {
-                for entry in audit_logs.iter().rev().take(40) {
-                    let line = format!(
-                        "{}  {:10}  {:16}  {}",
-                        entry.get("timestamp").and_then(|v| v.as_str()).unwrap_or(""),
-                        entry.get("actor").and_then(|v| v.as_str()).unwrap_or(""),
-                        entry.get("action").and_then(|v| v.as_str()).unwrap_or(""),
-                        entry.get("detail").and_then(|v| v.as_str()).unwrap_or(""),
-                    );
-                    ui.label(RichText::new(line).monospace().size(11.5).color(p.muted));
-                }
+                egui::Frame::new()
+                    .fill(p.input_bg)
+                    .stroke(Stroke::new(1.0, p.divider))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(egui::Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        for entry in audit_logs.iter().rev().take(40) {
+                            let line = format!(
+                                "{}  {:10}  {:16}  {}",
+                                entry.get("timestamp").and_then(|v| v.as_str()).unwrap_or(""),
+                                entry.get("actor").and_then(|v| v.as_str()).unwrap_or(""),
+                                entry.get("action").and_then(|v| v.as_str()).unwrap_or(""),
+                                entry.get("detail").and_then(|v| v.as_str()).unwrap_or(""),
+                            );
+                            ui.label(RichText::new(line).monospace().size(11.5).color(p.muted));
+                        }
+                    });
             }
             ToolSubTab::Plugins => {
-                setting_row(ui, p, "Plugin sandbox", |ui| {
-                    ui.label(RichText::new("Active — Explicit manifest permissions required").color(p.online));
+                settings_group(ui, p, |ui| {
+                    settings_group_row(
+                        ui,
+                        p,
+                        "Plugin sandbox",
+                        Some("Explicit manifest permission allowlist enforced on every plugin"),
+                        true,
+                        |ui| {
+                            metadata_tag(ui, p, "Active", Some((p.online_soft, p.online)));
+                        },
+                    );
                 });
             }
         });
     }
+}
+
+fn edition_badges(image_id: &str) -> (&'static str, Option<&'static str>) {
+    let ver = if image_id.contains("16") || image_id.contains("36") {
+        "Android 16"
+    } else if image_id.contains("15") || image_id.contains("35") {
+        "Android 15"
+    } else {
+        "Android 14"
+    };
+    let ed = if image_id.contains("play") {
+        Some("Gaming")
+    } else if image_id.contains("google") {
+        Some("Developer")
+    } else {
+        Some("Lite")
+    };
+    (ver, ed)
 }
 
 fn main() -> eframe::Result<()> {

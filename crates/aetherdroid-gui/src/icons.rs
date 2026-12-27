@@ -49,6 +49,17 @@ pub enum Icon {
     Maximize,
     Pin,
     Sort,
+    ChevronDown,
+    ChevronRight,
+    Check,
+    Download,
+    Minus,
+    AlertTriangle,
+    Info,
+    Shield,
+    Store,
+    Feather,
+    Layers,
 }
 
 pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -618,6 +629,179 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 [
                     Pos2::new(c.x + s * 0.28, c.y + s * 0.14),
                     Pos2::new(c.x + s * 0.16, c.y + s * 0.26),
+                ],
+                stroke,
+            );
+        }
+        Icon::ChevronDown => {
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - s * 0.24, c.y - s * 0.10),
+                    Pos2::new(c.x, c.y + s * 0.14),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x, c.y + s * 0.14),
+                    Pos2::new(c.x + s * 0.24, c.y - s * 0.10),
+                ],
+                stroke,
+            );
+        }
+        Icon::ChevronRight => {
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - s * 0.10, c.y - s * 0.24),
+                    Pos2::new(c.x + s * 0.14, c.y),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x + s * 0.14, c.y),
+                    Pos2::new(c.x - s * 0.10, c.y + s * 0.24),
+                ],
+                stroke,
+            );
+        }
+        Icon::Check => {
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - s * 0.26, c.y + s * 0.02),
+                    Pos2::new(c.x - s * 0.06, c.y + s * 0.22),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - s * 0.06, c.y + s * 0.22),
+                    Pos2::new(c.x + s * 0.28, c.y - s * 0.20),
+                ],
+                stroke,
+            );
+        }
+        Icon::Download => {
+            painter.line_segment(
+                [
+                    Pos2::new(c.x, c.y - s * 0.30),
+                    Pos2::new(c.x, c.y + s * 0.14),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - s * 0.18, c.y - s * 0.04),
+                    Pos2::new(c.x, c.y + s * 0.14),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x + s * 0.18, c.y - s * 0.04),
+                    Pos2::new(c.x, c.y + s * 0.14),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - s * 0.28, c.y + s * 0.30),
+                    Pos2::new(c.x + s * 0.28, c.y + s * 0.30),
+                ],
+                stroke,
+            );
+        }
+        Icon::Minus => {
+            let d = s * 0.28;
+            painter.line_segment([Pos2::new(c.x - d, c.y), Pos2::new(c.x + d, c.y)], stroke);
+        }
+        Icon::AlertTriangle => {
+            let top = Pos2::new(c.x, rect.top() + s * 0.14);
+            let bl = Pos2::new(rect.left() + s * 0.12, rect.bottom() - s * 0.16);
+            let br = Pos2::new(rect.right() - s * 0.12, rect.bottom() - s * 0.16);
+            painter.line_segment([top, bl], stroke);
+            painter.line_segment([bl, br], stroke);
+            painter.line_segment([br, top], stroke);
+            painter.line_segment(
+                [
+                    Pos2::new(c.x, c.y - s * 0.08),
+                    Pos2::new(c.x, c.y + s * 0.10),
+                ],
+                stroke,
+            );
+            painter.circle_filled(Pos2::new(c.x, c.y + s * 0.21), s * 0.045, color);
+        }
+        Icon::Info => {
+            painter.circle_stroke(c, s * 0.34, stroke);
+            painter.circle_filled(Pos2::new(c.x, c.y - s * 0.14), s * 0.045, color);
+            painter.line_segment(
+                [
+                    Pos2::new(c.x, c.y - s * 0.02),
+                    Pos2::new(c.x, c.y + s * 0.18),
+                ],
+                stroke,
+            );
+        }
+        Icon::Shield => {
+            let top = Pos2::new(c.x, rect.top() + s * 0.12);
+            let tl = Pos2::new(rect.left() + s * 0.18, rect.top() + s * 0.24);
+            let tr = Pos2::new(rect.right() - s * 0.18, rect.top() + s * 0.24);
+            let ml = Pos2::new(rect.left() + s * 0.20, c.y + s * 0.06);
+            let mr = Pos2::new(rect.right() - s * 0.20, c.y + s * 0.06);
+            let bot = Pos2::new(c.x, rect.bottom() - s * 0.12);
+            painter.add(Shape::line(vec![top, tr, mr, bot, ml, tl, top], stroke));
+        }
+        Icon::Store => {
+            let pts = vec![
+                Pos2::new(c.x - s * 0.22, c.y - s * 0.30),
+                Pos2::new(c.x + s * 0.30, c.y),
+                Pos2::new(c.x - s * 0.22, c.y + s * 0.30),
+            ];
+            painter.add(Shape::closed_line(pts, stroke));
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - s * 0.22, c.y - s * 0.30),
+                    Pos2::new(c.x + s * 0.08, c.y + s * 0.14),
+                ],
+                Stroke::new(stroke.width * 0.85, color),
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - s * 0.22, c.y + s * 0.30),
+                    Pos2::new(c.x + s * 0.08, c.y - s * 0.14),
+                ],
+                Stroke::new(stroke.width * 0.85, color),
+            );
+        }
+        Icon::Feather => {
+            painter.line_segment(
+                [
+                    Pos2::new(rect.left() + s * 0.18, rect.bottom() - s * 0.18),
+                    Pos2::new(rect.right() - s * 0.18, rect.top() + s * 0.18),
+                ],
+                stroke,
+            );
+            painter.circle_stroke(Pos2::new(c.x + s * 0.06, c.y - s * 0.06), s * 0.26, stroke);
+        }
+        Icon::Layers => {
+            let top = vec![
+                Pos2::new(c.x, c.y - s * 0.32),
+                Pos2::new(c.x + s * 0.34, c.y - s * 0.12),
+                Pos2::new(c.x, c.y + s * 0.08),
+                Pos2::new(c.x - s * 0.34, c.y - s * 0.12),
+            ];
+            painter.add(Shape::closed_line(top, stroke));
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - s * 0.32, c.y + s * 0.08),
+                    Pos2::new(c.x, c.y + s * 0.26),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x, c.y + s * 0.26),
+                    Pos2::new(c.x + s * 0.32, c.y + s * 0.08),
                 ],
                 stroke,
             );

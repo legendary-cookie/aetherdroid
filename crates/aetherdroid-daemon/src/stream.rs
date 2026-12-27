@@ -1,5 +1,10 @@
-//! Low-latency H.264 video streaming (Android `screenrecord` & Windows Desktop AMF/NVENC/QSV),
-//! compact JPEG thumbnail encoding, monitor enumeration, and real Win32 window arrangement.
+//! Ultra-low-latency display & remote streaming pipeline (v0.8.0):
+//! - `ImageTransport::MMAP` shared-memory Android RGBA frame streaming (zero protobuf pixel serialization)
+//! - Bounded latest-frame queues (drops stale frames rather than queueing latency)
+//! - GPU-accelerated Windows Desktop capture via `ddagrab` (DXGI Desktop Duplication) with `gdigrab` fallback
+//! - Zero-queue hardware H.264 encoding (`h264_amf -async_depth 1 -latency 1 -bf 0 -rc vbr_latency`,
+//!   `h264_nvenc -preset p1 -tune ull -zerolatency 1 -bf 0`, `h264_qsv -low_power 1 -async_depth 1 -bf 0`)
+//! - Native Win32 `user32.dll` FFI desktop mouse/keyboard injection (<0.2 ms, zero PowerShell spawns!).
 
 use aetherdroid_backend::EmulatorGrpcClient;
 use axum::body::Body;
@@ -15,6 +20,7 @@ use tokio_stream::StreamExt;
 
 static FFMPEG_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
 static HW_ENCODER: OnceLock<String> = OnceLock::new();
+static MONITORS_CACHE: OnceLock<Vec<MonitorInfo>> = OnceLock::new();
 
 pub fn find_ffmpeg() -> Option<PathBuf> {
     FFMPEG_PATH
@@ -38,6 +44,19 @@ pub fn find_ffmpeg() -> Option<PathBuf> {
         .clone()
 }
 
+/// Pre-warm hardware encoder detection on a background thread at daemon startup so
+/// `/api/v1/ping` NEVER blocks on FFmpeg probing.
+pub fn warm_hw_encoder_async() {
+    std::thread::spawn(|| {
+        let _ = detect_hw_encoder();
+    });
+}
+
+/// Non-blocking read of the cached hardware encoder for sub-millisecond `/api/v1/ping` responses.
+pub fn cached_hw_encoder() -> &'static str {
+    HW_ENCODER.get().map(String::as_str).unwrap_or("probing")
+}
+
 pub fn detect_hw_encoder() -> &'static str {
     HW_ENCODER
         .get_or_init(|| {
@@ -50,7 +69,6 @@ pub fn detect_hw_encoder() -> &'static str {
             let txt = out
                 .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
                 .unwrap_or_default();
-            // Probe actual GPU vendor via DXGI/sysinfo or test AMF/NVENC/QSV availability
             for enc in ["h264_amf", "h264_nvenc", "h264_qsv"] {
                 if txt.contains(enc) {
                     let test = Command::new(&ff)
@@ -85,9 +103,80 @@ pub fn detect_hw_encoder() -> &'static str {
         .as_str()
 }
 
-/// Stream continuous Annex-B H.264 directly from an Android 14+ guest via `adb exec-out screenrecord`.
-/// Automatically chains 180s segments seamlessly and terminates immediately on client disconnect OR
-/// session revocation / AetherLink disablement (`is_still_authorized`).
+/// Apply strict zero-queue low-latency encoder arguments (`async_depth=1`, `bf=0`, `low_delay`).
+fn push_low_latency_enc_args(cmd: &mut tokio::process::Command, enc: &str, gop: u32) {
+    let gop_s = gop.to_string();
+    match enc {
+        "h264_amf" => {
+            // CRITICAL: h264_amf defaults to async_depth=16 (533ms queue at 30 FPS!).
+            // Pinning async_depth=1 + latency=1 + bf=0 + vbr_latency eliminates encoder buffering.
+            cmd.args([
+                "-usage",
+                "ultralowlatency",
+                "-latency",
+                "1",
+                "-async_depth",
+                "1",
+                "-bf",
+                "0",
+                "-rc",
+                "vbr_latency",
+                "-quality",
+                "speed",
+                "-header_insertion_mode",
+                "idr",
+                "-g",
+                &gop_s,
+            ]);
+        }
+        "h264_nvenc" => {
+            cmd.args([
+                "-preset",
+                "p1",
+                "-tune",
+                "ull",
+                "-zerolatency",
+                "1",
+                "-delay",
+                "0",
+                "-bf",
+                "0",
+                "-rc",
+                "cbr",
+                "-g",
+                &gop_s,
+            ]);
+        }
+        "h264_qsv" => {
+            cmd.args([
+                "-preset",
+                "veryfast",
+                "-low_power",
+                "1",
+                "-async_depth",
+                "1",
+                "-bf",
+                "0",
+                "-g",
+                &gop_s,
+            ]);
+        }
+        _ => {
+            cmd.args([
+                "-preset",
+                "ultrafast",
+                "-tune",
+                "zerolatency",
+                "-bf",
+                "0",
+                "-g",
+                &gop_s,
+            ]);
+        }
+    }
+}
+
+/// Stream continuous Annex-B H.264 directly from an Android guest via `adb exec-out screenrecord` (fallback).
 pub fn stream_android_h264(
     adb_bin: PathBuf,
     serial: String,
@@ -95,7 +184,7 @@ pub fn stream_android_h264(
     size: Option<String>,
     is_still_authorized: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> Body {
-    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(16);
     let safe_bitrate = bitrate.clamp(500_000, 20_000_000);
     let safe_size = size.filter(|s| {
         s.len() <= 12 && s.chars().all(|c| c.is_ascii_digit() || c == 'x') && s.contains('x')
@@ -130,11 +219,10 @@ pub fn stream_android_h264(
                 break;
             };
 
-            // Prompt SurfaceFlinger once so static home screens immediately emit SPS/PPS + initial IDR frame
             let adb_nudge = adb_bin.clone();
             let ser_nudge = serial.clone();
             tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 let _ = tokio::process::Command::new(&adb_nudge)
                     .args(["-s", &ser_nudge, "shell", "input", "keyevent", "0"])
                     .stdin(Stdio::null())
@@ -175,7 +263,6 @@ pub fn stream_android_h264(
                         break;
                     }
                     Err(_) => {
-                        // Read idle timeout -> loop immediately re-checks authorization & client liveness
                         if tx.is_closed() {
                             client_closed = true;
                             break;
@@ -194,7 +281,9 @@ pub fn stream_android_h264(
 }
 
 /// Stream continuous uncompressed `RGBA8888` frames directly from `emulator.exe`'s built-in
-/// gRPC `EmulatorController::streamScreenshot` (60+ FPS, zero PNG overhead, zero FFmpeg!).
+/// gRPC `EmulatorController::streamScreenshot`, preferring **MMAP Shared Memory** (`ImageTransport::MMAP`)
+/// with automatic fallback to inline gRPC bytes.
+/// Uses a bounded queue (`capacity = 2`) with `try_send` so stale frames are dropped instead of piling up latency.
 /// Wire framing per frame: `[u32 LE width][u32 LE height][u32 LE seq][u32 LE payload_len][RGBA bytes]`.
 pub fn stream_android_rgba_grpc(
     grpc_port: u16,
@@ -202,33 +291,65 @@ pub fn stream_android_rgba_grpc(
     height: u32,
     is_still_authorized: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> Body {
-    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(8);
-    let req_w = width.clamp(240, 1920) & !1;
-    let req_h = height.clamp(240, 1920) & !1;
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(2);
+    let req_w = width.clamp(240, 2560) & !1;
+    let req_h = height.clamp(240, 2560) & !1;
 
     tokio::spawn(async move {
         let Ok(mut client) = EmulatorGrpcClient::connect(grpc_port).await else {
             return;
         };
-        let Ok(mut stream) = client.stream_screenshot_rgba(req_w, req_h).await else {
-            return;
+
+        // Attempt low-copy MMAP shared-memory transport first; fall back cleanly to inline gRPC
+        let (mmap_opt, mut stream) = match client.stream_screenshot_mmap(req_w, req_h).await {
+            Ok((mmap, st)) => {
+                tracing::debug!(
+                    port = grpc_port,
+                    w = req_w,
+                    h = req_h,
+                    "display stream using ImageTransport::MMAP"
+                );
+                (Some(mmap), st)
+            }
+            Err(_) => match client.stream_screenshot_rgba(req_w, req_h).await {
+                Ok(st) => (None, st),
+                Err(_) => return,
+            },
         };
+
+        let mut scratch = Vec::with_capacity((req_w as usize) * (req_h as usize) * 4);
         while is_still_authorized() && !tx.is_closed() {
             match tokio::time::timeout(std::time::Duration::from_millis(500), stream.next()).await {
                 Ok(Some(Ok(frame))) => {
                     let (w, h) = frame.resolved_dims();
                     let expected = (w as usize) * (h as usize) * 4;
-                    if w == 0 || h == 0 || frame.image.len() < expected {
+                    if w == 0 || h == 0 || expected == 0 {
                         continue;
                     }
+                    let pixels: &[u8] = if frame.image.len() >= expected {
+                        &frame.image[..expected]
+                    } else if let Some(ref mmap) = mmap_opt {
+                        if mmap.read_into(&mut scratch, expected) && scratch.len() >= expected {
+                            &scratch[..expected]
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        continue;
+                    };
+
                     let mut packet = Vec::with_capacity(16 + expected);
                     packet.extend_from_slice(&w.to_le_bytes());
                     packet.extend_from_slice(&h.to_le_bytes());
                     packet.extend_from_slice(&frame.seq.to_le_bytes());
                     packet.extend_from_slice(&(expected as u32).to_le_bytes());
-                    packet.extend_from_slice(&frame.image[..expected]);
-                    if tx.send(Ok(Bytes::from(packet))).await.is_err() {
-                        break;
+                    packet.extend_from_slice(pixels);
+
+                    // Bounded drop-oldest behavior: if UI consumer is momentarily busy, drop frame instead of queuing latency
+                    match tx.try_send(Ok(Bytes::from(packet))) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(_)) => {}
+                        Err(mpsc::error::TrySendError::Closed(_)) => break,
                     }
                 }
                 Ok(Some(Err(_))) | Ok(None) => break,
@@ -240,9 +361,9 @@ pub fn stream_android_rgba_grpc(
     Body::from_stream(ReceiverStream::new(rx))
 }
 
-/// Stream hitch-free hardware-encoded Annex-B H.264 for AetherLink by piping `EmulatorController`
-/// gRPC `RGBA8888` frames directly into the host GPU encoder (`h264_amf` / `h264_nvenc` / `h264_qsv`).
-/// Completely eliminates the 180-second `adb screenrecord` restart hitch!
+/// Stream hitch-free ultra-low-latency hardware-encoded Annex-B H.264 for AetherLink by piping
+/// `EmulatorController` MMAP/gRPC `RGBA8888` frames directly into `h264_amf`/`h264_nvenc`/`h264_qsv`
+/// with `async_depth=1`, `bf=0`, `nobuffer`, `low_delay`, and `flush_packets=1`.
 pub fn stream_android_h264_from_grpc(
     grpc_port: u16,
     width: u32,
@@ -259,14 +380,18 @@ pub fn stream_android_h264_from_grpc(
     let safe_w = width.clamp(360, 1920) & !1;
     let safe_h = height.clamp(360, 1920) & !1;
     let safe_br = format!("{}k", (bitrate_bps / 1000).clamp(500, 20_000));
-    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(16);
 
     tokio::spawn(async move {
         let Ok(mut client) = EmulatorGrpcClient::connect(grpc_port).await else {
             return;
         };
-        let Ok(mut stream) = client.stream_screenshot_rgba(safe_w, safe_h).await else {
-            return;
+        let (mmap_opt, mut stream) = match client.stream_screenshot_mmap(safe_w, safe_h).await {
+            Ok((m, s)) => (Some(m), s),
+            Err(_) => match client.stream_screenshot_rgba(safe_w, safe_h).await {
+                Ok(s) => (None, s),
+                Err(_) => return,
+            },
         };
         let first =
             match tokio::time::timeout(std::time::Duration::from_secs(3), stream.next()).await {
@@ -275,7 +400,17 @@ pub fn stream_android_h264_from_grpc(
             };
         let (fw, fh) = first.resolved_dims();
         let frame_bytes = (fw as usize) * (fh as usize) * 4;
-        if fw == 0 || fh == 0 || first.image.len() < frame_bytes {
+        if fw == 0 || fh == 0 || frame_bytes == 0 {
+            return;
+        }
+        let mut last_rgba = Vec::with_capacity(frame_bytes);
+        if first.image.len() >= frame_bytes {
+            last_rgba.extend_from_slice(&first.image[..frame_bytes]);
+        } else if let Some(ref m) = mmap_opt {
+            if !m.read_into(&mut last_rgba, frame_bytes) || last_rgba.len() < frame_bytes {
+                return;
+            }
+        } else {
             return;
         }
 
@@ -284,6 +419,10 @@ pub fn stream_android_h264_from_grpc(
             "-hide_banner",
             "-loglevel",
             "error",
+            "-fflags",
+            "nobuffer",
+            "-flags",
+            "low_delay",
             "-f",
             "rawvideo",
             "-pix_fmt",
@@ -299,25 +438,24 @@ pub fn stream_android_h264_from_grpc(
             "-c:v",
             enc,
         ]);
-        match enc {
-            "h264_amf" => {
-                cmd.args(["-usage", "ultralowlatency", "-quality", "speed", "-g", "60"]);
-            }
-            "h264_nvenc" => {
-                cmd.args(["-preset", "p1", "-tune", "ull", "-g", "60"]);
-            }
-            "h264_qsv" => {
-                cmd.args(["-preset", "veryfast", "-low_power", "1", "-g", "60"]);
-            }
-            _ => {
-                cmd.args(["-preset", "ultrafast", "-tune", "zerolatency", "-g", "60"]);
-            }
-        }
-        cmd.args(["-b:v", &safe_br, "-f", "h264", "pipe:1"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
+        push_low_latency_enc_args(&mut cmd, enc, 60);
+        cmd.args([
+            "-b:v",
+            &safe_br,
+            "-maxrate",
+            &safe_br,
+            "-bufsize",
+            &safe_br,
+            "-flush_packets",
+            "1",
+            "-f",
+            "h264",
+            "pipe:1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000);
 
@@ -335,7 +473,6 @@ pub fn stream_android_h264_from_grpc(
 
         let auth_w = is_still_authorized.clone();
         let writer = tokio::spawn(async move {
-            let mut last_rgba = first.image[..frame_bytes].to_vec();
             if stdin.write_all(&last_rgba).await.is_err() {
                 return;
             }
@@ -347,13 +484,21 @@ pub fn stream_android_h264_from_grpc(
                 tokio::select! {
                     next = stream.next() => {
                         match next {
-                            Some(Ok(f)) if f.image.len() >= frame_bytes => {
-                                last_rgba.copy_from_slice(&f.image[..frame_bytes]);
+                            Some(Ok(f)) => {
+                                if f.image.len() >= frame_bytes {
+                                    last_rgba.clear();
+                                    last_rgba.extend_from_slice(&f.image[..frame_bytes]);
+                                } else if let Some(ref m) = mmap_opt {
+                                    if !m.read_into(&mut last_rgba, frame_bytes) || last_rgba.len() < frame_bytes {
+                                        continue;
+                                    }
+                                } else {
+                                    continue;
+                                }
                                 if stdin.write_all(&last_rgba).await.is_err() {
                                     break;
                                 }
                             }
-                            Some(Ok(_)) => continue,
                             _ => break,
                         }
                     }
@@ -405,8 +550,10 @@ pub fn rgba_to_jpeg(rgba: &[u8], width: u32, height: u32, quality: u8) -> Option
     Some(out)
 }
 
-/// Stream continuous hardware-encoded Annex-B H.264 of the Windows desktop using AMF/NVENC/QSV/x264.
-/// Terminates capture immediately when `is_still_authorized()` returns false (revocation / desktop disable).
+/// Stream ultra-low-latency hardware-encoded Annex-B H.264 of the Windows desktop:
+/// - Prefers DXGI Desktop Duplication (`ddagrab`) with zero-queue encoder settings
+///   (`async_depth=1`, `latency=1`, `bf=0`, `nobuffer`, `low_delay`, `flush_packets=1`).
+/// - Automatically falls back to low-latency `gdigrab` if DXGI output duplication is unavailable.
 #[allow(clippy::too_many_arguments)]
 pub fn stream_desktop_h264(
     width: u32,
@@ -428,14 +575,108 @@ pub fn stream_desktop_h264(
     let safe_h = height.clamp(360, 1440) & !1;
     let safe_fps = fps.clamp(10, 60);
     let safe_br = format!("{}M", bitrate_mbps.clamp(1, 20));
-    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(16);
+
+    // Resolve output index for ddagrab from monitor offset
+    let monitors = list_monitors();
+    let output_idx = monitors
+        .iter()
+        .position(|m| m.x == offset_x && m.y == offset_y)
+        .unwrap_or(0);
 
     tokio::spawn(async move {
+        // Attempt 1: GPU-native DXGI Desktop Duplication (`ddagrab` via `-f lavfi -i`) with zero encoder queueing
+        let mut dda_cmd = tokio::process::Command::new(&ff);
+        dda_cmd.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-fflags",
+            "nobuffer",
+            "-flags",
+            "low_delay",
+            "-f",
+            "lavfi",
+            "-i",
+            &format!(
+                "ddagrab=output_idx={output_idx}:framerate={safe_fps}:draw_mouse=1,hwdownload,format=bgra,scale={safe_w}:{safe_h}:flags=fast_bilinear,format=nv12"
+            ),
+            "-c:v",
+            enc,
+        ]);
+        push_low_latency_enc_args(&mut dda_cmd, enc, safe_fps);
+        dda_cmd
+            .args([
+                "-b:v",
+                &safe_br,
+                "-maxrate",
+                &safe_br,
+                "-bufsize",
+                &safe_br,
+                "-flush_packets",
+                "1",
+                "-f",
+                "h264",
+                "pipe:1",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        dda_cmd.creation_flags(0x0800_0000);
+
+        let mut got_bytes = false;
+        if let Ok(mut child) = dda_cmd.spawn() {
+            if let Some(mut stdout) = child.stdout.take() {
+                let mut buf = vec![0u8; 32 * 1024];
+                loop {
+                    if !is_still_authorized() || tx.is_closed() {
+                        break;
+                    }
+                    let wait_ms = if got_bytes { 500 } else { 1500 };
+                    match tokio::time::timeout(
+                        std::time::Duration::from_millis(wait_ms),
+                        stdout.read(&mut buf),
+                    )
+                    .await
+                    {
+                        Ok(Ok(0)) | Ok(Err(_)) => break,
+                        Ok(Ok(n)) => {
+                            got_bytes = true;
+                            if tx
+                                .send(Ok(Bytes::copy_from_slice(&buf[..n])))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            if !got_bytes {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = child.kill().await;
+        }
+
+        if got_bytes || !is_still_authorized() || tx.is_closed() {
+            return;
+        }
+
+        // Attempt 2: Low-latency `gdigrab` fallback (still using async_depth=1 + nobuffer!)
         let mut cmd = tokio::process::Command::new(&ff);
         cmd.args([
             "-hide_banner",
             "-loglevel",
             "error",
+            "-fflags",
+            "nobuffer",
+            "-flags",
+            "low_delay",
             "-f",
             "gdigrab",
             "-framerate",
@@ -452,29 +693,30 @@ pub fn stream_desktop_h264(
             "-i",
             "desktop",
             "-vf",
-            &format!("scale={safe_w}:{safe_h},format=nv12"),
+            &format!("scale={safe_w}:{safe_h}:flags=fast_bilinear,format=nv12"),
             "-c:v",
             enc,
         ]);
-        match enc {
-            "h264_amf" => {
-                cmd.args(["-usage", "ultralowlatency", "-quality", "speed", "-g", "30"]);
-            }
-            "h264_nvenc" => {
-                cmd.args(["-preset", "p1", "-tune", "ull", "-g", "30"]);
-            }
-            "h264_qsv" => {
-                cmd.args(["-preset", "veryfast", "-low_power", "1", "-g", "30"]);
-            }
-            _ => {
-                cmd.args(["-preset", "ultrafast", "-tune", "zerolatency", "-g", "30"]);
-            }
-        }
-        cmd.args(["-b:v", &safe_br, "-f", "h264", "pipe:1"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
+        push_low_latency_enc_args(&mut cmd, enc, safe_fps);
+        cmd.args([
+            "-b:v",
+            &safe_br,
+            "-maxrate",
+            &safe_br,
+            "-bufsize",
+            &safe_br,
+            "-flush_packets",
+            "1",
+            "-f",
+            "h264",
+            "pipe:1",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000);
 
         let Ok(mut child) = cmd.spawn() else {
             return;
@@ -532,11 +774,13 @@ pub struct MonitorInfo {
     pub primary: bool,
 }
 
-/// Enumerate real host monitors via Windows Forms Screen API (fallback to 1920x1080 primary).
+/// Enumerate real host monitors (cached in memory so remote desktop input never spawns PowerShell!).
 pub fn list_monitors() -> Vec<MonitorInfo> {
-    #[cfg(target_os = "windows")]
-    {
-        let script = r#"
+    MONITORS_CACHE
+        .get_or_init(|| {
+            #[cfg(target_os = "windows")]
+            {
+                let script = r#"
 Add-Type -AssemblyName System.Windows.Forms
 $i = 0
 $list = [System.Windows.Forms.Screen]::AllScreens | ForEach-Object {
@@ -552,28 +796,31 @@ $list = [System.Windows.Forms.Screen]::AllScreens | ForEach-Object {
 }
 ConvertTo-Json @($list) -Compress
 "#;
-        if let Ok(out) = Command::new("powershell")
-            .args(["-NoProfile", "-Command", script])
-            .output()
-        {
-            if out.status.success() {
-                if let Ok(parsed) = serde_json::from_slice::<Vec<MonitorInfo>>(&out.stdout) {
-                    if !parsed.is_empty() {
-                        return parsed;
+                if let Ok(out) = Command::new("powershell")
+                    .args(["-NoProfile", "-Command", script])
+                    .output()
+                {
+                    if out.status.success() {
+                        if let Ok(parsed) = serde_json::from_slice::<Vec<MonitorInfo>>(&out.stdout)
+                        {
+                            if !parsed.is_empty() {
+                                return parsed;
+                            }
+                        }
                     }
                 }
             }
-        }
-    }
-    vec![MonitorInfo {
-        index: 0,
-        name: "Primary monitor".into(),
-        x: 0,
-        y: 0,
-        width: 1920,
-        height: 1080,
-        primary: true,
-    }]
+            vec![MonitorInfo {
+                index: 0,
+                name: "Primary monitor".into(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                primary: true,
+            }]
+        })
+        .clone()
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -715,7 +962,7 @@ pub fn adb_shake_device(adb_bin: &Path, serial: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-/// Inject real Windows mouse & keyboard input (only when Full Desktop Mode is explicitly authorized).
+/// Inject real Windows mouse input via direct native Win32 `user32.dll` FFI (<0.2 ms, zero PowerShell!).
 pub fn desktop_left_click(x: i32, y: i32) -> bool {
     desktop_mouse_action("left_click", x, y, 0, 0, 0)
 }
@@ -730,45 +977,71 @@ pub fn desktop_mouse_action(
 ) -> bool {
     #[cfg(target_os = "windows")]
     {
-        let body = match action {
-            "right_click" => format!(
-                "[DeskInput]::SetCursorPos({x}, {y}) | Out-Null; [DeskInput]::mouse_event(0x0008, 0, 0, 0, 0); [DeskInput]::mouse_event(0x0010, 0, 0, 0, 0)"
-            ),
-            "double_click" => format!(
-                "[DeskInput]::SetCursorPos({x}, {y}) | Out-Null; [DeskInput]::mouse_event(0x0002, 0, 0, 0, 0); [DeskInput]::mouse_event(0x0004, 0, 0, 0, 0); Start-Sleep -Milliseconds 60; [DeskInput]::mouse_event(0x0002, 0, 0, 0, 0); [DeskInput]::mouse_event(0x0004, 0, 0, 0, 0)"
-            ),
-            "scroll" => {
-                let d = wheel_delta.clamp(-1200, 1200);
-                format!(
-                    "[DeskInput]::SetCursorPos({x}, {y}) | Out-Null; [DeskInput]::mouse_event(0x0800, 0, 0, {d}, 0)"
-                )
+        #[link(name = "user32")]
+        extern "system" {
+            fn SetCursorPos(x: i32, y: i32) -> i32;
+            fn mouse_event(flags: u32, dx: u32, dy: u32, data: i32, extra: usize);
+        }
+        const MOUSEEVENTF_LEFTDOWN: u32 = 0x0002;
+        const MOUSEEVENTF_LEFTUP: u32 = 0x0004;
+        const MOUSEEVENTF_RIGHTDOWN: u32 = 0x0008;
+        const MOUSEEVENTF_RIGHTUP: u32 = 0x0010;
+        const MOUSEEVENTF_WHEEL: u32 = 0x0800;
+
+        unsafe {
+            match action {
+                "move" => SetCursorPos(x, y) != 0,
+                "left_click" => {
+                    if SetCursorPos(x, y) == 0 {
+                        return false;
+                    }
+                    mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
+                    mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+                    true
+                }
+                "right_click" => {
+                    if SetCursorPos(x, y) == 0 {
+                        return false;
+                    }
+                    mouse_event(MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, 0);
+                    mouse_event(MOUSEEVENTF_RIGHTUP, 0, 0, 0, 0);
+                    true
+                }
+                "double_click" => {
+                    if SetCursorPos(x, y) == 0 {
+                        return false;
+                    }
+                    mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
+                    mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+                    std::thread::sleep(std::time::Duration::from_millis(35));
+                    mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
+                    mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+                    true
+                }
+                "scroll" => {
+                    if SetCursorPos(x, y) == 0 {
+                        return false;
+                    }
+                    mouse_event(MOUSEEVENTF_WHEEL, 0, 0, wheel_delta.clamp(-1200, 1200), 0);
+                    true
+                }
+                "drag" => {
+                    if SetCursorPos(x, y) == 0 {
+                        return false;
+                    }
+                    mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    if SetCursorPos(x2, y2) == 0 {
+                        mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+                        return false;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+                    true
+                }
+                _ => false,
             }
-            "drag" => format!(
-                "[DeskInput]::SetCursorPos({x}, {y}) | Out-Null; [DeskInput]::mouse_event(0x0002, 0, 0, 0, 0); Start-Sleep -Milliseconds 40; [DeskInput]::SetCursorPos({x2}, {y2}) | Out-Null; Start-Sleep -Milliseconds 40; [DeskInput]::mouse_event(0x0004, 0, 0, 0, 0)"
-            ),
-            "left_click" => format!(
-                "[DeskInput]::SetCursorPos({x}, {y}) | Out-Null; [DeskInput]::mouse_event(0x0002, 0, 0, 0, 0); [DeskInput]::mouse_event(0x0004, 0, 0, 0, 0)"
-            ),
-            _ => return false,
-        };
-        let script = format!(
-            r#"
-Add-Type @"
-using System.Runtime.InteropServices;
-public class DeskInput {{
-    [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
-    [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, int cButtons, uint dwExtraInfo);
-}}
-"@
-{body}
-"#
-        );
-        Command::new("powershell")
-            .args(["-NoProfile", "-Command", &script])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
+        }
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -777,50 +1050,86 @@ public class DeskInput {{
     }
 }
 
-/// Send safe sanitized ASCII text or named shortcut to Windows desktop (strictly allowlisted).
+/// Send safe sanitized ASCII text or named shortcut to Windows desktop via native Win32 `keybd_event` (<0.2 ms!).
 pub fn desktop_send_keys(text: Option<&str>, hotkey: Option<&str>) -> bool {
     #[cfg(target_os = "windows")]
     {
-        let seq = if let Some(hk) = hotkey {
-            match hk {
-                "enter" => "{ENTER}".to_string(),
-                "backspace" => "{BACKSPACE}".to_string(),
-                "esc" => "{ESC}".to_string(),
-                "tab" => "{TAB}".to_string(),
-                "alt_tab" => "%{TAB}".to_string(),
-                "ctrl_c" => "^c".to_string(),
-                "ctrl_v" => "^v".to_string(),
-                "win" => "^{ESC}".to_string(),
-                _ => return false,
+        #[link(name = "user32")]
+        extern "system" {
+            fn keybd_event(vk: u8, scan: u8, flags: u32, extra: usize);
+            fn VkKeyScanW(ch: u16) -> i16;
+        }
+        const KEYEVENTF_KEYUP: u32 = 0x0002;
+        const VK_SHIFT: u8 = 0x10;
+        const VK_CONTROL: u8 = 0x11;
+        const VK_MENU: u8 = 0x12;
+        const VK_LWIN: u8 = 0x5B;
+
+        unsafe {
+            let tap = |vk: u8| {
+                keybd_event(vk, 0, 0, 0);
+                keybd_event(vk, 0, KEYEVENTF_KEYUP, 0);
+            };
+            let chord = |mod_vk: u8, vk: u8| {
+                keybd_event(mod_vk, 0, 0, 0);
+                keybd_event(vk, 0, 0, 0);
+                keybd_event(vk, 0, KEYEVENTF_KEYUP, 0);
+                keybd_event(mod_vk, 0, KEYEVENTF_KEYUP, 0);
+            };
+            if let Some(hk) = hotkey {
+                match hk {
+                    "enter" => tap(0x0D),
+                    "backspace" => tap(0x08),
+                    "esc" => tap(0x1B),
+                    "tab" => tap(0x09),
+                    "alt_tab" => chord(VK_MENU, 0x09),
+                    "ctrl_c" => chord(VK_CONTROL, b'C'),
+                    "ctrl_v" => chord(VK_CONTROL, b'V'),
+                    "win" => tap(VK_LWIN),
+                    _ => return false,
+                }
+                return true;
             }
-        } else if let Some(t) = text {
-            // Allow only printable ASCII without SendKeys meta-characters
-            let clean: String = t
-                .chars()
-                .take(128)
-                .filter(|c| c.is_ascii_graphic() || *c == ' ')
-                .map(|c| match c {
-                    '+' | '^' | '%' | '~' | '(' | ')' | '{' | '}' | '[' | ']' => ' ',
-                    other => other,
-                })
-                .collect();
-            if clean.is_empty() {
-                return false;
+            if let Some(t) = text {
+                let mut sent = false;
+                for ch in t.chars().take(128) {
+                    if !ch.is_ascii() || ch.is_ascii_control() {
+                        continue;
+                    }
+                    let res = VkKeyScanW(ch as u16);
+                    if res == -1 {
+                        continue;
+                    }
+                    let vk = (res & 0xFF) as u8;
+                    let mods = (res >> 8) as u8;
+                    let shift = (mods & 1) != 0;
+                    let ctrl = (mods & 2) != 0;
+                    let alt = (mods & 4) != 0;
+                    if ctrl {
+                        keybd_event(VK_CONTROL, 0, 0, 0);
+                    }
+                    if alt {
+                        keybd_event(VK_MENU, 0, 0, 0);
+                    }
+                    if shift {
+                        keybd_event(VK_SHIFT, 0, 0, 0);
+                    }
+                    tap(vk);
+                    if shift {
+                        keybd_event(VK_SHIFT, 0, KEYEVENTF_KEYUP, 0);
+                    }
+                    if alt {
+                        keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0);
+                    }
+                    if ctrl {
+                        keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0);
+                    }
+                    sent = true;
+                }
+                return sent;
             }
-            clean
-        } else {
-            return false;
-        };
-        let escaped = seq.replace('\'', "''");
-        let script = format!(
-            "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('{escaped}')"
-        );
-        Command::new("powershell")
-            .args(["-NoProfile", "-Command", &script])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
+        }
+        false
     }
     #[cfg(not(target_os = "windows"))]
     {

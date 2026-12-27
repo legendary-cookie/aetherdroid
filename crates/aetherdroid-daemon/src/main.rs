@@ -13,8 +13,8 @@ use aetherdroid_backend::{
     adb_gfxinfo, adb_gpu_info, adb_guest_meminfo, adb_launch_package, adb_list_packages,
     adb_push_file, adb_screencap_png, adb_send_key, adb_send_touch, adb_set_clipboard, adb_swipe,
     adb_vulkan_vkjson, capture_windows_desktop_png, install_android_package, install_sdk_image,
-    official_sdk_image_catalog, provision_aether_home, BackendProbe, EmulatorGrpcClient, GrpcTouch,
-    RunningAospInstance, RunningQemuInstance,
+    official_sdk_image_catalog, provision_aether_home, uninstall_sdk_image, BackendProbe,
+    EmulatorGrpcClient, GrpcTouch, RunningAospInstance, RunningQemuInstance,
 };
 use aetherdroid_core::{
     BackendKind, GlobalConfig, GraphicsBackend, InstanceConfig, InstanceMetrics, InstanceState,
@@ -292,7 +292,8 @@ fn check_link_device_http_auth(
         || path.starts_with("/api/v1/plugins")
         || path.starts_with("/api/v1/audit")
         || path.starts_with("/api/v1/whpx")
-        || path.starts_with("/api/v1/images/install");
+        || path.starts_with("/api/v1/images/install")
+        || path.starts_with("/api/v1/images/uninstall");
     if host_admin_only {
         return Err((
             StatusCode::FORBIDDEN,
@@ -1307,6 +1308,61 @@ async fn install_image_handler(
     Ok(Json(serde_json::to_value(spec).unwrap()))
 }
 
+async fn uninstall_image_handler(
+    State(state): State<Arc<DaemonState>>,
+    Json(req): Json<InstallImageReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    // Reject removal if any existing instance references this image (P1-01)
+    let in_use_name = {
+        state
+            .instances
+            .read()
+            .values()
+            .find(|i| i.image_id == req.image_id)
+            .map(|i| i.name.clone())
+    };
+    if let Some(name) = in_use_name {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": format!("image '{}' is still used by instance '{}'", req.image_id, name)
+            })),
+        ));
+    }
+    let probe = BackendProbe::detect();
+    let Some(sdk_root) = probe.aosp_sdk_root else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "Android SDK root not found" })),
+        ));
+    };
+    let img_id = req.image_id.clone();
+    let removed = tokio::task::spawn_blocking(move || uninstall_sdk_image(&sdk_root, &img_id))
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
+    state.audit.record(
+        "api",
+        "uninstall_image",
+        &req.image_id,
+        removed,
+        "sdk_image",
+    );
+    Ok(Json(
+        serde_json::json!({ "removed": removed, "image_id": req.image_id }),
+    ))
+}
+
 async fn list_keymaps(State(state): State<Arc<DaemonState>>) -> Json<Vec<KeymapProfile>> {
     Json(state.keymaps.read().clone())
 }
@@ -2066,8 +2122,19 @@ async fn ping_handler() -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "ok": true,
         "server_ms": now_ms,
-        "hw_encoder": stream::detect_hw_encoder(),
+        "hw_encoder": stream::cached_hw_encoder(),
     }))
+}
+
+async fn release_inputs_handler(
+    State(state): State<Arc<DaemonState>>,
+    AxumPath(id): AxumPath<Uuid>,
+) -> Json<serde_json::Value> {
+    if let Some(mut grpc) = state.get_or_connect_grpc(id).await {
+        let ok = grpc.release_all_touches().await.is_ok();
+        return Json(serde_json::json!({ "released": ok, "transport": "grpc" }));
+    }
+    Json(serde_json::json!({ "released": false, "transport": "none" }))
 }
 
 async fn stream_instance_rgba(
@@ -2396,7 +2463,7 @@ struct DesktopInputReq {
 fn is_valid_desktop_mouse_action(action: &str) -> bool {
     matches!(
         action,
-        "left_click" | "right_click" | "double_click" | "scroll" | "drag"
+        "move" | "left_click" | "right_click" | "double_click" | "scroll" | "drag"
     )
 }
 
@@ -2739,6 +2806,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/v1/instances/{id}/swipe", post(swipe_instance))
         .route("/api/v1/instances/{id}/key", post(send_key_handler))
         .route("/api/v1/instances/{id}/mouse", post(send_mouse_handler))
+        .route(
+            "/api/v1/instances/{id}/release-inputs",
+            post(release_inputs_handler),
+        )
         .route("/api/v1/instances/{id}/clipboard", post(clipboard_handler))
         .route("/api/v1/instances/{id}/files", post(push_file_handler))
         .route(
@@ -2762,6 +2833,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/v1/link/desktop/input", post(desktop_input_handler))
         .route("/api/v1/images", get(list_images))
         .route("/api/v1/images/install", post(install_image_handler))
+        .route("/api/v1/images/uninstall", post(uninstall_image_handler))
         .route("/api/v1/keymaps", get(list_keymaps).post(save_keymap))
         .route("/api/v1/macros", get(list_macros).post(save_macro))
         .route(
@@ -2792,6 +2864,7 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    stream::warm_hw_encoder_async();
     let addr: SocketAddr = format!("{}:{}", args.bind, args.port).parse()?;
     info!(
         "aetherdroidd listening on http://{} (token stored at {})",
@@ -2901,6 +2974,7 @@ mod tests {
 
     #[test]
     fn desktop_input_strictly_rejects_unknown_mouse_actions() {
+        assert!(is_valid_desktop_mouse_action("move"));
         assert!(is_valid_desktop_mouse_action("left_click"));
         assert!(is_valid_desktop_mouse_action("right_click"));
         assert!(is_valid_desktop_mouse_action("double_click"));
@@ -2909,5 +2983,18 @@ mod tests {
         assert!(!is_valid_desktop_mouse_action("key"));
         assert!(!is_valid_desktop_mouse_action("keys"));
         assert!(!is_valid_desktop_mouse_action("evil_unknown"));
+
+        // P1-01 regression test: paired Controller must NEVER be allowed to uninstall SDK images
+        let ctrl = sample_dev(LinkRole::Controller, vec![], true);
+        assert_eq!(
+            check_link_device_http_auth(
+                &ctrl,
+                &axum::http::Method::POST,
+                "/api/v1/images/uninstall"
+            )
+            .unwrap_err()
+            .0,
+            StatusCode::FORBIDDEN
+        );
     }
 }

@@ -117,6 +117,7 @@ pub struct EmulatorWindowState {
     pub tex: Option<TextureHandle>,
     pub stream_buf: Arc<Mutex<LiveStreamBuffer>>,
     pub stop_flag: Arc<AtomicBool>,
+    pub was_focused: bool,
 }
 
 impl Drop for EmulatorWindowState {
@@ -197,6 +198,7 @@ impl EmulatorWindowState {
             tex: None,
             stream_buf,
             stop_flag,
+            was_focused: true,
         }
     }
 
@@ -226,6 +228,17 @@ impl EmulatorWindowState {
                 action = EmulatorAction::CloseWindow;
                 return;
             }
+            // Automatically release active touches/keys if window loses OS focus (prevents stuck inputs!)
+            let is_focused = vctx.input(|i| i.viewport().focused.unwrap_or(true));
+            if self.was_focused && !is_focused {
+                self.drag_start = None;
+                action = EmulatorAction::ApiPost(
+                    format!("/api/v1/instances/{}/release-inputs", self.instance_id),
+                    None,
+                    String::new(),
+                );
+            }
+            self.was_focused = is_focused;
             if vctx.input(|i| i.key_pressed(egui::Key::F11)) {
                 self.fullscreen = !self.fullscreen;
                 vctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
@@ -259,16 +272,20 @@ impl EmulatorWindowState {
                 (g.fps, g.stream_mode.clone())
             };
 
-            // 1. Single Clean 36px Frameless Title Bar (no duplicate OS chrome!)
+            // 1. Single Clean 36px Frameless Title Bar (quiet bottom hairline, NO 4-sided box!)
             egui::TopBottomPanel::top("emu_top")
                 .exact_height(36.0)
                 .frame(
                     egui::Frame::new()
                         .fill(p.rail)
-                        .stroke(Stroke::new(1.0, p.border))
                         .inner_margin(egui::Margin::symmetric(10, 3)),
                 )
                 .show(vctx, |ui| {
+                    let tr = ui.max_rect();
+                    ui.painter().line_segment(
+                        [Pos2::new(tr.left() - 10.0, tr.bottom() + 3.0), Pos2::new(tr.right() + 10.0, tr.bottom() + 3.0)],
+                        Stroke::new(1.0, p.divider),
+                    );
                     ui.horizontal_centered(|ui| {
                         let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
                         paint_icon(ui.painter(), ir, Icon::BrandA, p.accent);

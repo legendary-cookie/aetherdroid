@@ -144,8 +144,10 @@ fn find_binary(candidates: &[&str]) -> Option<PathBuf> {
     None
 }
 
-/// Official Android SDK system image descriptor (supports AOSP default + Google APIs / Play Store
-/// x86_64 images that ship Google's `libndk_translation` for ARM64/ARMv7 games out of the box).
+/// Official Android SDK system image descriptor across the three AetherDroid Editions:
+/// - **Gaming Edition** (`google_apis_playstore_tablet` / `google_apis_playstore`): Google Play Store + Play Services + ARM64 (`libndk_translation`).
+/// - **Lite Edition** (`default`): Minimal AOSP x86_64 for lowest RAM & background CPU (AFK / automation).
+/// - **Developer Edition** (`google_apis`): Google APIs + ARM64 + full ADB debugging & optional root (`su`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SdkImageSpec {
     pub id: String,
@@ -153,94 +155,229 @@ pub struct SdkImageSpec {
     pub display_name: String,
     pub android_version: String,
     pub api_level: u32,
+    pub edition: String,
+    pub edition_label: String,
     pub tag_id: String,
     pub tag_display: String,
     pub play_store_enabled: bool,
     pub arm64_translation: bool,
+    pub root_capable: bool,
+    pub recommended: bool,
+    pub download_size_mb: u32,
+    pub description: String,
     pub rel_sysdir: String,
     pub installed: bool,
 }
 
 /// Catalog of official AOSP / Google x86_64 system images supported by AetherDroid's user-side bootstrapper.
 pub fn official_sdk_image_catalog(sdk_root: Option<&Path>) -> Vec<SdkImageSpec> {
-    let defs = [
+    #[allow(clippy::type_complexity)]
+    let defs: &[(&str, &str, &str, &str, u32, &str, &str, &str, &str, bool, bool, bool, bool, u32, &str, &str)] = &[
+        // --- GAMING EDITION (Recommended Default — Google Play Store + ARM64) ---
         (
-            "aosp-14-x86_64",
-            "system-images;android-34;default;x86_64",
-            "Android 14 (AOSP Default x86_64)",
-            "14",
-            34u32,
-            "default",
-            "Default Android System Image",
-            false,
-            false,
-            "system-images/android-34/default/x86_64/",
-        ),
-        (
-            "google-14-arm64",
-            "system-images;android-34;google_apis;x86_64",
-            "Android 14 (Google APIs · ARM64 Translation)",
-            "14",
-            34,
-            "google_apis",
-            "Google APIs",
-            false,
-            true,
-            "system-images/android-34/google_apis/x86_64/",
-        ),
-        (
-            "google-play-14-arm64",
-            "system-images;android-34;google_apis_playstore;x86_64",
-            "Android 14 (Google Play · ARM64 Translation)",
-            "14",
-            34,
-            "google_apis_playstore",
-            "Google Play",
-            true,
-            true,
-            "system-images/android-34/google_apis_playstore/x86_64/",
-        ),
-        (
-            "google-15-arm64",
-            "system-images;android-35;google_apis;x86_64",
-            "Android 15 (Google APIs · ARM64 Translation)",
+            "google-play-15-tablet",
+            "system-images;android-35;google_apis_playstore_tablet;x86_64",
+            "Android 15 · Gaming Edition (Tablet)",
             "15",
             35,
-            "google_apis",
-            "Google APIs",
+            "gaming",
+            "Gaming Edition",
+            "google_apis_playstore_tablet",
+            "Google Play Tablet",
+            true,
+            true,
             false,
             true,
-            "system-images/android-35/google_apis/x86_64/",
+            1650,
+            "Recommended. Official Android 15 Tablet image with Google Play Store, Play Services, and ARM64 translation.",
+            "system-images/android-35/google_apis_playstore_tablet/x86_64/",
         ),
         (
             "google-play-15-arm64",
             "system-images;android-35;google_apis_playstore;x86_64",
-            "Android 15 (Google Play · ARM64 Translation)",
+            "Android 15 · Gaming Edition",
             "15",
             35,
+            "gaming",
+            "Gaming Edition",
             "google_apis_playstore",
             "Google Play",
             true,
             true,
+            false,
+            false,
+            1580,
+            "Official Android 15 Google Play Store image with ARM64 translation for mobile games.",
             "system-images/android-35/google_apis_playstore/x86_64/",
         ),
         (
-            "google-16-arm64",
-            "system-images;android-36;google_apis;x86_64",
-            "Android 16 (Google APIs · ARM64 Translation)",
+            "google-play-14-arm64",
+            "system-images;android-34;google_apis_playstore;x86_64",
+            "Android 14 · Gaming Edition",
+            "14",
+            34,
+            "gaming",
+            "Gaming Edition",
+            "google_apis_playstore",
+            "Google Play",
+            true,
+            true,
+            false,
+            false,
+            1480,
+            "Official Android 14 Google Play Store image with broad legacy game compatibility and ARM64 translation.",
+            "system-images/android-34/google_apis_playstore/x86_64/",
+        ),
+        (
+            "google-play-16-tablet",
+            "system-images;android-36;google_apis_playstore_tablet;x86_64",
+            "Android 16 · Gaming Edition (Tablet)",
             "16",
             36,
+            "gaming",
+            "Gaming Edition",
+            "google_apis_playstore_tablet",
+            "Google Play Tablet",
+            true,
+            true,
+            false,
+            false,
+            1720,
+            "Latest Android 16 Tablet image with Google Play Store and ARM64 translation.",
+            "system-images/android-36/google_apis_playstore_tablet/x86_64/",
+        ),
+        // --- LITE EDITION (Minimal AOSP — Lowest RAM / AFK) ---
+        (
+            "aosp-14-x86_64",
+            "system-images;android-34;default;x86_64",
+            "Android 14 · Lite Edition",
+            "14",
+            34,
+            "lite",
+            "Lite Edition",
+            "default",
+            "Default Android System Image",
+            false,
+            false,
+            true,
+            false,
+            1050,
+            "Minimal AOSP image optimized for lowest RAM and background CPU. Google Play apps are not included.",
+            "system-images/android-34/default/x86_64/",
+        ),
+        (
+            "aosp-15-x86_64",
+            "system-images;android-35;default;x86_64",
+            "Android 15 · Lite Edition",
+            "15",
+            35,
+            "lite",
+            "Lite Edition",
+            "default",
+            "Default Android System Image",
+            false,
+            false,
+            true,
+            false,
+            1120,
+            "Minimal Android 15 AOSP image for low-overhead AFK and automation. Google Play apps are not included.",
+            "system-images/android-35/default/x86_64/",
+        ),
+        (
+            "aosp-16-x86_64",
+            "system-images;android-36;default;x86_64",
+            "Android 16 · Lite Edition",
+            "16",
+            36,
+            "lite",
+            "Lite Edition",
+            "default",
+            "Default Android System Image",
+            false,
+            false,
+            true,
+            false,
+            1180,
+            "Minimal Android 16 AOSP image with lowest preinstalled footprint. Google Play apps are not included.",
+            "system-images/android-36/default/x86_64/",
+        ),
+        // --- DEVELOPER EDITION (Google APIs + ARM64 + ADB Root Capable) ---
+        (
+            "google-15-arm64",
+            "system-images;android-35;google_apis;x86_64",
+            "Android 15 · Developer Edition",
+            "15",
+            35,
+            "developer",
+            "Developer Edition",
             "google_apis",
             "Google APIs",
             false,
             true,
+            true,
+            false,
+            1420,
+            "Android 15 with Google APIs, ARM64 translation, ADB debugging, and optional root (no Play Store).",
+            "system-images/android-35/google_apis/x86_64/",
+        ),
+        (
+            "google-14-arm64",
+            "system-images;android-34;google_apis;x86_64",
+            "Android 14 · Developer Edition",
+            "14",
+            34,
+            "developer",
+            "Developer Edition",
+            "google_apis",
+            "Google APIs",
+            false,
+            true,
+            true,
+            false,
+            1360,
+            "Android 14 with Google APIs, ARM64 translation, and full ADB root testing tools.",
+            "system-images/android-34/google_apis/x86_64/",
+        ),
+        (
+            "google-16-arm64",
+            "system-images;android-36;google_apis;x86_64",
+            "Android 16 · Developer Edition",
+            "16",
+            36,
+            "developer",
+            "Developer Edition",
+            "google_apis",
+            "Google APIs",
+            false,
+            true,
+            true,
+            false,
+            1510,
+            "Android 16 with Google APIs, ARM64 translation, and developer debugging capabilities.",
             "system-images/android-36/google_apis/x86_64/",
         ),
     ];
 
-    defs.into_iter()
+    defs.iter()
         .map(
-            |(id, pkg, name, ver, api, tag_id, tag_disp, ps, arm64, rel)| {
+            |&(
+                id,
+                pkg,
+                name,
+                ver,
+                api,
+                edition,
+                edition_label,
+                tag_id,
+                tag_disp,
+                ps,
+                arm64,
+                root_cap,
+                recommended,
+                size_mb,
+                desc,
+                rel,
+            )| {
                 let installed = sdk_root.is_some_and(|r| {
                     let p = r.join(rel.trim_end_matches('/'));
                     p.join("system.img").exists() || p.join("source.properties").exists()
@@ -251,16 +388,39 @@ pub fn official_sdk_image_catalog(sdk_root: Option<&Path>) -> Vec<SdkImageSpec> 
                     display_name: name.into(),
                     android_version: ver.into(),
                     api_level: api,
+                    edition: edition.into(),
+                    edition_label: edition_label.into(),
                     tag_id: tag_id.into(),
                     tag_display: tag_disp.into(),
                     play_store_enabled: ps,
                     arm64_translation: arm64,
+                    root_capable: root_cap,
+                    recommended,
+                    download_size_mb: size_mb,
+                    description: desc.into(),
                     rel_sysdir: rel.into(),
                     installed,
                 }
             },
         )
         .collect()
+}
+
+/// Remove an installed official SDK system image via `sdkmanager --uninstall`.
+pub fn uninstall_sdk_image(sdk_root: &Path, image_id: &str) -> Result<bool> {
+    let catalog = official_sdk_image_catalog(Some(sdk_root));
+    let spec = catalog
+        .into_iter()
+        .find(|s| s.id == image_id || s.sdk_package == image_id)
+        .ok_or_else(|| BackendError::Unavailable(format!("Unknown image id: {image_id}")))?;
+    if !spec.installed {
+        return Ok(false);
+    }
+    let dir = sdk_root.join(spec.rel_sysdir.trim_end_matches('/'));
+    if dir.exists() {
+        fs::remove_dir_all(&dir)?;
+    }
+    Ok(true)
 }
 
 /// Resolve an `image_id` to an installed official SDK image, falling back to any installed image
@@ -1167,7 +1327,10 @@ pub fn install_android_package(
             let mut entry = archive
                 .by_index(i)
                 .map_err(|e| BackendError::Package(e.to_string()))?;
-            let name = entry.name().to_string();
+            let name = entry
+                .name()
+                .map_err(|e| BackendError::Package(e.to_string()))?
+                .to_string();
             if name.to_ascii_lowercase().ends_with(".apk") {
                 let out_path = tmp.path().join(
                     Path::new(&name)
