@@ -846,28 +846,38 @@ impl eframe::App for AetherApp {
 
         if let Some((del_id, del_name)) = self.confirm_delete.clone() {
             let mut close_del = false;
-            egui::Window::new("Confirm Device Deletion")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .fixed_size([420.0, 150.0])
-                .show(ctx, |ui| {
-                    ui.label(RichText::new(format!("Permanently delete \"{del_name}\"?")).strong().size(15.0));
-                    ui.add_space(6.0);
-                    ui.label(RichText::new("This removes the device's CoW disk overlay and snapshots. This cannot be undone.").color(p.muted));
-                    ui.add_space(14.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Cancel").clicked() {
+            egui::Modal::new(egui::Id::new("confirm_delete_modal")).show(ctx, |ui| {
+                ui.set_width(400.0);
+                ui.label(RichText::new("Confirm Device Deletion").strong().size(17.0));
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!("Permanently delete \"{del_name}\"?"))
+                        .strong()
+                        .size(14.0),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "This removes the device's CoW disk overlay and snapshots. This cannot be undone.",
+                    )
+                    .color(p.muted),
+                );
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    if secondary_btn(ui, &p, None, "Cancel").clicked() {
+                        close_del = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if danger_btn(ui, &p, None, "Delete permanently").clicked() {
+                            self.spawn_delete(
+                                format!("/api/v1/instances/{del_id}"),
+                                format!("Deleted {del_name}"),
+                            );
                             close_del = true;
                         }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if danger_btn(ui, &p, None, "Delete permanently").clicked() {
-                                self.spawn_delete(format!("/api/v1/instances/{del_id}"), format!("Deleted {del_name}"));
-                                close_del = true;
-                            }
-                        });
                     });
                 });
+            });
             if close_del {
                 self.confirm_delete = None;
             }
@@ -1073,7 +1083,7 @@ impl AetherApp {
             0.0
         };
         let cpu_frac = if on {
-            (inst.metrics.cpu_percent / 100.0).clamp(0.05, 1.0)
+            (inst.metrics.cpu_percent / 100.0).clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -1547,8 +1557,38 @@ impl AetherApp {
                             });
                             ui.add_space(8.0);
                             if primary_btn(ui, p, None, "Save profile").clicked() {
-                                let bindings: Vec<Value> = self.pins.iter().map(|kp| json!({ "key": kp.label, "action": { "Tap": { "x": kp.x, "y": kp.y } } })).collect();
-                                self.spawn_post("/api/v1/keymaps".into(), Some(json!({ "name": "Gaming Profile", "package_name": null, "bindings": bindings })), "Keymap saved".into());
+                                let bindings: Vec<Value> = self.pins.iter().map(|kp| {
+                                    if kp.is_dpad {
+                                        json!({
+                                            "type": "dpad",
+                                            "up": "W",
+                                            "down": "S",
+                                            "left": "A",
+                                            "right": "D",
+                                            "center": { "x": kp.x, "y": kp.y },
+                                            "radius": 0.12
+                                        })
+                                    } else {
+                                        json!({
+                                            "type": "tap",
+                                            "key": kp.label,
+                                            "pos": { "x": kp.x, "y": kp.y }
+                                        })
+                                    }
+                                }).collect();
+                                self.spawn_post(
+                                    "/api/v1/keymaps".into(),
+                                    Some(json!({
+                                        "name": "Gaming Profile",
+                                        "package_name": null,
+                                        "mouse_sensitivity": 1.0,
+                                        "stick_deadzone": 0.12,
+                                        "vibration_enabled": true,
+                                        "bindings": bindings,
+                                        "gamepad_map": {}
+                                    })),
+                                    "Keymap saved".into(),
+                                );
                                 self.keymap_mode = false;
                             }
                         } else if let Some(inst) = active {
@@ -1624,11 +1664,40 @@ impl AetherApp {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.add(egui::TextEdit::singleline(&mut self.macro_name).desired_width(260.0));
-                    if ui.button("+ Tap").clicked() { self.macro_steps.push(("Tap".into(), "640, 360".into(), 500)); }
-                    if ui.button("+ Wait").clicked() { self.macro_steps.push(("Wait".into(), "2000 ms".into(), 2000)); }
+                    if ui.button("+ Tap").clicked() {
+                        self.macro_steps
+                            .push(("Tap".into(), "640, 360".into(), 500));
+                    }
+                    if ui.button("+ Wait").clicked() {
+                        self.macro_steps
+                            .push(("Wait".into(), "2000 ms".into(), 2000));
+                    }
                     if primary_btn(ui, p, None, "Save macro").clicked() {
-                        let steps: Vec<Value> = self.macro_steps.iter().map(|(_, _, ms)| json!({ "SleepMs": ms })).collect();
-                        self.spawn_post("/api/v1/macros".into(), Some(json!({ "id": uuid::Uuid::new_v4(), "name": self.macro_name, "loop_count": 0, "steps": steps })), format!("Saved macro '{}'", self.macro_name));
+                        let steps: Vec<Value> = self
+                            .macro_steps
+                            .iter()
+                            .map(|(act, det, ms)| {
+                                if act == "Tap" {
+                                    let mut parts =
+                                        det.split(',').filter_map(|s| s.trim().parse::<i32>().ok());
+                                    let x = parts.next().unwrap_or(640);
+                                    let y = parts.next().unwrap_or(360);
+                                    json!({ "op": "tap", "x": x, "y": y })
+                                } else {
+                                    json!({ "op": "wait_ms", "ms": *ms })
+                                }
+                            })
+                            .collect();
+                        self.spawn_post(
+                            "/api/v1/macros".into(),
+                            Some(json!({
+                                "id": uuid::Uuid::new_v4(),
+                                "name": self.macro_name,
+                                "description": "Created in AetherDroid Studio",
+                                "steps": steps
+                            })),
+                            format!("Saved macro '{}'", self.macro_name),
+                        );
                     }
                 });
                 ui.add_space(10.0);

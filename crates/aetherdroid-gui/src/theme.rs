@@ -78,7 +78,7 @@ pub fn palette(mode: ThemeMode, primary: Color32) -> Palette {
             muted: Color32::from_rgb(122, 136, 158),
             primary,
             primary_soft,
-            primary_fg: Color32::WHITE,
+            primary_fg: Color32::from_rgb(11, 13, 18),
             accent,
             accent_soft,
             online,

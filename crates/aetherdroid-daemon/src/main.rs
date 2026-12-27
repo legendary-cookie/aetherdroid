@@ -118,6 +118,7 @@ struct DaemonState {
     keymaps: RwLock<Vec<KeymapProfile>>,
     macros: RwLock<Vec<MacroScript>>,
     plugins: RwLock<Vec<PluginManifest>>,
+    sys: parking_lot::Mutex<System>,
 }
 
 impl DaemonState {
@@ -375,10 +376,59 @@ async fn host_handler(State(state): State<Arc<DaemonState>>) -> Json<serde_json:
     }))
 }
 
+fn measure_process_tree(sys: &System, root_pid: u32, adb_port: u16) -> (f32, f64) {
+    let mut tree_pids = std::collections::HashSet::new();
+    tree_pids.insert(Pid::from_u32(root_pid));
+    // Collect direct & transitive child processes (e.g. emulator.exe -> qemu-system-x86_64.exe)
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (pid, proc_info) in sys.processes() {
+            if !tree_pids.contains(pid) {
+                if let Some(parent) = proc_info.parent() {
+                    if tree_pids.contains(&parent) {
+                        tree_pids.insert(*pid);
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    // Fallback: if emulator.exe detached qemu-system, match by console port (adb_port - 1)
+    if tree_pids.len() == 1 {
+        let console_port = adb_port.saturating_sub(1).to_string();
+        for (pid, proc_info) in sys.processes() {
+            let name = proc_info.name().to_string_lossy().to_ascii_lowercase();
+            if name.contains("qemu-system") {
+                let cmd_has_port = proc_info
+                    .cmd()
+                    .iter()
+                    .any(|arg| arg.to_string_lossy() == console_port);
+                if cmd_has_port {
+                    tree_pids.insert(*pid);
+                }
+            }
+        }
+    }
+    let mut total_cpu = 0.0f32;
+    let mut total_mem = 0u64;
+    for pid in tree_pids {
+        if let Some(p) = sys.process(pid) {
+            total_cpu += p.cpu_usage();
+            total_mem = total_mem.saturating_add(p.memory());
+        }
+    }
+    (total_cpu, total_mem as f64 / (1024.0 * 1024.0))
+}
+
 async fn list_instances(State(state): State<Arc<DaemonState>>) -> Json<Vec<InstanceView>> {
     let instances = state.instances.read();
     let runtimes = state.runtimes.read();
-    let mut sys = System::new();
+    let has_running = runtimes.values().any(|rt| rt.pid().is_some());
+    let mut sys = state.sys.lock();
+    if has_running {
+        sys.refresh_processes(ProcessesToUpdate::All, true);
+    }
 
     let mut out = Vec::with_capacity(instances.len());
     for (id, cfg) in instances.iter() {
@@ -390,11 +440,9 @@ async fn list_instances(State(state): State<Arc<DaemonState>>) -> Json<Vec<Insta
             metrics.last_boot_ms = rt.boot_ms;
             if let Some(pid) = rt.pid() {
                 metrics.pid = Some(pid);
-                sys.refresh_processes(ProcessesToUpdate::Some(&[Pid::from_u32(pid)]), true);
-                if let Some(proc_info) = sys.process(Pid::from_u32(pid)) {
-                    metrics.cpu_percent = proc_info.cpu_usage();
-                    metrics.ram_rss_mb = proc_info.memory() as f64 / (1024.0 * 1024.0);
-                }
+                let (cpu, ram_mb) = measure_process_tree(&sys, pid, cfg.network.adb_host_port);
+                metrics.cpu_percent = cpu;
+                metrics.ram_rss_mb = ram_mb;
             }
         }
         metrics.disk_overlay_mb =
@@ -1621,6 +1669,7 @@ async fn main() -> anyhow::Result<()> {
         keymaps: RwLock::new(vec![KeymapProfile::default_fps_profile()]),
         macros: RwLock::new(Vec::new()),
         plugins: RwLock::new(Vec::new()),
+        sys: parking_lot::Mutex::new(System::new()),
     });
 
     let cors = CorsLayer::new()

@@ -22,6 +22,14 @@ pub fn primary_btn(ui: &mut Ui, p: &Palette, icon: Option<Icon>, label: &str) ->
         p.primary
     };
     ui.painter().rect_filled(rect, CornerRadius::same(9), bg);
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(2.0),
+            CornerRadius::same(11),
+            Stroke::new(2.0, p.accent),
+            egui::StrokeKind::Outside,
+        );
+    }
 
     let mut cx = rect.left() + 14.0;
     if let Some(ic) = icon {
@@ -62,6 +70,14 @@ pub fn secondary_btn(ui: &mut Ui, p: &Palette, icon: Option<Icon>, label: &str) 
         Stroke::new(1.0, border),
         egui::StrokeKind::Inside,
     );
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(2.0),
+            CornerRadius::same(11),
+            Stroke::new(2.0, p.accent),
+            egui::StrokeKind::Outside,
+        );
+    }
 
     let mut cx = rect.left() + 13.0;
     if let Some(ic) = icon {
@@ -86,11 +102,19 @@ pub fn danger_btn(ui: &mut Ui, _p: &Palette, icon: Option<Icon>, label: &str) ->
     let size = Vec2::new((text_w + icon_w + 26.0).max(100.0), 36.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let bg = if resp.hovered() {
-        Color32::from_rgb(239, 68, 68)
+        Color32::from_rgb(153, 27, 27)
     } else {
-        Color32::from_rgb(220, 62, 62)
+        Color32::from_rgb(185, 28, 28)
     };
     ui.painter().rect_filled(rect, CornerRadius::same(9), bg);
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(2.0),
+            CornerRadius::same(11),
+            Stroke::new(2.0, _p.accent),
+            egui::StrokeKind::Outside,
+        );
+    }
     let mut cx = rect.left() + 14.0;
     if let Some(ic) = icon {
         let ir = Rect::from_center_size(Pos2::new(cx + 7.0, rect.center().y), Vec2::splat(15.0));

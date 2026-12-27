@@ -99,6 +99,7 @@ fun AetherLinkApp(
     var showGamepad by remember { mutableStateOf(true) }
     var showToolbar by remember { mutableStateOf(true) }
     var overlayAlpha by remember { mutableStateOf(0.75f) }
+    var streamState by remember { mutableStateOf("Connecting") }
     val scope = rememberCoroutineScope()
 
     val client = remember(hostUrl, token) { AetherLinkClient(hostUrl.trimEnd('/'), token.trim()) }
@@ -135,16 +136,27 @@ fun AetherLinkApp(
         }
     }
 
-    // Live Android Instance streaming loop
+    // Live Android Instance streaming loop with explicit Connecting/Live/Reconnecting states
     LaunchedEffect(activeInstance?.id, token) {
         val inst = activeInstance ?: return@LaunchedEffect
         val c = AetherLinkClient(hostUrl.trimEnd('/'), token.trim())
+        var consecutiveFailures = 0
+        streamState = "Connecting"
         while (activeInstance?.id == inst.id) {
             val t0 = System.currentTimeMillis()
             val bmp = runCatching { c.fetchFrame(inst.id) }.getOrNull()
             if (bmp != null) {
                 liveFrame = bmp
                 frameLatencyMs = System.currentTimeMillis() - t0
+                consecutiveFailures = 0
+                streamState = "Live"
+            } else {
+                consecutiveFailures += 1
+                streamState = if (liveFrame == null) "Connecting" else "Reconnecting"
+                if (consecutiveFailures >= 5) {
+                    liveFrame = null
+                    streamState = "Reconnecting"
+                }
             }
             delay(75)
         }
@@ -169,6 +181,7 @@ fun AetherLinkApp(
                 inst = activeInstance!!,
                 frame = liveFrame,
                 latencyMs = frameLatencyMs,
+                streamState = streamState,
                 showGamepad = showGamepad,
                 showToolbar = showToolbar,
                 overlayAlpha = overlayAlpha,
@@ -745,6 +758,7 @@ private fun ImmersiveStreamScreen(
     inst: RemoteInstance,
     frame: Bitmap?,
     latencyMs: Long,
+    streamState: String,
     showGamepad: Boolean,
     showToolbar: Boolean,
     overlayAlpha: Float,
@@ -767,11 +781,13 @@ private fun ImmersiveStreamScreen(
         val drawH = imgH * scale
         val left = (boxW - drawW) / 2f
         val top = (boxH - drawH) / 2f
-        if (offset.x < left || offset.x > left + drawW || offset.y < top || offset.y > top + drawH) {
+        if (offset.x < left || offset.x >= left + drawW || offset.y < top || offset.y >= top + drawH) {
             return null
         }
-        val gx = (((offset.x - left) / drawW) * inst.width).toInt().coerceIn(0, inst.width)
-        val gy = (((offset.y - top) / drawH) * inst.height).toInt().coerceIn(0, inst.height)
+        val maxX = (inst.width - 1).coerceAtLeast(0)
+        val maxY = (inst.height - 1).coerceAtLeast(0)
+        val gx = (((offset.x - left) / drawW) * inst.width).toInt().coerceIn(0, maxX)
+        val gy = (((offset.y - top) / drawH) * inst.height).toInt().coerceIn(0, maxY)
         return gx to gy
     }
 
@@ -814,11 +830,20 @@ private fun ImmersiveStreamScreen(
                 contentScale = ContentScale.Fit,
             )
         } else {
-            Text("Connecting to ${inst.name}…", color = AetherMuted, modifier = Modifier.align(Alignment.Center))
+            Text(
+                if (streamState == "Reconnecting") "Reconnecting to ${inst.name}…" else "Connecting to ${inst.name}…",
+                color = AetherMuted,
+                modifier = Modifier.align(Alignment.Center),
+            )
         }
 
         // Top Floating Frosted Pill (Stardesk / Remote Gaming reference!)
         if (showToolbar) {
+            val statusColor = when (streamState) {
+                "Live" -> AetherOnline
+                "Reconnecting" -> Color(0xFFFBBF24)
+                else -> AetherMuted
+            }
             Row(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
@@ -827,29 +852,36 @@ private fun ImmersiveStreamScreen(
                     .clip(RoundedCornerShape(24.dp))
                     .background(Color(0xCC161B25))
                     .border(1.dp, AetherBorder, RoundedCornerShape(24.dp))
-                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(AetherOnline))
-                Text("${inst.name} · ${latencyMs}ms", color = AetherText, fontFamily = FontFamily.Monospace, fontSize = 11.5.sp)
-                IconButton(onClick = onToggleGamepad, modifier = Modifier.size(28.dp)) {
-                    Icon(Icons.Rounded.SportsEsports, contentDescription = "Gamepad", tint = if (showGamepad) AetherPrimary else AetherMuted, modifier = Modifier.size(18.dp))
+                Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(statusColor))
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    if (streamState == "Live") "${inst.name} · ${latencyMs}ms" else "${inst.name} · $streamState",
+                    color = AetherText,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.5.sp,
+                )
+                Spacer(Modifier.width(4.dp))
+                IconButton(onClick = onToggleGamepad, modifier = Modifier.size(40.dp)) {
+                    Icon(Icons.Rounded.SportsEsports, contentDescription = "Gamepad", tint = if (showGamepad) AetherPrimary else AetherMuted, modifier = Modifier.size(20.dp))
                 }
-                IconButton(onClick = { onKey(4) }, modifier = Modifier.size(28.dp)) {
-                    Icon(Icons.Rounded.ArrowBack, contentDescription = "Back", tint = AetherText, modifier = Modifier.size(18.dp))
+                IconButton(onClick = { onKey(4) }, modifier = Modifier.size(40.dp)) {
+                    Icon(Icons.Rounded.ArrowBack, contentDescription = "Back", tint = AetherText, modifier = Modifier.size(20.dp))
                 }
-                IconButton(onClick = { onKey(3) }, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Rounded.Home, contentDescription = "Home", tint = AetherText, modifier = Modifier.size(18.dp))
+                IconButton(onClick = { onKey(3) }, modifier = Modifier.size(40.dp)) {
+                    Icon(Icons.Rounded.Home, contentDescription = "Home", tint = AetherText, modifier = Modifier.size(20.dp))
                 }
-                IconButton(onClick = { onKey(187) }, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Rounded.CropSquare, contentDescription = "Recents", tint = AetherText, modifier = Modifier.size(18.dp))
+                IconButton(onClick = { onKey(187) }, modifier = Modifier.size(40.dp)) {
+                    Icon(Icons.Rounded.CropSquare, contentDescription = "Recents", tint = AetherText, modifier = Modifier.size(20.dp))
                 }
-                IconButton(onClick = onToggleToolbar, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Rounded.VisibilityOff, contentDescription = "Hide Toolbar", tint = AetherMuted, modifier = Modifier.size(17.dp))
+                IconButton(onClick = onToggleToolbar, modifier = Modifier.size(40.dp)) {
+                    Icon(Icons.Rounded.VisibilityOff, contentDescription = "Hide Toolbar", tint = AetherMuted, modifier = Modifier.size(19.dp))
                 }
-                IconButton(onClick = onExit, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Rounded.Close, contentDescription = "Exit", tint = Color(0xFFF87171), modifier = Modifier.size(18.dp))
+                IconButton(onClick = onExit, modifier = Modifier.size(40.dp)) {
+                    Icon(Icons.Rounded.Close, contentDescription = "Exit", tint = Color(0xFFF87171), modifier = Modifier.size(20.dp))
                 }
             }
         }
@@ -890,13 +922,13 @@ private fun ImmersiveStreamScreen(
                 }
             }
 
-            // Right A/B/X/Y Diamond Cluster
+            // Right A/B/X/Y Diamond Cluster (48dp touch targets)
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .navigationBarsPadding()
-                    .padding(end = 22.dp, bottom = 26.dp)
-                    .size(124.dp),
+                    .padding(end = 20.dp, bottom = 24.dp)
+                    .size(144.dp),
             ) {
                 PadButton("Y", Alignment.TopCenter, overlayAlpha) { onTap((inst.width * 0.82).toInt(), (inst.height * 0.58).toInt()) }
                 PadButton("X", Alignment.CenterStart, overlayAlpha) { onTap((inst.width * 0.74).toInt(), (inst.height * 0.68).toInt()) }
@@ -927,13 +959,13 @@ private fun BoxScope.PadButton(label: String, align: Alignment, alpha: Float, on
     Box(
         modifier = Modifier
             .align(align)
-            .size(40.dp)
+            .size(48.dp)
             .clip(CircleShape)
             .background(Color(0xFF161B25).copy(alpha = 0.7f * alpha))
             .border(1.5.dp, AetherPrimary.copy(alpha = 0.8f * alpha), CircleShape)
             .clickable { onClick() },
         contentAlignment = Alignment.Center,
     ) {
-        Text(label, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+        Text(label, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
     }
 }
