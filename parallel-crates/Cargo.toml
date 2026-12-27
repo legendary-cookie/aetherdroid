@@ -1,0 +1,48 @@
+[workspace]
+resolver = "2"
+members = [
+    "aetherdroid-contracts",
+    "aetherdroid-gaming",
+    "aetherdroid-catalog",
+    "aetherdroid-agent",
+    "aetherdroid-redroid",
+    "aetherdroid-remote-proto",
+]
+
+[workspace.package]
+version = "0.9.0-parallel.1"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["AetherDroid Parallel Engineering Workstream"]
+
+[workspace.dependencies]
+aetherdroid-core = { path = "../crates/aetherdroid-core" }
+aetherdroid-input = { path = "../crates/aetherdroid-input" }
+aetherdroid-automation = { path = "../crates/aetherdroid-automation" }
+aetherdroid-storage = { path = "../crates/aetherdroid-storage" }
+aetherdroid-governor = { path = "../crates/aetherdroid-governor" }
+aetherdroid-link = { path = "../crates/aetherdroid-link" }
+aetherdroid-security = { path = "../crates/aetherdroid-security" }
+
+anyhow = "1.0"
+thiserror = "2.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+uuid = { version = "1.11", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tokio = { version = "1.43", features = ["full"] }
+sha2 = { version = "0.10" }
+hex = "0.4"
+rand = "0.8"
+sysinfo = "0.33"
+clap = { version = "4.5", features = ["derive"] }
+axum = { version = "0.8", features = ["ws", "json"] }
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+parking_lot = "0.12"
+tempfile = "3.14"
+bytes = "1.9"
