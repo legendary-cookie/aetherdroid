@@ -483,6 +483,57 @@ pub fn adb_gfxinfo(adb_bin: &Path, serial: &str, package: &str) -> Result<serde_
     }))
 }
 
+/// Query actual guest Linux memory utilization (`/proc/meminfo`) to distinguish guest usage vs host RSS.
+pub fn adb_guest_meminfo(adb_bin: &Path, serial: &str) -> Result<serde_json::Value> {
+    let raw = adb_shell_trim(adb_bin, serial, &["cat", "/proc/meminfo"]);
+    let mut map = serde_json::Map::new();
+    for line in raw.lines() {
+        for key in [
+            "MemTotal:",
+            "MemFree:",
+            "MemAvailable:",
+            "Cached:",
+            "SwapTotal:",
+        ] {
+            if let Some(rest) = line.strip_prefix(key) {
+                if let Some(kb) = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    map.insert(
+                        key.trim_end_matches(':').to_string(),
+                        serde_json::json!((kb as f64 / 1024.0).round() as u64),
+                    );
+                }
+            }
+        }
+    }
+    Ok(serde_json::Value::Object(map))
+}
+
+/// Query real Vulkan device properties via `cmd gpu vkjson` (not just static system properties).
+pub fn adb_vulkan_vkjson(adb_bin: &Path, serial: &str) -> Result<serde_json::Value> {
+    let raw = adb_shell_trim(adb_bin, serial, &["cmd", "gpu", "vkjson"]);
+    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) {
+        if let Some(dev) = parsed
+            .get("devices")
+            .and_then(|d| d.as_array())
+            .and_then(|a| a.first())
+        {
+            let props = dev.get("properties");
+            return Ok(serde_json::json!({
+                "vulkan_verified": true,
+                "device_name": props.and_then(|p| p.get("deviceName")),
+                "api_version": props.and_then(|p| p.get("apiVersion")),
+                "driver_version": props.and_then(|p| p.get("driverVersion")),
+                "vendor_id": props.and_then(|p| p.get("vendorID")),
+            }));
+        }
+    }
+    Ok(serde_json::json!({ "vulkan_verified": false, "raw_len": raw.len() }))
+}
+
 /// Build the exact `qemu-system-x86_64` argument vector for a WHPX-accelerated Android instance.
 pub fn build_qemu_whpx_args(
     cfg: &InstanceConfig,

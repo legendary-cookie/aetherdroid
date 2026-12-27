@@ -215,12 +215,26 @@ impl RecoveryWatchdog {
     }
 }
 
-/// Separated multi-process resource profile (Priority 2: Daemon vs VM vs Host).
+/// Scheduling optimization target for automatic multi-instance resource allocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SchedulingGoal {
+    /// Prioritize high FPS and low latency per instance (4 vCPU, 4 GB RAM).
+    MaxPerformance,
+    /// Balance gaming & multi-instance headroom (2–4 vCPU, 2–3 GB RAM).
+    #[default]
+    Balanced,
+    /// Maximize sustainable simultaneous instance count (1–2 vCPU, 1.5–2 GB RAM, headless AFK).
+    MaxDensity,
+}
+
+/// Separated multi-process resource profile (Daemon vs VM vs Host, distinguishing RSS & virtual/commit).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProcessSample {
     pub label: String,
     pub pid: u32,
     pub rss_mb: f64,
+    pub virtual_commit_mb: f64,
     pub cpu_percent: f32,
 }
 
@@ -229,15 +243,26 @@ pub struct SystemProfileSnapshot {
     pub daemon: ProcessSample,
     pub emulator_vms: Vec<ProcessSample>,
     pub total_vm_rss_mb: f64,
+    pub total_vm_commit_mb: f64,
     pub host_total_ram_mb: u64,
     pub host_used_ram_mb: u64,
     pub host_available_ram_mb: u64,
+    pub scheduling_goal: SchedulingGoal,
     pub recommended_per_instance_ram_mb: u32,
     pub recommended_per_instance_vcpus: u32,
+    pub estimated_max_sustainable_instances: usize,
 }
 
 /// Sample separated Daemon, Android VM (`qemu-system-*` / `emulator*`), and Host resource metrics.
 pub fn sample_system_profile(daemon_pid: u32, target_instances: usize) -> SystemProfileSnapshot {
+    sample_system_profile_with_goal(daemon_pid, target_instances, SchedulingGoal::Balanced)
+}
+
+pub fn sample_system_profile_with_goal(
+    daemon_pid: u32,
+    target_instances: usize,
+    goal: SchedulingGoal,
+) -> SystemProfileSnapshot {
     let mut sys = System::new_all();
     sys.refresh_memory();
     sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
@@ -248,26 +273,33 @@ pub fn sample_system_profile(daemon_pid: u32, target_instances: usize) -> System
             label: "aetherdroidd".into(),
             pid: daemon_pid,
             rss_mb: (p.memory() as f64 / (1024.0 * 1024.0) * 100.0).round() / 100.0,
+            virtual_commit_mb: (p.virtual_memory() as f64 / (1024.0 * 1024.0) * 100.0).round()
+                / 100.0,
             cpu_percent: p.cpu_usage(),
         })
         .unwrap_or(ProcessSample {
             label: "aetherdroidd".into(),
             pid: daemon_pid,
             rss_mb: 0.0,
+            virtual_commit_mb: 0.0,
             cpu_percent: 0.0,
         });
 
     let mut emulator_vms = Vec::new();
     let mut total_vm_rss_mb = 0.0;
+    let mut total_vm_commit_mb = 0.0;
     for (pid, p) in sys.processes() {
         let name = p.name().to_string_lossy().to_ascii_lowercase();
         if name.contains("qemu-system") || name.contains("emulator") {
             let rss = (p.memory() as f64 / (1024.0 * 1024.0) * 100.0).round() / 100.0;
+            let vmem = (p.virtual_memory() as f64 / (1024.0 * 1024.0) * 100.0).round() / 100.0;
             total_vm_rss_mb += rss;
+            total_vm_commit_mb += vmem;
             emulator_vms.push(ProcessSample {
                 label: p.name().to_string_lossy().to_string(),
                 pid: pid.as_u32(),
                 rss_mb: rss,
+                virtual_commit_mb: vmem,
                 cpu_percent: p.cpu_usage(),
             });
         }
@@ -277,20 +309,40 @@ pub fn sample_system_profile(daemon_pid: u32, target_instances: usize) -> System
     let avail_mb = sys.available_memory() / (1024 * 1024);
     let used_mb = total_mb.saturating_sub(avail_mb);
     let count = target_instances.max(1) as u64;
-    let usable_for_vms = total_mb.saturating_sub(6144); // Reserve 6 GB for Windows host
-    let rec_ram = ((usable_for_vms / count).clamp(1536, 4096)) as u32;
+    let usable_for_vms = total_mb.saturating_sub(6144);
     let logical = sys.cpus().len().max(2) as u32;
-    let rec_vcpus = ((logical.saturating_sub(2)) / count as u32).clamp(1, 4);
+
+    let (rec_ram, rec_vcpus, est_per_vm_host_mb) = match goal {
+        SchedulingGoal::MaxPerformance => (
+            (usable_for_vms / count).clamp(3072, 6144) as u32,
+            ((logical.saturating_sub(2)) / count as u32).clamp(2, 6),
+            4800u64,
+        ),
+        SchedulingGoal::Balanced => (
+            (usable_for_vms / count).clamp(2048, 4096) as u32,
+            ((logical.saturating_sub(2)) / count as u32).clamp(1, 4),
+            3200u64,
+        ),
+        SchedulingGoal::MaxDensity => (
+            (usable_for_vms / count).clamp(1536, 2048) as u32,
+            ((logical.saturating_sub(2)) / count as u32).clamp(1, 2),
+            2400u64,
+        ),
+    };
+    let max_sustainable = (usable_for_vms / est_per_vm_host_mb).max(1) as usize;
 
     SystemProfileSnapshot {
         daemon,
         emulator_vms,
         total_vm_rss_mb: (total_vm_rss_mb * 100.0).round() / 100.0,
+        total_vm_commit_mb: (total_vm_commit_mb * 100.0).round() / 100.0,
         host_total_ram_mb: total_mb,
         host_used_ram_mb: used_mb,
         host_available_ram_mb: avail_mb,
+        scheduling_goal: goal,
         recommended_per_instance_ram_mb: rec_ram,
         recommended_per_instance_vcpus: rec_vcpus,
+        estimated_max_sustainable_instances: max_sustainable,
     }
 }
 

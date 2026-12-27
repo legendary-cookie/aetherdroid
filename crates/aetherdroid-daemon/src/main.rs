@@ -8,15 +8,15 @@ use aetherdroid_automation::{
     verify_plugin_sandbox, MacroScript, PluginManifest, PluginPermission,
 };
 use aetherdroid_backend::{
-    adb_gfxinfo, adb_gpu_info, adb_push_file, adb_screencap_png, adb_send_key, adb_send_touch,
-    adb_set_clipboard, install_android_package, BackendProbe, RunningAospInstance,
-    RunningQemuInstance,
+    adb_gfxinfo, adb_gpu_info, adb_guest_meminfo, adb_push_file, adb_screencap_png, adb_send_key,
+    adb_send_touch, adb_set_clipboard, adb_vulkan_vkjson, install_android_package, BackendProbe,
+    RunningAospInstance, RunningQemuInstance,
 };
 use aetherdroid_core::{
     BackendKind, GlobalConfig, InstanceConfig, InstanceMetrics, InstanceState, OperatingMode,
     SystemImage,
 };
-use aetherdroid_governor::{sample_system_profile, HostResources};
+use aetherdroid_governor::{sample_system_profile_with_goal, HostResources, SchedulingGoal};
 use aetherdroid_input::{KeymapProfile, TouchEvent};
 use aetherdroid_link::{AetherLinkService, LinkConfig, LinkRole, StreamQualityProfile};
 use aetherdroid_security::{validate_loopback_bind, ApiAuthToken, AuditLogger};
@@ -1027,9 +1027,155 @@ async fn gfxinfo_handler(
     Ok(Json(info))
 }
 
-async fn profiler_handler(State(state): State<Arc<DaemonState>>) -> Json<serde_json::Value> {
+#[derive(Deserialize)]
+struct SyncTouchReq {
+    ids: Vec<Uuid>,
+    event: TouchEvent,
+}
+
+#[derive(Deserialize)]
+struct SyncKeyReq {
+    ids: Vec<Uuid>,
+    keycode: u32,
+}
+
+#[derive(Deserialize)]
+struct ProfilerQuery {
+    goal: Option<SchedulingGoal>,
+}
+
+async fn sync_touch_handler(
+    State(state): State<Arc<DaemonState>>,
+    Json(req): Json<SyncTouchReq>,
+) -> Json<serde_json::Value> {
+    let pairs: Vec<(Uuid, PathBuf, String)> = {
+        let rt = state.runtimes.read();
+        req.ids
+            .iter()
+            .filter_map(|id| {
+                rt.get(id)
+                    .and_then(|r| r.adb_pair())
+                    .map(|(a, s)| (*id, a, s))
+            })
+            .collect()
+    };
+    let mut delivered = 0usize;
+    for (_, adb_bin, serial) in pairs {
+        if adb_send_touch(&adb_bin, &serial, &req.event).is_ok() {
+            delivered += 1;
+        }
+    }
+    Json(serde_json::json!({ "synced": delivered }))
+}
+
+async fn sync_key_handler(
+    State(state): State<Arc<DaemonState>>,
+    Json(req): Json<SyncKeyReq>,
+) -> Json<serde_json::Value> {
+    let pairs: Vec<(Uuid, PathBuf, String)> = {
+        let rt = state.runtimes.read();
+        req.ids
+            .iter()
+            .filter_map(|id| {
+                rt.get(id)
+                    .and_then(|r| r.adb_pair())
+                    .map(|(a, s)| (*id, a, s))
+            })
+            .collect()
+    };
+    let mut delivered = 0usize;
+    for (_, adb_bin, serial) in pairs {
+        if adb_send_key(&adb_bin, &serial, req.keycode).is_ok() {
+            delivered += 1;
+        }
+    }
+    Json(serde_json::json!({ "synced": delivered, "keycode": req.keycode }))
+}
+
+async fn meminfo_handler(
+    State(state): State<Arc<DaemonState>>,
+    AxumPath(id): AxumPath<Uuid>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let pair = state.runtimes.read().get(&id).and_then(|r| r.adb_pair());
+    let Some((adb_bin, serial)) = pair else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "instance not running" })),
+        ));
+    };
+    let info = adb_guest_meminfo(&adb_bin, &serial).map_err(|e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
+    Ok(Json(info))
+}
+
+async fn vulkan_handler(
+    State(state): State<Arc<DaemonState>>,
+    AxumPath(id): AxumPath<Uuid>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let pair = state.runtimes.read().get(&id).and_then(|r| r.adb_pair());
+    let Some((adb_bin, serial)) = pair else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "instance not running" })),
+        ));
+    };
+    let info = adb_vulkan_vkjson(&adb_bin, &serial).map_err(|e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
+    Ok(Json(info))
+}
+
+async fn desktop_info_handler(
+    State(state): State<Arc<DaemonState>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let cfg = state.link.config();
+    if !cfg.enabled || !cfg.full_desktop_mode_authorized {
+        state.audit.record(
+            "api",
+            "desktop_access_denied",
+            "windows_desktop",
+            false,
+            "full desktop mode not authorized",
+        );
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "Full Windows Desktop Mode is disabled by default and requires explicit authorization"
+            })),
+        ));
+    }
+    state.audit.record(
+        "api",
+        "desktop_info",
+        "windows_desktop",
+        true,
+        "authorized desktop query",
+    );
+    Ok(Json(serde_json::json!({
+        "authorized": true,
+        "mode": "full_desktop_mode",
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+    })))
+}
+
+async fn profiler_handler(
+    State(state): State<Arc<DaemonState>>,
+    axum::extract::Query(q): axum::extract::Query<ProfilerQuery>,
+) -> Json<serde_json::Value> {
     let count = state.instances.read().len().max(1);
-    let snap = sample_system_profile(std::process::id(), count);
+    let snap = sample_system_profile_with_goal(
+        std::process::id(),
+        count,
+        q.goal.unwrap_or(SchedulingGoal::Balanced),
+    );
     Json(serde_json::to_value(snap).unwrap())
 }
 
@@ -1193,6 +1339,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/v1/instances/{id}/trim", post(trim_instance))
         .route("/api/v1/instances/{id}/screen.png", get(screen_png))
         .route("/api/v1/instances/{id}/gpu", get(gpu_info))
+        .route("/api/v1/instances/{id}/vulkan", get(vulkan_handler))
+        .route("/api/v1/instances/{id}/meminfo", get(meminfo_handler))
         .route("/api/v1/instances/{id}/gfxinfo/{pkg}", get(gfxinfo_handler))
         .route("/api/v1/instances/{id}/touch", post(send_touch))
         .route("/api/v1/instances/{id}/key", post(send_key_handler))
@@ -1202,7 +1350,10 @@ async fn main() -> anyhow::Result<()> {
             "/api/v1/instances/{id}/install-apk",
             post(install_apk_handler),
         )
+        .route("/api/v1/instances/sync/touch", post(sync_touch_handler))
+        .route("/api/v1/instances/sync/key", post(sync_key_handler))
         .route("/api/v1/instances/batch/stop", post(batch_stop))
+        .route("/api/v1/link/desktop/info", get(desktop_info_handler))
         .route("/api/v1/images", get(list_images))
         .route("/api/v1/keymaps", get(list_keymaps).post(save_keymap))
         .route("/api/v1/macros", get(list_macros).post(save_macro))
