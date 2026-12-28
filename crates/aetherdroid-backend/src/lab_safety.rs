@@ -354,18 +354,10 @@ impl LabCoordinator {
     fn canonical_machine_dir() -> PathBuf {
         #[cfg(windows)]
         {
-            if let Some(pd) = std::env::var_os("ProgramData") {
-                let candidate = PathBuf::from(pd)
-                    .join("AetherDroid")
-                    .join("lab-coordinator");
-                if fs::create_dir_all(&candidate).is_ok() {
-                    return candidate;
-                }
-            }
-            if let Some(la) = std::env::var_os("LOCALAPPDATA") {
-                return PathBuf::from(la)
-                    .join("AetherDroid")
-                    .join("lab-coordinator");
+            // Query OS-authoritative FOLDERID_ProgramData directly via Shell32 (not mutable env
+            // vars!) so all workspaces, sessions, and scripts agree on ONE machine-wide directory.
+            if let Some(pd) = known_folder_program_data() {
+                return pd.join("AetherDroid").join("lab-coordinator");
             }
             PathBuf::from(r"C:\ProgramData\AetherDroid\lab-coordinator")
         }
@@ -411,16 +403,22 @@ impl LabCoordinator {
 
     fn check_emergency_stop_locked(&self) -> Result<()> {
         let flag = self.emergency_stop_path();
-        if flag.exists() {
-            let reason =
-                fs::read_to_string(&flag).unwrap_or_else(|_| "emergency_stop.flag present".into());
-            return Err(BackendError::Unavailable(format!(
-                "Aether Lab Coordinator EMERGENCY STOP active ({}): {}",
-                flag.display(),
-                reason.trim()
-            )));
+        match fs::symlink_metadata(&flag) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Ok(_) => {
+                let reason = fs::read_to_string(&flag)
+                    .unwrap_or_else(|_| "emergency_stop.flag present".into());
+                Err(BackendError::Unavailable(format!(
+                    "Aether Lab Coordinator EMERGENCY STOP active ({}): {}",
+                    flag.display(),
+                    reason.trim()
+                )))
+            }
+            Err(e) => Err(BackendError::Unavailable(format!(
+                "Failed to inspect emergency_stop.flag at {} (fail-closed): {e}",
+                flag.display()
+            ))),
         }
-        Ok(())
     }
 
     /// Validate runtime binary checksums, current daemon checksum, and build metadata.
@@ -491,70 +489,99 @@ impl LabCoordinator {
         };
 
         let policy_path = self.root_dir.join("approved_runtime_checksums.json");
-        if policy_path.is_file() {
-            let raw = fs::read_to_string(&policy_path)?;
-            let approved: ApprovedRuntimeChecksums = serde_json::from_str(&raw).map_err(|e| {
-                BackendError::Unavailable(format!(
-                    "Malformed approved_runtime_checksums.json (fail-closed): {e}"
-                ))
-            })?;
-            if !approved.allowed_vm_sha256.is_empty()
-                && !approved
-                    .allowed_vm_sha256
-                    .iter()
-                    .any(|h| h.eq_ignore_ascii_case(&vm_sha256))
-            {
-                return Err(BackendError::Unavailable(format!(
-                    "Stale or unapproved aether-vm-x86_64.exe SHA-256 `{vm_sha256}` rejected by {}",
-                    policy_path.display()
-                )));
-            }
-            if !approved.allowed_gfxstream_sha256.is_empty() {
-                let Some(ref gsha) = gfxstream_sha256 else {
-                    return Err(BackendError::Unavailable(
-                        "Missing libgfxstream_backend.dll while checksum policy requires it".into(),
-                    ));
-                };
-                if !approved
-                    .allowed_gfxstream_sha256
-                    .iter()
-                    .any(|h| h.eq_ignore_ascii_case(gsha))
+        match fs::symlink_metadata(&policy_path) {
+            Ok(meta) => {
+                if !meta.file_type().is_file() {
+                    return Err(BackendError::Unavailable(format!(
+                        "approved_runtime_checksums.json at {} is not a regular file (fail-closed)",
+                        policy_path.display()
+                    )));
+                }
+                let raw = fs::read_to_string(&policy_path)?;
+                let approved: ApprovedRuntimeChecksums =
+                    serde_json::from_str(&raw).map_err(|e| {
+                        BackendError::Unavailable(format!(
+                            "Malformed approved_runtime_checksums.json (fail-closed): {e}"
+                        ))
+                    })?;
+                if require_approved_checksums
+                    && (approved.allowed_vm_sha256.is_empty()
+                        || approved.allowed_gfxstream_sha256.is_empty())
                 {
                     return Err(BackendError::Unavailable(format!(
-                        "Stale or unapproved libgfxstream_backend.dll SHA-256 `{gsha}` rejected by {}",
+                        "Host-Vulkan launch denied fail-closed: {} must specify non-empty \
+                         allowed_vm_sha256 and allowed_gfxstream_sha256",
+                        policy_path.display()
+                    )));
+                }
+                if !approved.allowed_vm_sha256.is_empty()
+                    && !approved
+                        .allowed_vm_sha256
+                        .iter()
+                        .any(|h| h.eq_ignore_ascii_case(&vm_sha256))
+                {
+                    return Err(BackendError::Unavailable(format!(
+                        "Stale or unapproved aether-vm-x86_64.exe SHA-256 `{vm_sha256}` rejected by {}",
+                        policy_path.display()
+                    )));
+                }
+                if !approved.allowed_gfxstream_sha256.is_empty() {
+                    let Some(ref gsha) = gfxstream_sha256 else {
+                        return Err(BackendError::Unavailable(
+                            "Missing libgfxstream_backend.dll while checksum policy requires it"
+                                .into(),
+                        ));
+                    };
+                    if !approved
+                        .allowed_gfxstream_sha256
+                        .iter()
+                        .any(|h| h.eq_ignore_ascii_case(gsha))
+                    {
+                        return Err(BackendError::Unavailable(format!(
+                            "Stale or unapproved libgfxstream_backend.dll SHA-256 `{gsha}` rejected by {}",
+                            policy_path.display()
+                        )));
+                    }
+                }
+                if approved
+                    .blocked_daemon_sha256
+                    .iter()
+                    .any(|h| h.eq_ignore_ascii_case(&daemon_sha256))
+                {
+                    return Err(BackendError::Unavailable(format!(
+                        "Current executable SHA-256 `{daemon_sha256}` is blocklisted as stale in {}",
+                        policy_path.display()
+                    )));
+                }
+                if let Some(ref min_rev) = approved.min_emulator_revision {
+                    let Some(ref meta) = metadata else {
+                        return Err(BackendError::Unavailable(format!(
+                            "Runtime checksum policy requires emulator_revision >= {min_rev}, \
+                             but BUILD_METADATA.json is missing"
+                        )));
+                    };
+                    if !revision_meets_minimum(&meta.emulator_revision, min_rev) {
+                        return Err(BackendError::Unavailable(format!(
+                            "Stale or malformed emulator_revision `{}` vs required minimum `{min_rev}`",
+                            meta.emulator_revision
+                        )));
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if require_approved_checksums {
+                    return Err(BackendError::Unavailable(format!(
+                        "Host-Vulkan launch denied fail-closed: missing {} runtime checksum allowlist",
                         policy_path.display()
                     )));
                 }
             }
-            if approved
-                .blocked_daemon_sha256
-                .iter()
-                .any(|h| h.eq_ignore_ascii_case(&daemon_sha256))
-            {
+            Err(e) => {
                 return Err(BackendError::Unavailable(format!(
-                    "Current executable SHA-256 `{daemon_sha256}` is blocklisted as stale in {}",
+                    "Failed to inspect {} (fail-closed): {e}",
                     policy_path.display()
                 )));
             }
-            if let Some(ref min_rev) = approved.min_emulator_revision {
-                let Some(ref meta) = metadata else {
-                    return Err(BackendError::Unavailable(format!(
-                        "Runtime checksum policy requires emulator_revision >= {min_rev}, \
-                         but BUILD_METADATA.json is missing"
-                    )));
-                };
-                if !revision_meets_minimum(&meta.emulator_revision, min_rev) {
-                    return Err(BackendError::Unavailable(format!(
-                        "Stale emulator_revision `{}` < required minimum `{min_rev}`",
-                        meta.emulator_revision
-                    )));
-                }
-            }
-        } else if require_approved_checksums {
-            return Err(BackendError::Unavailable(format!(
-                "Host-Vulkan launch denied fail-closed: missing {} runtime checksum allowlist",
-                policy_path.display()
-            )));
         }
 
         Ok(RuntimeIntegrityDigest {
@@ -672,10 +699,11 @@ impl LabCoordinator {
             .any(|l| l.policy_mode == GraphicsPolicyMode::NormalConsumerGaming);
         let active_snapshot = reg.leases.iter().any(|l| l.kind == LeaseKind::Snapshot);
 
-        if req.uses_host_vulkan && active_snapshot {
+        if (req.uses_host_vulkan || req.policy_mode == GraphicsPolicyMode::NormalConsumerGaming)
+            && active_snapshot
+        {
             return deny(
-                "Host-Vulkan VM launch denied while an active snapshot operation holds the lab lock"
-                    .into(),
+                "VM launch denied while an active snapshot operation holds the lab lock".into(),
             );
         }
 
@@ -907,16 +935,28 @@ impl LabCoordinator {
 
     fn load_leases_locked(&self) -> Result<LeaseRegistry> {
         let p = self.leases_path();
-        if !p.is_file() {
-            return Ok(LeaseRegistry::default());
-        }
-        let raw = fs::read_to_string(&p)?;
-        serde_json::from_str(&raw).map_err(|e| {
-            BackendError::Unavailable(format!(
-                "Corrupt active_leases.json at {} (fail-closed): {e}",
+        match fs::symlink_metadata(&p) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(LeaseRegistry::default()),
+            Ok(meta) => {
+                if !meta.file_type().is_file() {
+                    return Err(BackendError::Unavailable(format!(
+                        "active_leases.json at {} is not a regular file (fail-closed)",
+                        p.display()
+                    )));
+                }
+                let raw = fs::read_to_string(&p)?;
+                serde_json::from_str(&raw).map_err(|e| {
+                    BackendError::Unavailable(format!(
+                        "Corrupt active_leases.json at {} (fail-closed): {e}",
+                        p.display()
+                    ))
+                })
+            }
+            Err(e) => Err(BackendError::Unavailable(format!(
+                "Failed to inspect active_leases.json at {} (fail-closed): {e}",
                 p.display()
-            ))
-        })
+            ))),
+        }
     }
 
     fn save_leases_locked(&self, reg: &LeaseRegistry) -> Result<()> {
@@ -992,69 +1032,151 @@ fn atomic_write_file(target: &Path, bytes: &[u8]) -> Result<()> {
     }
 }
 
-/// Kernel-managed cross-process mutex (eliminates stale-lockfile deletion races completely).
+/// Kernel-enforced cross-session exclusive file lock (`LockFileEx` on Windows).
+/// Unlike `Local\` mutexes (session-scoped) or deleted lockfiles (reclamation races), a persistent
+/// `coordinator.lock` file locked via `LockFileEx(LOCKFILE_EXCLUSIVE_LOCK)` enforces strict
+/// machine-wide mutual exclusion across ALL sessions and is automatically released by the OS
+/// kernel if the holder terminates unexpectedly.
 #[cfg(windows)]
 struct CoordinatorMutexGuard {
-    handle: *mut std::ffi::c_void,
+    file: File,
 }
 
 #[cfg(windows)]
 impl CoordinatorMutexGuard {
     fn acquire(root_dir: &Path) -> Result<Self> {
-        use std::os::windows::ffi::OsStrExt;
-        const WAIT_OBJECT_0: u32 = 0x0000_0000;
-        const WAIT_ABANDONED: u32 = 0x0000_0080;
-        const TIMEOUT_MS: u32 = 10_000;
-        type Handle = *mut std::ffi::c_void;
+        use std::os::windows::io::AsRawHandle;
+        const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+        #[repr(C)]
+        struct Overlapped {
+            internal: usize,
+            internal_high: usize,
+            offset: u32,
+            offset_high: u32,
+            event: *mut std::ffi::c_void,
+        }
         extern "system" {
-            fn CreateMutexW(
-                sec_attrs: *const std::ffi::c_void,
-                initial_owner: i32,
-                name: *const u16,
-            ) -> Handle;
-            fn WaitForSingleObject(handle: Handle, timeout_ms: u32) -> u32;
-            fn CloseHandle(handle: Handle) -> i32;
+            fn LockFileEx(
+                file: *mut std::ffi::c_void,
+                flags: u32,
+                reserved: u32,
+                bytes_low: u32,
+                bytes_high: u32,
+                overlapped: *mut Overlapped,
+            ) -> i32;
         }
 
-        let canon = fs::canonicalize(root_dir).unwrap_or_else(|_| root_dir.to_path_buf());
-        let mut hasher = Sha256::new();
-        hasher.update(canon.to_string_lossy().to_ascii_lowercase().as_bytes());
-        let tag = hex::encode(hasher.finalize());
-        let name = format!("Local\\AetherDroidLabCoord_{}", &tag[..16]);
-        let wide: Vec<u16> = std::ffi::OsStr::new(&name)
-            .encode_wide()
-            .chain(Some(0))
-            .collect();
-
-        let h = unsafe { CreateMutexW(std::ptr::null(), 0, wide.as_ptr()) };
-        if h.is_null() {
+        let lock_path = root_dir.join("coordinator.lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        let mut ov = Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: 0,
+            offset_high: 0,
+            event: std::ptr::null_mut(),
+        };
+        let ok = unsafe {
+            LockFileEx(
+                file.as_raw_handle(),
+                LOCKFILE_EXCLUSIVE_LOCK,
+                0,
+                1,
+                0,
+                &mut ov,
+            )
+        };
+        if ok == 0 {
             return Err(BackendError::Io(std::io::Error::last_os_error()));
         }
-        let wait = unsafe { WaitForSingleObject(h, TIMEOUT_MS) };
-        if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
-            unsafe {
-                let _ = CloseHandle(h);
-            }
-            return Err(BackendError::Unavailable(format!(
-                "Timed out waiting on Aether Lab Coordinator kernel mutex `{name}` (status={wait})"
-            )));
-        }
-        Ok(Self { handle: h })
+        Ok(Self { file })
     }
 }
 
 #[cfg(windows)]
 impl Drop for CoordinatorMutexGuard {
     fn drop(&mut self) {
-        type Handle = *mut std::ffi::c_void;
+        use std::os::windows::io::AsRawHandle;
+        #[repr(C)]
+        struct Overlapped {
+            internal: usize,
+            internal_high: usize,
+            offset: u32,
+            offset_high: u32,
+            event: *mut std::ffi::c_void,
+        }
         extern "system" {
-            fn ReleaseMutex(handle: Handle) -> i32;
-            fn CloseHandle(handle: Handle) -> i32;
+            fn UnlockFileEx(
+                file: *mut std::ffi::c_void,
+                reserved: u32,
+                bytes_low: u32,
+                bytes_high: u32,
+                overlapped: *mut Overlapped,
+            ) -> i32;
         }
+        let mut ov = Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: 0,
+            offset_high: 0,
+            event: std::ptr::null_mut(),
+        };
         unsafe {
-            let _ = ReleaseMutex(self.handle);
-            let _ = CloseHandle(self.handle);
+            let _ = UnlockFileEx(self.file.as_raw_handle(), 0, 1, 0, &mut ov);
         }
+    }
+}
+
+#[cfg(windows)]
+fn known_folder_program_data() -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+    // FOLDERID_ProgramData = {62AB5D82-FDC1-4DC3-A9DD-070D1D495D97}
+    const FOLDERID_PROGRAM_DATA: Guid = Guid {
+        data1: 0x62AB_5D82,
+        data2: 0xFDC1,
+        data3: 0x4DC3,
+        data4: [0xA9, 0xDD, 0x07, 0x0D, 0x1D, 0x49, 0x5D, 0x97],
+    };
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHGetKnownFolderPath(
+            rfid: *const Guid,
+            flags: u32,
+            token: *mut std::ffi::c_void,
+            ppsz_path: *mut *mut u16,
+        ) -> i32;
+    }
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoTaskMemFree(pv: *mut std::ffi::c_void);
+    }
+    let mut ptr: *mut u16 = std::ptr::null_mut();
+    let hr =
+        unsafe { SHGetKnownFolderPath(&FOLDERID_PROGRAM_DATA, 0, std::ptr::null_mut(), &mut ptr) };
+    if hr != 0 || ptr.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    unsafe {
+        while *ptr.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(ptr, len);
+        let path = PathBuf::from(OsString::from_wide(slice));
+        CoTaskMemFree(ptr as *mut std::ffi::c_void);
+        Some(path)
     }
 }
 
@@ -1073,19 +1195,23 @@ impl CoordinatorMutexGuard {
 }
 
 fn revision_meets_minimum(actual: &str, minimum: &str) -> bool {
-    let parse_tuple = |s: &str| -> Vec<u64> {
-        s.split('.')
-            .map(|part| {
-                part.chars()
-                    .take_while(|c| c.is_ascii_digit())
-                    .collect::<String>()
-                    .parse::<u64>()
-                    .unwrap_or(0)
-            })
-            .collect()
+    let parse_strict = |s: &str| -> Option<Vec<u64>> {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let mut parts = Vec::new();
+        for seg in trimmed.split('.') {
+            if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            parts.push(seg.parse::<u64>().ok()?);
+        }
+        Some(parts)
     };
-    let a = parse_tuple(actual);
-    let m = parse_tuple(minimum);
+    let (Some(a), Some(m)) = (parse_strict(actual), parse_strict(minimum)) else {
+        return false;
+    };
     let len = a.len().max(m.len());
     for i in 0..len {
         let av = *a.get(i).unwrap_or(&0);
@@ -1253,7 +1379,8 @@ mod tests {
         .unwrap();
         assert!(coord.verify_runtime_integrity(&rt, true).is_err());
 
-        // Matching checksum + satisfied revision passes
+        // Empty gfxstream allowlist fails closed for hardware Vulkan; matching both VM + gfxstream
+        // checksums + satisfied revision passes.
         fs::write(
             coord_dir.path().join("approved_runtime_checksums.json"),
             serde_json::to_string(&ApprovedRuntimeChecksums {
@@ -1264,7 +1391,21 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
+        assert!(coord.verify_runtime_integrity(&rt, true).is_err());
+
+        fs::write(
+            coord_dir.path().join("approved_runtime_checksums.json"),
+            serde_json::to_string(&ApprovedRuntimeChecksums {
+                allowed_vm_sha256: vec![integrity.vm_sha256.clone()],
+                allowed_gfxstream_sha256: vec![integrity.gfxstream_sha256.clone().unwrap()],
+                min_emulator_revision: Some("37.2.10".into()),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
         assert!(coord.verify_runtime_integrity(&rt, true).is_ok());
+        assert!(!revision_meets_minimum("37.2.beta", "37.2.0"));
 
         // Consumer gaming lease blocks concurrent 2nd consumer host-Vulkan VM, blocks SafeSoftwareQa,
         // AND blocks SnapshotLease until released!

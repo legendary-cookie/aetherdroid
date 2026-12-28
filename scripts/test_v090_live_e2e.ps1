@@ -28,9 +28,11 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-# Fail-closed machine-wide Aether Lab Coordinator safety pre-check (non-overridable canonical path)
-$coordDir = Join-Path $env:ProgramData "AetherDroid\lab-coordinator"
-if (-not (Test-Path $coordDir)) { $coordDir = Join-Path $env:LOCALAPPDATA "AetherDroid\lab-coordinator" }
+# Fail-closed machine-wide Aether Lab Coordinator safety pre-check (OS-authoritative ProgramData path)
+$progData = [Environment]::GetFolderPath('CommonApplicationData')
+if (-not $progData) { throw "Could not resolve OS CommonApplicationData (ProgramData) path" }
+$coordDir = Join-Path $progData "AetherDroid\lab-coordinator"
+New-Item -ItemType Directory -Force -Path $coordDir | Out-Null
 $stopFlag = Join-Path $coordDir "emergency_stop.flag"
 if (Test-Path $stopFlag) {
     throw "Aether Lab Coordinator EMERGENCY STOP active ($stopFlag): $((Get-Content $stopFlag -Raw).Trim())"
