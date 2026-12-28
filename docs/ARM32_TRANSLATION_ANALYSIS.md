@@ -16,7 +16,7 @@
    - Digitalis does **not** ship an ARM32→x86 translator (`libberberis_arm.so`), nor does Android 16's 64-bit-only `emu64xa` target build a 32-bit `zygote32` process or 32-bit Bionic/ART runtime.
 3. **Practical impact on the Android ecosystem (2026):**
    - Google Play has mandated 64-bit (`arm64-v8a`) native libraries for all new and updated apps since August 2019 (and Play Games since August 2021); Android 14+ devices (e.g., Pixel 7/8/9, Snapdragon 8 Gen 3/Elite) increasingly run 64-bit-only user spaces.
-   - Across our 89-APK modern F-Droid / open-source test corpus, **0** modern maintained releases were `armeabi-v7a`-only (modern apps ship `arm64-v8a`, `noarch`, or multi-ABI); however, legacy unmaintained APKs (2015–2019) and some older Cocos2d/Unity builds remain `armeabi-v7a`-only and will be rejected by Android 16 PackageManager with `INSTALL_FAILED_NO_MATCHING_ABIS`.
+   - Across our 87-APK modern F-Droid / open-source test corpus (`benchmarks/v09x_compat_results.json`), **0** modern maintained releases were `armeabi-v7a`-only (modern apps ship `arm64-v8a`, `noarch`, or multi-ABI); however, legacy unmaintained APKs (2015–2019) and some older Cocos2d/Unity builds remain `armeabi-v7a`-only and will be rejected by Android 16 PackageManager with `INSTALL_FAILED_NO_MATCHING_ABIS`.
 
 ---
 

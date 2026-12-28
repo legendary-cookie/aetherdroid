@@ -825,135 +825,256 @@ fn file_has_qcow2_magic(path: &Path) -> bool {
     f.read_exact(&mut magic).is_ok() && magic == *b"QFI\xfb"
 }
 
-/// Flatten QCOW2 userdata overlay (or QCOW2-formatted `userdata-qemu.img`) back to a sparse raw
-/// `userdata-qemu.img` so disabling Quickboot never leaves an unbootable cold-boot disk (P1-03).
-/// Returns `Ok(true)` if conversion occurred, `Ok(false)` if already raw, or `Err` (fail closed)
-/// if `qemu-img` is unavailable or conversion fails.
-pub fn flatten_qcow2_userdata_to_raw(avd_dir: &Path, qemu_img: Option<&Path>) -> Result<bool> {
-    let qcow2_overlay = avd_dir.join("userdata-qemu.img.qcow2");
-    let raw_target = avd_dir.join("userdata-qemu.img");
-    let src_qcow2 = if qcow2_overlay.is_file() {
-        qcow2_overlay.clone()
-    } else if raw_target.is_file() && file_has_qcow2_magic(&raw_target) {
-        raw_target.clone()
-    } else {
-        return Ok(false);
+/// Transactional guard for offline Quickboot mode transitions (P1-03 / P2-04).
+/// Retains the raw userdata backup, retiring QCOW2 overlay, and previous generation token until
+/// `commit()` is called AFTER daemon config persistence succeeds; on `rollback()` or uncommitted
+/// `Drop`, restores all prior disk artifacts cleanly.
+pub struct QuickbootTransitionTxn {
+    avd_dir: Option<PathBuf>,
+    raw_target: Option<PathBuf>,
+    bak_raw: Option<PathBuf>,
+    qcow2_overlay: Option<PathBuf>,
+    retiring_qcow2: Option<PathBuf>,
+    prev_userdata_gen: Option<String>,
+    committed: bool,
+}
+
+impl QuickbootTransitionTxn {
+    fn noop() -> Self {
+        Self {
+            avd_dir: None,
+            raw_target: None,
+            bak_raw: None,
+            qcow2_overlay: None,
+            retiring_qcow2: None,
+            prev_userdata_gen: None,
+            committed: true,
+        }
+    }
+
+    /// Finalize the transition after config persistence succeeds by deleting temporary backup files.
+    pub fn commit(mut self) {
+        self.committed = true;
+        if let Some(ref bak) = self.bak_raw {
+            let _ = fs::remove_file(bak);
+        }
+        if let Some(ref ret) = self.retiring_qcow2 {
+            let _ = fs::remove_file(ret);
+        }
+    }
+
+    /// Roll back disk replacement, overlay retirement, and userdata generation on persistence failure.
+    pub fn rollback(mut self) {
+        self.rollback_inner();
+        self.committed = true;
+    }
+
+    fn rollback_inner(&mut self) {
+        if let (Some(ref raw_target), Some(ref bak)) = (&self.raw_target, &self.bak_raw) {
+            if bak.is_file() {
+                if raw_target.is_file() {
+                    #[cfg(windows)]
+                    {
+                        let scratch = raw_target.with_extension("rollback_discard");
+                        if win_job::replace_file_atomic(raw_target, bak, &scratch).is_ok() {
+                            let _ = fs::remove_file(&scratch);
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let _ = fs::rename(bak, raw_target);
+                    }
+                } else {
+                    let _ = fs::rename(bak, raw_target);
+                }
+            }
+        }
+        if let (Some(ref qcow2), Some(ref ret)) = (&self.qcow2_overlay, &self.retiring_qcow2) {
+            if ret.is_file() && !qcow2.exists() {
+                let _ = fs::rename(ret, qcow2);
+            }
+        }
+        if let (Some(ref avd_dir), Some(ref prev_gen)) = (&self.avd_dir, &self.prev_userdata_gen) {
+            let _ = fs::write(avd_dir.join(USERDATA_GEN_FILE), prev_gen);
+        }
+    }
+}
+
+impl Drop for QuickbootTransitionTxn {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.rollback_inner();
+        }
+    }
+}
+
+/// Begin a recoverable offline Quickboot mode transition (P1-03 / P2-04).
+/// Invalidates any existing RAM snapshots, prepares atomic QCOW2 -> sparse raw flattening when
+/// disabling Quickboot (retaining backups until `commit()`), and advances userdata generation.
+pub fn begin_quickboot_mode_transition(
+    instance_dir: &Path,
+    enable_quickboot: bool,
+    qemu_img: Option<&Path>,
+) -> Result<QuickbootTransitionTxn> {
+    let avd_root = instance_dir.join("avd");
+    let Some(avd_dir) = find_avd_dir(&avd_root) else {
+        return Ok(QuickbootTransitionTxn::noop());
+    };
+    recover_interrupted_userdata_restore(&avd_dir)?;
+    let prev_gen = fs::read_to_string(avd_dir.join(USERDATA_GEN_FILE)).ok();
+
+    // Always invalidate prior RAM snapshots before modifying userdata format or generation.
+    remove_or_quarantine_dir(&avd_dir.join("snapshots").join("default_boot"))?;
+    let fp_path = avd_dir.join(QUICKBOOT_FINGERPRINT_FILE);
+    if fp_path.exists() {
+        fs::remove_file(&fp_path)?;
+    }
+    let sentinel_path = avd_dir.join(QUICKBOOT_SENTINEL_FILE);
+    if sentinel_path.exists() {
+        fs::remove_file(&sentinel_path)?;
+    }
+
+    let mut txn = QuickbootTransitionTxn {
+        avd_dir: Some(avd_dir.clone()),
+        raw_target: None,
+        bak_raw: None,
+        qcow2_overlay: None,
+        retiring_qcow2: None,
+        prev_userdata_gen: prev_gen,
+        committed: false,
     };
 
-    let qimg = qemu_img.filter(|p| p.is_file()).ok_or_else(|| {
-        BackendError::Unavailable(
-            "cannot disable Quickboot while QCOW2 userdata exists without aether-qemu-img to flatten the backing chain".into(),
-        )
-    })?;
+    if !enable_quickboot {
+        let qcow2_overlay = avd_dir.join("userdata-qemu.img.qcow2");
+        let raw_target = avd_dir.join("userdata-qemu.img");
+        let src_qcow2 = if qcow2_overlay.is_file() {
+            Some(qcow2_overlay.clone())
+        } else if raw_target.is_file() && file_has_qcow2_magic(&raw_target) {
+            Some(raw_target.clone())
+        } else {
+            None
+        };
 
-    let src_str = src_qcow2.to_string_lossy();
-    let src_clean = src_str.strip_prefix(r"\\?\").unwrap_or(&src_str);
-    let info_out = Command::new(qimg)
-        .args(["info", "--output=json", src_clean])
-        .stdin(Stdio::null())
-        .output()?;
-    if !info_out.status.success() {
-        return Err(BackendError::Unavailable(format!(
-            "qemu-img info failed while flattening QCOW2 userdata: {}",
-            String::from_utf8_lossy(&info_out.stderr).trim()
-        )));
-    }
-    let virt_size = serde_json::from_slice::<serde_json::Value>(&info_out.stdout)
-        .ok()
-        .and_then(|v| v.get("virtual-size").and_then(|n| n.as_u64()))
-        .filter(|&sz| sz > 0)
-        .ok_or_else(|| {
-            BackendError::Unavailable(
-                "qemu-img info did not report a positive virtual-size for QCOW2 userdata".into(),
-            )
-        })?;
+        if let Some(src_qcow2) = src_qcow2 {
+            let qimg = qemu_img.filter(|p| p.is_file()).ok_or_else(|| {
+                BackendError::Unavailable(
+                    "cannot disable Quickboot while QCOW2 userdata exists without aether-qemu-img to flatten the backing chain".into(),
+                )
+            })?;
 
-    let tmp_raw = avd_dir.join(format!(".userdata.flatten.{}.tmp", Uuid::new_v4().simple()));
-    let bak_raw = avd_dir.join(format!(".userdata.backup.{}.bak", Uuid::new_v4().simple()));
-    let f = fs::File::create(&tmp_raw)?;
-    #[cfg(windows)]
-    if let Err(e) = win_job::set_file_sparse(f.as_raw_handle()) {
-        drop(f);
-        let _ = fs::remove_file(&tmp_raw);
-        return Err(BackendError::Unavailable(format!(
-            "failed to enable NTFS sparse attribute on flattened raw userdata: {e}"
-        )));
-    }
-    if let Err(e) = f.set_len(virt_size) {
-        drop(f);
-        let _ = fs::remove_file(&tmp_raw);
-        return Err(BackendError::Io(e));
-    }
-    drop(f);
-
-    let tmp_str = tmp_raw.to_string_lossy();
-    let tmp_clean = tmp_str.strip_prefix(r"\\?\").unwrap_or(&tmp_str);
-    let conv = Command::new(qimg)
-        .args([
-            "convert", "-n", "-f", "qcow2", "-O", "raw", src_clean, tmp_clean,
-        ])
-        .stdin(Stdio::null())
-        .output()?;
-    if !conv.status.success() || !tmp_raw.is_file() {
-        let _ = fs::remove_file(&tmp_raw);
-        return Err(BackendError::Unavailable(format!(
-            "qemu-img convert failed while flattening QCOW2 userdata: {}",
-            String::from_utf8_lossy(&conv.stderr).trim()
-        )));
-    }
-
-    if raw_target.is_file() {
-        #[cfg(windows)]
-        {
-            if let Err(e) = win_job::replace_file_atomic(&raw_target, &tmp_raw, &bak_raw) {
-                if !raw_target.is_file() && bak_raw.is_file() {
-                    let _ = fs::rename(&bak_raw, &raw_target);
-                }
-                let _ = fs::remove_file(&tmp_raw);
+            let src_str = src_qcow2.to_string_lossy();
+            let src_clean = src_str.strip_prefix(r"\\?\").unwrap_or(&src_str);
+            let info_out = Command::new(qimg)
+                .args(["info", "--output=json", src_clean])
+                .stdin(Stdio::null())
+                .output()?;
+            if !info_out.status.success() {
                 return Err(BackendError::Unavailable(format!(
-                    "atomic ReplaceFileW failed while flattening QCOW2 userdata: {e}"
+                    "qemu-img info failed while flattening QCOW2 userdata: {}",
+                    String::from_utf8_lossy(&info_out.stderr).trim()
                 )));
             }
-            let _ = fs::remove_file(&bak_raw);
-        }
-        #[cfg(not(windows))]
-        {
-            fs::rename(&raw_target, &bak_raw)?;
-            if let Err(e) = fs::rename(&tmp_raw, &raw_target) {
-                let _ = fs::rename(&bak_raw, &raw_target);
+            let virt_size = serde_json::from_slice::<serde_json::Value>(&info_out.stdout)
+                .ok()
+                .and_then(|v| v.get("virtual-size").and_then(|n| n.as_u64()))
+                .filter(|&sz| sz > 0)
+                .ok_or_else(|| {
+                    BackendError::Unavailable(
+                        "qemu-img info did not report a positive virtual-size for QCOW2 userdata"
+                            .into(),
+                    )
+                })?;
+
+            let tmp_raw =
+                avd_dir.join(format!(".userdata.flatten.{}.tmp", Uuid::new_v4().simple()));
+            let bak_raw = avd_dir.join(format!(".userdata.backup.{}.bak", Uuid::new_v4().simple()));
+            let f = fs::File::create(&tmp_raw)?;
+            #[cfg(windows)]
+            if let Err(e) = win_job::set_file_sparse(f.as_raw_handle()) {
+                drop(f);
+                let _ = fs::remove_file(&tmp_raw);
+                return Err(BackendError::Unavailable(format!(
+                    "failed to enable NTFS sparse attribute on flattened raw userdata: {e}"
+                )));
+            }
+            if let Err(e) = f.set_len(virt_size) {
+                drop(f);
                 let _ = fs::remove_file(&tmp_raw);
                 return Err(BackendError::Io(e));
             }
-            let _ = fs::remove_file(&bak_raw);
+            drop(f);
+
+            let tmp_str = tmp_raw.to_string_lossy();
+            let tmp_clean = tmp_str.strip_prefix(r"\\?\").unwrap_or(&tmp_str);
+            let conv = Command::new(qimg)
+                .args([
+                    "convert", "-n", "-f", "qcow2", "-O", "raw", src_clean, tmp_clean,
+                ])
+                .stdin(Stdio::null())
+                .output()?;
+            if !conv.status.success() || !tmp_raw.is_file() {
+                let _ = fs::remove_file(&tmp_raw);
+                return Err(BackendError::Unavailable(format!(
+                    "qemu-img convert failed while flattening QCOW2 userdata: {}",
+                    String::from_utf8_lossy(&conv.stderr).trim()
+                )));
+            }
+
+            // Atomically swap raw target while PRESERVING `bak_raw` until `txn.commit()`.
+            if raw_target.is_file() {
+                #[cfg(windows)]
+                {
+                    if let Err(e) = win_job::replace_file_atomic(&raw_target, &tmp_raw, &bak_raw) {
+                        if !raw_target.is_file() && bak_raw.is_file() {
+                            let _ = fs::rename(&bak_raw, &raw_target);
+                        }
+                        let _ = fs::remove_file(&tmp_raw);
+                        return Err(BackendError::Unavailable(format!(
+                            "atomic ReplaceFileW failed while flattening QCOW2 userdata: {e}"
+                        )));
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    fs::rename(&raw_target, &bak_raw)?;
+                    if let Err(e) = fs::rename(&tmp_raw, &raw_target) {
+                        let _ = fs::rename(&bak_raw, &raw_target);
+                        let _ = fs::remove_file(&tmp_raw);
+                        return Err(BackendError::Io(e));
+                    }
+                }
+                txn.raw_target = Some(raw_target.clone());
+                txn.bak_raw = Some(bak_raw);
+            } else {
+                fs::rename(&tmp_raw, &raw_target)?;
+                txn.raw_target = Some(raw_target.clone());
+            }
+
+            // Retire QCOW2 overlay via reversible rename rather than immediate delete!
+            if qcow2_overlay.is_file() {
+                let retiring = avd_dir.join(format!(
+                    ".userdata.qcow2.retiring.{}",
+                    Uuid::new_v4().simple()
+                ));
+                fs::rename(&qcow2_overlay, &retiring)?;
+                txn.qcow2_overlay = Some(qcow2_overlay);
+                txn.retiring_qcow2 = Some(retiring);
+            }
         }
-    } else {
-        fs::rename(&tmp_raw, &raw_target)?;
     }
 
-    if qcow2_overlay.is_file() {
-        fs::remove_file(&qcow2_overlay)?;
-    }
-    let _ = bump_userdata_generation(avd_dir)?;
-    Ok(true)
+    let _ = bump_userdata_generation(&avd_dir)?;
+    Ok(txn)
 }
 
-/// Explicit offline Quickboot mode transition handler (P1-03):
-/// Invalidates any existing Quickboot RAM snapshot and advances userdata generation on every
-/// transition, and transactionally flattens QCOW2 userdata back to raw when disabling Quickboot.
+/// Convenience helper for standalone offline Quickboot mode transitions (flattens & commits).
 pub fn transition_quickboot_mode(
     instance_dir: &Path,
     enable_quickboot: bool,
     qemu_img: Option<&Path>,
 ) -> Result<()> {
-    let avd_root = instance_dir.join("avd");
-    let Some(avd_dir) = find_avd_dir(&avd_root) else {
-        return Ok(());
-    };
-    recover_interrupted_userdata_restore(&avd_dir)?;
-    invalidate_quickboot_snapshots(&avd_dir)?;
-    if !enable_quickboot {
-        let _ = flatten_qcow2_userdata_to_raw(&avd_dir, qemu_img)?;
-    }
+    let txn = begin_quickboot_mode_transition(instance_dir, enable_quickboot, qemu_img)?;
+    txn.commit();
     Ok(())
 }
 
@@ -1042,15 +1163,22 @@ pub fn prepare_quickboot_state(avd_dir: &Path, expected_fp: &str) -> Result<bool
 
 /// Evaluate shutdown evidence and either commit Quickboot snapshot eligibility or invalidate/clean
 /// partial snapshot artifacts while keeping the crash sentinel armed (P1-01).
+/// Fails closed if:
+/// - graceful shutdown was not cleanly confirmed (`!graceful_requested`),
+/// - the VM exited abnormally or non-zero,
+/// - `log_path` is unreadable, invalid UTF-8, or contains snapshot save failure messages, or
+/// - `snapshots/default_boot/snapshot.pb` is missing, empty, or identical to the pre-launch digest
+///   (proving no fresh RAM snapshot was written during this session).
 pub fn finalize_quickboot_on_stop(
     avd_dir: &Path,
     log_path: &Path,
     expected_fp: Option<&str>,
+    pre_launch_pb_sha256: Option<&str>,
     exit_status: Option<std::process::ExitStatus>,
     graceful_requested: bool,
-) -> QuickbootStopOutcome {
+) -> Result<QuickbootStopOutcome> {
     let Some(fp) = expected_fp else {
-        return QuickbootStopOutcome::ColdShutdown;
+        return Ok(QuickbootStopOutcome::ColdShutdown);
     };
 
     let default_snap_dir = avd_dir.join("snapshots").join("default_boot");
@@ -1058,29 +1186,41 @@ pub fn finalize_quickboot_on_stop(
     let fp_path = avd_dir.join(QUICKBOOT_FINGERPRINT_FILE);
     let sentinel_path = avd_dir.join(QUICKBOOT_SENTINEL_FILE);
 
-    let log_txt = fs::read_to_string(log_path).unwrap_or_default();
-    let log_reported_save_failure = log_txt.contains("unable to save default_boot")
-        || log_txt.contains("Quickboot save failed")
-        || log_txt.contains("Unable to save snapshot");
-    let pb_ready = snap_pb.is_file() && fs::metadata(&snap_pb).is_ok_and(|m| m.len() > 0);
+    // Require readable UTF-8 current-session log; unreadable/corrupt logs fail closed (P1-01).
+    let log_readable_and_clean = fs::read(log_path)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .is_some_and(|log_txt| {
+            !log_txt.contains("unable to save default_boot")
+                && !log_txt.contains("Quickboot save failed")
+                && !log_txt.contains("Unable to save snapshot")
+        });
+
+    // Require fresh, non-empty snapshot.pb whose digest differs from any preserved pre-launch copy (P1-01).
+    let pb_fresh = snap_pb.is_file()
+        && fs::metadata(&snap_pb).is_ok_and(|m| m.len() > 0)
+        && sha256_file_hex(&snap_pb)
+            .ok()
+            .is_some_and(|cur_sha| pre_launch_pb_sha256 != Some(cur_sha.as_str()));
+
     let clean_exit = graceful_requested && exit_status.is_some_and(|s| s.success());
 
-    if clean_exit
-        && pb_ready
-        && !log_reported_save_failure
-        && fs::write(&fp_path, fp).is_ok()
-        && fs::remove_file(&sentinel_path).is_ok()
-    {
-        return QuickbootStopOutcome::QuickbootSaved;
+    if clean_exit && pb_fresh && log_readable_and_clean {
+        fs::write(&fp_path, fp)?;
+        if sentinel_path.exists() {
+            fs::remove_file(&sentinel_path)?;
+        }
+        return Ok(QuickbootStopOutcome::QuickbootSaved);
     }
 
-    // Abnormal exit, timeout, forced kill, or missing/failed snapshot save:
-    // erase/quarantine partial snapshot directory (including any orphaned ram.img), remove
-    // eligibility metadata, and KEEP the sentinel on disk so the next boot forces cold boot.
-    let _ = remove_or_quarantine_dir(&default_snap_dir);
-    let _ = fs::remove_file(&fp_path);
-    let _ = fs::write(&sentinel_path, "invalidated_unclean_or_save_failed");
-    QuickbootStopOutcome::QuickbootInvalidated
+    // Abnormal exit, failed ADB shutdown, timeout, forced kill, unreadable log, or stale/failed snapshot:
+    // fail-closed erase/quarantine partial snapshot directory, remove eligibility, and keep sentinel armed.
+    remove_or_quarantine_dir(&default_snap_dir)?;
+    if fp_path.exists() {
+        fs::remove_file(&fp_path)?;
+    }
+    fs::write(&sentinel_path, "invalidated_unclean_or_save_failed")?;
+    Ok(QuickbootStopOutcome::QuickbootInvalidated)
 }
 
 /// Live handle to a running source-built `aether-vm-x86_64.exe` instance.
@@ -1101,6 +1241,7 @@ pub struct RunningAetherInstance {
     pub log_path: PathBuf,
     pub quickboot_enabled: bool,
     pub quickboot_fingerprint: Option<String>,
+    pub pre_launch_snapshot_pb_sha256: Option<String>,
     pub last_stop_outcome: QuickbootStopOutcome,
 }
 
@@ -1294,31 +1435,42 @@ impl RunningAetherInstance {
             features.push_str(extra);
         }
 
-        let (quickboot_preserved, quickboot_fingerprint) = if cfg.quickboot_enabled {
-            let fp = compute_quickboot_fingerprint(
-                rt,
-                image_dir,
-                &avd_dir,
-                cfg,
-                edition,
-                gpu_mode,
-                encrypt_userdata,
-                &features,
-            )?;
-            let preserved = prepare_quickboot_state(&avd_dir, &fp)?;
-            (preserved, Some(fp))
-        } else {
-            // Cold-boot mode: invalidate any prior Quickboot RAM snapshots and transactionally
-            // flatten any leftover QCOW2 userdata overlay back to raw so cold boot succeeds cleanly (P1-03).
-            if avd_dir.join("snapshots").join("default_boot").exists()
-                || avd_dir.join(QUICKBOOT_FINGERPRINT_FILE).exists()
-                || avd_dir.join(QUICKBOOT_SENTINEL_FILE).exists()
-            {
-                invalidate_quickboot_snapshots(&avd_dir)?;
-            }
-            let _ = flatten_qcow2_userdata_to_raw(&avd_dir, rt.qemu_img.as_deref())?;
-            (false, None)
-        };
+        let (quickboot_preserved, quickboot_fingerprint, pre_launch_snapshot_pb_sha256) =
+            if cfg.quickboot_enabled {
+                let fp = compute_quickboot_fingerprint(
+                    rt,
+                    image_dir,
+                    &avd_dir,
+                    cfg,
+                    edition,
+                    gpu_mode,
+                    encrypt_userdata,
+                    &features,
+                )?;
+                let preserved = prepare_quickboot_state(&avd_dir, &fp)?;
+                let snap_pb = avd_dir
+                    .join("snapshots")
+                    .join("default_boot")
+                    .join("snapshot.pb");
+                let pre_pb_sha = if preserved && snap_pb.is_file() {
+                    sha256_file_hex(&snap_pb).ok()
+                } else {
+                    None
+                };
+                (preserved, Some(fp), pre_pb_sha)
+            } else {
+                // Cold-boot mode: invalidate any prior Quickboot RAM snapshots and transactionally
+                // flatten any leftover QCOW2 userdata overlay back to raw so cold boot succeeds cleanly (P1-03).
+                let has_qb_state = avd_dir.join("snapshots").join("default_boot").exists()
+                    || avd_dir.join(QUICKBOOT_FINGERPRINT_FILE).exists()
+                    || avd_dir.join(QUICKBOOT_SENTINEL_FILE).exists()
+                    || avd_dir.join("userdata-qemu.img.qcow2").is_file()
+                    || file_has_qcow2_magic(&avd_dir.join("userdata-qemu.img"));
+                if has_qb_state {
+                    transition_quickboot_mode(instance_dir, false, rt.qemu_img.as_deref())?;
+                }
+                (false, None, None)
+            };
 
         let mut args: Vec<String> = vec![
             "-avd".into(),
@@ -1469,6 +1621,7 @@ impl RunningAetherInstance {
             log_path,
             quickboot_enabled: cfg.quickboot_enabled,
             quickboot_fingerprint,
+            pre_launch_snapshot_pb_sha256,
             last_stop_outcome: QuickbootStopOutcome::ColdShutdown,
         })
     }
@@ -1483,8 +1636,8 @@ impl RunningAetherInstance {
     }
 
     /// Bounded graceful shutdown (3s ADB emu kill -> wait up to 4s/14s -> hard Job Object / kill termination).
-    /// Requires positive graceful exit (`status.success()`), non-empty `snapshot.pb`, and clean VM log
-    /// before committing Quickboot eligibility; abnormal/pre-existing exits always keep the crash sentinel (P1-01).
+    /// Requires confirmed ADB shutdown success, `status.success()`, fresh `snapshot.pb`, and readable clean
+    /// VM log before committing Quickboot eligibility; abnormal/ambiguous stops fail closed (P1-01).
     pub fn stop(&mut self) -> Result<()> {
         // Check whether VM already exited/crashed BEFORE graceful shutdown was even requested (P1-01).
         if let Ok(Some(pre_status)) = self.child.try_wait() {
@@ -1492,12 +1645,14 @@ impl RunningAetherInstance {
                 &self.avd_dir,
                 &self.log_path,
                 self.quickboot_fingerprint.as_deref(),
+                self.pre_launch_snapshot_pb_sha256.as_deref(),
                 Some(pre_status),
                 false,
-            );
+            )?;
             return Ok(());
         }
 
+        let mut adb_kill_ok = false;
         if let Ok(mut adb_child) = Command::new(&self.adb_bin)
             .args(["-s", &self.adb_serial, "emu", "kill"])
             .stdin(Stdio::null())
@@ -1507,12 +1662,15 @@ impl RunningAetherInstance {
         {
             let deadline = Instant::now() + Duration::from_secs(3);
             while Instant::now() < deadline {
-                if matches!(adb_child.try_wait(), Ok(Some(_))) {
+                if let Ok(Some(st)) = adb_child.try_wait() {
+                    adb_kill_ok = st.success();
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
-            let _ = adb_child.kill();
+            if !adb_kill_ok {
+                let _ = adb_child.kill();
+            }
             let _ = adb_child.wait();
         }
 
@@ -1525,9 +1683,10 @@ impl RunningAetherInstance {
                     &self.avd_dir,
                     &self.log_path,
                     self.quickboot_fingerprint.as_deref(),
+                    self.pre_launch_snapshot_pb_sha256.as_deref(),
                     Some(status),
-                    true,
-                );
+                    adb_kill_ok,
+                )?;
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -1545,9 +1704,10 @@ impl RunningAetherInstance {
                     &self.avd_dir,
                     &self.log_path,
                     self.quickboot_fingerprint.as_deref(),
+                    self.pre_launch_snapshot_pb_sha256.as_deref(),
                     None,
                     false,
-                );
+                )?;
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -1559,9 +1719,10 @@ impl RunningAetherInstance {
                     &self.avd_dir,
                     &self.log_path,
                     self.quickboot_fingerprint.as_deref(),
+                    self.pre_launch_snapshot_pb_sha256.as_deref(),
                     None,
                     false,
-                );
+                )?;
                 Ok(())
             }
             Ok(None) => {
@@ -2398,7 +2559,15 @@ mod tests {
             .status()
             .unwrap();
         assert_eq!(
-            finalize_quickboot_on_stop(&avd, &log_path, Some("v2:fp1"), Some(ok_status), true),
+            finalize_quickboot_on_stop(
+                &avd,
+                &log_path,
+                Some("v2:fp1"),
+                None,
+                Some(ok_status),
+                true
+            )
+            .unwrap(),
             QuickbootStopOutcome::QuickbootInvalidated
         );
         assert!(
@@ -2411,27 +2580,96 @@ mod tests {
         );
         assert!(!avd.join(QUICKBOOT_FINGERPRINT_FILE).exists());
 
+        // Missing/unreadable log MUST fail closed even with fresh snapshot.pb and exit 0 (P1-01).
+        fs::create_dir_all(&snap).unwrap();
+        fs::write(snap.join("snapshot.pb"), b"fresh-pb").unwrap();
+        let missing_log = tmp.join("nonexistent-vm.log");
+        assert_eq!(
+            finalize_quickboot_on_stop(
+                &avd,
+                &missing_log,
+                Some("v2:fp1"),
+                None,
+                Some(ok_status),
+                true
+            )
+            .unwrap(),
+            QuickbootStopOutcome::QuickbootInvalidated
+        );
+        assert!(!snap.exists());
+
+        // Unchanged/stale snapshot.pb digest matching pre-launch digest MUST fail closed (P1-01).
+        fs::create_dir_all(&snap).unwrap();
+        fs::write(snap.join("snapshot.pb"), b"stale-prev-session-pb").unwrap();
+        fs::write(&log_path, "clean log").unwrap();
+        let stale_sha = sha256_file_hex(&snap.join("snapshot.pb")).unwrap();
+        assert_eq!(
+            finalize_quickboot_on_stop(
+                &avd,
+                &log_path,
+                Some("v2:fp1"),
+                Some(&stale_sha),
+                Some(ok_status),
+                true
+            )
+            .unwrap(),
+            QuickbootStopOutcome::QuickbootInvalidated
+        );
+        assert!(!snap.exists());
+
+        // Failed graceful ADB shutdown (`graceful_requested = false`) MUST fail closed even with exit 0 (P1-01).
+        fs::create_dir_all(&snap).unwrap();
+        fs::write(snap.join("snapshot.pb"), b"new-pb-unconfirmed").unwrap();
+        assert_eq!(
+            finalize_quickboot_on_stop(
+                &avd,
+                &log_path,
+                Some("v2:fp1"),
+                None,
+                Some(ok_status),
+                false
+            )
+            .unwrap(),
+            QuickbootStopOutcome::QuickbootInvalidated
+        );
+        assert!(!snap.exists());
+
         // Simulate abnormal/non-zero VM exit EVEN if snapshot.pb happened to exist -> invalidated (P1-01)
         fs::create_dir_all(&snap).unwrap();
         fs::write(snap.join("snapshot.pb"), b"pb-bytes").unwrap();
-        fs::write(&log_path, "clean log").unwrap();
         let err_status = Command::new("cmd.exe")
             .args(["/C", "exit", "1"])
             .status()
             .unwrap();
         assert_eq!(
-            finalize_quickboot_on_stop(&avd, &log_path, Some("v2:fp1"), Some(err_status), true),
+            finalize_quickboot_on_stop(
+                &avd,
+                &log_path,
+                Some("v2:fp1"),
+                None,
+                Some(err_status),
+                true
+            )
+            .unwrap(),
             QuickbootStopOutcome::QuickbootInvalidated
         );
         assert!(!snap.exists());
         assert!(avd.join(QUICKBOOT_SENTINEL_FILE).is_file());
 
-        // Simulate genuinely successful graceful save (exit 0 + non-empty snapshot.pb + clean log)
+        // Simulate genuinely successful graceful save (exit 0 + fresh snapshot.pb + readable clean log + confirmed ADB kill)
         fs::create_dir_all(&snap).unwrap();
-        fs::write(snap.join("snapshot.pb"), b"valid-snapshot-proto").unwrap();
+        fs::write(snap.join("snapshot.pb"), b"valid-snapshot-proto-v2").unwrap();
         fs::write(snap.join("ram.img"), b"valid-ram").unwrap();
         assert_eq!(
-            finalize_quickboot_on_stop(&avd, &log_path, Some("v2:fp1"), Some(ok_status), true),
+            finalize_quickboot_on_stop(
+                &avd,
+                &log_path,
+                Some("v2:fp1"),
+                Some(&stale_sha),
+                Some(ok_status),
+                true
+            )
+            .unwrap(),
             QuickbootStopOutcome::QuickbootSaved
         );
         assert!(!avd.join(QUICKBOOT_SENTINEL_FILE).exists());
@@ -2446,8 +2684,18 @@ mod tests {
         // Mode toggle off with QCOW2 overlay present and no qemu-img MUST fail closed (P1-03)
         fs::write(avd.join("userdata-qemu.img.qcow2"), b"QFI\xfbplaceholder").unwrap();
         assert!(transition_quickboot_mode(&tmp, false, None).is_err());
-        // Removing QCOW2 overlay lets mode toggle off succeed cleanly and invalidates snapshots
+        // Removing QCOW2 overlay lets transactional mode toggle succeed and supports rollback on persistence error
         fs::remove_file(avd.join("userdata-qemu.img.qcow2")).unwrap();
+        let gen_before = read_or_init_userdata_generation(&avd).unwrap();
+        let txn = begin_quickboot_mode_transition(&tmp, false, None).unwrap();
+        let gen_during = read_or_init_userdata_generation(&avd).unwrap();
+        assert_ne!(gen_before, gen_during);
+        txn.rollback();
+        assert_eq!(
+            read_or_init_userdata_generation(&avd).unwrap(),
+            gen_before,
+            "rollback must restore prior userdata generation"
+        );
         transition_quickboot_mode(&tmp, false, None).unwrap();
         assert!(!snap.exists());
         assert!(!avd.join(QUICKBOOT_SENTINEL_FILE).exists());

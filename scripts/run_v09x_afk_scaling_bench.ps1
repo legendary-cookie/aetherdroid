@@ -9,10 +9,13 @@ $adb = "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\runtime\platfor
 $tok = (Get-Content "$env:LOCALAPPDATA\aetherdroid\AetherDroid\data\api.token" -Raw).Trim()
 $hdr = @{ Authorization = "Bearer $tok" }
 
-# Ensure only our own daemon's existing VMs are stopped (never touch unrelated VM PIDs)
+# Never stop unrelated user instances on the daemon (R2-P1-01); only clean up prior disposable
+# `AetherAFK-Scale-*` instances left by an earlier interrupted scaling run.
 $existing = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances" -Headers $hdr
 foreach ($e in $existing) {
-    try { Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$($e.config.id)/stop" -Method Post -Headers $hdr -TimeoutSec 10 | Out-Null } catch {}
+    if ($e.config.name -like "AetherAFK-Scale-*") {
+        try { Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$($e.config.id)/stop" -Method Post -Headers $hdr -TimeoutSec 10 | Out-Null } catch {}
+    }
 }
 Start-Sleep -Seconds 2
 

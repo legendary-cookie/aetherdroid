@@ -243,12 +243,12 @@ foreach ($apk in $ordered) {
     }
 
     if ($launchCmd.Stdout -match "No activities found to run") {
-        # Background/service/plugin package (like Termux:API, OpenKeychain helper, etc.)
-        $rec.launch_ok = $true
-        $rec.status = "PASS_SERVICE"
-        $rec.reason = "No launcher activity (service/companion package installed cleanly)"
-        Write-Host ("[{0}/{1}] {2} ({3}) -> PASS_SERVICE" -f $idx, $total, $appName, $meta.AbiClass)
-        if ($keepInstalled -notcontains $pkg -and $pkg -ne "com.termux" -and $pkg -ne "com.termux.api") {
+        # Background/service/plugin package (no launcher activity; install verified only, service not exercised, P1-09)
+        $rec.launch_ok = $false
+        $rec.status = "INSTALLED_NO_LAUNCHER_ACTIVITY"
+        $rec.reason = "No launcher activity (install verified only; background service not exercised)"
+        Write-Host ("[{0}/{1}] {2} ({3}) -> INSTALLED_NO_LAUNCHER_ACTIVITY" -f $idx, $total, $appName, $meta.AbiClass)
+        if (-not $already -and $keepInstalled -notcontains $pkg -and $pkg -ne "com.termux" -and $pkg -ne "com.termux.api") {
             Invoke-AdbBounded -ArgList @("-s",$Serial,"uninstall",$pkg) -TimeoutSec 12 | Out-Null
         }
         [void]$results.Add([pscustomobject]$rec)
@@ -278,7 +278,12 @@ foreach ($apk in $ordered) {
     if ($appPid) {
         $rec.launch_ok = $true
         $rec.alive_after_input = $true
-        $rec.status = "PASS"
+        if ($rec.interacted) {
+            $rec.status = "PASS"
+        } else {
+            $rec.status = "INPUT_FAILED"
+            $rec.reason = "App stayed running but touch/swipe input command failed (non-zero exit or timeout)"
+        }
 
         # Check Digitalis translation (memfd:exec)
         $mRes = Invoke-AdbBounded -ArgList @("-s",$Serial,"shell","su 0 grep -c 'memfd:exec' /proc/$appPid/maps 2>/dev/null || grep -c 'memfd:exec' /proc/$appPid/maps 2>/dev/null || echo 0") -TimeoutSec 5
@@ -308,9 +313,9 @@ foreach ($apk in $ordered) {
 
     Write-Host ("[{0}/{1}] {2} ({3}) -> {4} (pid={5}, memfd={6}, frames={7}, p50={8}ms)" -f $idx, $total, $appName, $meta.AbiClass, $rec.status, $rec.app_pid, $rec.digitalis_memfd, $rec.gfx_frames, $rec.gfx_p50_ms)
 
-    # Force-stop & uninstall non-core apps to keep userdata clean
+    # Force-stop & uninstall non-core newly-installed apps to keep userdata clean
     Invoke-AdbBounded -ArgList @("-s",$Serial,"shell","am","force-stop",$pkg) -TimeoutSec 6 | Out-Null
-    if ($keepInstalled -notcontains $pkg -and $pkg -ne "com.termux" -and $pkg -ne "com.termux.api") {
+    if (-not $already -and $keepInstalled -notcontains $pkg -and $pkg -ne "com.termux" -and $pkg -ne "com.termux.api") {
         Invoke-AdbBounded -ArgList @("-s",$Serial,"uninstall",$pkg) -TimeoutSec 12 | Out-Null
     }
     [void]$results.Add([pscustomobject]$rec)
@@ -323,18 +328,20 @@ $summary = [ordered]@{
     selinux = $selinux
     gpu_mode = "host (-GuestAngle, hardware RX 9070 XT OpenGL ES 3.0 + Vulkan 1.4)"
     total_tested = $results.Count
-    passed = @($results | Where-Object { $_.status -like "PASS*" }).Count
+    passed = @($results | Where-Object { $_.status -eq "PASS" }).Count
+    installed_no_launcher_activity = @($results | Where-Object { $_.status -eq "INSTALLED_NO_LAUNCHER_ACTIVITY" }).Count
     unsupported_abi = @($results | Where-Object { $_.status -eq "UNSUPPORTED_ABI" }).Count
     crashed = @($results | Where-Object { $_.status -eq "CRASH" }).Count
     vm_fault = @($results | Where-Object { $_.status -eq "VM_FAULT" }).Count
-    other_fail = @($results | Where-Object { $_.status -notin @("PASS","PASS_SERVICE","UNSUPPORTED_ABI","CRASH","VM_FAULT") }).Count
+    other_fail = @($results | Where-Object { $_.status -notin @("PASS","INSTALLED_NO_LAUNCHER_ACTIVITY","UNSUPPORTED_ABI","CRASH","VM_FAULT") }).Count
     by_abi = @($results | Group-Object abi_class | ForEach-Object {
         [ordered]@{
             abi_class = $_.Name
             total = $_.Count
-            passed = @($_.Group | Where-Object { $_.status -like "PASS*" }).Count
+            passed = @($_.Group | Where-Object { $_.status -eq "PASS" }).Count
+            installed_no_launcher_activity = @($_.Group | Where-Object { $_.status -eq "INSTALLED_NO_LAUNCHER_ACTIVITY" }).Count
             unsupported_abi = @($_.Group | Where-Object { $_.status -eq "UNSUPPORTED_ABI" }).Count
-            failed = @($_.Group | Where-Object { $_.status -notlike "PASS*" -and $_.status -ne "UNSUPPORTED_ABI" }).Count
+            failed = @($_.Group | Where-Object { $_.status -notin @("PASS","INSTALLED_NO_LAUNCHER_ACTIVITY","UNSUPPORTED_ABI") }).Count
         }
     })
     apps = $results
@@ -342,5 +349,5 @@ $summary = [ordered]@{
 
 $summary | ConvertTo-Json -Depth 6 | Set-Content -Path $OutJson -Encoding UTF8
 Write-Host "`n================ COMPATIBILITY SUITE SUMMARY ================"
-Write-Host ("Total Tested: {0} | Passed: {1} | Unsupported ARM32 ABI: {2} | Crashed: {3} | VM Fault: {4} | Other Fail: {5}" -f $summary.total_tested, $summary.passed, $summary.unsupported_abi, $summary.crashed, $summary.vm_fault, $summary.other_fail)
+Write-Host ("Total Tested: {0} | Passed: {1} | Installed (No Launcher): {2} | Unsupported ARM32 ABI: {3} | Crashed: {4} | VM Fault: {5} | Other Fail: {6}" -f $summary.total_tested, $summary.passed, $summary.installed_no_launcher_activity, $summary.unsupported_abi, $summary.crashed, $summary.vm_fault, $summary.other_fail)
 Write-Host "Saved JSON: $OutJson"

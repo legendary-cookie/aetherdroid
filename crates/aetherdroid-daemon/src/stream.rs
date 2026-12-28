@@ -228,8 +228,18 @@ impl LatestFrameSlot {
     }
 }
 
-/// Run a short probe command with an explicit wall-clock timeout and guaranteed child kill+reap (P2-03).
+/// Check whether a buffer contains an H.264 Annex-B NAL start code (`00 00 00 01` or `00 00 01`, P1-07).
+fn has_annexb_start_code(data: &[u8]) -> bool {
+    if data.len() < 4 {
+        return false;
+    }
+    data.windows(4).any(|w| w == [0, 0, 0, 1]) || data.windows(3).any(|w| w == [0, 0, 1])
+}
+
+/// Run a short probe command with an explicit wall-clock timeout, 64 KiB stdout cap, and
+/// guaranteed child kill+reap without blocking indefinitely on timed-out reader threads (P2-03).
 fn run_probe_bounded(mut cmd: Command, timeout: Duration) -> Option<(bool, Vec<u8>)> {
+    const MAX_PROBE_BYTES: u64 = 64 * 1024;
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -242,8 +252,9 @@ fn run_probe_bounded(mut cmd: Command, timeout: Duration) -> Option<(bool, Vec<u
     let stdout_handle = child.stdout.take();
     let reader = std::thread::spawn(move || {
         let mut data = Vec::new();
-        if let Some(mut out) = stdout_handle {
-            let _ = std::io::Read::read_to_end(&mut out, &mut data);
+        if let Some(out) = stdout_handle {
+            let mut limited = std::io::Read::take(out, MAX_PROBE_BYTES);
+            let _ = std::io::Read::read_to_end(&mut limited, &mut data);
         }
         data
     });
@@ -266,8 +277,9 @@ fn run_probe_bounded(mut cmd: Command, timeout: Duration) -> Option<(bool, Vec<u
             }
         }
     };
+    let st = status?;
     let bytes = reader.join().unwrap_or_default();
-    status.map(|st| (st.success(), bytes))
+    Some((st.success(), bytes))
 }
 
 pub fn find_ffmpeg() -> Option<PathBuf> {
@@ -460,13 +472,16 @@ fn push_low_latency_enc_args(cmd: &mut tokio::process::Command, enc: &str, gop: 
 }
 
 /// Stream continuous Annex-B H.264 directly from an Android guest via `adb exec-out screenrecord` (fallback).
+/// Enforces the same per-target/global concurrency session cap and bounded auxiliary nudge cleanup (P0-02).
 pub fn stream_android_h264(
+    session_key: String,
     adb_bin: PathBuf,
     serial: String,
     bitrate: u32,
     size: Option<String>,
     is_still_authorized: Arc<dyn Fn() -> bool + Send + Sync>,
-) -> Body {
+) -> Result<Body, StreamStartError> {
+    let session_guard = StreamSessionGuard::acquire(&session_key)?;
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(16);
     let safe_bitrate = bitrate.clamp(500_000, 20_000_000);
     let safe_size = size.filter(|s| {
@@ -475,6 +490,7 @@ pub fn stream_android_h264(
     let deadlines = StreamDeadlines::default();
 
     tokio::spawn(async move {
+        let _session_guard = session_guard;
         let cancel = AtomicBool::new(false);
         loop {
             let mut cmd = tokio::process::Command::new(&adb_bin);
@@ -511,13 +527,23 @@ pub fn stream_android_h264(
             let ser_nudge = serial.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(100)).await;
-                let _ = tokio::process::Command::new(&adb_nudge)
-                    .args(["-s", &ser_nudge, "shell", "input", "keyevent", "0"])
+                let mut ncmd = tokio::process::Command::new(&adb_nudge);
+                ncmd.args(["-s", &ser_nudge, "shell", "input", "keyevent", "0"])
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
-                    .status()
-                    .await;
+                    .kill_on_drop(true);
+                #[cfg(windows)]
+                ncmd.creation_flags(0x0800_0000);
+                if let Ok(mut nchild) = ncmd.spawn() {
+                    if tokio::time::timeout(Duration::from_secs(2), nchild.wait())
+                        .await
+                        .is_err()
+                    {
+                        let _ = nchild.kill().await;
+                        let _ = nchild.wait().await;
+                    }
+                }
             });
 
             let mut buf = vec![0u8; 32 * 1024];
@@ -570,7 +596,7 @@ pub fn stream_android_h264(
         }
     });
 
-    Body::from_stream(ReceiverStream::new(rx))
+    Ok(Body::from_stream(ReceiverStream::new(rx)))
 }
 
 /// Stream continuous uncompressed `RGBA8888` frames directly from `emulator.exe`'s built-in
@@ -719,6 +745,8 @@ fn build_shm_ffmpeg_command(
 #[derive(Clone, Default)]
 struct ShmStreamHooks {
     encoder_restarts: Option<Arc<AtomicUsize>>,
+    post_restart_annexb_chunks: Option<Arc<AtomicUsize>>,
+    channel_saturated: Option<Arc<AtomicBool>>,
     cleaned_up: Option<Arc<AtomicBool>>,
 }
 
@@ -831,7 +859,8 @@ async fn stream_android_h264_from_shm_with_options(
         _ => return Ok(None),
     };
 
-    // Step 2 (Startup handshake): spawn FFmpeg and verify first encoded Annex-B output chunk BEFORE HTTP 200.
+    // Step 2 (Startup handshake): spawn FFmpeg, feed initial frames in a separate task (never
+    // suspending stdout polling), and verify actual Annex-B start codes BEFORE committing HTTP 200 (P1-07).
     let mut cmd = build_shm_ffmpeg_command(&ff, enc, cur_w, cur_h, safe_w, safe_h, &safe_br);
     let Ok(mut child) = cmd.spawn() else {
         return Ok(None);
@@ -842,44 +871,84 @@ async fn stream_android_h264_from_shm_with_options(
         return Ok(None);
     };
 
-    let mut first_buf = vec![0u8; 32 * 1024];
-    let first_chunk = {
-        let write_ok = tokio::time::timeout(deadlines.stdin_write, stdin.write_all(&initial_rgba))
-            .await
-            .is_ok_and(|r| r.is_ok());
-        if !write_ok {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            return Ok(None);
+    let (stop_feed_tx, mut stop_feed_rx) = oneshot::channel::<()>();
+    let (feed_err_tx, mut feed_err_rx) = oneshot::channel::<()>();
+    let init_copy = initial_rgba.clone();
+    let stdin_to = deadlines.stdin_write;
+    let feed_task = tokio::spawn(async move {
+        let mut err_tx = Some(feed_err_tx);
+        if !matches!(
+            tokio::time::timeout(stdin_to, stdin.write_all(&init_copy)).await,
+            Ok(Ok(()))
+        ) {
+            if let Some(t) = err_tx.take() {
+                let _ = t.send(());
+            }
+            return None;
         }
-        let read_deadline = tokio::time::Instant::now() + deadlines.startup;
         let mut kick = tokio::time::interval(Duration::from_millis(25));
         kick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        kick.tick().await;
         loop {
-            if !is_still_authorized() {
-                break None;
-            }
             tokio::select! {
-                res = stdout.read(&mut first_buf) => {
-                    match res {
-                        Ok(n) if n > 0 => break Some(Bytes::copy_from_slice(&first_buf[..n])),
-                        _ => break None,
+                _ = &mut stop_feed_rx => return Some(stdin),
+                _ = kick.tick() => {
+                    if !matches!(
+                        tokio::time::timeout(stdin_to, stdin.write_all(&init_copy)).await,
+                        Ok(Ok(()))
+                    ) {
+                        if let Some(t) = err_tx.take() {
+                            let _ = t.send(());
+                        }
+                        return None;
                     }
                 }
-                _ = kick.tick() => {
-                    // Feed duplicate initial frame if encoder needs 2-3 frames to flush initial IDR.
-                    let _ = tokio::time::timeout(deadlines.stdin_write, stdin.write_all(&initial_rgba)).await;
-                }
-                _ = tokio::time::sleep_until(read_deadline) => break None,
             }
+        }
+    });
+
+    let mut first_buf = vec![0u8; 32 * 1024];
+    let mut startup_accum = Vec::with_capacity(32 * 1024);
+    let read_deadline = tokio::time::Instant::now() + deadlines.startup;
+    let startup_ok = loop {
+        if !is_still_authorized() {
+            break false;
+        }
+        tokio::select! {
+            res = stdout.read(&mut first_buf) => {
+                match res {
+                    Ok(n) if n > 0 => {
+                        startup_accum.extend_from_slice(&first_buf[..n]);
+                        if has_annexb_start_code(&startup_accum) {
+                            break true;
+                        }
+                        if startup_accum.len() >= 256 * 1024 {
+                            break false;
+                        }
+                    }
+                    _ => break false,
+                }
+            }
+            _ = &mut feed_err_rx => {
+                break false;
+            }
+            _ = tokio::time::sleep_until(read_deadline) => break false,
         }
     };
 
-    let Some(first_chunk) = first_chunk else {
+    let _ = stop_feed_tx.send(());
+    let recovered_stdin = tokio::time::timeout(Duration::from_millis(500), feed_task)
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .flatten();
+
+    let Some(stdin) = recovered_stdin.filter(|_| startup_ok) else {
         let _ = child.kill().await;
         let _ = child.wait().await;
         return Ok(None);
     };
+    let first_chunk = Bytes::from(startup_accum);
 
     // Startup succeeded! Commit stream channel and pre-enqueue the verified first Annex-B chunk.
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(16);
@@ -921,14 +990,14 @@ async fn stream_android_h264_from_shm_with_options(
     // Spawn monitored supervisor task owning FFmpeg, writer, SHM thread, and StreamSessionGuard.
     tokio::spawn(async move {
         let _session_guard = session_guard;
-        let mut first_gen = true;
+        let mut gen_index: usize = 0;
         let mut cur_child = child;
         let mut cur_stdin = Some(stdin);
         let mut cur_stdout = Some(stdout);
         let mut buf = vec![0u8; 32 * 1024];
 
         'encoder_loop: loop {
-            if !first_gen {
+            if gen_index > 0 {
                 // Respawn FFmpeg at the newly detected SHM dimensions (P1-06).
                 let mut next_cmd =
                     build_shm_ffmpeg_command(&ff, enc, cur_w, cur_h, safe_w, safe_h, &safe_br);
@@ -949,7 +1018,6 @@ async fn stream_android_h264_from_shm_with_options(
                     cnt.fetch_add(1, Ordering::Release);
                 }
             }
-            first_gen = false;
 
             let mut w_stdin = cur_stdin.take().unwrap();
             let mut r_stdout = cur_stdout.take().unwrap();
@@ -968,9 +1036,11 @@ async fn stream_android_h264_from_shm_with_options(
                 let mut dim_tx = Some(dim_tx);
                 let mut scratch = Vec::with_capacity(last_frame.len());
                 if !last_frame.is_empty()
-                    && tokio::time::timeout(deadlines.stdin_write, w_stdin.write_all(&last_frame))
-                        .await
-                        .is_err_and(|_| true)
+                    && !matches!(
+                        tokio::time::timeout(deadlines.stdin_write, w_stdin.write_all(&last_frame))
+                            .await,
+                        Ok(Ok(()))
+                    )
                 {
                     return;
                 }
@@ -993,15 +1063,17 @@ async fn stream_android_h264_from_shm_with_options(
                                     break;
                                 }
                                 std::mem::swap(&mut last_frame, &mut scratch);
-                                match tokio::time::timeout(
-                                    deadlines.stdin_write,
-                                    w_stdin.write_all(&last_frame),
-                                )
-                                .await
-                                {
-                                    Ok(Ok(())) => continue,
-                                    _ => break,
+                                if !matches!(
+                                    tokio::time::timeout(
+                                        deadlines.stdin_write,
+                                        w_stdin.write_all(&last_frame),
+                                    )
+                                    .await,
+                                    Ok(Ok(()))
+                                ) {
+                                    break;
                                 }
+                                continue;
                             }
                             Err(()) => break,
                         }
@@ -1015,12 +1087,14 @@ async fn stream_android_h264_from_shm_with_options(
                                 break;
                             }
                             if !last_frame.is_empty()
-                                && tokio::time::timeout(
-                                    deadlines.stdin_write,
-                                    w_stdin.write_all(&last_frame),
+                                && !matches!(
+                                    tokio::time::timeout(
+                                        deadlines.stdin_write,
+                                        w_stdin.write_all(&last_frame),
+                                    )
+                                    .await,
+                                    Ok(Ok(()))
                                 )
-                                .await
-                                .is_err_and(|_| true)
                             {
                                 break;
                             }
@@ -1032,6 +1106,8 @@ async fn stream_android_h264_from_shm_with_options(
 
             // Monitored stdout pump: independently watches authorization, receiver closure,
             // encoder stall deadline, backpressure send deadline, and dimension flips (P0-02/P1-06).
+            // Handles BOTH `Ok` and `Err` on `dim_rx` and breaks immediately on either so a
+            // completed oneshot::Receiver is NEVER repolled (eliminates Tokio `called after complete` panic!).
             let mut next_dims: Option<(u32, u32)> = None;
             let mut last_progress = tokio::time::Instant::now();
             let mut auth_tick = tokio::time::interval(deadlines.auth_poll);
@@ -1053,9 +1129,20 @@ async fn stream_android_h264_from_shm_with_options(
                             }
                             Ok(n) => {
                                 last_progress = tokio::time::Instant::now();
+                                let slice = &buf[..n];
+                                if gen_index > 0 && has_annexb_start_code(slice) {
+                                    if let Some(ref cnt) = hooks.post_restart_annexb_chunks {
+                                        cnt.fetch_add(1, Ordering::Release);
+                                    }
+                                }
+                                if tx.capacity() == 0 {
+                                    if let Some(ref sat) = hooks.channel_saturated {
+                                        sat.store(true, Ordering::Release);
+                                    }
+                                }
                                 if !send_chunk_bounded(
                                     &tx,
-                                    Bytes::copy_from_slice(&buf[..n]),
+                                    Bytes::copy_from_slice(slice),
                                     deadlines,
                                     is_still_authorized.as_ref(),
                                     &cancel,
@@ -1069,9 +1156,17 @@ async fn stream_android_h264_from_shm_with_options(
                             Err(_) => break,
                         }
                     }
-                    Ok(dims) = &mut dim_rx => {
-                        next_dims = Some(dims);
-                        break;
+                    dim_res = &mut dim_rx => {
+                        match dim_res {
+                            Ok(dims) => {
+                                next_dims = Some(dims);
+                                break;
+                            }
+                            Err(_) => {
+                                // Writer exited without dimension flip; shut down cleanly without repolling.
+                                break;
+                            }
+                        }
                     }
                     _ = auth_tick.tick() => {
                         if cancel.load(Ordering::Acquire) || !is_still_authorized() || tx.is_closed() {
@@ -1102,9 +1197,11 @@ async fn stream_android_h264_from_shm_with_options(
                         cur_h = fh;
                         initial_rgba = tmp;
                     }
+                    gen_index += 1;
                     tracing::info!(
                         w = cur_w,
                         h = cur_h,
+                        gen = gen_index,
                         "SHM resolution changed; restarting H.264 encoder"
                     );
                     continue 'encoder_loop;
@@ -1241,25 +1338,38 @@ pub async fn stream_android_h264_from_grpc(
         return Ok(None);
     };
 
-    if tokio::time::timeout(deadlines.stdin_write, stdin.write_all(&last_rgba))
-        .await
-        .is_err_and(|_| true)
-    {
+    if !matches!(
+        tokio::time::timeout(deadlines.stdin_write, stdin.write_all(&last_rgba)).await,
+        Ok(Ok(()))
+    ) {
         let _ = child.kill().await;
         let _ = child.wait().await;
         return Ok(None);
     }
 
     let mut first_buf = vec![0u8; 32 * 1024];
-    let first_chunk =
-        match tokio::time::timeout(deadlines.startup, stdout.read(&mut first_buf)).await {
-            Ok(Ok(n)) if n > 0 => Bytes::copy_from_slice(&first_buf[..n]),
+    let mut startup_accum = Vec::with_capacity(32 * 1024);
+    let read_deadline = tokio::time::Instant::now() + deadlines.startup;
+    let first_chunk = loop {
+        match tokio::time::timeout_at(read_deadline, stdout.read(&mut first_buf)).await {
+            Ok(Ok(n)) if n > 0 => {
+                startup_accum.extend_from_slice(&first_buf[..n]);
+                if has_annexb_start_code(&startup_accum) {
+                    break Bytes::from(startup_accum);
+                }
+                if startup_accum.len() >= 256 * 1024 {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return Ok(None);
+                }
+            }
             _ => {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
                 return Ok(None);
             }
-        };
+        }
+    };
 
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(16);
     if tx.try_send(Ok(first_chunk)).is_err() {
@@ -1292,19 +1402,27 @@ pub async fn stream_android_h264_from_grpc(
                         } else {
                             continue;
                         }
-                        if tokio::time::timeout(deadlines.stdin_write, stdin.write_all(&last_rgba))
-                            .await
-                            .is_err_and(|_| true)
-                        {
+                        if !matches!(
+                            tokio::time::timeout(
+                                deadlines.stdin_write,
+                                stdin.write_all(&last_rgba)
+                            )
+                            .await,
+                            Ok(Ok(()))
+                        ) {
                             break;
                         }
                     }
                     Ok(_) => break,
                     Err(_) => {
-                        if tokio::time::timeout(deadlines.stdin_write, stdin.write_all(&last_rgba))
-                            .await
-                            .is_err_and(|_| true)
-                        {
+                        if !matches!(
+                            tokio::time::timeout(
+                                deadlines.stdin_write,
+                                stdin.write_all(&last_rgba)
+                            )
+                            .await,
+                            Ok(Ok(()))
+                        ) {
                             break;
                         }
                     }
@@ -2001,17 +2119,66 @@ mod tests {
         )
     }
 
+    fn require_test_ffmpeg_and_encoder() -> (PathBuf, &'static str) {
+        let ff = find_ffmpeg().expect("ffmpeg.exe is required for Windows H.264 stream tests");
+        let enc = detect_hw_encoder();
+        assert_ne!(enc, "none", "a usable FFmpeg H.264 encoder is required");
+        (ff, enc)
+    }
+
+    /// Deterministic pure-Tokio P0-02 regression (no external binary required):
+    /// Proves `send_chunk_bounded` with a genuinely FULL channel unblocks promptly upon
+    /// session revocation instead of hanging indefinitely on backpressure.
+    #[tokio::test]
+    async fn send_chunk_bounded_unblocks_full_channel_on_revocation() {
+        let (tx, _rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(1);
+        tx.try_send(Ok(Bytes::from_static(b"prefill"))).unwrap();
+        assert_eq!(tx.capacity(), 0);
+
+        let authorized = Arc::new(AtomicBool::new(true));
+        let auth_chk = authorized.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_c = cancel.clone();
+        let deadlines = StreamDeadlines {
+            send: Duration::from_secs(10),
+            auth_poll: Duration::from_millis(25),
+            ..StreamDeadlines::default()
+        };
+
+        let handle = tokio::spawn(async move {
+            send_chunk_bounded(
+                &tx,
+                Bytes::from_static(b"blocked-chunk"),
+                deadlines,
+                &move || auth_chk.load(Ordering::Acquire),
+                &cancel_c,
+            )
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let t0 = Instant::now();
+        authorized.store(false, Ordering::Release);
+        let ok = tokio::time::timeout(Duration::from_millis(500), handle)
+            .await
+            .expect("send_chunk_bounded must not hang on full channel after revocation")
+            .unwrap();
+        assert!(!ok);
+        assert!(t0.elapsed() < Duration::from_millis(400));
+    }
+
+    #[test]
+    fn annexb_start_code_validator_distinguishes_valid_and_garbage_bytes() {
+        assert!(has_annexb_start_code(&[0x00, 0x00, 0x00, 0x01, 0x67]));
+        assert!(has_annexb_start_code(&[0xAA, 0x00, 0x00, 0x01, 0x65]));
+        assert!(!has_annexb_start_code(&[]));
+        assert!(!has_annexb_start_code(&[0x11, 0x22, 0x33, 0x44, 0x55]));
+    }
+
     #[tokio::test]
     async fn shm_startup_failure_returns_none_for_fallback() {
-        let Some(ff) = find_ffmpeg() else {
-            return;
-        };
-        let enc = detect_hw_encoder_async().await;
-        if enc == "none" {
-            return;
-        }
+        let (ff, enc) = require_test_ffmpeg_and_encoder();
         let (m, e) = test_shm_names("startup_fail");
-        // Writer created, ZERO frames ever published -> startup handshake MUST time out and return Ok(None) (P1-07).
         let _writer = AetherShmWriter::create(&m, &e, 128 * 128 * 4).unwrap();
         let key = format!("test-startup-{}", uuid::Uuid::new_v4().simple());
         let res = stream_android_h264_from_shm_with_options(
@@ -2044,15 +2211,71 @@ mod tests {
         );
     }
 
+    /// Regression for Round 2 P0-02 `oneshot::Receiver` panic path:
+    /// Shutting down the SHM producer causes `writer` to exit normally without sending on `dim_tx`
+    /// (`dim_rx` completes with `Err(RecvError)`). Supervisor MUST exit cleanly without panicking.
+    #[tokio::test]
+    async fn writer_exit_without_dim_change_never_panics_and_cleans_up() {
+        let (ff, enc) = require_test_ffmpeg_and_encoder();
+        let (m, e) = test_shm_names("writer_exit_nopanic");
+        let mut writer = AetherShmWriter::create(&m, &e, 256 * 256 * 4).unwrap();
+        let px = [0x33, 0x66, 0x99, 0xFF].repeat(128 * 64);
+        assert!(writer.publish_frame(128, 64, AETHER_SHM_FORMAT_RGBA8888, &px, 1));
+
+        let cleaned_up = Arc::new(AtomicBool::new(false));
+        let key = format!("test-wexit-{}", uuid::Uuid::new_v4().simple());
+        let stream_res = stream_android_h264_from_shm_with_options(
+            key.clone(),
+            ff,
+            enc,
+            m,
+            e,
+            std::process::id(),
+            128,
+            64,
+            2_000_000,
+            Arc::new(|| true),
+            StreamDeadlines {
+                startup: Duration::from_secs(4),
+                auth_poll: Duration::from_millis(25),
+                keepalive_idle: Duration::from_millis(30),
+                ..StreamDeadlines::default()
+            },
+            ShmStreamHooks {
+                cleaned_up: Some(cleaned_up.clone()),
+                ..ShmStreamHooks::default()
+            },
+        )
+        .await
+        .unwrap()
+        .expect("SHM stream should start cleanly");
+
+        let mut data_stream = stream_res.body.into_data_stream();
+        let first = tokio::time::timeout(Duration::from_secs(2), data_stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(has_annexb_start_code(&first));
+
+        // Signal SHM producer shutdown -> SHM thread closes slot -> writer drops dim_tx with no dim flip!
+        writer.signal_shutdown();
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(3) {
+            if cleaned_up.load(Ordering::Acquire) && active_stream_sessions(&key) == 0 {
+                break;
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(50), data_stream.next()).await;
+        }
+        assert!(
+            cleaned_up.load(Ordering::Acquire) && active_stream_sessions(&key) == 0,
+            "supervisor must exit cleanly without panicking when writer drops dim_tx"
+        );
+    }
+
     #[tokio::test]
     async fn stalled_consumer_and_auth_revocation_release_stream_resources_bounded() {
-        let Some(ff) = find_ffmpeg() else {
-            return;
-        };
-        let enc = detect_hw_encoder_async().await;
-        if enc == "none" {
-            return;
-        }
+        let (ff, enc) = require_test_ffmpeg_and_encoder();
         let (m, e) = test_shm_names("stall_revoke");
         let mut writer = AetherShmWriter::create(&m, &e, 256 * 256 * 4).unwrap();
         let stop_prod = Arc::new(AtomicBool::new(false));
@@ -2063,13 +2286,14 @@ mod tests {
                 let px = [i, i.wrapping_mul(3), 0x40, 0xFF].repeat(128 * 64);
                 let _ = writer.publish_frame(128, 64, AETHER_SHM_FORMAT_RGBA8888, &px, i as u64);
                 i = i.wrapping_add(1).max(1);
-                std::thread::sleep(Duration::from_millis(10));
+                std::thread::sleep(Duration::from_millis(8));
             }
             writer
         });
 
         let authorized = Arc::new(AtomicBool::new(true));
         let auth_chk = authorized.clone();
+        let channel_saturated = Arc::new(AtomicBool::new(false));
         let cleaned_up = Arc::new(AtomicBool::new(false));
         let key = format!("test-stall-{}", uuid::Uuid::new_v4().simple());
         let stream_res = stream_android_h264_from_shm_with_options(
@@ -2085,15 +2309,16 @@ mod tests {
             Arc::new(move || auth_chk.load(Ordering::Acquire)),
             StreamDeadlines {
                 startup: Duration::from_secs(4),
-                send: Duration::from_millis(400),
+                send: Duration::from_secs(5),
                 stdin_write: Duration::from_millis(500),
-                encoder_stall: Duration::from_secs(3),
-                auth_poll: Duration::from_millis(50),
-                keepalive_idle: Duration::from_millis(40),
+                encoder_stall: Duration::from_secs(4),
+                auth_poll: Duration::from_millis(40),
+                keepalive_idle: Duration::from_millis(30),
             },
             ShmStreamHooks {
-                encoder_restarts: None,
+                channel_saturated: Some(channel_saturated.clone()),
                 cleaned_up: Some(cleaned_up.clone()),
+                ..ShmStreamHooks::default()
             },
         )
         .await
@@ -2103,15 +2328,25 @@ mod tests {
         assert_eq!(stream_res.transport, "shm_v2");
         assert_eq!(active_stream_sessions(&key), 1);
 
-        // Keep `body` alive WITHOUT reading from it (stalled consumer filling channel buffer!),
-        // let channel saturate briefly, then revoke session authorization (P0-02).
+        // Keep `body` alive WITHOUT reading from it and WAIT until bounded channel is genuinely FULL
+        // (`tx.capacity() == 0`) BEFORE revoking authorization (proves P0-02 backpressure exit!).
         let _stalled_body = stream_res.body;
-        tokio::time::sleep(Duration::from_millis(180)).await;
+        let sat_t0 = Instant::now();
+        while !channel_saturated.load(Ordering::Acquire)
+            && sat_t0.elapsed() < Duration::from_secs(3)
+        {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            channel_saturated.load(Ordering::Acquire),
+            "bounded stream channel must saturate under stalled consumer before revocation"
+        );
+
         let revoke_t0 = Instant::now();
         authorized.store(false, Ordering::Release);
 
         // All resources (FFmpeg child, writer task, SHM reader thread, session guard) MUST tear down
-        // within 2 seconds even while `_stalled_body` is still held open!
+        // within 2 seconds even while `_stalled_body` is still held open and channel is full!
         let mut released = false;
         while revoke_t0.elapsed() < Duration::from_secs(2) {
             if cleaned_up.load(Ordering::Acquire) && active_stream_sessions(&key) == 0 {
@@ -2124,19 +2359,13 @@ mod tests {
         let _writer = prod.join().unwrap();
         assert!(
             released,
-            "stalled consumer + auth revocation must release FFmpeg, SHM thread & session guard within 2s"
+            "stalled full-channel consumer + auth revocation must release FFmpeg, SHM thread & session guard within 2s"
         );
     }
 
     #[tokio::test]
     async fn shm_resolution_change_restarts_encoder_without_freezing() {
-        let Some(ff) = find_ffmpeg() else {
-            return;
-        };
-        let enc = detect_hw_encoder_async().await;
-        if enc == "none" {
-            return;
-        }
+        let (ff, enc) = require_test_ffmpeg_and_encoder();
         let (m, e) = test_shm_names("res_flip");
         let mut writer = AetherShmWriter::create(&m, &e, 256 * 256 * 4).unwrap();
         let flipped = Arc::new(AtomicBool::new(false));
@@ -2160,6 +2389,7 @@ mod tests {
         });
 
         let restarts = Arc::new(AtomicUsize::new(0));
+        let post_restart_annexb = Arc::new(AtomicUsize::new(0));
         let cleaned_up = Arc::new(AtomicBool::new(false));
         let key = format!("test-flip-{}", uuid::Uuid::new_v4().simple());
         let stream_res = stream_android_h264_from_shm_with_options(
@@ -2183,7 +2413,9 @@ mod tests {
             },
             ShmStreamHooks {
                 encoder_restarts: Some(restarts.clone()),
+                post_restart_annexb_chunks: Some(post_restart_annexb.clone()),
                 cleaned_up: Some(cleaned_up.clone()),
+                ..ShmStreamHooks::default()
             },
         )
         .await
@@ -2191,37 +2423,31 @@ mod tests {
         .expect("SHM stream should start cleanly");
 
         let mut data_stream = stream_res.body.into_data_stream();
-        // Read initial Annex-B chunk before resolution flip
         let first = tokio::time::timeout(Duration::from_secs(2), data_stream.next())
             .await
             .expect("initial frame timeout")
             .expect("initial frame exists")
             .unwrap();
-        assert!(!first.is_empty());
+        assert!(has_annexb_start_code(&first));
 
         // Trigger persistent portrait resolution flip (128x64 -> 64x128)
         flipped.store(true, Ordering::Release);
 
-        // Drain stream until encoder restarts AND emits fresh H.264 bytes post-restart (P1-06).
-        let mut bytes_after_restart = 0usize;
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline && bytes_after_restart == 0 {
-            if let Ok(Some(Ok(data))) =
-                tokio::time::timeout(Duration::from_millis(500), data_stream.next()).await
-            {
-                if restarts.load(Ordering::Acquire) >= 1 {
-                    bytes_after_restart += data.len();
-                }
-            }
+        // Drain until the REPLACEMENT encoder generation emits verified Annex-B H.264 chunks (P1-06).
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline && post_restart_annexb.load(Ordering::Acquire) == 0 {
+            let _ = tokio::time::timeout(Duration::from_millis(300), data_stream.next()).await;
         }
         drop(data_stream);
         stop_prod.store(true, Ordering::Release);
         let _writer = prod.join().unwrap();
 
         assert!(
-            restarts.load(Ordering::Acquire) >= 1 && bytes_after_restart > 0,
-            "resolution flip must restart FFmpeg (restarts={}) and continue streaming bytes (post_bytes={bytes_after_restart})",
-            restarts.load(Ordering::Acquire)
+            restarts.load(Ordering::Acquire) >= 1
+                && post_restart_annexb.load(Ordering::Acquire) >= 1,
+            "resolution flip must restart FFmpeg (restarts={}) and emit Annex-B output from replacement encoder (post_annexb={})",
+            restarts.load(Ordering::Acquire),
+            post_restart_annexb.load(Ordering::Acquire)
         );
     }
 }

@@ -44,17 +44,23 @@ function Sample-ProcTree([string[]]$Patterns) {
     }
 }
 
+$aetherBinPaths = @(
+    "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\target\release\aetherdroidd.exe",
+    "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\target\release\AetherDroid.exe",
+    "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\target\release\aetherdroid.exe"
+)
+$aetherBinsMb = Measure-DirMb $aetherBinPaths
+$aetherRtMb   = Measure-DirMb @("C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\runtime\aether-runtime")
+$aetherOsMb   = Measure-DirMb @("C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\runtime\aether-os\aetheros-16")
+
 $report = [ordered]@{
     timestamp_utc = (Get-Date).ToUniversalTime().ToString("o")
     host = "AMD Ryzen 7 9700X (8C/16T) | AMD Radeon RX 9070 XT 16 GB | 32 GB DDR5 | Windows 11"
     disk_footprint_mb = [ordered]@{
-        aetherdroid_complete = [math]::Round((Measure-DirMb @(
-            "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\runtime\aether-runtime",
-            "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\runtime\aether-os\aetheros-16"
-        )) + 19.5, 1)
-        aetherdroid_binaries = 19.5
-        aetherdroid_runtime = Measure-DirMb @("C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\runtime\aether-runtime")
-        aetherdroid_os_image = Measure-DirMb @("C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\runtime\aether-os\aetheros-16")
+        aetherdroid_complete = [math]::Round($aetherBinsMb + $aetherRtMb + $aetherOsMb, 1)
+        aetherdroid_binaries = $aetherBinsMb
+        aetherdroid_runtime = $aetherRtMb
+        aetherdroid_os_image = $aetherOsMb
         ldplayer14_complete = Measure-DirMb @("C:\LDPlayer\LDPlayer14", "C:\LDPlayer\ldmutiplayer")
         mumuplayer_complete = Measure-DirMb @("C:\Program Files\Netease\MuMuPlayer")
     }
@@ -79,15 +85,16 @@ for ($trial = 1; $trial -le 2; $trial++) {
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $stA = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$aetherId/start" -Method Post -Headers $hdr
     $vmPidA = [int]$stA.pid
+    $aetherBooted = $false
     for ($i = 0; $i -lt 60; $i++) {
         $bc = (& $adb -s emulator-5562 shell getprop sys.boot_completed 2>$null | Out-String).Trim()
-        if ($bc -eq "1") { break }
+        if ($bc -eq "1") { $aetherBooted = $true; break }
         Start-Sleep -Milliseconds 500
     }
     $sw.Stop()
-    $sec = [math]::Round($sw.Elapsed.TotalSeconds, 2)
-    $aetherBoots += $sec
-    Write-Host "  AetherDroid 3GB Trial ${trial}: cold_boot=${sec}s (pid=$vmPidA)"
+    $sec = if ($aetherBooted) { [math]::Round($sw.Elapsed.TotalSeconds, 2) } else { $null }
+    if ($null -ne $sec) { $aetherBoots += $sec }
+    Write-Host "  AetherDroid 3GB Trial ${trial}: booted=$aetherBooted cold_boot=${sec}s (pid=$vmPidA)"
     if ($trial -eq 2) {
         Start-Sleep -Seconds 6
         $pList = @($vmPidA)
@@ -169,7 +176,6 @@ if (Test-Path $mumuMgr) {
     }
     & $mumuMgr control -v 0 shutdown 2>&1 | Out-Null
     Start-Sleep -Seconds 3
-    Get-Process MuMu*,Nemu* -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     & $adb disconnect "127.0.0.1:$mumuPort" 2>&1 | Out-Null
 } else {
     $report.mumuplayer = [ordered]@{ installed = $false }
@@ -181,7 +187,7 @@ $ldCon = "C:\LDPlayer\LDPlayer14\ldconsole.exe"
 if (Test-Path $ldCon) {
     $ldList = (& $ldCon list2 2>&1 | Out-String).Trim()
     Write-Host "  LDPlayer list2: $ldList"
-    & $ldCon quitall 2>&1 | Out-Null
+    & $ldCon quit --index 0 2>&1 | Out-Null
     Start-Sleep -Seconds 3
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     & $ldCon launch --index 0 2>&1 | Out-Null
@@ -211,9 +217,8 @@ if (Test-Path $ldCon) {
         idle_metrics = $ldSample
         guest_meminfo = $ldMem
     }
-    & $ldCon quitall 2>&1 | Out-Null
+    & $ldCon quit --index 0 2>&1 | Out-Null
     Start-Sleep -Seconds 3
-    Get-Process dnplayer*,Ld9Box*,LdVBox* -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 } else {
     $report.ldplayer14 = [ordered]@{ installed = $false }
 }

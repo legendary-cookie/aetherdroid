@@ -12,12 +12,12 @@ use aetherdroid_automation::{
 use aetherdroid_backend::{
     adb_gfxinfo, adb_gpu_info, adb_guest_meminfo, adb_launch_package, adb_list_packages,
     adb_push_file, adb_screencap_png, adb_send_key, adb_send_touch, adb_set_clipboard, adb_swipe,
-    adb_vulkan_vkjson, aether_os_image_catalog, capture_windows_desktop_png, clone_avd_userdata,
-    create_avd_userdata_snapshot, install_android_package, install_sdk_image, list_avd_snapshots,
-    official_sdk_image_catalog, provision_aether_home, resolve_aether_os_image,
-    restore_avd_userdata_snapshot, transition_quickboot_mode, uninstall_sdk_image, BackendProbe,
-    EmulatorGrpcClient, GrpcTouch, RunningAetherInstance, RunningAospInstance, RunningQemuInstance,
-    CONSOLE_PORT_MAX, CONSOLE_PORT_MIN,
+    adb_vulkan_vkjson, aether_os_image_catalog, begin_quickboot_mode_transition,
+    capture_windows_desktop_png, clone_avd_userdata, create_avd_userdata_snapshot,
+    install_android_package, install_sdk_image, list_avd_snapshots, official_sdk_image_catalog,
+    provision_aether_home, resolve_aether_os_image, restore_avd_userdata_snapshot,
+    uninstall_sdk_image, BackendProbe, EmulatorGrpcClient, GrpcTouch, RunningAetherInstance,
+    RunningAospInstance, RunningQemuInstance, CONSOLE_PORT_MAX, CONSOLE_PORT_MIN,
 };
 use aetherdroid_core::{
     BackendKind, GlobalConfig, GraphicsBackend, InstanceConfig, InstanceMetrics, InstanceState,
@@ -2541,6 +2541,10 @@ async fn update_instance_config(
     AxumPath(id): AxumPath<Uuid>,
     Json(req): Json<UpdateConfigReq>,
 ) -> Result<Json<InstanceConfig>, StatusCode> {
+    // Serialize config updates with start/stop/clone lifecycle guard so Quickboot transitions
+    // can never overlap an active stop() or concurrent update rollback (P1-03 / P2-04).
+    let _lifecycle_guard = state.try_lock_instance(id).map_err(|(st, _)| st)?;
+
     let prev_cfg = state
         .instances
         .read()
@@ -2549,12 +2553,13 @@ async fn update_instance_config(
         .ok_or(StatusCode::NOT_FOUND)?;
 
     // Explicit offline Quickboot mode transition gate (P1-03):
-    // Refuse toggling Quickboot while running; when offline, invalidate RAM snapshots and
-    // transactionally flatten QCOW2 userdata back to raw before accepting the config change.
+    // Refuse toggling Quickboot while running; when offline, start a recoverable transaction that
+    // invalidates RAM snapshots and flattens QCOW2 userdata back to sparse raw (committed ONLY
+    // after `save_instances()` succeeds).
+    let mut qb_txn = None;
     if let Some(new_qb) = req.quickboot_enabled {
         if new_qb != prev_cfg.quickboot_enabled {
-            let is_running = state.runtimes.read().contains_key(&id);
-            if is_running {
+            if state.runtimes.read().contains_key(&id) {
                 state.audit.record(
                     "api",
                     "update_config",
@@ -2568,16 +2573,19 @@ async fn update_instance_config(
             let qimg = BackendProbe::detect()
                 .aether_runtime
                 .and_then(|r| r.qemu_img);
-            if let Err(e) = transition_quickboot_mode(&inst_dir, new_qb, qimg.as_deref()) {
-                tracing::error!(instance = %id, error = %e, "quickboot mode transition rejected");
-                state.audit.record(
-                    "api",
-                    "update_config",
-                    &id.to_string(),
-                    false,
-                    &format!("quickboot transition failed: {e}"),
-                );
-                return Err(StatusCode::CONFLICT);
+            match begin_quickboot_mode_transition(&inst_dir, new_qb, qimg.as_deref()) {
+                Ok(txn) => qb_txn = Some(txn),
+                Err(e) => {
+                    tracing::error!(instance = %id, error = %e, "quickboot mode transition rejected");
+                    state.audit.record(
+                        "api",
+                        "update_config",
+                        &id.to_string(),
+                        false,
+                        &format!("quickboot transition failed: {e}"),
+                    );
+                    return Err(StatusCode::CONFLICT);
+                }
             }
         }
     }
@@ -2637,7 +2645,10 @@ async fn update_instance_config(
     let updated = cfg.clone();
     drop(instances);
     if let Err(e) = state.save_instances() {
-        // Roll back in-memory mutation if persistence fails so state never diverges from disk (P2-04).
+        // Roll back BOTH in-memory config and any disk transition while still holding lifecycle guard (P1-03 / P2-04).
+        if let Some(txn) = qb_txn {
+            txn.rollback();
+        }
         state.instances.write().insert(id, prev_cfg);
         tracing::error!(instance = %id, error = %e, "failed to persist instance config update");
         state.audit.record(
@@ -2648,6 +2659,9 @@ async fn update_instance_config(
             &format!("persist failed: {e}"),
         );
         return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    if let Some(txn) = qb_txn {
+        txn.commit();
     }
     state
         .audit
@@ -2970,7 +2984,7 @@ async fn stream_instance_h264(
     // 1. Secondary path: hitch-free host-GPU H.264 fed by EmulatorController gRPC RGBA stream
     if let Some(port) = grpc_port {
         match stream::stream_android_h264_from_grpc(
-            session_key,
+            session_key.clone(),
             port,
             req_w,
             req_h,
@@ -3012,7 +3026,7 @@ async fn stream_instance_h264(
         }
     }
 
-    // 2. Fallback: in-guest ADB screenrecord H.264 stream
+    // 2. Fallback: in-guest ADB screenrecord H.264 stream (enforces same concurrency limit, P0-02)
     let Some((adb_bin, serial)) = pair else {
         return (
             StatusCode::NOT_FOUND,
@@ -3020,13 +3034,25 @@ async fn stream_instance_h264(
         )
             .into_response();
     };
-    let body = stream::stream_android_h264(
+    let body = match stream::stream_android_h264(
+        session_key,
         adb_bin,
         serial,
         q.bitrate.unwrap_or(6_000_000),
         q.size,
         is_still_authorized,
-    );
+    ) {
+        Ok(b) => b,
+        Err(stream::StreamStartError::TooManySessions) => {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(serde_json::json!({
+                    "error": "Concurrent H.264 streaming session limit exceeded"
+                })),
+            )
+                .into_response();
+        }
+    };
     (
         [
             (header::CONTENT_TYPE, "video/h264"),

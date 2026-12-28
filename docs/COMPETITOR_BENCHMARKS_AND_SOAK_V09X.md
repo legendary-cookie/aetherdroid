@@ -30,8 +30,8 @@ Executed via `scripts/run_v09x_stability_soak.ps1 -DurationMinutes 5` on `Aether
 | :--- | :--- |
 | **Actual Measured Elapsed Duration** | **`5.52 minutes` (`331.3 seconds`)** *(honestly reported; no unelapsed multi-hour claim)* |
 | **Continuous Workload Cycles Completed** | **22 cycles** rotating `Mindustry`, `2048-OpenSource`, `MuPDF-Native`, `PixelWheels`, and `Unciv` with live touch taps & swipes |
-| **Mid-Soak Stop + Restart Cycle** | Exercised at Cycle 6 (`t=91.0 s -> 123.3 s`, followed by 16 healthy cycles; note: the initial script set `mid_soak_restart_exercised` from cycle count and has since been hardened in `scripts/run_v09x_stability_soak.ps1` to verify stop HTTP success, PID replacement, and `boot_completed=1`) |
-| **Live SHM v2 Frame Stream Health (`screen.jpg`)** | **`22 / 22` (100.0%)** |
+| **Mid-Soak Stop + Restart Cycle** | Exercised at Cycle 6 (`t=91.0 s -> 123.3 s`, followed by 16 healthy cycles). *Honest qualification: the recorded JSON predates per-sample `vm_pid` logging and strict restart assertions (`scripts/run_v09x_stability_soak.ps1` has since been hardened to record `vm_pid` per sample and assert stop HTTP status, PID replacement, and `boot_completed=1`).* |
+| **Daemon `/screen.jpg` HTTP Endpoint Health** | **`22 / 22` (100.0%)** *(HTTP 200 and `> 5 KB` payload per cycle; note: `/screen.jpg` can fall back from SHM v2 to gRPC/ADB and the recorded soak JSON did not capture a transport header, so this confirms endpoint health rather than SHM-exclusivity)* |
 | **VM Crashes / Hangs / ADB Drops** | **`0`** |
 | **App Retention Across Cycles** | **`20 / 22`** (`com.artifex.mupdf.viewer.app` closed its Android document picker on 2 blind-swipe cycles; zero VM impact) |
 | **VM Working Set Segmented by Process Lifetime** | **Pre-restart (Cycles 1–6):** `4,021.4 MB -> 4,706.4 MB` (`+685.0 MB` peak during Cycle 6 Mindustry); **Post-restart (Cycles 7–22):** `3,786.2 MB -> 3,994.8 MB` (`+208.6 MB` over 16 cycles). *(Overall endpoint delta `-26.6 MB` spans the Cycle 6 restart; a 5.52-minute soak verifies short-duration stability, NOT proof of zero long-term memory leaks.)* |

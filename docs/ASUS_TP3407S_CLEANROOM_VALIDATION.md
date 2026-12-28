@@ -21,8 +21,10 @@ Raw JSON report saved to `benchmarks/asus_tp3407s_cleanroom_v09x.json` (containi
 | **Intel Quick Sync Video (QSV) Hardware Encoders** | `Intel Quick Sync Video H.264 Encoder MFT`, `Intel Hardware H265 Encoder MFT`, `Intel Hardware VP9 Encoder MFT`, `Intel Hardware AV1 Encoder MFT` | **PASS** |
 | **Portable `aetherdroidd.exe` Startup (`--data-dir %TEMP%\aether-cleanroom-v09x\data --port 47299`)** | `/api/v1/health` ready in **1,252.5 ms**, `/api/v1/instances` authenticated API operational | **PASS** |
 | **Portable `aetherdroidd.exe` Idle Memory Footprint** | **16.29 MB Working Set** / **3.00 MB Private Commit** (target: `< 30 MB`) | **PASS** |
-| **Source-Built `aether-vm-x86_64.exe` Execution** | Launched cleanly (`Android emulator version 37.2.10.0 (build_id aether-0.9.0)`), zero Qt DLL dependencies | **PASS** |
-| **LAN Connectivity to Primary Workstation (`192.168.88.4`)** | 5-sample TCP RTT: `64.23, 5.94, 8.57, 5.19, 4.39 ms` (**avg 17.66 ms**, steady-state **~5.1 ms**) | **PASS** |
+| **Source-Built `aether-vm-x86_64.exe` CLI Check** | `-version` executed cleanly (`Android emulator version 37.2.10.0 (build_id aether-0.9.0)`), zero Qt DLL dependencies *(note: `-accel-check` is not a valid flag on `aether-vm-x86_64.exe`, recorded honestly in `runtime_probe.accel_check`)* | **PASS (CLI / Version)** |
+| **LAN Connectivity to Primary Workstation (`192.168.88.4`)** | 5-sample Primary → ASUS TCP RTT (`2222`): `64.23, 5.94, 8.57, 5.19, 4.39 ms` (**avg 17.66 ms**, steady-state **~5.1 ms**) | **PASS** |
+
+> **Scope Qualification:** WHPX capability (`WHvGetCapability`), Vulkan `1.4.348` device enumeration, and Intel QSV MFT enumeration verify host hardware/API readiness on Lunar Lake / Arc 140V; full Android 16 guest VM boot and live `h264_qsv` video encoding were not executed on ASUS to keep clean-room payload staging minimal and transient.
 
 ## Post-Cleanup Clean-Room Verification
 

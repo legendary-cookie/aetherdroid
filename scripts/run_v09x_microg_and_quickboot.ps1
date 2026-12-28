@@ -70,9 +70,14 @@ $gmsInfo = (& $adb -s $Serial shell "dumpsys package com.google.android.gms | gr
 $ssPath = "C:\Users\Zhen Li\.gemini\antigravity\brain\fc340eb5-fbe9-4227-af91-eff391db5b2c\screenshots\v09x_microg_settings.jpg"
 try { Invoke-WebRequest -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/screen.jpg" -Headers $hdr -OutFile $ssPath -TimeoutSec 6 } catch {}
 
-# Clean uninstall so AetherOS 16 stays pure clean-room without unrequested GMS shims
-& $adb -s $Serial uninstall com.android.vending 2>&1 | Out-Null
-& $adb -s $Serial uninstall com.google.android.gms 2>&1 | Out-Null
+# Clean uninstall and verify post-uninstall package absence (never hardcode $true, P1-10)
+$uFakeOut = (& $adb -s $Serial uninstall com.android.vending 2>&1 | Out-String).Trim()
+$uFakeExit = $LASTEXITCODE
+$uGmsOut = (& $adb -s $Serial uninstall com.google.android.gms 2>&1 | Out-String).Trim()
+$uGmsExit = $LASTEXITCODE
+$postGmsPath = (& $adb -s $Serial shell pm path com.google.android.gms 2>$null | Out-String).Trim()
+$postVendPath = (& $adb -s $Serial shell pm path com.android.vending 2>$null | Out-String).Trim()
+$cleanUninstalled = ($uFakeExit -eq 0 -and $uGmsExit -eq 0 -and [string]::IsNullOrWhiteSpace($postGmsPath) -and [string]::IsNullOrWhiteSpace($postVendPath))
 
 $report.microg = [ordered]@{
     gmscore_install = $rGms
@@ -82,7 +87,9 @@ $report.microg = [ordered]@{
     gmscore_running_pid = $gmsPid
     gmscore_package_excerpt = $gmsInfo
     screenshot = $ssPath
-    cleanly_uninstalled = $true
+    uninstall_fakestore_output = $uFakeOut
+    uninstall_gmscore_output = $uGmsOut
+    cleanly_uninstalled = $cleanUninstalled
 }
 
 Write-Host "`n================ PART 2: SAFE RAM-STATE QUICKBOOT BENCHMARK ================"

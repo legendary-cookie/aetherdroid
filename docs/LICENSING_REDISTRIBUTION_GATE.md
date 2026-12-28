@@ -1,7 +1,7 @@
 # AetherDroid v0.9.x — Redistribution Licensing Gate, Transitive Linkage Audit & Remediation Roadmap
 
-**Status:** **PUBLIC BINARY REDISTRIBUTION OF `aether-runtime` AND `kernel-ranchu` REMAINS GATED (SOURCE-BUILD ONLY)**  
-**Guest Kernel GPLv2 §3 Gate:** **OPEN FOR PUBLIC BINARY REDISTRIBUTION** *(local source compilation + live boot of Linux `6.12.38-android16-aetheros+` + 146 `.ko` modules verified; public binary distribution remains gated until a clean-checkout end-to-end reproduction and complete GPLv2 §3 corresponding-source archive are published alongside release binaries)*.  
+**Status:** **PUBLIC BINARY REDISTRIBUTION OF `aether-runtime` AND `kernel-ranchu` REMAINS BLOCKED (SOURCE-BUILD ONLY)**  
+**Guest Kernel GPLv2 §3 Gate:** **BLOCKED FOR PUBLIC BINARY REDISTRIBUTION (GATE UNRESOLVED)** *(local source compilation + live boot of Linux `6.12.38-android16-aetheros+` + 140 unique `.ko` modules / 146 staged placements verified; public binary distribution remains strictly prohibited until a fresh clean-checkout end-to-end reproduction and complete GPLv2 §3 corresponding-source archive are published alongside release binaries)*.  
 **Host Rust Binaries (`AetherDroid.exe`, `aetherdroidd.exe`, `aetherdroid.exe`, `AetherLink` APK, `AetherHome` APK):** **PERMISSIVE WORKSPACE (NO GPL LINKAGE)** *(Apache-2.0 / MIT / BSD / ISC / Unicode-3.0 / MPL-2.0 crates audited via `Cargo.lock` and `osv-scanner`; isolated across OS process boundaries; full per-artifact release SBOM required before external binary publication)*.
 
 ---
