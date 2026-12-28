@@ -18,12 +18,13 @@ use crate::manifest::{
     verify_qemu_img_binary, verify_runtime_directory, RuntimeManifest,
 };
 use crate::win_probe::{
-    detect_active_gaming_processes, detect_running_emulator_vms, is_approved_vm_executable_name,
-    normalize_win_path_string, query_exact_process_identity, query_process_liveness,
-    query_process_parent_pid, resolve_windows_local_app_data_dir, resolve_windows_program_data_dir,
-    resume_suspended_process, sample_host_compute_headroom, scan_recent_driver_events,
-    terminate_verified_process_handle, verify_process_tree_no_hw_vulkan, DriverEventRecord,
-    ExclusiveFileLock, ObservedProcess, ProcessDllAudit, ProcessLiveness,
+    detect_active_gaming_processes, detect_running_emulator_vms,
+    detect_running_emulator_vms_strict, is_approved_vm_executable_name, normalize_win_path_string,
+    query_exact_process_identity, query_process_liveness, query_process_parent_pid,
+    resolve_windows_local_app_data_dir, resolve_windows_program_data_dir, resume_suspended_process,
+    sample_host_compute_headroom, scan_recent_driver_events, terminate_verified_process_handle,
+    verify_process_tree_no_hw_vulkan, DriverEventRecord, ExclusiveFileLock, ObservedProcess,
+    ProcessDllAudit, ProcessLiveness,
 };
 use crate::{LabError, Result};
 use aetherdroid_core::GraphicsBackend;
@@ -435,6 +436,8 @@ pub struct VmLeaseRequest {
     pub daemon_exe: Option<PathBuf>,
     /// Optional explicit owner PID (REQUIRED by detached CLI callers).
     pub owner_pid_override: Option<u32>,
+    /// Optional pre-verified exact parent `WinProcessIdentity` (avoids PID-reuse gap, R4-P2-03).
+    pub owner_identity_override: Option<crate::win_probe::WinProcessIdentity>,
     /// Optional hardware reservation token authenticating authorized GPU reuse (P1-15).
     pub hw_reservation_token: Option<Uuid>,
     #[cfg(test)]
@@ -1074,16 +1077,13 @@ impl LabCoordinator {
         #[cfg(not(test))]
         let check_untracked = true;
         if check_untracked {
-            let (running_aether, _) = detect_running_emulator_vms();
-            let tracked_pids: Vec<u32> =
-                state.vm_leases.values().filter_map(|l| l.vm_pid).collect();
-            if running_aether
-                .iter()
-                .any(|p| !tracked_pids.contains(&p.pid))
-            {
-                return Err(LabError::ReservationConflict(
-                    "untracked Aether VM process detected; refusing existing-VM adoption".into(),
-                ));
+            let (running_aether, _) = detect_running_emulator_vms_strict()?;
+            let untracked = find_untracked_aether_vms_exact(&state, &running_aether, None);
+            if !untracked.is_empty() {
+                return Err(LabError::ReservationConflict(format!(
+                    "untracked Aether VM process(es) detected ({}); refusing existing-VM adoption",
+                    untracked.join(", ")
+                )));
             }
         }
 
@@ -1372,11 +1372,34 @@ impl LabCoordinator {
             reason,
             ttl_mins,
             owner_pid_override,
+            None,
             #[cfg(test)]
             None,
         )
     }
 
+    /// Reserve hardware preserving the exact pre-verified parent `WinProcessIdentity` (R4-P2-03).
+    pub fn reserve_hardware_with_identity(
+        &self,
+        resource: &str,
+        agent_id: &str,
+        reason: &str,
+        ttl_mins: u32,
+        owner_identity: Option<crate::win_probe::WinProcessIdentity>,
+    ) -> Result<(HardwareReservation, Uuid)> {
+        self.reserve_hardware_inner(
+            resource,
+            agent_id,
+            reason,
+            ttl_mins,
+            owner_identity.as_ref().map(|i| i.pid),
+            owner_identity,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn reserve_hardware_inner(
         &self,
         resource: &str,
@@ -1384,6 +1407,7 @@ impl LabCoordinator {
         reason: &str,
         ttl_mins: u32,
         owner_pid_override: Option<u32>,
+        owner_identity_override: Option<crate::win_probe::WinProcessIdentity>,
         #[cfg(test)] synthetic_probe: Option<&SyntheticHostProbe>,
     ) -> Result<(HardwareReservation, Uuid)> {
         let key = resource.trim().to_ascii_lowercase();
@@ -1392,8 +1416,10 @@ impl LabCoordinator {
                 "resource name must not be empty".into(),
             ));
         }
-        let owner_pid = owner_pid_override.unwrap_or_else(std::process::id);
-        let owner_ident = query_exact_process_identity(owner_pid)?;
+        let owner_ident = resolve_and_verify_owner_identity(
+            owner_pid_override,
+            owner_identity_override.as_ref(),
+        )?;
 
         fs::create_dir_all(&self.root_dir)?;
         let _lock = ExclusiveFileLock::acquire(&self.lock_path(), LOCK_TIMEOUT)?;
@@ -1614,12 +1640,20 @@ impl LabCoordinator {
         Ok(state.vm_leases.contains_key(&lease_id))
     }
 
-    /// Fail-closed gate for native WHPX hypervisor partition creation/execution (NEW-P1-03).
+    /// Fail-closed gate for native WHPX hypervisor partition creation/execution (NEW-P1-03 / R4-P1-05):
+    /// blocks execution under EMERGENCY_STOP OR while `primary-rx9070xt` is exclusively reserved.
     pub fn check_emergency_stop_and_whpx_gate(&self) -> Result<()> {
         fs::create_dir_all(&self.root_dir)?;
         let _lock = ExclusiveFileLock::acquire(&self.lock_path(), LOCK_TIMEOUT)?;
-        let state = self.load_state_locked()?;
+        let mut state = self.load_state_locked()?;
+        self.reconcile_dead_leases_locked(&mut state);
         self.check_emergency_stop_locked(&state)?;
+        if let Some(res) = state.hardware_reservations.get(PRIMARY_GPU_RESOURCE) {
+            return Err(LabError::ReservationConflict(format!(
+                "native WHPX execution blocked while primary GPU `{PRIMARY_GPU_RESOURCE}` is exclusively reserved by `{}` until {}",
+                res.agent_id, res.expires_utc
+            )));
+        }
         Ok(())
     }
 
@@ -2188,8 +2222,10 @@ impl LabCoordinator {
 
         let effective_uses_snapshots = req.uses_snapshots || req.quickboot_enabled;
 
-        let owner_pid = req.owner_pid_override.unwrap_or_else(std::process::id);
-        let owner_ident = query_exact_process_identity(owner_pid)?;
+        let owner_ident = resolve_and_verify_owner_identity(
+            req.owner_pid_override,
+            req.owner_identity_override.as_ref(),
+        )?;
 
         fs::create_dir_all(&self.root_dir)?;
         let _lock = ExclusiveFileLock::acquire(&self.lock_path(), LOCK_TIMEOUT)?;
@@ -2320,24 +2356,30 @@ impl LabCoordinator {
             return Err(e);
         }
 
-        // 4. Untracked live Aether/QEMU VMs + third-party emulator GPU contention check (P1-15)
+        // 4. Exact-identity untracked live Aether/QEMU VMs + third-party emulator check (R4-P0-01 / R4-P1-01)
         #[cfg(test)]
-        let (running_aether, running_third_party) = match synthetic_probe {
-            Some(p) => (
-                p.running_aether_vms.clone(),
-                p.third_party_emulators.clone(),
-            ),
-            None => detect_running_emulator_vms(),
+        let (untracked, running_third_party) = match synthetic_probe {
+            Some(p) => {
+                let tracked_pids: Vec<u32> =
+                    state.vm_leases.values().filter_map(|l| l.vm_pid).collect();
+                let u: Vec<String> = p
+                    .running_aether_vms
+                    .iter()
+                    .filter(|proc_| !tracked_pids.contains(&proc_.pid))
+                    .map(|proc_| format!("{}(PID {})", proc_.name, proc_.pid))
+                    .collect();
+                (u, p.third_party_emulators.clone())
+            }
+            None => {
+                let (ra, tp) = detect_running_emulator_vms_strict()?;
+                (find_untracked_aether_vms_exact(&state, &ra, None), tp)
+            }
         };
         #[cfg(not(test))]
-        let (running_aether, running_third_party) = detect_running_emulator_vms();
-
-        let tracked_pids: Vec<u32> = state.vm_leases.values().filter_map(|l| l.vm_pid).collect();
-        let untracked: Vec<String> = running_aether
-            .iter()
-            .filter(|p| !tracked_pids.contains(&p.pid))
-            .map(|p| format!("{}(PID {})", p.name, p.pid))
-            .collect();
+        let (untracked, running_third_party) = {
+            let (ra, tp) = detect_running_emulator_vms_strict()?;
+            (find_untracked_aether_vms_exact(&state, &ra, None), tp)
+        };
         if !untracked.is_empty() {
             let msg = format!(
                 "untracked live emulator VM process(es) detected outside coordinator ({}); failing closed",
@@ -2632,25 +2674,59 @@ impl LabCoordinator {
             Some(lease_id),
         )?;
 
-        // Re-check BOTH untracked live Aether VMs (excluding ONLY this exact suspended candidate &
-        // already-tracked leases) AND third-party emulators under the commit lock (R3-P1-03).
+        // Revalidate candidate exact identity + live untracked Aether VMs (by exact PID+FILETIME+image)
+        // AND third-party emulators under `coordinator.lock` immediately before resume (R4-P1-01).
         #[cfg(test)]
-        let (running_aether, running_third_party) = match syn_probe {
-            Some(p) => (
-                p.running_aether_vms.clone(),
-                p.third_party_emulators.clone(),
-            ),
-            None => detect_running_emulator_vms(),
+        let (untracked_aether, running_third_party) = match syn_probe {
+            Some(p) => {
+                let tracked_pids: Vec<u32> =
+                    state.vm_leases.values().filter_map(|l| l.vm_pid).collect();
+                let u: Vec<String> = p
+                    .running_aether_vms
+                    .iter()
+                    .filter(|proc_| proc_.pid != vm_ident.pid && !tracked_pids.contains(&proc_.pid))
+                    .map(|proc_| format!("{}(PID {})", proc_.name, proc_.pid))
+                    .collect();
+                (u, p.third_party_emulators.clone())
+            }
+            None => {
+                let recheck = query_exact_process_identity(vm_ident.pid)?;
+                if recheck.creation_filetime != vm_ident.creation_filetime
+                    || !recheck
+                        .image_path
+                        .eq_ignore_ascii_case(&vm_ident.image_path)
+                {
+                    return Err(LabError::SafetyBlocked(format!(
+                        "candidate VM PID {} identity changed before commit",
+                        vm_ident.pid
+                    )));
+                }
+                let (ra, tp) = detect_running_emulator_vms_strict()?;
+                (
+                    find_untracked_aether_vms_exact(&state, &ra, Some(&vm_ident)),
+                    tp,
+                )
+            }
         };
         #[cfg(not(test))]
-        let (running_aether, running_third_party) = detect_running_emulator_vms();
-
-        let tracked_pids: Vec<u32> = state.vm_leases.values().filter_map(|l| l.vm_pid).collect();
-        let untracked_aether: Vec<String> = running_aether
-            .iter()
-            .filter(|p| p.pid != vm_ident.pid && !tracked_pids.contains(&p.pid))
-            .map(|p| format!("{}(PID {})", p.name, p.pid))
-            .collect();
+        let (untracked_aether, running_third_party) = {
+            let recheck = query_exact_process_identity(vm_ident.pid)?;
+            if recheck.creation_filetime != vm_ident.creation_filetime
+                || !recheck
+                    .image_path
+                    .eq_ignore_ascii_case(&vm_ident.image_path)
+            {
+                return Err(LabError::SafetyBlocked(format!(
+                    "candidate VM PID {} identity changed before commit",
+                    vm_ident.pid
+                )));
+            }
+            let (ra, tp) = detect_running_emulator_vms_strict()?;
+            (
+                find_untracked_aether_vms_exact(&state, &ra, Some(&vm_ident)),
+                tp,
+            )
+        };
         if !untracked_aether.is_empty() {
             return Err(LabError::ReservationConflict(format!(
                 "untracked live emulator VM process(es) appeared before commit ({}); refusing resume",
@@ -2842,6 +2918,60 @@ impl LabCoordinator {
     }
 }
 
+/// Match live Aether VMs against recorded leases strictly by exact `(pid, creation_filetime, image_path)`
+/// so a stale retained lease can NEVER mask a recycled PID running an unrelated VM (R4-P0-01 / R4-P1-01).
+fn find_untracked_aether_vms_exact(
+    state: &CoordinatorState,
+    running: &[crate::win_probe::WinProcessIdentity],
+    exclude_candidate: Option<&crate::win_probe::WinProcessIdentity>,
+) -> Vec<String> {
+    running
+        .iter()
+        .filter(|proc_| {
+            if let Some(cand) = exclude_candidate {
+                if proc_.pid == cand.pid
+                    && proc_.creation_filetime == cand.creation_filetime
+                    && proc_.image_path.eq_ignore_ascii_case(&cand.image_path)
+                {
+                    return false;
+                }
+            }
+            let matched_lease = state.vm_leases.values().any(|l| {
+                l.vm_pid == Some(proc_.pid)
+                    && l.vm_creation_filetime == Some(proc_.creation_filetime)
+                    && l.vm_image_path
+                        .as_deref()
+                        .is_some_and(|p| p.eq_ignore_ascii_case(&proc_.image_path))
+            });
+            !matched_lease
+        })
+        .map(|p| format!("{}(PID {})", p.executable_name, p.pid))
+        .collect()
+}
+
+/// Resolve and verify full `(pid, creation_filetime, image_path)` owner identity, comparing against
+/// any pre-verified CLI parent identity to eliminate PID-reuse gaps between verification and persist (R4-P2-03).
+fn resolve_and_verify_owner_identity(
+    owner_pid_override: Option<u32>,
+    expected_identity: Option<&crate::win_probe::WinProcessIdentity>,
+) -> Result<crate::win_probe::WinProcessIdentity> {
+    let owner_pid = expected_identity
+        .map(|i| i.pid)
+        .or(owner_pid_override)
+        .unwrap_or_else(std::process::id);
+    let live = query_exact_process_identity(owner_pid)?;
+    if let Some(exp) = expected_identity {
+        if live.creation_filetime != exp.creation_filetime
+            || !live.image_path.eq_ignore_ascii_case(&exp.image_path)
+        {
+            return Err(LabError::SafetyBlocked(format!(
+                "owner process PID {owner_pid} identity changed before lease persistence (possible PID reuse)"
+            )));
+        }
+    }
+    Ok(live)
+}
+
 /// Validate that an existing intermediate directory is NOT a symlink or Windows reparse point (R3-P1-01).
 fn ensure_not_reparse_if_exists(dir: &Path) -> Result<()> {
     match fs::symlink_metadata(dir) {
@@ -2975,6 +3105,7 @@ mod tests {
             executable_override: None,
             daemon_exe: None,
             owner_pid_override: None,
+            owner_identity_override: None,
             hw_reservation_token: None,
             synthetic_probe: Some(probe),
             vulkan_loader_version_override: Some("1.4.363.0".into()),
@@ -3292,9 +3423,15 @@ mod tests {
                 "competitor bench",
                 15,
                 None,
+                None,
                 Some(&hw_probe),
             )
             .unwrap();
+        // Native WHPX execution gate MUST also reject active primary GPU reservation (R4-P1-05)
+        assert!(matches!(
+            coord.check_emergency_stop_and_whpx_gate(),
+            Err(LabError::ReservationConflict(_))
+        ));
 
         // 1. Readiness verification MUST reject NormalConsumerGaming & SafeSoftwareQa (R3-P1-07)
         assert!(matches!(

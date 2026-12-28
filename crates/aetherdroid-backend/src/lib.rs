@@ -651,6 +651,7 @@ impl RunningAospInstance {
                 executable_override: Some(emulator_bin.clone()),
                 daemon_exe: std::env::current_exe().ok(),
                 owner_pid_override: None,
+                owner_identity_override: None,
                 hw_reservation_token: None,
             })?;
         let graphics_plan = lease_guard.graphics_plan.clone();
@@ -1454,6 +1455,7 @@ impl RunningQemuInstance {
                 executable_override: Some(qemu_bin.to_path_buf()),
                 daemon_exe: std::env::current_exe().ok(),
                 owner_pid_override: None,
+                owner_identity_override: None,
                 hw_reservation_token: None,
             })?;
         let graphics_plan = lease_guard.graphics_plan.clone();

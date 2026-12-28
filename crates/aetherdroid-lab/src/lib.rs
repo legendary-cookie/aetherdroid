@@ -34,7 +34,8 @@ pub use manifest::{
     RuntimeManifest, RuntimeVerificationReport,
 };
 pub use win_probe::{
-    detect_active_gaming_processes, detect_running_emulator_vms, is_approved_vm_executable_name,
+    detect_active_gaming_processes, detect_running_emulator_vms,
+    detect_running_emulator_vms_strict, is_approved_vm_executable_name,
     list_process_loaded_modules, list_process_tree_pids, parse_version_tuple,
     query_exact_process_identity, query_host_vulkan_loader_version, query_listening_pid_for_port,
     query_process_liveness, query_process_parent_pid, query_vulkan_loader_version,

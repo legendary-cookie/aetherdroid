@@ -140,6 +140,113 @@ pub fn detect_active_gaming_processes() -> Vec<ObservedProcess> {
     out
 }
 
+/// Fallible, exact-identity live emulator inventory via Win32 `TH32CS_SNAPPROCESS` +
+/// `query_exact_process_identity` (R4-P0-01 / R4-P1-01).
+/// Never conflates enumeration/inspection errors with an empty process list.
+#[cfg(windows)]
+pub fn detect_running_emulator_vms_strict(
+) -> Result<(Vec<WinProcessIdentity>, Vec<ObservedProcess>)> {
+    let snap = unsafe {
+        win32_snap_proc::CreateToolhelp32Snapshot(win32_snap_proc::TH32CS_SNAPPROCESS, 0)
+    };
+    if snap.is_null() || snap == win32_snap_proc::INVALID_HANDLE_VALUE {
+        return Err(LabError::SafetyBlocked(format!(
+            "CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS) failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let mut entry = win32_snap_proc::ProcessEntry32W {
+        dw_size: std::mem::size_of::<win32_snap_proc::ProcessEntry32W>() as u32,
+        cnt_usage: 0,
+        th32_process_id: 0,
+        th32_default_heap_id: 0,
+        th32_module_id: 0,
+        cnt_threads: 0,
+        th32_parent_process_id: 0,
+        pc_pri_class_base: 0,
+        dw_flags: 0,
+        sz_exe_file: [0u16; win32_snap_proc::MAX_PATH],
+    };
+    let mut aether_pids = Vec::new();
+    let mut third_party = Vec::new();
+    let mut ok = unsafe { win32_snap_proc::Process32FirstW(snap, &mut entry) };
+    if ok == 0 {
+        let err = std::io::Error::last_os_error();
+        unsafe {
+            win32_snap_proc::CloseHandle(snap);
+        }
+        return Err(LabError::SafetyBlocked(format!(
+            "Process32FirstW failed enumerating live VMs: {err}"
+        )));
+    }
+    while ok != 0 {
+        let end = entry
+            .sz_exe_file
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(entry.sz_exe_file.len());
+        let raw_name = String::from_utf16_lossy(&entry.sz_exe_file[..end]);
+        let stem = normalize_proc_stem(&raw_name);
+        if AETHER_VM_PROCESS_STEMS.contains(&stem.as_str()) {
+            aether_pids.push((entry.th32_process_id, raw_name));
+        } else if THIRD_PARTY_EMULATOR_STEMS.contains(&stem.as_str()) {
+            third_party.push(ObservedProcess {
+                pid: entry.th32_process_id,
+                name: raw_name,
+                start_time_unix: 0,
+                memory_mb: 0,
+            });
+        }
+        entry.dw_size = std::mem::size_of::<win32_snap_proc::ProcessEntry32W>() as u32;
+        ok = unsafe { win32_snap_proc::Process32NextW(snap, &mut entry) };
+    }
+    let last_err = std::io::Error::last_os_error();
+    unsafe {
+        win32_snap_proc::CloseHandle(snap);
+    }
+    if last_err.raw_os_error() != Some(win32_proc::ERROR_NO_MORE_FILES) {
+        return Err(LabError::SafetyBlocked(format!(
+            "Process32NextW ended abnormally while enumerating live VMs: {last_err}"
+        )));
+    }
+
+    let mut aether_idents = Vec::new();
+    for (pid, raw_name) in aether_pids {
+        match win32_proc::OwnedHandle::open(win32_proc::PROCESS_QUERY_LIMITED_INFORMATION, pid) {
+            Ok(h) => match win32_proc::read_identity_from_handle(pid, h.raw()) {
+                Ok((false, _)) => {
+                    // Exited concurrently during scan
+                }
+                Ok((true, ident)) => aether_idents.push(ident),
+                Err(e) => {
+                    return Err(LabError::SafetyBlocked(format!(
+                        "cannot inspect exact identity of live Aether VM `{raw_name}` (PID {pid}): {e}"
+                    )));
+                }
+            },
+            Err(e) if e.raw_os_error() == Some(win32_proc::ERROR_INVALID_PARAMETER) => {
+                // Exited concurrently during scan
+            }
+            Err(e) => {
+                return Err(LabError::SafetyBlocked(format!(
+                    "cannot open live Aether VM `{raw_name}` (PID {pid}) for identity verification: {e}"
+                )));
+            }
+        }
+    }
+    aether_idents.sort_by_key(|p| p.pid);
+    third_party.sort_by_key(|p| p.pid);
+    Ok((aether_idents, third_party))
+}
+
+#[cfg(not(windows))]
+pub fn detect_running_emulator_vms_strict(
+) -> Result<(Vec<WinProcessIdentity>, Vec<ObservedProcess>)> {
+    Err(LabError::SafetyBlocked(
+        "exact-identity emulator inventory unsupported on non-Windows".into(),
+    ))
+}
+
 /// Detect running Aether/QEMU emulator VMs and (separately) third-party emulator VMs.
 pub fn detect_running_emulator_vms() -> (Vec<ObservedProcess>, Vec<ObservedProcess>) {
     let mut sys = System::new();
@@ -617,6 +724,15 @@ pub fn resume_suspended_process(pid: u32) -> Result<()> {
     let mut transitioned = 0u32;
     let mut matched_threads = 0u32;
     let mut ok = unsafe { Thread32First(snap, &mut entry) };
+    if ok == 0 {
+        let os_err = std::io::Error::last_os_error();
+        unsafe {
+            CloseHandle(snap);
+        }
+        return Err(LabError::InvalidState(format!(
+            "Thread32First failed enumerating suspended PID {pid}: {os_err}"
+        )));
+    }
     while ok != 0 {
         if entry.th32_owner_process_id == pid {
             matched_threads += 1;
@@ -631,57 +747,48 @@ pub fn resume_suspended_process(pid: u32) -> Result<()> {
                     entry.th32_thread_id
                 )));
             }
-            let mut prev;
-            let mut attempts = 0u32;
-            loop {
-                let r = unsafe { ResumeThread(th) };
-                if r == u32::MAX {
-                    let os_err = std::io::Error::last_os_error();
-                    unsafe {
-                        CloseHandle(th);
-                        CloseHandle(snap);
-                    }
-                    return Err(LabError::InvalidState(format!(
-                        "ResumeThread failed for PID {pid} TID {}: {os_err}",
-                        entry.th32_thread_id
-                    )));
-                }
-                prev = r;
-                attempts += 1;
-                if r <= 1 || attempts >= 8 {
-                    break;
-                }
-            }
+            // Freshly CREATE_SUSPENDED processes must transition cleanly `1 -> 0` on EVERY thread (R4-P1-02):
+            // reject already-running threads (`prev == 0`) or externally nested suspensions (`prev > 1`).
+            let prev = unsafe { ResumeThread(th) };
+            let os_err = std::io::Error::last_os_error();
             unsafe {
                 CloseHandle(th);
             }
-            if prev > 1 {
+            if prev == u32::MAX {
                 unsafe {
                     CloseHandle(snap);
                 }
                 return Err(LabError::InvalidState(format!(
-                    "thread TID {} of PID {pid} remained suspended after {attempts} ResumeThread calls (last count={prev})",
+                    "ResumeThread failed for PID {pid} TID {}: {os_err}",
                     entry.th32_thread_id
                 )));
             }
-            if prev == 1 {
-                transitioned += 1;
+            if prev != 1 {
+                unsafe {
+                    CloseHandle(snap);
+                }
+                return Err(LabError::InvalidState(format!(
+                    "unexpected suspension count {prev} on PID {pid} TID {} (expected exact 1 -> 0 transition)",
+                    entry.th32_thread_id
+                )));
             }
+            transitioned += 1;
         }
         entry.dw_size = std::mem::size_of::<ThreadEntry32>() as u32;
         ok = unsafe { Thread32Next(snap, &mut entry) };
     }
+    let enum_err = std::io::Error::last_os_error();
     unsafe {
         CloseHandle(snap);
     }
-    if matched_threads == 0 {
+    if enum_err.raw_os_error() != Some(win32_proc::ERROR_NO_MORE_FILES) {
         return Err(LabError::InvalidState(format!(
-            "no threads found to resume for suspended PID {pid}"
+            "Thread32Next ended abnormally resuming PID {pid}: {enum_err}"
         )));
     }
-    if transitioned == 0 {
+    if matched_threads == 0 || transitioned != matched_threads {
         return Err(LabError::InvalidState(format!(
-            "PID {pid} had {matched_threads} thread(s) but none transitioned from suspended to running"
+            "incomplete thread resume for PID {pid}: matched={matched_threads}, transitioned={transitioned}"
         )));
     }
     Ok(())

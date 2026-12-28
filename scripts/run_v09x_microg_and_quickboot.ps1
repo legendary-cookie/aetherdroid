@@ -9,8 +9,9 @@ param(
 
 $ErrorActionPreference = "Stop"
 Import-Module (Join-Path $PSScriptRoot "AetherLabCoordinator.psm1") -Force
-# Exercises Quickboot RAM snapshots: strictly requires -UsesSnapshots coordinator preflight (blocked while gaming or unapproved).
-$null = Assert-AetherLabQaPreflight -AgentId "agent-1" -PolicyMode $PolicyMode -MaxVms 1 -RamMbPerVm 3072 -UsesSnapshots
+# Handshake + live safety check first so existing-VM adoption isn't blocked by an extra preflight lease (R4-P1-08).
+$null = Invoke-AetherLabDaemonHandshake -PolicyMode $PolicyMode
+$null = Assert-AetherLabStillSafe
 $ErrorActionPreference = "Continue"
 $adb = "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\runtime\platform-tools\adb.exe"
 $tok = (Get-Content "$env:LOCALAPPDATA\aetherdroid\AetherDroid\data\api.token" -Raw).Trim()
@@ -63,11 +64,15 @@ $report = [ordered]@{
 Write-Host "================ PART 1: LIVE microG EVALUATION ON AetherOS 16 ================"
 # Only adopt an already-running VM after daemon-backed atomic identity & policy verification (P0-1 / R3-P0-01)
 $adoptedVm = Assert-AetherLabExistingVmPolicy -InstanceId $InstanceId -PolicyMode $PolicyMode -Headers $hdr -ExpectedSerial $Serial -ErrorAction Stop
-if ($null -eq $adoptedVm -or -not $adoptedVm.adopted) {
+if ($null -ne $adoptedVm -and $adoptedVm.adopted) {
+    $Serial = [string]$adoptedVm.adb_serial
+} else {
     $null = Assert-AetherLabStillSafe -ErrorAction Stop
     $null = Stop-Clean
+    $null = Assert-AetherLabQaPreflight -AgentId "agent-1" -PolicyMode $PolicyMode -MaxVms 1 -RamMbPerVm 3072 -UsesSnapshots -ErrorAction Stop
     $null = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/config" -Method Post -Headers $hdr -ContentType "application/json" -Body '{"graphics":"auto","ram_mb":3072,"vcpus":4,"quickboot_enabled":false}' -ErrorAction Stop
-    $null = Invoke-AetherLabStartInstance -InstanceId $InstanceId -Headers $hdr -PolicyMode $PolicyMode -ErrorAction Stop
+    $stInit = Invoke-AetherLabStartInstance -InstanceId $InstanceId -Headers $hdr -PolicyMode $PolicyMode -ExpectedSerial $Serial -ErrorAction Stop
+    $Serial = [string]$stInit.adb_serial
     $null = Wait-Boot -MaxSec 60
 }
 
@@ -185,8 +190,9 @@ $null = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$Instanc
 
 # 1. Cold boot #1 (builds RAM snapshot on clean stop)
 Write-Host "1. Cold boot with quickboot_enabled=true ($PolicyMode)..."
-$null = Assert-AetherLabStillSafe -ErrorAction Stop
-$null = Invoke-AetherLabStartInstance -InstanceId $InstanceId -Headers $hdr -PolicyMode $PolicyMode -ErrorAction Stop
+$null = Assert-AetherLabQaPreflight -AgentId "agent-1" -PolicyMode $PolicyMode -MaxVms 1 -RamMbPerVm 3072 -UsesSnapshots -ErrorAction Stop
+$stQb1 = Invoke-AetherLabStartInstance -InstanceId $InstanceId -Headers $hdr -PolicyMode $PolicyMode -ExpectedSerial $Serial -ErrorAction Stop
+$Serial = [string]$stQb1.adb_serial
 $cold1Sec = Wait-Boot -MaxSec 70
 Write-Host "  Cold Boot #1: ${cold1Sec}s"
 # Write persistence marker to /data/local/tmp/qb_marker.txt

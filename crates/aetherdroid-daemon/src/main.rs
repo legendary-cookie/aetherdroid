@@ -4089,6 +4089,8 @@ async fn lab_adopt_instance_handler(
             Json(serde_json::json!({ "error": e.to_string() })),
         )
     })?;
+    // Serialize adoption with the per-instance lifecycle guard so concurrent /stop cannot race (R4-P0-01).
+    let _guard = state.try_lock_instance(id)?;
 
     let (vm_pid, lease_id, effective_policy, adb_serial) = {
         let mut runtimes = state.runtimes.write();
@@ -4123,7 +4125,22 @@ async fn lab_adopt_instance_handler(
                 ),
             ));
         };
-        let serial = rt.adb_pair().map(|(_, s)| s).unwrap_or_default();
+        let Some((_, serial)) = rt.adb_pair() else {
+            return Err((
+                StatusCode::LOCKED,
+                Json(
+                    serde_json::json!({ "adopted": false, "error": "runtime has no authoritative ADB serial" }),
+                ),
+            ));
+        };
+        if serial.trim().is_empty() {
+            return Err((
+                StatusCode::LOCKED,
+                Json(
+                    serde_json::json!({ "adopted": false, "error": "runtime has empty ADB serial" }),
+                ),
+            ));
+        }
         (pid, lid, rt.effective_policy, serial)
     };
 

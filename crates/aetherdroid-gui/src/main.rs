@@ -241,13 +241,16 @@ fn is_guarded_lifecycle_endpoint(path: &str) -> bool {
     path == "/api/v1/whpx/selftest"
         || path.starts_with("/api/v1/lab/")
         || path.ends_with("/start")
+        || path.ends_with("/stop")
         || path.ends_with("/restart")
         || path.ends_with("/snapshot")
         || path.ends_with("/snapshot/restore")
         || path.ends_with("/quickboot/reset")
         || path.ends_with("/backup")
         || path.ends_with("/backup/restore")
+        || path.ends_with("/restore")
         || path.ends_with("/batch/start")
+        || path.ends_with("/batch/stop")
         || path.ends_with("/batch/restart")
 }
 
@@ -2651,8 +2654,15 @@ mod tests {
             "/api/v1/instances/batch/restart"
         ));
         assert!(is_guarded_lifecycle_endpoint("/api/v1/lab/emergency-stop"));
+        assert!(is_guarded_lifecycle_endpoint("/api/v1/instances/1234/stop"));
+        assert!(is_guarded_lifecycle_endpoint(
+            "/api/v1/instances/batch/stop"
+        ));
+        assert!(is_guarded_lifecycle_endpoint(
+            "/api/v1/instances/1234/backup"
+        ));
         assert!(!is_guarded_lifecycle_endpoint(
-            "/api/v1/instances/1234/stop"
+            "/api/v1/instances/1234/touch"
         ));
     }
 }

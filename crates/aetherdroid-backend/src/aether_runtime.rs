@@ -1338,13 +1338,31 @@ pub fn transition_quickboot_mode(
 }
 
 /// Protected Quickboot snapshot reset (clears `snapshots/default_boot` and eligibility markers
-/// strictly inside a coordinator snapshot operation lease, R3-P1-05).
+/// strictly inside a coordinator snapshot operation lease, using fallible metadata/directory checks
+/// and post-delete absence verification, R3-P1-05 / R4-P2-02).
 pub fn reset_quickboot_snapshots_with_policy(
     instance_dir: &Path,
     policy_mode: GraphicsPolicyMode,
 ) -> Result<bool> {
     let avd_root = instance_dir.join("avd");
-    let Some(avd_dir) = find_avd_dir(&avd_root) else {
+    let entries = match fs::read_dir(&avd_root) {
+        Ok(it) => it,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(BackendError::Io(e)),
+    };
+    let mut avd_dir: Option<PathBuf> = None;
+    for entry in entries {
+        let entry = entry?;
+        let p = entry.path();
+        if p.extension().is_some_and(|ext| ext == "avd") {
+            let meta = fs::symlink_metadata(&p)?;
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                avd_dir = Some(p);
+                break;
+            }
+        }
+    }
+    let Some(avd_dir) = avd_dir else {
         return Ok(false);
     };
     let canonical_inst_id = instance_dir
@@ -1366,15 +1384,39 @@ pub fn reset_quickboot_snapshots_with_policy(
     let res = (|| -> Result<bool> {
         let mut removed_any = false;
         let default_boot = avd_dir.join("snapshots").join("default_boot");
-        if default_boot.exists() {
-            remove_or_quarantine_dir(&default_boot)?;
-            removed_any = true;
+        match fs::symlink_metadata(&default_boot) {
+            Ok(_) => {
+                remove_or_quarantine_dir(&default_boot)?;
+                removed_any = true;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(BackendError::Io(e)),
         }
         for marker in [QUICKBOOT_FINGERPRINT_FILE, QUICKBOOT_SENTINEL_FILE] {
             let p = avd_dir.join(marker);
-            if p.is_file() {
-                fs::remove_file(&p)?;
-                removed_any = true;
+            match fs::symlink_metadata(&p) {
+                Ok(_) => {
+                    fs::remove_file(&p)?;
+                    removed_any = true;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(BackendError::Io(e)),
+            }
+        }
+        for check in [
+            default_boot,
+            avd_dir.join(QUICKBOOT_FINGERPRINT_FILE),
+            avd_dir.join(QUICKBOOT_SENTINEL_FILE),
+        ] {
+            match fs::symlink_metadata(&check) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(_) => {
+                    return Err(BackendError::Unavailable(format!(
+                        "Quickboot artifact still present after reset: {}",
+                        check.display()
+                    )));
+                }
+                Err(e) => return Err(BackendError::Io(e)),
             }
         }
         Ok(removed_any)
@@ -1708,6 +1750,7 @@ impl RunningAetherInstance {
             executable_override: Some(rt.vm_executable.clone()),
             daemon_exe: std::env::current_exe().ok(),
             owner_pid_override: None,
+            owner_identity_override: None,
             hw_reservation_token,
         })?;
         let graphics_plan = lease_guard.graphics_plan.clone();
@@ -1992,8 +2035,45 @@ impl RunningAetherInstance {
             return Err(BackendError::Lab(e));
         }
 
-        // Establish the absolute 45-second watchdog deadline IMMEDIATELY at resume (BEFORE sleep/audit, R3-P1-04).
+        // Establish the absolute 45-second watchdog deadline IMMEDIATELY at resume and spawn
+        // an independent non-blocking deadline-enforcer thread BEFORE any sleep or module audit (R4-P1-03).
         let watchdog_deadline = Instant::now() + Duration::from_secs(45);
+        let watchdog_stop = Arc::new(AtomicBool::new(false));
+        if graphics_plan.requires_post_spawn_dll_audit {
+            let timer_stop = watchdog_stop.clone();
+            let timer_coord = coordinator.clone();
+            let timer_lease_id = lease_guard.lease.lease_id;
+            let timer_ft = lease_guard.lease.vm_creation_filetime.unwrap_or(0);
+            let timer_img = lease_guard.lease.vm_image_path.clone().unwrap_or_default();
+            #[cfg(windows)]
+            let timer_job = Arc::clone(&job);
+            std::thread::spawn(move || {
+                // Pure deadline timer: performs ZERO blocking manifest/DLL I/O so stalled
+                // module inspection can NEVER delay hard 45-second Job Object termination (R4-P1-03).
+                while Instant::now() < watchdog_deadline {
+                    if timer_stop.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                if !timer_stop.load(Ordering::SeqCst) {
+                    #[cfg(windows)]
+                    let _ = timer_job.terminate();
+                    let _ = aetherdroid_lab::terminate_verified_process_handle(
+                        pid, timer_ft, &timer_img,
+                    );
+                    let _ = timer_coord.trigger_emergency_stop_if_committed_lease(
+                        timer_lease_id,
+                        pid,
+                        timer_ft,
+                        &format!(
+                            "SafeSoftwareQa hard 45s timer expired without confirmed SW ICD for PID {pid}"
+                        ),
+                        "aether-backend-sw-deadline-timer",
+                    );
+                }
+            });
+        }
 
         // Early post-spawn process-tree DLL check: verifies >0 modules inspected and zero blocked
         // hardware GPU ICDs loaded.
@@ -2004,18 +2084,13 @@ impl RunningAetherInstance {
                 let _ = job.terminate();
                 let _ = child.kill();
                 let _ = child.wait();
+                watchdog_stop.store(true, Ordering::SeqCst);
                 return Err(BackendError::Lab(e));
             }
         }
 
-        // Independent hard 45-second backend-owned software-isolation watchdog (P1-8 / R3-P1-04 / R3-P2-01):
-        // - Absolute deadline anchored at resume (never shifted by sleep/audit latency).
-        // - Retains an independently usable `Arc<ProcessJobObject>` handle so coordinator lock failures
-        //   or uncertainty NEVER suppress termination of the owned VM tree.
-        // - Uses atomic `trigger_emergency_stop_if_committed_lease` so stale watchdogs can NEVER arm
-        //   global EMERGENCY_STOP after the original lease is released.
-        // - `watchdog_stop` is set ONLY AFTER confirmed process exit (never before stop succeeds).
-        let watchdog_stop = Arc::new(AtomicBool::new(false));
+        // Separate polling thread checks for positive SW ICD confirmation & blocked HW ICDs;
+        // disarms the independent deadline timer ONLY if `Instant::now() < watchdog_deadline && audit.passed` (R4-P1-03).
         if graphics_plan.requires_post_spawn_dll_audit {
             let stop_flag = watchdog_stop.clone();
             let coord_bg = coordinator.clone();
@@ -2051,26 +2126,21 @@ impl RunningAetherInstance {
                         aetherdroid_lab::query_process_liveness(pid, expected_ft, &expected_img),
                         aetherdroid_lab::ProcessLiveness::ConfirmedDead
                     ) {
+                        stop_flag.store(true, Ordering::SeqCst);
                         return;
                     }
                     if Instant::now() >= watchdog_deadline {
-                        if !stop_flag.load(Ordering::SeqCst) {
-                            terminate_owned();
-                            arm_estop_atomically(&format!(
-                                "SafeSoftwareQa watchdog deadline exceeded without confirmed SW ICD for PID {pid}"
-                            ));
-                        }
                         return;
                     }
                     let manifest = match coord_bg.load_manifest() {
                         Ok(m) => m,
                         Err(e) => {
-                            // Fail closed on coordinator/manifest uncertainty (R3-P1-04): NEVER swallow as false!
                             if !stop_flag.load(Ordering::SeqCst) {
                                 terminate_owned();
                                 arm_estop_atomically(&format!(
                                     "SafeSoftwareQa watchdog manifest failure for PID {pid}: {e}"
                                 ));
+                                stop_flag.store(true, Ordering::SeqCst);
                             }
                             return;
                         }
@@ -2087,20 +2157,15 @@ impl RunningAetherInstance {
                                 "SafeSoftwareQa VM PID {pid} loaded blocked HW GPU DLLs: {:?}",
                                 audit.blocked_hw_vulkan_dlls_loaded
                             ));
+                            stop_flag.store(true, Ordering::SeqCst);
                         }
                         return;
                     }
-                    // Strictly reject post-deadline passes: deadline MUST be checked BEFORE accepting pass (P1-8)!
                     if Instant::now() >= watchdog_deadline {
-                        if !stop_flag.load(Ordering::SeqCst) {
-                            terminate_owned();
-                            arm_estop_atomically(&format!(
-                                "SafeSoftwareQa watchdog audit completed after deadline for PID {pid}"
-                            ));
-                        }
                         return;
                     }
                     if audit.passed {
+                        stop_flag.store(true, Ordering::SeqCst);
                         return;
                     }
                     std::thread::sleep(Duration::from_millis(500));
@@ -2356,13 +2421,18 @@ impl RunningAetherInstance {
 
 impl Drop for RunningAetherInstance {
     fn drop(&mut self) {
-        if matches!(self.child.try_wait(), Ok(None)) {
-            #[cfg(windows)]
-            let _ = self.job.terminate();
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+        // Treat BOTH running (`Ok(None)`) AND uncertain (`Err(_)`) liveness as requiring owned-job
+        // termination, and disarm watchdog ONLY AFTER confirmed exit (R4-P1-03).
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            self.watchdog_stop.store(true, Ordering::SeqCst);
+            return;
         }
-        self.watchdog_stop.store(true, Ordering::SeqCst);
+        #[cfg(windows)]
+        let _ = self.job.terminate();
+        let _ = self.child.kill();
+        if self.child.wait().is_ok() {
+            self.watchdog_stop.store(true, Ordering::SeqCst);
+        }
     }
 }
 

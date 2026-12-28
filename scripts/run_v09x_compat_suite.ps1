@@ -11,7 +11,9 @@ param(
 
 $ErrorActionPreference = "Stop"
 Import-Module (Join-Path $PSScriptRoot "AetherLabCoordinator.psm1") -Force
-$null = Assert-AetherLabQaPreflight -AgentId "agent-1" -PolicyMode $PolicyMode -MaxVms 1 -RamMbPerVm 3072
+# Handshake + live safety check first so adopting an existing VM isn't blocked by an extra preflight lease (R4-P1-08).
+$null = Invoke-AetherLabDaemonHandshake -PolicyMode $PolicyMode
+$null = Assert-AetherLabStillSafe
 $ErrorActionPreference = "Continue"
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
@@ -172,8 +174,10 @@ function Ensure-VmRunning {
     Write-Host "[Harness] (Re)starting target test instance $InstanceId ($Serial, policy=$PolicyMode)..."
     Stop-TargetInstanceOnly
     Start-Sleep -Seconds 1
+    $null = Assert-AetherLabQaPreflight -AgentId "agent-1" -PolicyMode $PolicyMode -MaxVms 1 -RamMbPerVm 3072 -ErrorAction Stop
     $null = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/config" -Method Post -Headers $hdr -ContentType "application/json" -Body '{"graphics":"auto","ram_mb":3072,"vcpus":4,"quickboot_enabled":false}' -ErrorAction Stop
-    $null = Invoke-AetherLabStartInstance -InstanceId $InstanceId -Headers $hdr -PolicyMode $PolicyMode -ErrorAction Stop
+    $stC = Invoke-AetherLabStartInstance -InstanceId $InstanceId -Headers $hdr -PolicyMode $PolicyMode -ExpectedSerial $Serial -ErrorAction Stop
+    $script:Serial = [string]$stC.adb_serial
     for ($i = 0; $i -lt 55; $i++) {
         $chk = Invoke-AdbBounded -ArgList @("-s",$Serial,"shell","getprop","sys.boot_completed") -TimeoutSec 5
         if (-not $chk.TimedOut -and $chk.ExitCode -eq 0 -and $chk.Stdout.Trim() -eq "1") {

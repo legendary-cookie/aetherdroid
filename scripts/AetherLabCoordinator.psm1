@@ -159,6 +159,7 @@ function Invoke-AetherLabStartInstance {
         [Parameter(Mandatory)]
         [ValidateSet("safe_software_qa", "single_instance_hardware_test", "approved_multi_instance_hardware_test")]
         [string]$PolicyMode,
+        [string]$ExpectedSerial = "",
         [string]$HwReservationToken = "",
         [int]$DaemonPort = 47290,
         [string]$TokenPath = ""
@@ -178,6 +179,12 @@ function Invoke-AetherLabStartInstance {
     }
     if ([string]::IsNullOrWhiteSpace([string]$res.lease_id)) {
         throw "[AetherLab FAIL-CLOSED] Daemon start response missing mandatory coordinator lease_id."
+    }
+    if ([string]::IsNullOrWhiteSpace([string]$res.adb_serial)) {
+        throw "[AetherLab FAIL-CLOSED] Daemon start response missing authoritative adb_serial (R4-P1-09)."
+    }
+    if (-not [string]::IsNullOrWhiteSpace($ExpectedSerial) -and [string]$res.adb_serial -ne $ExpectedSerial) {
+        throw "[AetherLab FAIL-CLOSED] Daemon start response adb_serial='$($res.adb_serial)' != caller-supplied ExpectedSerial='$ExpectedSerial' (refusing wrong-guest targeting, R4-P1-09)."
     }
     return $res
 }
@@ -232,6 +239,9 @@ function Assert-AetherLabExistingVmPolicy {
     }
     if ([string]::IsNullOrWhiteSpace([string]$res.lease_id) -or [int]$res.vm_pid -le 0 -or [uint64]$res.vm_creation_filetime -eq 0) {
         throw "[AetherLab FAIL-CLOSED] Existing-VM adoption missing verified lease/PID/creation_filetime."
+    }
+    if ([string]::IsNullOrWhiteSpace([string]$res.adb_serial)) {
+        throw "[AetherLab FAIL-CLOSED] Existing-VM adoption missing authoritative adb_serial."
     }
     if (-not [string]::IsNullOrWhiteSpace($ExpectedSerial) -and [string]$res.adb_serial -ne $ExpectedSerial) {
         throw "[AetherLab FAIL-CLOSED] Existing-VM adoption serial '$($res.adb_serial)' != expected '$ExpectedSerial'."

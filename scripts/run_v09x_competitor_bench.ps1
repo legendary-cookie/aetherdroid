@@ -18,41 +18,111 @@ $adb = "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\runtime\platfor
 $aetherId = "4e92409e-366c-4ac3-b20d-379a01412f95"
 
 function Get-ExactProcessIdentity([int]$PidVal) {
-    if ($PidVal -le 0) { return $null }
-    $p = Get-CimInstance Win32_Process -Filter "ProcessId=$PidVal" -ErrorAction SilentlyContinue
-    if ($null -eq $p -or -not $p.CreationDate -or -not $p.ExecutablePath) { return $null }
+    # Explicit 3-state lookup ("found" | "not_found" | "error") so CIM inspection errors NEVER
+    # masquerade as confirmed process exit (R4-P1-07).
+    if ($PidVal -le 0) {
+        return [pscustomobject]@{ State = "error"; Ident = $null; Error = "invalid pid $PidVal" }
+    }
+    try {
+        $p = Get-CimInstance Win32_Process -Filter "ProcessId=$PidVal" -ErrorAction Stop
+    } catch {
+        return [pscustomobject]@{ State = "error"; Ident = $null; Error = $_.Exception.Message }
+    }
+    if ($null -eq $p) {
+        return [pscustomobject]@{ State = "not_found"; Ident = $null; Error = "" }
+    }
+    if (-not $p.CreationDate -or -not $p.ExecutablePath) {
+        return [pscustomobject]@{ State = "error"; Ident = $null; Error = "missing CreationDate or ExecutablePath for PID $PidVal" }
+    }
     return [pscustomobject]@{
-        Pid            = [int]$p.ProcessId
-        CreationDate   = $p.CreationDate.ToUniversalTime().ToString("o")
-        ExecutablePath = [string]$p.ExecutablePath
+        State = "found"
+        Error = ""
+        Ident = [pscustomobject]@{
+            Pid            = [int]$p.ProcessId
+            CreationDate   = $p.CreationDate.ToUniversalTime().ToString("o")
+            ExecutablePath = [string]$p.ExecutablePath
+        }
     }
 }
 
-function Test-OwnedIdentitiesStillLive([object[]]$Idents) {
-    if ($null -eq $Idents -or $Idents.Count -eq 0) { return $false }
-    $matched = 0
-    foreach ($id in $Idents) {
-        $live = Get-ExactProcessIdentity -PidVal ([int]$id.Pid)
-        if ($null -ne $live -and $live.CreationDate -eq $id.CreationDate -and $live.ExecutablePath.Equals($id.ExecutablePath, [StringComparison]::OrdinalIgnoreCase)) {
-            $matched++
+function Get-MumuIndex0CurrentIdentities([string]$MgrPath) {
+    $raw = (& $MgrPath info -v 0 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0) { return [pscustomobject]@{ Ok = $false; Idents = @(); Error = "MuMuManager info failed (exit=$LASTEXITCODE)" } }
+    try { $obj = $raw | ConvertFrom-Json -ErrorAction Stop } catch { return [pscustomobject]@{ Ok = $false; Idents = @(); Error = $_.Exception.Message } }
+    $candPids = @()
+    foreach ($prop in @("pid", "headless_pid", "main_pid")) {
+        if ($obj.PSObject.Properties[$prop] -and [int]$obj.$prop -gt 0) { $candPids += [int]$obj.$prop }
+    }
+    $candPids = @($candPids | Select-Object -Unique | Sort-Object)
+    if ($candPids.Count -eq 0) { return [pscustomobject]@{ Ok = $false; Idents = @(); Error = "no instance-0 PIDs reported" } }
+    $idents = @()
+    foreach ($pv in $candPids) {
+        $r = Get-ExactProcessIdentity -PidVal $pv
+        if ($r.State -ne "found") {
+            return [pscustomobject]@{ Ok = $false; Idents = @(); Error = "failed resolving PID ${pv}: $($r.State) $($r.Error)" }
+        }
+        $idents += $r.Ident
+    }
+    return [pscustomobject]@{ Ok = $true; Idents = $idents; Error = "" }
+}
+
+function Get-LdIndex0CurrentIdentities([string]$ConPath) {
+    $row0 = (@(& $ConPath list2 2>&1) | Where-Object { $_ -match '^0,' } | Select-Object -First 1)
+    if ($LASTEXITCODE -ne 0 -or -not $row0) { return [pscustomobject]@{ Ok = $false; Idents = @(); Error = "ldconsole list2 failed" } }
+    $cols = $row0 -split ','
+    if ($cols.Count -lt 7 -or $cols[4] -ne '1') { return [pscustomobject]@{ Ok = $false; Idents = @(); Error = "instance 0 not running" } }
+    $candPids = @()
+    foreach ($idxCol in @(5, 6)) {
+        $pv = 0
+        if ([int]::TryParse($cols[$idxCol], [ref]$pv) -and $pv -gt 0) { $candPids += $pv }
+    }
+    $candPids = @($candPids | Select-Object -Unique | Sort-Object)
+    if ($candPids.Count -eq 0) { return [pscustomobject]@{ Ok = $false; Idents = @(); Error = "no instance-0 PIDs reported" } }
+    $idents = @()
+    foreach ($pv in $candPids) {
+        $r = Get-ExactProcessIdentity -PidVal $pv
+        if ($r.State -ne "found") {
+            return [pscustomobject]@{ Ok = $false; Idents = @(); Error = "failed resolving PID ${pv}: $($r.State) $($r.Error)" }
+        }
+        $idents += $r.Ident
+    }
+    return [pscustomobject]@{ Ok = $true; Idents = $idents; Error = "" }
+}
+
+function Test-ExactMembershipEqual([object[]]$Expected, [object[]]$Current) {
+    if ($null -eq $Expected -or $Expected.Count -eq 0 -or $null -eq $Current -or $Expected.Count -ne $Current.Count) {
+        return $false
+    }
+    $expSorted = @($Expected | Sort-Object Pid)
+    $curSorted = @($Current | Sort-Object Pid)
+    for ($i = 0; $i -lt $expSorted.Count; $i++) {
+        if ($expSorted[$i].Pid -ne $curSorted[$i].Pid -or
+            $expSorted[$i].CreationDate -ne $curSorted[$i].CreationDate -or
+            -not $expSorted[$i].ExecutablePath.Equals($curSorted[$i].ExecutablePath, [StringComparison]::OrdinalIgnoreCase)) {
+            return $false
         }
     }
-    return ($matched -eq $Idents.Count)
+    return $true
 }
 
 function Wait-OwnedIdentitiesExit([object[]]$Idents, [int]$TimeoutSec = 15) {
     if ($null -eq $Idents -or $Idents.Count -eq 0) { return $true }
     $deadline = (Get-Date).AddSeconds($TimeoutSec)
     while ((Get-Date) -lt $deadline) {
-        $anyAlive = $false
+        $allConfirmedExited = $true
         foreach ($id in $Idents) {
-            $live = Get-ExactProcessIdentity -PidVal ([int]$id.Pid)
-            if ($null -ne $live -and $live.CreationDate -eq $id.CreationDate -and $live.ExecutablePath.Equals($id.ExecutablePath, [StringComparison]::OrdinalIgnoreCase)) {
-                $anyAlive = $true
+            $r = Get-ExactProcessIdentity -PidVal ([int]$id.Pid)
+            if ($r.State -eq "error") {
+                # Fail closed on CIM error: NEVER treat inspection error as confirmed exit (R4-P1-07)!
+                $allConfirmedExited = $false
+                break
+            }
+            if ($r.State -eq "found" -and $r.Ident.CreationDate -eq $id.CreationDate -and $r.Ident.ExecutablePath.Equals($id.ExecutablePath, [StringComparison]::OrdinalIgnoreCase)) {
+                $allConfirmedExited = $false
                 break
             }
         }
-        if (-not $anyAlive) { return $true }
+        if ($allConfirmedExited) { return $true }
         Start-Sleep -Milliseconds 400
     }
     return $false
@@ -253,30 +323,19 @@ if (Test-Path $mumuMgr) {
     if ($LASTEXITCODE -ne 0) {
         throw "[AetherLab FAIL-CLOSED] MuMuManager launch failed (exit=$LASTEXITCODE)."
     }
-    # Bind ownership strictly to instance-0 manager-reported PIDs with exact (Pid, CreationDate, ExecutablePath) (R3-P1-09)
+    # Require ALL manager-reported instance-0 PIDs to resolve with exact identities (never partial subset, R4-P1-07)
     $ownedMumuIdent = @()
     for ($k = 0; $k -lt 15; $k++) {
         Start-Sleep -Milliseconds 500
-        $postInfoRaw = (& $mumuMgr info -v 0 2>&1 | Out-String).Trim()
-        if ($LASTEXITCODE -eq 0) {
-            try {
-                $postObj = $postInfoRaw | ConvertFrom-Json -ErrorAction Stop
-                $candPids = @()
-                foreach ($prop in @("pid", "headless_pid", "main_pid")) {
-                    if ($postObj.PSObject.Properties[$prop] -and [int]$postObj.$prop -gt 0) {
-                        $candPids += [int]$postObj.$prop
-                    }
-                }
-                $candPids = @($candPids | Select-Object -Unique)
-                if ($candPids.Count -gt 0) {
-                    $idents = @($candPids | ForEach-Object { Get-ExactProcessIdentity -PidVal $_ } | Where-Object { $null -ne $_ })
-                    if ($idents.Count -gt 0) {
-                        $ownedMumuIdent = $idents
-                        break
-                    }
-                }
-            } catch {}
+        $mRes = Get-MumuIndex0CurrentIdentities -MgrPath $mumuMgr
+        if ($mRes.Ok -and $mRes.Idents.Count -gt 0) {
+            $ownedMumuIdent = $mRes.Idents
+            break
         }
+    }
+    if ($ownedMumuIdent.Count -eq 0) {
+        Invoke-AetherLabEmergencyStop -Reason "MuMuPlayer index 0 launched but complete exact process identity could not be established" -By "competitor-bench"
+        throw "[AetherLab FAIL-CLOSED] Could not establish complete exact ownership for launched MuMuPlayer index 0; armed EMERGENCY_STOP."
     }
     if ($mumuObj.adb_port) { $mumuPort = [int]$mumuObj.adb_port }
     $mumuBooted = $false
@@ -301,7 +360,9 @@ if (Test-Path $mumuMgr) {
         idle_metrics = $mumuSample
         guest_meminfo = $mumuMem
     }
-    if (Test-OwnedIdentitiesStillLive $ownedMumuIdent) {
+    # Re-read live manager index-0 membership immediately before shutdown (R4-P1-07)
+    $curMumu = Get-MumuIndex0CurrentIdentities -MgrPath $mumuMgr
+    if ($curMumu.Ok -and (Test-ExactMembershipEqual $ownedMumuIdent $curMumu.Idents)) {
         & $mumuMgr control -v 0 shutdown 2>&1 | Out-Null
         if ($LASTEXITCODE -ne 0) {
             throw "[AetherLab FAIL-CLOSED] MuMuManager shutdown failed (exit=$LASTEXITCODE)."
@@ -312,7 +373,8 @@ if (Test-Path $mumuMgr) {
         $ownedMumuIdent = @()
         & $adb disconnect "127.0.0.1:$mumuPort" 2>&1 | Out-Null
     } else {
-        Write-Warning "[AetherLab] Skipping MuMuPlayer shutdown because exact owned instance-0 process identity could not be confirmed."
+        Invoke-AetherLabEmergencyStop -Reason "MuMuPlayer index 0 membership changed or became unverified before shutdown" -By "competitor-bench"
+        throw "[AetherLab FAIL-CLOSED] Refusing MuMuPlayer shutdown because current manager membership did not match owned identities; armed EMERGENCY_STOP."
     }
 } else {
     $report.mumuplayer = [ordered]@{ installed = $false }
@@ -343,29 +405,19 @@ if (Test-Path $ldCon) {
     if ($LASTEXITCODE -ne 0) {
         throw "[AetherLab FAIL-CLOSED] ldconsole launch failed (exit=$LASTEXITCODE)."
     }
-    # Bind ownership strictly to `ldconsole list2` index-0 PIDs (cols 5 & 6: pid, vbox_pid) with exact CreationDate & ExecutablePath (R3-P1-09)
+    # Require ALL ldconsole list2 index-0 PIDs to resolve with exact identities (never partial subset, R4-P1-07)
     $ownedLdIdent = @()
     for ($k = 0; $k -lt 20; $k++) {
         Start-Sleep -Milliseconds 500
-        $ldRow0Now = (@(& $ldCon list2 2>&1) | Where-Object { $_ -match '^0,' } | Select-Object -First 1)
-        if ($LASTEXITCODE -eq 0 -and $ldRow0Now) {
-            $cols = $ldRow0Now -split ','
-            if ($cols.Count -ge 7 -and $cols[4] -eq '1') {
-                $candPids = @()
-                foreach ($idxCol in @(5, 6)) {
-                    $pv = 0
-                    if ([int]::TryParse($cols[$idxCol], [ref]$pv) -and $pv -gt 0) { $candPids += $pv }
-                }
-                $candPids = @($candPids | Select-Object -Unique)
-                if ($candPids.Count -gt 0) {
-                    $idents = @($candPids | ForEach-Object { Get-ExactProcessIdentity -PidVal $_ } | Where-Object { $null -ne $_ })
-                    if ($idents.Count -gt 0) {
-                        $ownedLdIdent = $idents
-                        break
-                    }
-                }
-            }
+        $lRes = Get-LdIndex0CurrentIdentities -ConPath $ldCon
+        if ($lRes.Ok -and $lRes.Idents.Count -gt 0) {
+            $ownedLdIdent = $lRes.Idents
+            break
         }
+    }
+    if ($ownedLdIdent.Count -eq 0) {
+        Invoke-AetherLabEmergencyStop -Reason "LDPlayer index 0 launched but complete exact process identity could not be established" -By "competitor-bench"
+        throw "[AetherLab FAIL-CLOSED] Could not establish complete exact ownership for launched LDPlayer index 0; armed EMERGENCY_STOP."
     }
     $ldBooted = $false
     $ldSerial = $null
@@ -401,7 +453,8 @@ if (Test-Path $ldCon) {
         idle_metrics = $ldSample
         guest_meminfo = $ldMem
     }
-    if (Test-OwnedIdentitiesStillLive $ownedLdIdent) {
+    $curLd = Get-LdIndex0CurrentIdentities -ConPath $ldCon
+    if ($curLd.Ok -and (Test-ExactMembershipEqual $ownedLdIdent $curLd.Idents)) {
         & $ldCon quit --index 0 2>&1 | Out-Null
         if ($LASTEXITCODE -ne 0) {
             throw "[AetherLab FAIL-CLOSED] ldconsole quit --index 0 failed (exit=$LASTEXITCODE)."
@@ -411,7 +464,8 @@ if (Test-Path $ldCon) {
         }
         $ownedLdIdent = @()
     } else {
-        Write-Warning "[AetherLab] Skipping LDPlayer shutdown because exact owned instance-0 process identity could not be confirmed."
+        Invoke-AetherLabEmergencyStop -Reason "LDPlayer index 0 membership changed or became unverified before quit" -By "competitor-bench"
+        throw "[AetherLab FAIL-CLOSED] Refusing LDPlayer quit because current manager membership did not match owned identities; armed EMERGENCY_STOP."
     }
 } else {
     $report.ldplayer14 = [ordered]@{ installed = $false }
@@ -420,26 +474,46 @@ if (Test-Path $ldCon) {
 $report | ConvertTo-Json -Depth 6 | Set-Content -Path $OutJson -Encoding UTF8
 Write-Host "`nSaved fair competitor benchmark to $OutJson"
 } finally {
-    if ((Test-OwnedIdentitiesStillLive $ownedMumuIdent) -and (Test-Path $mumuMgr)) {
+    $cleanupUnresolved = $false
+    if ($ownedMumuIdent.Count -gt 0 -and (Test-Path $mumuMgr)) {
         try {
-            & $mumuMgr control -v 0 shutdown 2>&1 | Out-Null
-            if ($LASTEXITCODE -ne 0 -or -not (Wait-OwnedIdentitiesExit $ownedMumuIdent 10)) {
-                Write-Warning "[AetherLab WARNING] MuMuPlayer cleanup shutdown returned exit=$LASTEXITCODE or timed out."
+            $curM = Get-MumuIndex0CurrentIdentities -MgrPath $mumuMgr
+            if ($curM.Ok -and (Test-ExactMembershipEqual $ownedMumuIdent $curM.Idents)) {
+                & $mumuMgr control -v 0 shutdown 2>&1 | Out-Null
+                if ($LASTEXITCODE -ne 0 -or -not (Wait-OwnedIdentitiesExit $ownedMumuIdent 10)) {
+                    $cleanupUnresolved = $true
+                    Write-Warning "[AetherLab WARNING] MuMuPlayer cleanup shutdown returned exit=$LASTEXITCODE or timed out."
+                }
+                & $adb disconnect "127.0.0.1:$mumuPort" 2>&1 | Out-Null
+            } elseif (-not (Wait-OwnedIdentitiesExit $ownedMumuIdent 1)) {
+                $cleanupUnresolved = $true
+                Write-Warning "[AetherLab WARNING] Owned MuMuPlayer processes still running with mismatched manager membership; refusing blind shutdown."
             }
-            & $adb disconnect "127.0.0.1:$mumuPort" 2>&1 | Out-Null
         } catch {
+            $cleanupUnresolved = $true
             Write-Warning "[AetherLab WARNING] Exception during MuMuPlayer cleanup: $($_.Exception.Message)"
         }
     }
-    if ((Test-OwnedIdentitiesStillLive $ownedLdIdent) -and (Test-Path $ldCon)) {
+    if ($ownedLdIdent.Count -gt 0 -and (Test-Path $ldCon)) {
         try {
-            & $ldCon quit --index 0 2>&1 | Out-Null
-            if ($LASTEXITCODE -ne 0 -or -not (Wait-OwnedIdentitiesExit $ownedLdIdent 10)) {
-                Write-Warning "[AetherLab WARNING] LDPlayer cleanup quit returned exit=$LASTEXITCODE or timed out."
+            $curL = Get-LdIndex0CurrentIdentities -ConPath $ldCon
+            if ($curL.Ok -and (Test-ExactMembershipEqual $ownedLdIdent $curL.Idents)) {
+                & $ldCon quit --index 0 2>&1 | Out-Null
+                if ($LASTEXITCODE -ne 0 -or -not (Wait-OwnedIdentitiesExit $ownedLdIdent 10)) {
+                    $cleanupUnresolved = $true
+                    Write-Warning "[AetherLab WARNING] LDPlayer cleanup quit returned exit=$LASTEXITCODE or timed out."
+                }
+            } elseif (-not (Wait-OwnedIdentitiesExit $ownedLdIdent 1)) {
+                $cleanupUnresolved = $true
+                Write-Warning "[AetherLab WARNING] Owned LDPlayer processes still running with mismatched manager membership; refusing blind quit."
             }
         } catch {
+            $cleanupUnresolved = $true
             Write-Warning "[AetherLab WARNING] Exception during LDPlayer cleanup: $($_.Exception.Message)"
         }
+    }
+    if ($cleanupUnresolved) {
+        Invoke-AetherLabEmergencyStop -Reason "Unresolved competitor emulator cleanup in run_v09x_competitor_bench.ps1" -By "competitor-bench-finally"
     }
     if ($gpuToken) {
         Exit-AetherLabHwReservation -Resource "primary-rx9070xt" -Token $gpuToken

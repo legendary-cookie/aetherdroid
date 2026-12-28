@@ -437,6 +437,7 @@ fn run(cli: Cli) -> aetherdroid_lab::Result<ExitCode> {
                 executable_override: None,
                 daemon_exe,
                 owner_pid_override: Some(verified_owner.pid),
+                owner_identity_override: Some(verified_owner),
                 hw_reservation_token,
             })?;
             let lease = guard.lease.clone();
@@ -495,6 +496,7 @@ fn run(cli: Cli) -> aetherdroid_lab::Result<ExitCode> {
                     executable_override: None,
                     daemon_exe,
                     owner_pid_override: None,
+                    owner_identity_override: None,
                     hw_reservation_token,
                 },
                 max_vms.max(1),
@@ -528,6 +530,12 @@ fn run(cli: Cli) -> aetherdroid_lab::Result<ExitCode> {
             verify_software_dlls,
             allow_uninitialized,
         } => {
+            if allow_uninitialized {
+                return Err(aetherdroid_lab::LabError::SafetyBlocked(
+                    "detached CLI attach-vm-pid refuses --allow-uninitialized without a persistent deadline-enforced supervisor; omit --allow-uninitialized so the CLI enforces the bounded 45s positive SW ICD deadline directly (R4-P1-04)"
+                        .into(),
+                ));
+            }
             let committed = coord.commit_attach_and_resume_vm_pid(
                 lease_id,
                 owner_token,
@@ -535,26 +543,64 @@ fn run(cli: Cli) -> aetherdroid_lab::Result<ExitCode> {
                 hw_reservation_token,
                 resume,
             )?;
-            // Mandatory process-tree software DLL auditing for ALL safe_software_qa leases (R3-P1-04).
+            // Mandatory bounded-deadline process-tree SW DLL audit + fail-closed cleanup for SafeSoftwareQa (R4-P1-04).
             let must_audit_sw =
                 verify_software_dlls || committed.mode == GraphicsPolicyMode::SafeSoftwareQa;
             if must_audit_sw && committed.mode == GraphicsPolicyMode::SafeSoftwareQa {
-                let manifest = coord.load_manifest()?;
-                let audit = verify_process_tree_no_hw_vulkan(
-                    pid,
-                    &manifest.blocked_hw_vulkan_dlls_in_software_mode,
-                    !allow_uninitialized,
-                );
-                print_out(
-                    cli.json,
-                    &audit,
-                    &format!(
-                        "Committed PID {pid} to {lease_id} | SW DLL tree audit passed={}",
-                        audit.passed
-                    ),
-                );
-                if !audit.passed {
-                    return Ok(ExitCode::from(92));
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+                let vm_ft = committed.vm_creation_filetime.unwrap_or(0);
+                let fail_and_cleanup = |reason: &str| {
+                    let _ = coord.cleanup_owned_lease(lease_id, owner_token);
+                    let _ = coord.trigger_emergency_stop_if_committed_lease(
+                        lease_id,
+                        pid,
+                        vm_ft,
+                        reason,
+                        "aether-lab-cli-attach",
+                    );
+                };
+                loop {
+                    let manifest = match coord.load_manifest() {
+                        Ok(m) => m,
+                        Err(e) => {
+                            let msg = format!("CLI SW audit manifest failure for PID {pid}: {e}");
+                            fail_and_cleanup(&msg);
+                            return Err(aetherdroid_lab::LabError::SafetyBlocked(msg));
+                        }
+                    };
+                    let audit = verify_process_tree_no_hw_vulkan(
+                        pid,
+                        &manifest.blocked_hw_vulkan_dlls_in_software_mode,
+                        true,
+                    );
+                    if !audit.blocked_hw_vulkan_dlls_loaded.is_empty() {
+                        let msg = format!(
+                            "CLI SW audit detected blocked HW GPU DLLs in PID {pid}: {:?}",
+                            audit.blocked_hw_vulkan_dlls_loaded
+                        );
+                        fail_and_cleanup(&msg);
+                        print_out(cli.json, &audit, &msg);
+                        return Ok(ExitCode::from(92));
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        let msg = format!(
+                            "CLI SW audit timed out after 45s without positive SW ICD confirmation for PID {pid}"
+                        );
+                        fail_and_cleanup(&msg);
+                        print_out(cli.json, &audit, &msg);
+                        return Ok(ExitCode::from(92));
+                    }
+                    if audit.passed {
+                        print_out(
+                            cli.json,
+                            &audit,
+                            &format!(
+                                "Committed PID {pid} to {lease_id} | SW DLL tree audit passed=true"
+                            ),
+                        );
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(400));
                 }
             } else {
                 print_out(
@@ -646,12 +692,12 @@ fn run(cli: Cli) -> aetherdroid_lab::Result<ExitCode> {
             };
             let verified_owner =
                 aetherdroid_lab::verify_direct_parent_process(resolved_owner_pid, self_pid)?;
-            let (res, token) = coord.reserve_hardware(
+            let (res, token) = coord.reserve_hardware_with_identity(
                 &resource,
                 &agent,
                 &reason,
                 ttl_mins,
-                Some(verified_owner.pid),
+                Some(verified_owner),
             )?;
             let payload = serde_json::json!({
                 "reservation": res,
