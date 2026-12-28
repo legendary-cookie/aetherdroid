@@ -246,6 +246,8 @@ pub struct InstanceConfig {
     pub clipboard_sync: bool,
     pub camera_passthrough: bool,
     pub microphone_passthrough: bool,
+    #[serde(default)]
+    pub quickboot_enabled: bool,
     pub virtual_gps: Option<(f64, f64)>,
     pub shared_folders: Vec<SharedFolderGrant>,
     pub system_properties: BTreeMap<String, String>,
@@ -283,6 +285,7 @@ impl InstanceConfig {
             clipboard_sync: true,
             camera_passthrough: false,
             microphone_passthrough: false,
+            quickboot_enabled: false,
             virtual_gps: None,
             shared_folders: Vec::new(),
             system_properties: BTreeMap::new(),

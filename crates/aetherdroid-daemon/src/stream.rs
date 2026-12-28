@@ -10,42 +10,318 @@ use aetherdroid_backend::EmulatorGrpcClient;
 use axum::body::Body;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot, Notify};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::StreamExt;
 
 static FFMPEG_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
 static HW_ENCODER: OnceLock<String> = OnceLock::new();
 static MONITORS_CACHE: OnceLock<Vec<MonitorInfo>> = OnceLock::new();
+static ACTIVE_STREAMS: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+
+const MAX_STREAMS_PER_TARGET: usize = 2;
+const MAX_STREAMS_TOTAL: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamStartError {
+    TooManySessions,
+}
+
+pub struct H264StreamResult {
+    pub body: Body,
+    pub transport: &'static str,
+    pub encoder: &'static str,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct StreamDeadlines {
+    startup: Duration,
+    send: Duration,
+    stdin_write: Duration,
+    encoder_stall: Duration,
+    auth_poll: Duration,
+    keepalive_idle: Duration,
+}
+
+impl Default for StreamDeadlines {
+    fn default() -> Self {
+        Self {
+            startup: Duration::from_millis(3_000),
+            send: Duration::from_millis(3_000),
+            stdin_write: Duration::from_millis(2_000),
+            encoder_stall: Duration::from_millis(8_000),
+            auth_poll: Duration::from_millis(200),
+            keepalive_idle: Duration::from_millis(50),
+        }
+    }
+}
+
+struct StreamSessionGuard {
+    key: String,
+}
+
+impl StreamSessionGuard {
+    fn acquire(key: &str) -> Result<Self, StreamStartError> {
+        let map = ACTIVE_STREAMS.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        let total: usize = guard.values().sum();
+        let per_key = guard.get(key).copied().unwrap_or(0);
+        if per_key >= MAX_STREAMS_PER_TARGET || total >= MAX_STREAMS_TOTAL {
+            return Err(StreamStartError::TooManySessions);
+        }
+        *guard.entry(key.to_string()).or_insert(0) += 1;
+        Ok(Self {
+            key: key.to_string(),
+        })
+    }
+}
+
+impl Drop for StreamSessionGuard {
+    fn drop(&mut self) {
+        if let Some(map) = ACTIVE_STREAMS.get() {
+            let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cnt) = guard.get_mut(&self.key) {
+                if *cnt <= 1 {
+                    guard.remove(&self.key);
+                } else {
+                    *cnt -= 1;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn active_stream_sessions(key: &str) -> usize {
+    ACTIVE_STREAMS
+        .get()
+        .and_then(|m| m.lock().ok())
+        .and_then(|g| g.get(key).copied())
+        .unwrap_or(0)
+}
+
+/// Bounded channel send that independently observes cancellation, authorization revocation,
+/// receiver closure, and backpressure send deadlines (P0-02).
+async fn send_chunk_bounded(
+    tx: &mpsc::Sender<Result<Bytes, std::io::Error>>,
+    chunk: Bytes,
+    deadlines: StreamDeadlines,
+    is_still_authorized: &(dyn Fn() -> bool + Send + Sync),
+    cancel: &AtomicBool,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + deadlines.send;
+    let mut auth_tick = tokio::time::interval(deadlines.auth_poll);
+    auth_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let reserve_fut = tx.reserve();
+    tokio::pin!(reserve_fut);
+    loop {
+        if cancel.load(Ordering::Acquire) || !is_still_authorized() || tx.is_closed() {
+            return false;
+        }
+        tokio::select! {
+            res = &mut reserve_fut => {
+                return match res {
+                    Ok(permit) => {
+                        permit.send(Ok(chunk));
+                        true
+                    }
+                    Err(_) => false,
+                };
+            }
+            _ = auth_tick.tick() => {
+                if cancel.load(Ordering::Acquire) || !is_still_authorized() || tx.is_closed() {
+                    return false;
+                }
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                return false;
+            }
+        }
+    }
+}
+
+/// Replaceable latest-frame buffer slot with buffer reuse (drop-oldest semantics, P2-02).
+#[cfg(windows)]
+struct LatestFrameState {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+    ready: bool,
+    closed: bool,
+}
+
+#[cfg(windows)]
+struct LatestFrameSlot {
+    state: Mutex<LatestFrameState>,
+    notify: Notify,
+}
+
+#[cfg(windows)]
+impl LatestFrameSlot {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(LatestFrameState {
+                width: 0,
+                height: 0,
+                pixels: Vec::new(),
+                ready: false,
+                closed: false,
+            }),
+            notify: Notify::new(),
+        }
+    }
+
+    fn publish_from(&self, width: u32, height: u32, src: &[u8]) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.closed {
+            return;
+        }
+        st.width = width;
+        st.height = height;
+        st.pixels.clear();
+        st.pixels.extend_from_slice(src);
+        st.ready = true;
+        drop(st);
+        self.notify.notify_one();
+    }
+
+    fn mark_closed(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.closed = true;
+        drop(st);
+        self.notify.notify_waiters();
+    }
+
+    /// Take the latest frame into `dst` (swapping buffers to avoid repeated allocations).
+    /// Returns `Some((w, h))` if a fresh frame was taken, or `None` if no new frame / closed.
+    fn take_if_ready(&self, dst: &mut Vec<u8>) -> Option<Result<(u32, u32), ()>> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.ready {
+            std::mem::swap(&mut st.pixels, dst);
+            st.ready = false;
+            return Some(Ok((st.width, st.height)));
+        }
+        if st.closed {
+            return Some(Err(()));
+        }
+        None
+    }
+
+    /// Put a dimension-changed frame back into the slot so the freshly restarted encoder consumes it.
+    fn restore_unconsumed(&self, width: u32, height: u32, frame: &mut Vec<u8>) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.ready && !st.closed {
+            st.width = width;
+            st.height = height;
+            std::mem::swap(&mut st.pixels, frame);
+            st.ready = true;
+            drop(st);
+            self.notify.notify_one();
+        }
+    }
+}
+
+/// Run a short probe command with an explicit wall-clock timeout and guaranteed child kill+reap (P2-03).
+fn run_probe_bounded(mut cmd: Command, timeout: Duration) -> Option<(bool, Vec<u8>)> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd.spawn().ok()?;
+    let stdout_handle = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut data = Vec::new();
+        if let Some(mut out) = stdout_handle {
+            let _ = std::io::Read::read_to_end(&mut out, &mut data);
+        }
+        data
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let bytes = reader.join().unwrap_or_default();
+    status.map(|st| (st.success(), bytes))
+}
 
 pub fn find_ffmpeg() -> Option<PathBuf> {
     FFMPEG_PATH
         .get_or_init(|| {
-            if let Ok(out) = Command::new("where").arg("ffmpeg.exe").output() {
-                if out.status.success() {
-                    if let Some(line) = String::from_utf8_lossy(&out.stdout).lines().next() {
-                        let p = PathBuf::from(line.trim());
-                        if p.exists() {
-                            return Some(p);
+            // 1. Explicit configured override (`AETHER_FFMPEG_PATH`, P2-03)
+            if let Some(env_p) = std::env::var_os("AETHER_FFMPEG_PATH") {
+                let p = PathBuf::from(env_p);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+            // 2. Bundled alongside daemon executable or runtime directory
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    for rel in ["ffmpeg.exe", "runtime/ffmpeg/ffmpeg.exe"] {
+                        let cand = dir.join(rel);
+                        if cand.is_file() {
+                            return Some(cand);
                         }
                     }
                 }
             }
-            let fallbacks = [
-                r"C:\Users\Zhen Li\AppData\Local\Microsoft\WinGet\Links\ffmpeg.exe",
-                r"C:\Program Files\ffmpeg\bin\ffmpeg.exe",
-            ];
-            fallbacks.iter().map(PathBuf::from).find(|p| p.exists())
+            // 3. Direct PATH scan (no shell subprocesses or hardcoded developer usernames)
+            if let Some(path_var) = std::env::var_os("PATH") {
+                for dir in std::env::split_paths(&path_var) {
+                    let cand = dir.join("ffmpeg.exe");
+                    if cand.is_file() {
+                        return Some(cand);
+                    }
+                }
+            }
+            // 4. Standard generic Windows installation roots
+            if let Some(local_app) = std::env::var_os("LOCALAPPDATA") {
+                let winget_link = PathBuf::from(local_app)
+                    .join("Microsoft")
+                    .join("WinGet")
+                    .join("Links")
+                    .join("ffmpeg.exe");
+                if winget_link.is_file() {
+                    return Some(winget_link);
+                }
+            }
+            let pf = PathBuf::from(r"C:\Program Files\ffmpeg\bin\ffmpeg.exe");
+            if pf.is_file() {
+                return Some(pf);
+            }
+            None
         })
         .clone()
 }
 
 /// Pre-warm hardware encoder detection on a background thread at daemon startup so
-/// `/api/v1/ping` NEVER blocks on FFmpeg probing.
+/// `/api/v1/ping` and async request handlers NEVER block on FFmpeg probing.
 pub fn warm_hw_encoder_async() {
     std::thread::spawn(|| {
         let _ = detect_hw_encoder();
@@ -57,39 +333,46 @@ pub fn cached_hw_encoder() -> &'static str {
     HW_ENCODER.get().map(String::as_str).unwrap_or("probing")
 }
 
+/// Async-safe encoder lookup: returns cached value immediately or runs bounded probing off-thread (P2-03).
+pub async fn detect_hw_encoder_async() -> &'static str {
+    if let Some(cached) = HW_ENCODER.get() {
+        return cached.as_str();
+    }
+    tokio::task::spawn_blocking(detect_hw_encoder)
+        .await
+        .unwrap_or("none")
+}
+
 pub fn detect_hw_encoder() -> &'static str {
     HW_ENCODER
         .get_or_init(|| {
             let Some(ff) = find_ffmpeg() else {
                 return "none".into();
             };
-            let out = Command::new(&ff)
-                .args(["-hide_banner", "-encoders"])
-                .output();
-            let txt = out
-                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            let mut list_cmd = Command::new(&ff);
+            list_cmd.args(["-hide_banner", "-encoders"]);
+            let txt = run_probe_bounded(list_cmd, Duration::from_secs(4))
+                .map(|(_, out)| String::from_utf8_lossy(&out).to_string())
                 .unwrap_or_default();
             for enc in ["h264_amf", "h264_nvenc", "h264_qsv"] {
                 if txt.contains(enc) {
-                    let test = Command::new(&ff)
-                        .args([
-                            "-hide_banner",
-                            "-f",
-                            "lavfi",
-                            "-i",
-                            "color=c=black:s=256x256:d=0.05",
-                            "-vf",
-                            "format=nv12",
-                            "-c:v",
-                            enc,
-                            "-f",
-                            "null",
-                            "-",
-                        ])
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
-                    if test.is_ok_and(|s| s.success()) {
+                    let mut test_cmd = Command::new(&ff);
+                    test_cmd.args([
+                        "-hide_banner",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        "color=c=black:s=256x256:d=0.05",
+                        "-vf",
+                        "format=nv12",
+                        "-c:v",
+                        enc,
+                        "-f",
+                        "null",
+                        "-",
+                    ]);
+                    if run_probe_bounded(test_cmd, Duration::from_secs(4)).is_some_and(|(ok, _)| ok)
+                    {
                         return enc.into();
                     }
                 }
@@ -182,15 +465,17 @@ pub fn stream_android_h264(
     serial: String,
     bitrate: u32,
     size: Option<String>,
-    is_still_authorized: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    is_still_authorized: Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> Body {
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(16);
     let safe_bitrate = bitrate.clamp(500_000, 20_000_000);
     let safe_size = size.filter(|s| {
         s.len() <= 12 && s.chars().all(|c| c.is_ascii_digit() || c == 'x') && s.contains('x')
     });
+    let deadlines = StreamDeadlines::default();
 
     tokio::spawn(async move {
+        let cancel = AtomicBool::new(false);
         loop {
             let mut cmd = tokio::process::Command::new(&adb_bin);
             cmd.arg("-s")
@@ -210,19 +495,22 @@ pub fn stream_android_h264(
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .kill_on_drop(true);
+            #[cfg(windows)]
+            cmd.creation_flags(0x0800_0000);
 
             let Ok(mut child) = cmd.spawn() else {
                 break;
             };
             let Some(mut stdout) = child.stdout.take() else {
                 let _ = child.kill().await;
+                let _ = child.wait().await;
                 break;
             };
 
             let adb_nudge = adb_bin.clone();
             let ser_nudge = serial.clone();
             tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
                 let _ = tokio::process::Command::new(&adb_nudge)
                     .args(["-s", &ser_nudge, "shell", "input", "keyevent", "0"])
                     .stdin(Stdio::null())
@@ -235,24 +523,25 @@ pub fn stream_android_h264(
             let mut buf = vec![0u8; 32 * 1024];
             let mut client_closed = false;
             let mut any_bytes = false;
+            let mut last_progress = tokio::time::Instant::now();
             loop {
-                if !is_still_authorized() {
+                if !is_still_authorized() || tx.is_closed() {
                     client_closed = true;
                     break;
                 }
-                match tokio::time::timeout(
-                    std::time::Duration::from_millis(500),
-                    stdout.read(&mut buf),
-                )
-                .await
-                {
+                match tokio::time::timeout(deadlines.auth_poll, stdout.read(&mut buf)).await {
                     Ok(Ok(0)) => break,
                     Ok(Ok(n)) => {
                         any_bytes = true;
-                        if tx
-                            .send(Ok(Bytes::copy_from_slice(&buf[..n])))
-                            .await
-                            .is_err()
+                        last_progress = tokio::time::Instant::now();
+                        if !send_chunk_bounded(
+                            &tx,
+                            Bytes::copy_from_slice(&buf[..n]),
+                            deadlines,
+                            is_still_authorized.as_ref(),
+                            &cancel,
+                        )
+                        .await
                         {
                             client_closed = true;
                             break;
@@ -263,7 +552,10 @@ pub fn stream_android_h264(
                         break;
                     }
                     Err(_) => {
-                        if tx.is_closed() {
+                        if tx.is_closed()
+                            || !is_still_authorized()
+                            || last_progress.elapsed() >= deadlines.encoder_stall
+                        {
                             client_closed = true;
                             break;
                         }
@@ -271,6 +563,7 @@ pub fn stream_android_h264(
                 }
             }
             let _ = child.kill().await;
+            let _ = child.wait().await;
             if client_closed || !any_bytes {
                 break;
             }
@@ -361,149 +654,657 @@ pub fn stream_android_rgba_grpc(
     Body::from_stream(ReceiverStream::new(rx))
 }
 
+#[cfg(windows)]
+fn build_shm_ffmpeg_command(
+    ff: &Path,
+    enc: &str,
+    src_w: u32,
+    src_h: u32,
+    safe_w: u32,
+    safe_h: u32,
+    safe_br: &str,
+) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(ff);
+    let vf = if src_w == safe_w && src_h == safe_h {
+        "format=nv12".to_string()
+    } else {
+        format!("scale={safe_w}:{safe_h}:flags=fast_bilinear,format=nv12")
+    };
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-fflags",
+        "nobuffer",
+        "-flags",
+        "low_delay",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgba",
+        "-video_size",
+        &format!("{src_w}x{src_h}"),
+        "-framerate",
+        "60",
+        "-i",
+        "pipe:0",
+        "-vf",
+        &vf,
+        "-c:v",
+        enc,
+    ]);
+    push_low_latency_enc_args(&mut cmd, enc, 60);
+    cmd.args([
+        "-b:v",
+        safe_br,
+        "-maxrate",
+        safe_br,
+        "-bufsize",
+        safe_br,
+        "-flush_packets",
+        "1",
+        "-f",
+        "h264",
+        "pipe:1",
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null())
+    .kill_on_drop(true);
+    cmd.creation_flags(0x0800_0000);
+    cmd
+}
+
+#[cfg(windows)]
+#[derive(Clone, Default)]
+struct ShmStreamHooks {
+    encoder_restarts: Option<Arc<AtomicUsize>>,
+    cleaned_up: Option<Arc<AtomicBool>>,
+}
+
+/// Stream hitch-free ultra-low-latency hardware-encoded Annex-B H.264 for AetherLink directly from
+/// our source-built `aether-vm-x86_64.exe` Win32 SHM v2 quad-buffered framebuffer (`AetherShmReader`)
+/// into `h264_amf`/`h264_nvenc`/`h264_qsv` (`async_depth=1`, `bf=0`, `nobuffer`, `low_delay`,
+/// `flush_packets=1`):
+/// - Awaits bounded startup handshake confirming first SHM frame AND first encoded Annex-B output
+///   before returning `Ok(Some(..))`, so startup failures cleanly fall back to gRPC/ADB (P1-07).
+/// - Uses a replaceable latest-frame buffer (drop-oldest) with true idle-only keepalive (P2-02).
+/// - Cleanly restarts FFmpeg in-band on guest resolution/orientation flips (P1-06).
+/// - Bounds backpressure sends, stdin writes, encoder stalls, and polls authorization revocation
+///   independently, guaranteeing child kill+reap and SHM reader teardown on every exit path (P0-02).
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+pub async fn stream_android_h264_from_shm(
+    session_key: String,
+    shm_map: String,
+    shm_evt: String,
+    expected_pid: u32,
+    out_width: u32,
+    out_height: u32,
+    bitrate_bps: u32,
+    is_still_authorized: Arc<dyn Fn() -> bool + Send + Sync>,
+) -> Result<Option<H264StreamResult>, StreamStartError> {
+    let Some(ff) = find_ffmpeg() else {
+        return Ok(None);
+    };
+    let enc = detect_hw_encoder_async().await;
+    if enc == "none" {
+        return Ok(None);
+    }
+    stream_android_h264_from_shm_with_options(
+        session_key,
+        ff,
+        enc,
+        shm_map,
+        shm_evt,
+        expected_pid,
+        out_width,
+        out_height,
+        bitrate_bps,
+        is_still_authorized,
+        StreamDeadlines::default(),
+        ShmStreamHooks::default(),
+    )
+    .await
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+async fn stream_android_h264_from_shm_with_options(
+    session_key: String,
+    ff: PathBuf,
+    enc: &'static str,
+    shm_map: String,
+    shm_evt: String,
+    expected_pid: u32,
+    out_width: u32,
+    out_height: u32,
+    bitrate_bps: u32,
+    is_still_authorized: Arc<dyn Fn() -> bool + Send + Sync>,
+    deadlines: StreamDeadlines,
+    hooks: ShmStreamHooks,
+) -> Result<Option<H264StreamResult>, StreamStartError> {
+    let session_guard = StreamSessionGuard::acquire(&session_key)?;
+
+    let mut reader = match aetherdroid_core::shm_fb::AetherShmReader::open_for_pid(
+        &shm_map,
+        &shm_evt,
+        Some(expected_pid),
+    ) {
+        Ok(r) if r.is_producer_alive() => r,
+        _ => return Ok(None),
+    };
+
+    let safe_w = out_width.clamp(64, 1920) & !1;
+    let safe_h = out_height.clamp(64, 1920) & !1;
+    let safe_br = format!("{}k", (bitrate_bps / 1000).clamp(500, 20_000));
+
+    // Step 1 (Startup handshake): acquire first valid SHM frame within bounded startup timeout (P1-07).
+    let startup_timeout = deadlines.startup;
+    let auth_init = is_still_authorized.clone();
+    let first_frame = tokio::task::spawn_blocking(move || {
+        let mut buf = Vec::new();
+        let start = Instant::now();
+        while start.elapsed() < startup_timeout && auth_init() {
+            let rem = startup_timeout.saturating_sub(start.elapsed());
+            let poll = rem.min(Duration::from_millis(40));
+            match reader.wait_and_read_outcome(&mut buf, poll) {
+                aetherdroid_core::shm_fb::ShmReadOutcome::Frame(m)
+                    if m.width > 0 && m.height > 0 =>
+                {
+                    let expected = (m.width as usize) * (m.height as usize) * 4;
+                    if buf.len() >= expected {
+                        buf.truncate(expected);
+                        return Some((reader, m.width, m.height, buf));
+                    }
+                }
+                aetherdroid_core::shm_fb::ShmReadOutcome::Closed => return None,
+                _ => {}
+            }
+        }
+        None
+    })
+    .await;
+
+    let (mut reader, mut cur_w, mut cur_h, mut initial_rgba) = match first_frame {
+        Ok(Some(v)) => v,
+        _ => return Ok(None),
+    };
+
+    // Step 2 (Startup handshake): spawn FFmpeg and verify first encoded Annex-B output chunk BEFORE HTTP 200.
+    let mut cmd = build_shm_ffmpeg_command(&ff, enc, cur_w, cur_h, safe_w, safe_h, &safe_br);
+    let Ok(mut child) = cmd.spawn() else {
+        return Ok(None);
+    };
+    let (Some(mut stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        return Ok(None);
+    };
+
+    let mut first_buf = vec![0u8; 32 * 1024];
+    let first_chunk = {
+        let write_ok = tokio::time::timeout(deadlines.stdin_write, stdin.write_all(&initial_rgba))
+            .await
+            .is_ok_and(|r| r.is_ok());
+        if !write_ok {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Ok(None);
+        }
+        let read_deadline = tokio::time::Instant::now() + deadlines.startup;
+        let mut kick = tokio::time::interval(Duration::from_millis(25));
+        kick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            if !is_still_authorized() {
+                break None;
+            }
+            tokio::select! {
+                res = stdout.read(&mut first_buf) => {
+                    match res {
+                        Ok(n) if n > 0 => break Some(Bytes::copy_from_slice(&first_buf[..n])),
+                        _ => break None,
+                    }
+                }
+                _ = kick.tick() => {
+                    // Feed duplicate initial frame if encoder needs 2-3 frames to flush initial IDR.
+                    let _ = tokio::time::timeout(deadlines.stdin_write, stdin.write_all(&initial_rgba)).await;
+                }
+                _ = tokio::time::sleep_until(read_deadline) => break None,
+            }
+        }
+    };
+
+    let Some(first_chunk) = first_chunk else {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        return Ok(None);
+    };
+
+    // Startup succeeded! Commit stream channel and pre-enqueue the verified first Annex-B chunk.
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(16);
+    if tx.try_send(Ok(first_chunk)).is_err() {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        return Ok(None);
+    }
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let slot = Arc::new(LatestFrameSlot::new());
+
+    // Dedicated blocking SHM reader thread writes into replaceable latest-frame slot (P2-02).
+    let cancel_r = cancel.clone();
+    let slot_r = slot.clone();
+    let auth_r = is_still_authorized.clone();
+    let init_cap = initial_rgba.len();
+    let shm_thread = std::thread::spawn(move || {
+        let mut scratch = Vec::with_capacity(init_cap);
+        while !cancel_r.load(Ordering::Acquire) && auth_r() {
+            match reader.wait_and_read_outcome(&mut scratch, Duration::from_millis(25)) {
+                aetherdroid_core::shm_fb::ShmReadOutcome::Frame(m)
+                    if m.width > 0 && m.height > 0 =>
+                {
+                    let expected = (m.width as usize) * (m.height as usize) * 4;
+                    if scratch.len() >= expected {
+                        slot_r.publish_from(m.width, m.height, &scratch[..expected]);
+                    }
+                }
+                aetherdroid_core::shm_fb::ShmReadOutcome::Closed => break,
+                aetherdroid_core::shm_fb::ShmReadOutcome::NoNewFrame => {}
+                aetherdroid_core::shm_fb::ShmReadOutcome::Frame(_) => {}
+            }
+        }
+        slot_r.mark_closed();
+        drop(reader);
+    });
+
+    // Spawn monitored supervisor task owning FFmpeg, writer, SHM thread, and StreamSessionGuard.
+    tokio::spawn(async move {
+        let _session_guard = session_guard;
+        let mut first_gen = true;
+        let mut cur_child = child;
+        let mut cur_stdin = Some(stdin);
+        let mut cur_stdout = Some(stdout);
+        let mut buf = vec![0u8; 32 * 1024];
+
+        'encoder_loop: loop {
+            if !first_gen {
+                // Respawn FFmpeg at the newly detected SHM dimensions (P1-06).
+                let mut next_cmd =
+                    build_shm_ffmpeg_command(&ff, enc, cur_w, cur_h, safe_w, safe_h, &safe_br);
+                let Ok(mut next_child) = next_cmd.spawn() else {
+                    break 'encoder_loop;
+                };
+                let (Some(ns_in), Some(ns_out)) =
+                    (next_child.stdin.take(), next_child.stdout.take())
+                else {
+                    let _ = next_child.kill().await;
+                    let _ = next_child.wait().await;
+                    break 'encoder_loop;
+                };
+                cur_child = next_child;
+                cur_stdin = Some(ns_in);
+                cur_stdout = Some(ns_out);
+                if let Some(ref cnt) = hooks.encoder_restarts {
+                    cnt.fetch_add(1, Ordering::Release);
+                }
+            }
+            first_gen = false;
+
+            let mut w_stdin = cur_stdin.take().unwrap();
+            let mut r_stdout = cur_stdout.take().unwrap();
+            let (dim_tx, mut dim_rx) = oneshot::channel::<(u32, u32)>();
+
+            let slot_w = slot.clone();
+            let cancel_w = cancel.clone();
+            let auth_w = is_still_authorized.clone();
+            let expect_w = cur_w;
+            let expect_h = cur_h;
+            let mut last_frame = std::mem::take(&mut initial_rgba);
+
+            // Writer task: feeds fresh SHM frames immediately, emits idle-only keepalive (P2-02),
+            // and signals `dim_tx` cleanly on resolution flips (P1-06).
+            let writer = tokio::spawn(async move {
+                let mut dim_tx = Some(dim_tx);
+                let mut scratch = Vec::with_capacity(last_frame.len());
+                if !last_frame.is_empty()
+                    && tokio::time::timeout(deadlines.stdin_write, w_stdin.write_all(&last_frame))
+                        .await
+                        .is_err_and(|_| true)
+                {
+                    return;
+                }
+                loop {
+                    if cancel_w.load(Ordering::Acquire) || !auth_w() {
+                        break;
+                    }
+                    // Register notified BEFORE checking slot to avoid missed wakeups.
+                    let notified = slot_w.notify.notified();
+                    tokio::pin!(notified);
+                    if let Some(res) = slot_w.take_if_ready(&mut scratch) {
+                        match res {
+                            Ok((fw, fh)) => {
+                                if fw != expect_w || fh != expect_h {
+                                    // Preserve new-dimension frame for next encoder generation!
+                                    slot_w.restore_unconsumed(fw, fh, &mut scratch);
+                                    if let Some(tx_d) = dim_tx.take() {
+                                        let _ = tx_d.send((fw, fh));
+                                    }
+                                    break;
+                                }
+                                std::mem::swap(&mut last_frame, &mut scratch);
+                                match tokio::time::timeout(
+                                    deadlines.stdin_write,
+                                    w_stdin.write_all(&last_frame),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(())) => continue,
+                                    _ => break,
+                                }
+                            }
+                            Err(()) => break,
+                        }
+                    }
+
+                    // Wait up to `keepalive_idle` for a fresh frame; ONLY send keepalive on true idle!
+                    match tokio::time::timeout(deadlines.keepalive_idle, notified).await {
+                        Ok(()) => continue,
+                        Err(_) => {
+                            if cancel_w.load(Ordering::Acquire) || !auth_w() {
+                                break;
+                            }
+                            if !last_frame.is_empty()
+                                && tokio::time::timeout(
+                                    deadlines.stdin_write,
+                                    w_stdin.write_all(&last_frame),
+                                )
+                                .await
+                                .is_err_and(|_| true)
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+                drop(w_stdin);
+            });
+
+            // Monitored stdout pump: independently watches authorization, receiver closure,
+            // encoder stall deadline, backpressure send deadline, and dimension flips (P0-02/P1-06).
+            let mut next_dims: Option<(u32, u32)> = None;
+            let mut last_progress = tokio::time::Instant::now();
+            let mut auth_tick = tokio::time::interval(deadlines.auth_poll);
+            auth_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+            loop {
+                if cancel.load(Ordering::Acquire) || !is_still_authorized() || tx.is_closed() {
+                    break;
+                }
+                let stall_at = last_progress + deadlines.encoder_stall;
+                tokio::select! {
+                    res = r_stdout.read(&mut buf) => {
+                        match res {
+                            Ok(0) => {
+                                if let Ok(dims) = dim_rx.try_recv() {
+                                    next_dims = Some(dims);
+                                }
+                                break;
+                            }
+                            Ok(n) => {
+                                last_progress = tokio::time::Instant::now();
+                                if !send_chunk_bounded(
+                                    &tx,
+                                    Bytes::copy_from_slice(&buf[..n]),
+                                    deadlines,
+                                    is_still_authorized.as_ref(),
+                                    &cancel,
+                                )
+                                .await
+                                {
+                                    cancel.store(true, Ordering::Release);
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    Ok(dims) = &mut dim_rx => {
+                        next_dims = Some(dims);
+                        break;
+                    }
+                    _ = auth_tick.tick() => {
+                        if cancel.load(Ordering::Acquire) || !is_still_authorized() || tx.is_closed() {
+                            cancel.store(true, Ordering::Release);
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep_until(stall_at) => {
+                        tracing::warn!(encoder = enc, "H.264 encoder stalled with no output; aborting stream");
+                        cancel.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+            }
+
+            writer.abort();
+            let _ = writer.await;
+            let _ = cur_child.kill().await;
+            let _ = cur_child.wait().await;
+
+            if let Some((nw, nh)) = next_dims {
+                if !cancel.load(Ordering::Acquire) && is_still_authorized() && !tx.is_closed() {
+                    cur_w = nw;
+                    cur_h = nh;
+                    let mut tmp = Vec::new();
+                    if let Some(Ok((fw, fh))) = slot.take_if_ready(&mut tmp) {
+                        cur_w = fw;
+                        cur_h = fh;
+                        initial_rgba = tmp;
+                    }
+                    tracing::info!(
+                        w = cur_w,
+                        h = cur_h,
+                        "SHM resolution changed; restarting H.264 encoder"
+                    );
+                    continue 'encoder_loop;
+                }
+            }
+            break 'encoder_loop;
+        }
+
+        // Guaranteed teardown on EVERY exit path: stop SHM thread, join, release handles & session guard.
+        cancel.store(true, Ordering::Release);
+        slot.mark_closed();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = shm_thread.join();
+        })
+        .await;
+        if let Some(flag) = hooks.cleaned_up {
+            flag.store(true, Ordering::Release);
+        }
+    });
+
+    Ok(Some(H264StreamResult {
+        body: Body::from_stream(ReceiverStream::new(rx)),
+        transport: "shm_v2",
+        encoder: enc,
+    }))
+}
+
 /// Stream hitch-free ultra-low-latency hardware-encoded Annex-B H.264 for AetherLink by piping
 /// `EmulatorController` MMAP/gRPC `RGBA8888` frames directly into `h264_amf`/`h264_nvenc`/`h264_qsv`
-/// with `async_depth=1`, `bf=0`, `nobuffer`, `low_delay`, and `flush_packets=1`.
-pub fn stream_android_h264_from_grpc(
+/// with startup handshake, bounded sends, encoder stall timeouts, and guaranteed child reaping.
+pub async fn stream_android_h264_from_grpc(
+    session_key: String,
     grpc_port: u16,
     width: u32,
     height: u32,
     bitrate_bps: u32,
-    is_still_authorized: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
-) -> Option<Body> {
-    let ff = find_ffmpeg()?;
-    let enc = detect_hw_encoder();
+    is_still_authorized: Arc<dyn Fn() -> bool + Send + Sync>,
+) -> Result<Option<H264StreamResult>, StreamStartError> {
+    let Some(ff) = find_ffmpeg() else {
+        return Ok(None);
+    };
+    let enc = detect_hw_encoder_async().await;
     if enc == "none" {
-        return None;
+        return Ok(None);
     }
+    let session_guard = StreamSessionGuard::acquire(&session_key)?;
+    let deadlines = StreamDeadlines::default();
 
     let safe_w = width.clamp(360, 1920) & !1;
     let safe_h = height.clamp(360, 1920) & !1;
     let safe_br = format!("{}k", (bitrate_bps / 1000).clamp(500, 20_000));
+
+    let Ok(mut client) = EmulatorGrpcClient::connect(grpc_port).await else {
+        return Ok(None);
+    };
+    let (mmap_opt, mut stream) = match client.stream_screenshot_mmap(safe_w, safe_h).await {
+        Ok((m, s)) => (Some(m), s),
+        Err(_) => match client.stream_screenshot_rgba(safe_w, safe_h).await {
+            Ok(s) => (None, s),
+            Err(_) => return Ok(None),
+        },
+    };
+    let first = match tokio::time::timeout(deadlines.startup, stream.next()).await {
+        Ok(Some(Ok(f))) => f,
+        _ => return Ok(None),
+    };
+    let (fw, fh) = first.resolved_dims();
+    let frame_bytes = (fw as usize) * (fh as usize) * 4;
+    if fw == 0 || fh == 0 || frame_bytes == 0 {
+        return Ok(None);
+    }
+    let mut last_rgba = Vec::with_capacity(frame_bytes);
+    if first.image.len() >= frame_bytes {
+        last_rgba.extend_from_slice(&first.image[..frame_bytes]);
+    } else if let Some(ref m) = mmap_opt {
+        if !m.read_into(&mut last_rgba, frame_bytes) || last_rgba.len() < frame_bytes {
+            return Ok(None);
+        }
+    } else {
+        return Ok(None);
+    }
+
+    let mut cmd = tokio::process::Command::new(&ff);
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-fflags",
+        "nobuffer",
+        "-flags",
+        "low_delay",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgba",
+        "-video_size",
+        &format!("{fw}x{fh}"),
+        "-framerate",
+        "60",
+        "-i",
+        "pipe:0",
+        "-vf",
+        "format=nv12",
+        "-c:v",
+        enc,
+    ]);
+    push_low_latency_enc_args(&mut cmd, enc, 60);
+    cmd.args([
+        "-b:v",
+        &safe_br,
+        "-maxrate",
+        &safe_br,
+        "-bufsize",
+        &safe_br,
+        "-flush_packets",
+        "1",
+        "-f",
+        "h264",
+        "pipe:1",
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null())
+    .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+
+    let Ok(mut child) = cmd.spawn() else {
+        return Ok(None);
+    };
+    let (Some(mut stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        return Ok(None);
+    };
+
+    if tokio::time::timeout(deadlines.stdin_write, stdin.write_all(&last_rgba))
+        .await
+        .is_err_and(|_| true)
+    {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        return Ok(None);
+    }
+
+    let mut first_buf = vec![0u8; 32 * 1024];
+    let first_chunk =
+        match tokio::time::timeout(deadlines.startup, stdout.read(&mut first_buf)).await {
+            Ok(Ok(n)) if n > 0 => Bytes::copy_from_slice(&first_buf[..n]),
+            _ => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Ok(None);
+            }
+        };
+
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(16);
+    if tx.try_send(Ok(first_chunk)).is_err() {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        return Ok(None);
+    }
 
     tokio::spawn(async move {
-        let Ok(mut client) = EmulatorGrpcClient::connect(grpc_port).await else {
-            return;
-        };
-        let (mmap_opt, mut stream) = match client.stream_screenshot_mmap(safe_w, safe_h).await {
-            Ok((m, s)) => (Some(m), s),
-            Err(_) => match client.stream_screenshot_rgba(safe_w, safe_h).await {
-                Ok(s) => (None, s),
-                Err(_) => return,
-            },
-        };
-        let first =
-            match tokio::time::timeout(std::time::Duration::from_secs(3), stream.next()).await {
-                Ok(Some(Ok(f))) => f,
-                _ => return,
-            };
-        let (fw, fh) = first.resolved_dims();
-        let frame_bytes = (fw as usize) * (fh as usize) * 4;
-        if fw == 0 || fh == 0 || frame_bytes == 0 {
-            return;
-        }
-        let mut last_rgba = Vec::with_capacity(frame_bytes);
-        if first.image.len() >= frame_bytes {
-            last_rgba.extend_from_slice(&first.image[..frame_bytes]);
-        } else if let Some(ref m) = mmap_opt {
-            if !m.read_into(&mut last_rgba, frame_bytes) || last_rgba.len() < frame_bytes {
-                return;
-            }
-        } else {
-            return;
-        }
-
-        let mut cmd = tokio::process::Command::new(&ff);
-        cmd.args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-fflags",
-            "nobuffer",
-            "-flags",
-            "low_delay",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgba",
-            "-video_size",
-            &format!("{fw}x{fh}"),
-            "-framerate",
-            "60",
-            "-i",
-            "pipe:0",
-            "-vf",
-            "format=nv12",
-            "-c:v",
-            enc,
-        ]);
-        push_low_latency_enc_args(&mut cmd, enc, 60);
-        cmd.args([
-            "-b:v",
-            &safe_br,
-            "-maxrate",
-            &safe_br,
-            "-bufsize",
-            &safe_br,
-            "-flush_packets",
-            "1",
-            "-f",
-            "h264",
-            "pipe:1",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-        #[cfg(windows)]
-        cmd.creation_flags(0x0800_0000);
-
-        let Ok(mut child) = cmd.spawn() else {
-            return;
-        };
-        let Some(mut stdin) = child.stdin.take() else {
-            let _ = child.kill().await;
-            return;
-        };
-        let Some(mut stdout) = child.stdout.take() else {
-            let _ = child.kill().await;
-            return;
-        };
-
+        let _session_guard = session_guard;
+        let cancel = Arc::new(AtomicBool::new(false));
         let auth_w = is_still_authorized.clone();
+        let cancel_w = cancel.clone();
         let writer = tokio::spawn(async move {
-            if stdin.write_all(&last_rgba).await.is_err() {
-                return;
-            }
-            let mut keepalive = tokio::time::interval(std::time::Duration::from_millis(33));
             loop {
-                if !auth_w() {
+                if cancel_w.load(Ordering::Acquire) || !auth_w() {
                     break;
                 }
-                tokio::select! {
-                    next = stream.next() => {
-                        match next {
-                            Some(Ok(f)) => {
-                                if f.image.len() >= frame_bytes {
-                                    last_rgba.clear();
-                                    last_rgba.extend_from_slice(&f.image[..frame_bytes]);
-                                } else if let Some(ref m) = mmap_opt {
-                                    if !m.read_into(&mut last_rgba, frame_bytes) || last_rgba.len() < frame_bytes {
-                                        continue;
-                                    }
-                                } else {
-                                    continue;
-                                }
-                                if stdin.write_all(&last_rgba).await.is_err() {
-                                    break;
-                                }
+                match tokio::time::timeout(deadlines.keepalive_idle, stream.next()).await {
+                    Ok(Some(Ok(f))) => {
+                        if f.image.len() >= frame_bytes {
+                            last_rgba.clear();
+                            last_rgba.extend_from_slice(&f.image[..frame_bytes]);
+                        } else if let Some(ref m) = mmap_opt {
+                            if !m.read_into(&mut last_rgba, frame_bytes)
+                                || last_rgba.len() < frame_bytes
+                            {
+                                continue;
                             }
-                            _ => break,
+                        } else {
+                            continue;
+                        }
+                        if tokio::time::timeout(deadlines.stdin_write, stdin.write_all(&last_rgba))
+                            .await
+                            .is_err_and(|_| true)
+                        {
+                            break;
                         }
                     }
-                    _ = keepalive.tick() => {
-                        if stdin.write_all(&last_rgba).await.is_err() {
+                    Ok(_) => break,
+                    Err(_) => {
+                        if tokio::time::timeout(deadlines.stdin_write, stdin.write_all(&last_rgba))
+                            .await
+                            .is_err_and(|_| true)
+                        {
                             break;
                         }
                     }
@@ -512,31 +1313,54 @@ pub fn stream_android_h264_from_grpc(
         });
 
         let mut buf = vec![0u8; 32 * 1024];
+        let mut last_progress = tokio::time::Instant::now();
+        let mut auth_tick = tokio::time::interval(deadlines.auth_poll);
+        auth_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            if !is_still_authorized() || tx.is_closed() {
+            if cancel.load(Ordering::Acquire) || !is_still_authorized() || tx.is_closed() {
                 break;
             }
-            match tokio::time::timeout(std::time::Duration::from_millis(500), stdout.read(&mut buf))
-                .await
-            {
-                Ok(Ok(0)) | Ok(Err(_)) => break,
-                Ok(Ok(n)) => {
-                    if tx
-                        .send(Ok(Bytes::copy_from_slice(&buf[..n])))
-                        .await
-                        .is_err()
-                    {
+            let stall_at = last_progress + deadlines.encoder_stall;
+            tokio::select! {
+                res = stdout.read(&mut buf) => {
+                    match res {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            last_progress = tokio::time::Instant::now();
+                            if !send_chunk_bounded(
+                                &tx,
+                                Bytes::copy_from_slice(&buf[..n]),
+                                deadlines,
+                                is_still_authorized.as_ref(),
+                                &cancel,
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+                _ = auth_tick.tick() => {
+                    if !is_still_authorized() || tx.is_closed() {
                         break;
                     }
                 }
-                Err(_) => continue,
+                _ = tokio::time::sleep_until(stall_at) => break,
             }
         }
+        cancel.store(true, Ordering::Release);
         writer.abort();
+        let _ = writer.await;
         let _ = child.kill().await;
+        let _ = child.wait().await;
     });
 
-    Some(Body::from_stream(ReceiverStream::new(rx)))
+    Ok(Some(H264StreamResult {
+        body: Body::from_stream(ReceiverStream::new(rx)),
+        transport: "grpc",
+        encoder: enc,
+    }))
 }
 
 /// Encode raw RGBA8888 pixels directly into compact JPEG (bypasses `adb screencap` PNG!).
@@ -555,7 +1379,7 @@ pub fn rgba_to_jpeg(rgba: &[u8], width: u32, height: u32, quality: u8) -> Option
 ///   (`async_depth=1`, `latency=1`, `bf=0`, `nobuffer`, `low_delay`, `flush_packets=1`).
 /// - Automatically falls back to low-latency `gdigrab` if DXGI output duplication is unavailable.
 #[allow(clippy::too_many_arguments)]
-pub fn stream_desktop_h264(
+pub async fn stream_desktop_h264(
     width: u32,
     height: u32,
     fps: u32,
@@ -563,13 +1387,17 @@ pub fn stream_desktop_h264(
     offset_x: i32,
     offset_y: i32,
     src_size: Option<(u32, u32)>,
-    is_still_authorized: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
-) -> Option<Body> {
-    let ff = find_ffmpeg()?;
-    let enc = detect_hw_encoder();
+    is_still_authorized: Arc<dyn Fn() -> bool + Send + Sync>,
+) -> Result<Option<H264StreamResult>, StreamStartError> {
+    let Some(ff) = find_ffmpeg() else {
+        return Ok(None);
+    };
+    let enc = detect_hw_encoder_async().await;
     if enc == "none" {
-        return None;
+        return Ok(None);
     }
+    let session_guard = StreamSessionGuard::acquire("desktop")?;
+    let deadlines = StreamDeadlines::default();
 
     let safe_w = width.clamp(640, 2560) & !1;
     let safe_h = height.clamp(360, 1440) & !1;
@@ -585,6 +1413,8 @@ pub fn stream_desktop_h264(
         .unwrap_or(0);
 
     tokio::spawn(async move {
+        let _session_guard = session_guard;
+        let cancel = AtomicBool::new(false);
         // Attempt 1: GPU-native DXGI Desktop Duplication (`ddagrab` via `-f lavfi -i`) with zero encoder queueing
         let mut dda_cmd = tokio::process::Command::new(&ff);
         dda_cmd.args([
@@ -630,30 +1460,35 @@ pub fn stream_desktop_h264(
         if let Ok(mut child) = dda_cmd.spawn() {
             if let Some(mut stdout) = child.stdout.take() {
                 let mut buf = vec![0u8; 32 * 1024];
+                let mut last_progress = tokio::time::Instant::now();
                 loop {
                     if !is_still_authorized() || tx.is_closed() {
                         break;
                     }
-                    let wait_ms = if got_bytes { 500 } else { 1500 };
-                    match tokio::time::timeout(
-                        std::time::Duration::from_millis(wait_ms),
-                        stdout.read(&mut buf),
-                    )
-                    .await
-                    {
+                    let wait_dur = if got_bytes {
+                        deadlines.auth_poll
+                    } else {
+                        Duration::from_millis(1500)
+                    };
+                    match tokio::time::timeout(wait_dur, stdout.read(&mut buf)).await {
                         Ok(Ok(0)) | Ok(Err(_)) => break,
                         Ok(Ok(n)) => {
                             got_bytes = true;
-                            if tx
-                                .send(Ok(Bytes::copy_from_slice(&buf[..n])))
-                                .await
-                                .is_err()
+                            last_progress = tokio::time::Instant::now();
+                            if !send_chunk_bounded(
+                                &tx,
+                                Bytes::copy_from_slice(&buf[..n]),
+                                deadlines,
+                                is_still_authorized.as_ref(),
+                                &cancel,
+                            )
+                            .await
                             {
                                 break;
                             }
                         }
                         Err(_) => {
-                            if !got_bytes {
+                            if !got_bytes || last_progress.elapsed() >= deadlines.encoder_stall {
                                 break;
                             }
                         }
@@ -661,6 +1496,7 @@ pub fn stream_desktop_h264(
                 }
             }
             let _ = child.kill().await;
+            let _ = child.wait().await;
         }
 
         if got_bytes || !is_still_authorized() || tx.is_closed() {
@@ -723,33 +1559,47 @@ pub fn stream_desktop_h264(
         };
         let Some(mut stdout) = child.stdout.take() else {
             let _ = child.kill().await;
+            let _ = child.wait().await;
             return;
         };
         let mut buf = vec![0u8; 32 * 1024];
+        let mut last_progress = tokio::time::Instant::now();
         loop {
             if !is_still_authorized() || tx.is_closed() {
                 break;
             }
-            match tokio::time::timeout(std::time::Duration::from_millis(500), stdout.read(&mut buf))
-                .await
-            {
+            match tokio::time::timeout(deadlines.auth_poll, stdout.read(&mut buf)).await {
                 Ok(Ok(0)) | Ok(Err(_)) => break,
                 Ok(Ok(n)) => {
-                    if tx
-                        .send(Ok(Bytes::copy_from_slice(&buf[..n])))
-                        .await
-                        .is_err()
+                    last_progress = tokio::time::Instant::now();
+                    if !send_chunk_bounded(
+                        &tx,
+                        Bytes::copy_from_slice(&buf[..n]),
+                        deadlines,
+                        is_still_authorized.as_ref(),
+                        &cancel,
+                    )
+                    .await
                     {
                         break;
                     }
                 }
-                Err(_) => continue,
+                Err(_) => {
+                    if last_progress.elapsed() >= deadlines.encoder_stall {
+                        break;
+                    }
+                }
             }
         }
         let _ = child.kill().await;
+        let _ = child.wait().await;
     });
 
-    Some(Body::from_stream(ReceiverStream::new(rx)))
+    Ok(Some(H264StreamResult {
+        body: Body::from_stream(ReceiverStream::new(rx)),
+        transport: "desktop_ddagrab",
+        encoder: enc,
+    }))
 }
 
 /// Convert PNG bytes to compact JPEG for low-bandwidth thumbnails.
@@ -1135,5 +1985,243 @@ pub fn desktop_send_keys(text: Option<&str>, hotkey: Option<&str>) -> bool {
     {
         let _ = (text, hotkey);
         false
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use aetherdroid_core::shm_fb::{AetherShmWriter, AETHER_SHM_FORMAT_RGBA8888};
+
+    fn test_shm_names(tag: &str) -> (String, String) {
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        (
+            format!("Local\\AetherStreamT_{tag}_{nonce}"),
+            format!("Local\\AetherStreamTEvt_{tag}_{nonce}"),
+        )
+    }
+
+    #[tokio::test]
+    async fn shm_startup_failure_returns_none_for_fallback() {
+        let Some(ff) = find_ffmpeg() else {
+            return;
+        };
+        let enc = detect_hw_encoder_async().await;
+        if enc == "none" {
+            return;
+        }
+        let (m, e) = test_shm_names("startup_fail");
+        // Writer created, ZERO frames ever published -> startup handshake MUST time out and return Ok(None) (P1-07).
+        let _writer = AetherShmWriter::create(&m, &e, 128 * 128 * 4).unwrap();
+        let key = format!("test-startup-{}", uuid::Uuid::new_v4().simple());
+        let res = stream_android_h264_from_shm_with_options(
+            key.clone(),
+            ff,
+            enc,
+            m,
+            e,
+            std::process::id(),
+            128,
+            64,
+            1_000_000,
+            Arc::new(|| true),
+            StreamDeadlines {
+                startup: Duration::from_millis(250),
+                ..StreamDeadlines::default()
+            },
+            ShmStreamHooks::default(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            res.is_none(),
+            "missing initial SHM frame must return None for gRPC/ADB fallback"
+        );
+        assert_eq!(
+            active_stream_sessions(&key),
+            0,
+            "session guard must be released on startup failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn stalled_consumer_and_auth_revocation_release_stream_resources_bounded() {
+        let Some(ff) = find_ffmpeg() else {
+            return;
+        };
+        let enc = detect_hw_encoder_async().await;
+        if enc == "none" {
+            return;
+        }
+        let (m, e) = test_shm_names("stall_revoke");
+        let mut writer = AetherShmWriter::create(&m, &e, 256 * 256 * 4).unwrap();
+        let stop_prod = Arc::new(AtomicBool::new(false));
+        let stop_prod_t = stop_prod.clone();
+        let prod = std::thread::spawn(move || {
+            let mut i = 1u8;
+            while !stop_prod_t.load(Ordering::Acquire) {
+                let px = [i, i.wrapping_mul(3), 0x40, 0xFF].repeat(128 * 64);
+                let _ = writer.publish_frame(128, 64, AETHER_SHM_FORMAT_RGBA8888, &px, i as u64);
+                i = i.wrapping_add(1).max(1);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            writer
+        });
+
+        let authorized = Arc::new(AtomicBool::new(true));
+        let auth_chk = authorized.clone();
+        let cleaned_up = Arc::new(AtomicBool::new(false));
+        let key = format!("test-stall-{}", uuid::Uuid::new_v4().simple());
+        let stream_res = stream_android_h264_from_shm_with_options(
+            key.clone(),
+            ff,
+            enc,
+            m,
+            e,
+            std::process::id(),
+            128,
+            64,
+            2_000_000,
+            Arc::new(move || auth_chk.load(Ordering::Acquire)),
+            StreamDeadlines {
+                startup: Duration::from_secs(4),
+                send: Duration::from_millis(400),
+                stdin_write: Duration::from_millis(500),
+                encoder_stall: Duration::from_secs(3),
+                auth_poll: Duration::from_millis(50),
+                keepalive_idle: Duration::from_millis(40),
+            },
+            ShmStreamHooks {
+                encoder_restarts: None,
+                cleaned_up: Some(cleaned_up.clone()),
+            },
+        )
+        .await
+        .unwrap()
+        .expect("SHM stream should start cleanly");
+
+        assert_eq!(stream_res.transport, "shm_v2");
+        assert_eq!(active_stream_sessions(&key), 1);
+
+        // Keep `body` alive WITHOUT reading from it (stalled consumer filling channel buffer!),
+        // let channel saturate briefly, then revoke session authorization (P0-02).
+        let _stalled_body = stream_res.body;
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        let revoke_t0 = Instant::now();
+        authorized.store(false, Ordering::Release);
+
+        // All resources (FFmpeg child, writer task, SHM reader thread, session guard) MUST tear down
+        // within 2 seconds even while `_stalled_body` is still held open!
+        let mut released = false;
+        while revoke_t0.elapsed() < Duration::from_secs(2) {
+            if cleaned_up.load(Ordering::Acquire) && active_stream_sessions(&key) == 0 {
+                released = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        stop_prod.store(true, Ordering::Release);
+        let _writer = prod.join().unwrap();
+        assert!(
+            released,
+            "stalled consumer + auth revocation must release FFmpeg, SHM thread & session guard within 2s"
+        );
+    }
+
+    #[tokio::test]
+    async fn shm_resolution_change_restarts_encoder_without_freezing() {
+        let Some(ff) = find_ffmpeg() else {
+            return;
+        };
+        let enc = detect_hw_encoder_async().await;
+        if enc == "none" {
+            return;
+        }
+        let (m, e) = test_shm_names("res_flip");
+        let mut writer = AetherShmWriter::create(&m, &e, 256 * 256 * 4).unwrap();
+        let flipped = Arc::new(AtomicBool::new(false));
+        let stop_prod = Arc::new(AtomicBool::new(false));
+        let flipped_t = flipped.clone();
+        let stop_prod_t = stop_prod.clone();
+        let prod = std::thread::spawn(move || {
+            let mut i = 1u8;
+            while !stop_prod_t.load(Ordering::Acquire) {
+                let (w, h) = if flipped_t.load(Ordering::Acquire) {
+                    (64u32, 128u32)
+                } else {
+                    (128u32, 64u32)
+                };
+                let px = [i, 0x20, 0xC0, 0xFF].repeat((w * h) as usize);
+                let _ = writer.publish_frame(w, h, AETHER_SHM_FORMAT_RGBA8888, &px, i as u64);
+                i = i.wrapping_add(1).max(1);
+                std::thread::sleep(Duration::from_millis(12));
+            }
+            writer
+        });
+
+        let restarts = Arc::new(AtomicUsize::new(0));
+        let cleaned_up = Arc::new(AtomicBool::new(false));
+        let key = format!("test-flip-{}", uuid::Uuid::new_v4().simple());
+        let stream_res = stream_android_h264_from_shm_with_options(
+            key.clone(),
+            ff,
+            enc,
+            m,
+            e,
+            std::process::id(),
+            128,
+            64,
+            2_000_000,
+            Arc::new(|| true),
+            StreamDeadlines {
+                startup: Duration::from_secs(4),
+                send: Duration::from_secs(2),
+                stdin_write: Duration::from_secs(1),
+                encoder_stall: Duration::from_secs(4),
+                auth_poll: Duration::from_millis(50),
+                keepalive_idle: Duration::from_millis(40),
+            },
+            ShmStreamHooks {
+                encoder_restarts: Some(restarts.clone()),
+                cleaned_up: Some(cleaned_up.clone()),
+            },
+        )
+        .await
+        .unwrap()
+        .expect("SHM stream should start cleanly");
+
+        let mut data_stream = stream_res.body.into_data_stream();
+        // Read initial Annex-B chunk before resolution flip
+        let first = tokio::time::timeout(Duration::from_secs(2), data_stream.next())
+            .await
+            .expect("initial frame timeout")
+            .expect("initial frame exists")
+            .unwrap();
+        assert!(!first.is_empty());
+
+        // Trigger persistent portrait resolution flip (128x64 -> 64x128)
+        flipped.store(true, Ordering::Release);
+
+        // Drain stream until encoder restarts AND emits fresh H.264 bytes post-restart (P1-06).
+        let mut bytes_after_restart = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && bytes_after_restart == 0 {
+            if let Ok(Some(Ok(data))) =
+                tokio::time::timeout(Duration::from_millis(500), data_stream.next()).await
+            {
+                if restarts.load(Ordering::Acquire) >= 1 {
+                    bytes_after_restart += data.len();
+                }
+            }
+        }
+        drop(data_stream);
+        stop_prod.store(true, Ordering::Release);
+        let _writer = prod.join().unwrap();
+
+        assert!(
+            restarts.load(Ordering::Acquire) >= 1 && bytes_after_restart > 0,
+            "resolution flip must restart FFmpeg (restarts={}) and continue streaming bytes (post_bytes={bytes_after_restart})",
+            restarts.load(Ordering::Acquire)
+        );
     }
 }

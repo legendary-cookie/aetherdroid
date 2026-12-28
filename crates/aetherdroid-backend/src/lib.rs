@@ -6,9 +6,11 @@
 pub mod aether_runtime;
 pub mod grpc;
 pub use aether_runtime::{
-    aether_os_image_catalog, clone_avd_userdata, create_avd_userdata_snapshot, find_aether_runtime,
-    list_avd_snapshots, recover_interrupted_userdata_restore, resolve_aether_os_image,
-    restore_avd_userdata_snapshot, validate_ini_value, AetherOsImageSpec, AetherRuntimePaths,
+    aether_os_image_catalog, clone_avd_userdata, compute_quickboot_fingerprint,
+    create_avd_userdata_snapshot, find_aether_runtime, invalidate_quickboot_snapshots,
+    list_avd_snapshots, parse_validated_extra_features, recover_interrupted_userdata_restore,
+    resolve_aether_os_image, restore_avd_userdata_snapshot, transition_quickboot_mode,
+    validate_ini_value, AetherOsImageSpec, AetherRuntimePaths, QuickbootStopOutcome,
     RunningAetherInstance, SnapshotRecord, CONSOLE_PORT_MAX, CONSOLE_PORT_MIN,
 };
 pub use aetherdroid_core::shm_fb::{

@@ -1,0 +1,111 @@
+{
+  "timestamp_utc": "2026-12-28T07:21:58.7092601Z",
+  "host": "AMD Ryzen 7 9700X | AMD Radeon RX 9070 XT 16 GB | 32 GB DDR5 | Windows 11",
+  "daemon_hw_encoder": "h264_amf",
+  "phone": {
+    "serial": "R5CT43RHBYV",
+    "model": "SM-S908E",
+    "android_version": "14",
+    "security_patch": "2024-07-01",
+    "selinux": "Enforcing",
+    "battery_pct": 80,
+    "battery_temp_c": 28.6,
+    "companion_app_package": "dev.aetherdroid.link",
+    "companion_app_launched_pid": "27961",
+    "companion_app_video_decoder_verified": false,
+    "companion_app_note": "Native companion app launched cleanly on S22 Ultra; raw H.264 stream measurements below were collected via HTTP curl/HttpClient clients (not in-app MediaCodec playback)."
+  },
+  "s22_adb_reverse_http_checks": {
+    "health_ms": 81.35,
+    "health_response": "{\"ads\":false,\"service\":\"aetherdroidd\",\"status\":\"ok\",\"telemetry\":false,\"version\":\"0.9.0\"}\r\nHTTP:200",
+    "shm_screen_jpg_http": 200,
+    "shm_screen_jpg_bytes": 81646,
+    "shm_screen_jpg_ms": 27.18,
+    "curl_6s_h264_bytes": 142368,
+    "curl_6s_header_transport": "shm_v2",
+    "curl_6s_header_encoder": "h264_amf"
+  },
+  "sustained_stream_over_180s": {
+    "target_sec": 185,
+    "measured_elapsed_sec": 185.03,
+    "http_status": 200,
+    "header_transport": "shm_v2",
+    "header_encoder": "h264_amf",
+    "total_bytes": 5274815,
+    "avg_bitrate_kbps": 228.1,
+    "annexb_start_codes": 7176,
+    "sps_nal_count": 1,
+    "idr_nal_count": 1,
+    "live_input_during_stream_ok": true,
+    "portrait_rotation_bytes_after": 1237316,
+    "landscape_restore_bytes_after": 2115814,
+    "ffmpeg_children_after_disconnect": 1,
+    "interval_samples": [
+      {
+        "t_sec": 15.0,
+        "interval_bytes": 445479,
+        "cumulative_bytes": 445479
+      },
+      {
+        "t_sec": 30.0,
+        "interval_bytes": 504463,
+        "cumulative_bytes": 949942
+      },
+      {
+        "t_sec": 45.0,
+        "interval_bytes": 357305,
+        "cumulative_bytes": 1307247
+      },
+      {
+        "t_sec": 60.0,
+        "interval_bytes": 438928,
+        "cumulative_bytes": 1746175
+      },
+      {
+        "t_sec": 75.0,
+        "interval_bytes": 440935,
+        "cumulative_bytes": 2187110
+      },
+      {
+        "t_sec": 90.1,
+        "interval_bytes": 440935,
+        "cumulative_bytes": 2628045
+      },
+      {
+        "t_sec": 105.0,
+        "interval_bytes": 439018,
+        "cumulative_bytes": 3067063
+      },
+      {
+        "t_sec": 120.0,
+        "interval_bytes": 356814,
+        "cumulative_bytes": 3423877
+      },
+      {
+        "t_sec": 135.0,
+        "interval_bytes": 440030,
+        "cumulative_bytes": 3863907
+      },
+      {
+        "t_sec": 150.0,
+        "interval_bytes": 439985,
+        "cumulative_bytes": 4303892
+      },
+      {
+        "t_sec": 165.0,
+        "interval_bytes": 440030,
+        "cumulative_bytes": 4743922
+      },
+      {
+        "t_sec": 180.0,
+        "interval_bytes": 432346,
+        "cumulative_bytes": 5176268
+      }
+    ]
+  },
+  "live_auth_revocation_check": {
+    "stream_closed_on_revoke": true,
+    "teardown_ms": 39.7,
+    "ffmpeg_children_after_revoke": 0
+  }
+}

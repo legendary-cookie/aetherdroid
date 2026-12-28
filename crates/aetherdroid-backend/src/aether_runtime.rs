@@ -19,6 +19,7 @@ use crate::{BackendError, Result};
 use aetherdroid_core::{GraphicsBackend, InstanceConfig, OperatingMode};
 use aetherdroid_security::validate_adb_policy;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -683,6 +684,405 @@ fn image_encrypt_userdata(image_dir: &Path) -> bool {
         .is_some_and(|v| v.eq_ignore_ascii_case("on"))
 }
 
+const QUICKBOOT_FINGERPRINT_FILE: &str = "aether-quickboot-fingerprint.txt";
+const QUICKBOOT_SENTINEL_FILE: &str = ".aether-quickboot-in-progress";
+const USERDATA_GEN_FILE: &str = "aether-userdata-gen.txt";
+const MAX_EXTRA_FEATURES_LEN: usize = 128;
+
+/// Approved developer-only feature toggles accepted via `AETHER_EMU_EXTRA_FEATURES` (P1-04).
+/// Security-critical flags such as `EncryptUserData` and Quickboot storage overrides are
+/// explicitly excluded so inherited environment variables cannot weaken runtime security.
+const ALLOWED_EXTRA_FEATURES: &[&str] = &[
+    "GuestAngle",
+    "-GuestAngle",
+    "VulkanSnapshots",
+    "-VulkanSnapshots",
+    "VulkanBatchedDescriptorSetUpdate",
+    "-VulkanBatchedDescriptorSetUpdate",
+    "VulkanNullOptionalStrings",
+    "-VulkanNullOptionalStrings",
+    "VulkanIgnoredHandles",
+    "-VulkanIgnoredHandles",
+];
+
+/// Validate optional `AETHER_EMU_EXTRA_FEATURES` against a strict allowlist and length cap (P1-04).
+pub fn parse_validated_extra_features(raw: &str) -> Result<Vec<String>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if trimmed.len() > MAX_EXTRA_FEATURES_LEN {
+        return Err(BackendError::Unavailable(format!(
+            "AETHER_EMU_EXTRA_FEATURES exceeds maximum length ({MAX_EXTRA_FEATURES_LEN} bytes)"
+        )));
+    }
+    let mut out = Vec::new();
+    for part in trimmed.split(',') {
+        let tok = part.trim();
+        if tok.is_empty() {
+            return Err(BackendError::Unavailable(
+                "AETHER_EMU_EXTRA_FEATURES contains an empty feature token".into(),
+            ));
+        }
+        if !ALLOWED_EXTRA_FEATURES.contains(&tok) {
+            return Err(BackendError::Unavailable(format!(
+                "AETHER_EMU_EXTRA_FEATURES contains disallowed or conflicting feature `{tok}`"
+            )));
+        }
+        if !out.iter().any(|existing: &String| existing == tok) {
+            out.push(tok.to_string());
+        }
+    }
+    Ok(out)
+}
+
+fn sha256_file_hex(path: &Path) -> Result<String> {
+    let mut f = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn sha256_optional_file_hex(path: &Path) -> Result<String> {
+    if !path.is_file() {
+        return Ok("missing".into());
+    }
+    sha256_file_hex(path)
+}
+
+/// Read or initialize the per-AVD userdata disk generation token (bumped on restore or mode toggle).
+pub fn read_or_init_userdata_generation(avd_dir: &Path) -> Result<String> {
+    let gen_path = avd_dir.join(USERDATA_GEN_FILE);
+    if let Ok(existing) = fs::read_to_string(&gen_path) {
+        let s = existing.trim();
+        if !s.is_empty() {
+            return Ok(s.to_string());
+        }
+    }
+    let initial = "gen-1".to_string();
+    fs::create_dir_all(avd_dir)?;
+    fs::write(&gen_path, &initial)?;
+    Ok(initial)
+}
+
+/// Atomically advance the per-AVD userdata generation so any prior Quickboot RAM snapshot
+/// can never match after disk restoration or Quickboot mode changes (P1-02 / P1-03).
+pub fn bump_userdata_generation(avd_dir: &Path) -> Result<String> {
+    fs::create_dir_all(avd_dir)?;
+    let next = format!("gen-{}", Uuid::new_v4().simple());
+    fs::write(avd_dir.join(USERDATA_GEN_FILE), &next)?;
+    Ok(next)
+}
+
+fn remove_or_quarantine_dir(dir: &Path) -> Result<()> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    match fs::remove_dir_all(dir) {
+        Ok(()) => Ok(()),
+        Err(rm_err) => {
+            let parent = dir.parent().unwrap_or_else(|| Path::new("."));
+            let qname = format!("default_boot.quarantine.{}", Uuid::new_v4().simple());
+            let qpath = parent.join(qname);
+            fs::rename(dir, &qpath).map_err(|ren_err| {
+                BackendError::Unavailable(format!(
+                    "failed to remove ({rm_err}) or quarantine ({ren_err}) stale Quickboot snapshot at {}",
+                    dir.display()
+                ))
+            })
+        }
+    }
+}
+
+/// Fail-closed invalidation of all Quickboot RAM snapshot state and userdata generation bump (P1-02 / P1-03).
+pub fn invalidate_quickboot_snapshots(avd_dir: &Path) -> Result<()> {
+    let default_snap_dir = avd_dir.join("snapshots").join("default_boot");
+    remove_or_quarantine_dir(&default_snap_dir)?;
+    let fp_path = avd_dir.join(QUICKBOOT_FINGERPRINT_FILE);
+    if fp_path.exists() {
+        fs::remove_file(&fp_path)?;
+    }
+    let sentinel_path = avd_dir.join(QUICKBOOT_SENTINEL_FILE);
+    if sentinel_path.exists() {
+        fs::remove_file(&sentinel_path)?;
+    }
+    let _ = bump_userdata_generation(avd_dir)?;
+    Ok(())
+}
+
+fn file_has_qcow2_magic(path: &Path) -> bool {
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic).is_ok() && magic == *b"QFI\xfb"
+}
+
+/// Flatten QCOW2 userdata overlay (or QCOW2-formatted `userdata-qemu.img`) back to a sparse raw
+/// `userdata-qemu.img` so disabling Quickboot never leaves an unbootable cold-boot disk (P1-03).
+/// Returns `Ok(true)` if conversion occurred, `Ok(false)` if already raw, or `Err` (fail closed)
+/// if `qemu-img` is unavailable or conversion fails.
+pub fn flatten_qcow2_userdata_to_raw(avd_dir: &Path, qemu_img: Option<&Path>) -> Result<bool> {
+    let qcow2_overlay = avd_dir.join("userdata-qemu.img.qcow2");
+    let raw_target = avd_dir.join("userdata-qemu.img");
+    let src_qcow2 = if qcow2_overlay.is_file() {
+        qcow2_overlay.clone()
+    } else if raw_target.is_file() && file_has_qcow2_magic(&raw_target) {
+        raw_target.clone()
+    } else {
+        return Ok(false);
+    };
+
+    let qimg = qemu_img.filter(|p| p.is_file()).ok_or_else(|| {
+        BackendError::Unavailable(
+            "cannot disable Quickboot while QCOW2 userdata exists without aether-qemu-img to flatten the backing chain".into(),
+        )
+    })?;
+
+    let src_str = src_qcow2.to_string_lossy();
+    let src_clean = src_str.strip_prefix(r"\\?\").unwrap_or(&src_str);
+    let info_out = Command::new(qimg)
+        .args(["info", "--output=json", src_clean])
+        .stdin(Stdio::null())
+        .output()?;
+    if !info_out.status.success() {
+        return Err(BackendError::Unavailable(format!(
+            "qemu-img info failed while flattening QCOW2 userdata: {}",
+            String::from_utf8_lossy(&info_out.stderr).trim()
+        )));
+    }
+    let virt_size = serde_json::from_slice::<serde_json::Value>(&info_out.stdout)
+        .ok()
+        .and_then(|v| v.get("virtual-size").and_then(|n| n.as_u64()))
+        .filter(|&sz| sz > 0)
+        .ok_or_else(|| {
+            BackendError::Unavailable(
+                "qemu-img info did not report a positive virtual-size for QCOW2 userdata".into(),
+            )
+        })?;
+
+    let tmp_raw = avd_dir.join(format!(".userdata.flatten.{}.tmp", Uuid::new_v4().simple()));
+    let bak_raw = avd_dir.join(format!(".userdata.backup.{}.bak", Uuid::new_v4().simple()));
+    let f = fs::File::create(&tmp_raw)?;
+    #[cfg(windows)]
+    if let Err(e) = win_job::set_file_sparse(f.as_raw_handle()) {
+        drop(f);
+        let _ = fs::remove_file(&tmp_raw);
+        return Err(BackendError::Unavailable(format!(
+            "failed to enable NTFS sparse attribute on flattened raw userdata: {e}"
+        )));
+    }
+    if let Err(e) = f.set_len(virt_size) {
+        drop(f);
+        let _ = fs::remove_file(&tmp_raw);
+        return Err(BackendError::Io(e));
+    }
+    drop(f);
+
+    let tmp_str = tmp_raw.to_string_lossy();
+    let tmp_clean = tmp_str.strip_prefix(r"\\?\").unwrap_or(&tmp_str);
+    let conv = Command::new(qimg)
+        .args([
+            "convert", "-n", "-f", "qcow2", "-O", "raw", src_clean, tmp_clean,
+        ])
+        .stdin(Stdio::null())
+        .output()?;
+    if !conv.status.success() || !tmp_raw.is_file() {
+        let _ = fs::remove_file(&tmp_raw);
+        return Err(BackendError::Unavailable(format!(
+            "qemu-img convert failed while flattening QCOW2 userdata: {}",
+            String::from_utf8_lossy(&conv.stderr).trim()
+        )));
+    }
+
+    if raw_target.is_file() {
+        #[cfg(windows)]
+        {
+            if let Err(e) = win_job::replace_file_atomic(&raw_target, &tmp_raw, &bak_raw) {
+                if !raw_target.is_file() && bak_raw.is_file() {
+                    let _ = fs::rename(&bak_raw, &raw_target);
+                }
+                let _ = fs::remove_file(&tmp_raw);
+                return Err(BackendError::Unavailable(format!(
+                    "atomic ReplaceFileW failed while flattening QCOW2 userdata: {e}"
+                )));
+            }
+            let _ = fs::remove_file(&bak_raw);
+        }
+        #[cfg(not(windows))]
+        {
+            fs::rename(&raw_target, &bak_raw)?;
+            if let Err(e) = fs::rename(&tmp_raw, &raw_target) {
+                let _ = fs::rename(&bak_raw, &raw_target);
+                let _ = fs::remove_file(&tmp_raw);
+                return Err(BackendError::Io(e));
+            }
+            let _ = fs::remove_file(&bak_raw);
+        }
+    } else {
+        fs::rename(&tmp_raw, &raw_target)?;
+    }
+
+    if qcow2_overlay.is_file() {
+        fs::remove_file(&qcow2_overlay)?;
+    }
+    let _ = bump_userdata_generation(avd_dir)?;
+    Ok(true)
+}
+
+/// Explicit offline Quickboot mode transition handler (P1-03):
+/// Invalidates any existing Quickboot RAM snapshot and advances userdata generation on every
+/// transition, and transactionally flattens QCOW2 userdata back to raw when disabling Quickboot.
+pub fn transition_quickboot_mode(
+    instance_dir: &Path,
+    enable_quickboot: bool,
+    qemu_img: Option<&Path>,
+) -> Result<()> {
+    let avd_root = instance_dir.join("avd");
+    let Some(avd_dir) = find_avd_dir(&avd_root) else {
+        return Ok(());
+    };
+    recover_interrupted_userdata_restore(&avd_dir)?;
+    invalidate_quickboot_snapshots(&avd_dir)?;
+    if !enable_quickboot {
+        let _ = flatten_qcow2_userdata_to_raw(&avd_dir, qemu_img)?;
+    }
+    Ok(())
+}
+
+/// Cryptographic compatibility fingerprint (v2) for opt-in RAM-state Quickboot snapshots (P1-02).
+/// Hashes `aether-vm-x86_64.exe`, `libgfxstream_backend.dll`, `kernel-ranchu`, `ramdisk.img`,
+/// `system.img`, and `VerifiedBootParams.textproto` using SHA-256, and includes encryption mode,
+/// effective feature flags, edition, hardware geometry, and per-AVD userdata generation.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_quickboot_fingerprint(
+    rt: &AetherRuntimePaths,
+    image_dir: &Path,
+    avd_dir: &Path,
+    cfg: &InstanceConfig,
+    edition: &str,
+    gpu_mode: &str,
+    encrypt_userdata: bool,
+    effective_features: &str,
+) -> Result<String> {
+    let vm_sha = sha256_file_hex(&rt.vm_executable)?;
+    let gfx_sha = match rt.gfxstream_dll.as_deref() {
+        Some(p) => sha256_optional_file_hex(p)?,
+        None => "none".into(),
+    };
+    let kern_sha = sha256_file_hex(&image_dir.join("kernel-ranchu"))?;
+    let ramdisk_sha = sha256_file_hex(&image_dir.join("ramdisk.img"))?;
+    let sys_sha = sha256_file_hex(&image_dir.join("system.img"))?;
+    let vbmeta_sha = sha256_optional_file_hex(&image_dir.join("VerifiedBootParams.textproto"))?;
+    let userdata_gen = read_or_init_userdata_generation(avd_dir)?;
+
+    let mut canonical = Sha256::new();
+    let payload = format!(
+        "v2|vm={vm_sha}|gfx={gfx_sha}|kern={kern_sha}|ramdisk={ramdisk_sha}|sys={sys_sha}|vb={vbmeta_sha}|enc={encrypt_userdata}|feat={effective_features}|ed={edition}|ram={}|vcpu={}|gpu={gpu_mode}|disp={}x{}x{}|lowram={}|ugen={userdata_gen}",
+        cfg.ram_mb.clamp(1024, 16384),
+        cfg.vcpus.clamp(1, 16),
+        cfg.display.width,
+        cfg.display.height,
+        cfg.display.dpi,
+        cfg.ram_mb < 2560,
+    );
+    canonical.update(payload.as_bytes());
+    Ok(format!("v2:{:x}", canonical.finalize()))
+}
+
+/// Distinct Quickboot lifecycle outcome recorded at VM stop (P1-01).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickbootStopOutcome {
+    ColdShutdown,
+    QuickbootSaved,
+    QuickbootInvalidated,
+}
+
+/// Validate or invalidate `<avd_dir>/snapshots/default_boot` before a Quickboot launch (P1-02).
+/// Fails closed if invalidation/quarantine fails. Does NOT commit fingerprint eligibility before
+/// launch — eligibility is written ONLY after a verified clean snapshot save in `stop()`.
+/// Returns `true` if a compatible Quickboot RAM snapshot was preserved for load, or `false` if
+/// stale/crashed Quickboot state was cleared (forcing `-no-snapshot-load` cold boot).
+pub fn prepare_quickboot_state(avd_dir: &Path, expected_fp: &str) -> Result<bool> {
+    let default_snap_dir = avd_dir.join("snapshots").join("default_boot");
+    let snap_pb = default_snap_dir.join("snapshot.pb");
+    let fp_path = avd_dir.join(QUICKBOOT_FINGERPRINT_FILE);
+    let sentinel_path = avd_dir.join(QUICKBOOT_SENTINEL_FILE);
+
+    let prev_crashed = sentinel_path.is_file();
+    let stored_fp = fs::read_to_string(&fp_path).unwrap_or_default();
+    let fp_matches = !stored_fp.is_empty() && stored_fp.trim() == expected_fp;
+    let has_valid_pb = snap_pb.is_file() && fs::metadata(&snap_pb).is_ok_and(|m| m.len() > 0);
+
+    let preserved = if !prev_crashed && fp_matches && has_valid_pb {
+        // Consume eligibility until THIS session cleanly saves a new snapshot.
+        fs::remove_file(&fp_path)?;
+        true
+    } else {
+        remove_or_quarantine_dir(&default_snap_dir)?;
+        if fp_path.exists() {
+            fs::remove_file(&fp_path)?;
+        }
+        if sentinel_path.exists() {
+            fs::remove_file(&sentinel_path)?;
+        }
+        false
+    };
+
+    fs::write(&sentinel_path, expected_fp)?;
+    Ok(preserved)
+}
+
+/// Evaluate shutdown evidence and either commit Quickboot snapshot eligibility or invalidate/clean
+/// partial snapshot artifacts while keeping the crash sentinel armed (P1-01).
+pub fn finalize_quickboot_on_stop(
+    avd_dir: &Path,
+    log_path: &Path,
+    expected_fp: Option<&str>,
+    exit_status: Option<std::process::ExitStatus>,
+    graceful_requested: bool,
+) -> QuickbootStopOutcome {
+    let Some(fp) = expected_fp else {
+        return QuickbootStopOutcome::ColdShutdown;
+    };
+
+    let default_snap_dir = avd_dir.join("snapshots").join("default_boot");
+    let snap_pb = default_snap_dir.join("snapshot.pb");
+    let fp_path = avd_dir.join(QUICKBOOT_FINGERPRINT_FILE);
+    let sentinel_path = avd_dir.join(QUICKBOOT_SENTINEL_FILE);
+
+    let log_txt = fs::read_to_string(log_path).unwrap_or_default();
+    let log_reported_save_failure = log_txt.contains("unable to save default_boot")
+        || log_txt.contains("Quickboot save failed")
+        || log_txt.contains("Unable to save snapshot");
+    let pb_ready = snap_pb.is_file() && fs::metadata(&snap_pb).is_ok_and(|m| m.len() > 0);
+    let clean_exit = graceful_requested && exit_status.is_some_and(|s| s.success());
+
+    if clean_exit
+        && pb_ready
+        && !log_reported_save_failure
+        && fs::write(&fp_path, fp).is_ok()
+        && fs::remove_file(&sentinel_path).is_ok()
+    {
+        return QuickbootStopOutcome::QuickbootSaved;
+    }
+
+    // Abnormal exit, timeout, forced kill, or missing/failed snapshot save:
+    // erase/quarantine partial snapshot directory (including any orphaned ram.img), remove
+    // eligibility metadata, and KEEP the sentinel on disk so the next boot forces cold boot.
+    let _ = remove_or_quarantine_dir(&default_snap_dir);
+    let _ = fs::remove_file(&fp_path);
+    let _ = fs::write(&sentinel_path, "invalidated_unclean_or_save_failed");
+    QuickbootStopOutcome::QuickbootInvalidated
+}
+
 /// Live handle to a running source-built `aether-vm-x86_64.exe` instance.
 pub struct RunningAetherInstance {
     pub child: Child,
@@ -699,6 +1099,9 @@ pub struct RunningAetherInstance {
     pub runtime_root: PathBuf,
     pub qemu_img: Option<PathBuf>,
     pub log_path: PathBuf,
+    pub quickboot_enabled: bool,
+    pub quickboot_fingerprint: Option<String>,
+    pub last_stop_outcome: QuickbootStopOutcome,
 }
 
 impl RunningAetherInstance {
@@ -803,7 +1206,8 @@ impl RunningAetherInstance {
              avd.ini.displayname={name}\n\
              avd.ini.encoding=UTF-8\n\
              disk.dataPartition.size={disk}G\n\
-             fastboot.forceColdBoot=no\n\
+             fastboot.forceColdBoot={force_cold}\n\
+             fastboot.forceFastBoot={force_fast}\n\
              hw.accelerometer=yes\n\
              hw.audioInput=yes\n\
              hw.audioOutput={audio}\n\
@@ -842,6 +1246,8 @@ impl RunningAetherInstance {
              vm.heapSize={vm_heap}\n",
             name = cfg.name,
             disk = cfg.disk_size_gb.clamp(4, 128),
+            force_cold = if cfg.quickboot_enabled { "no" } else { "yes" },
+            force_fast = if cfg.quickboot_enabled { "yes" } else { "no" },
             audio = if cfg.audio_enabled { "yes" } else { "no" },
             vcpus = cfg.vcpus.clamp(1, 16),
             mfg = cfg.device.manufacturer,
@@ -864,12 +1270,55 @@ impl RunningAetherInstance {
             | GraphicsBackend::OpenGlEs => "host",
         };
 
-        let encrypt_feat = if image_encrypt_userdata(image_dir) {
+        let encrypt_userdata = image_encrypt_userdata(image_dir);
+        let encrypt_feat = if encrypt_userdata {
             "EncryptUserData"
         } else {
             "-EncryptUserData"
         };
-        let features = format!("GuestAngle,VulkanBatchedDescriptorSetUpdate,{encrypt_feat}");
+        // Use host hardware OpenGL ES Translator (`-GuestAngle`) for Android HWUI/GLES (`skiagl`)
+        // while keeping native hardware Vulkan 1.3/1.4 passthrough enabled for Vulkan apps/games.
+        // On AMD RDNA 4 (`amdvlk64.dll` 26.12.1 / RX 9070 XT), enabling `GuestAngle` + `skiavkthreaded`
+        // disables `m_emulationGl` and triggers `VK_ERROR_DEVICE_LOST` in `VkEmulation::readColorBufferToBytesLocked`
+        // (`vk_common_operations.cpp:3607`) when WebView (`2048-OpenSource`) or DocumentsUI (`MuPDF-Native`)
+        // initialize concurrent Vulkan contexts.
+        let extra_raw = std::env::var("AETHER_EMU_EXTRA_FEATURES").unwrap_or_default();
+        let validated_extras = parse_validated_extra_features(&extra_raw)?;
+        let mut features = if cfg.quickboot_enabled {
+            format!("-GuestAngle,VulkanBatchedDescriptorSetUpdate,VulkanSnapshots,{encrypt_feat}")
+        } else {
+            format!("-GuestAngle,VulkanBatchedDescriptorSetUpdate,{encrypt_feat}")
+        };
+        for extra in &validated_extras {
+            features.push(',');
+            features.push_str(extra);
+        }
+
+        let (quickboot_preserved, quickboot_fingerprint) = if cfg.quickboot_enabled {
+            let fp = compute_quickboot_fingerprint(
+                rt,
+                image_dir,
+                &avd_dir,
+                cfg,
+                edition,
+                gpu_mode,
+                encrypt_userdata,
+                &features,
+            )?;
+            let preserved = prepare_quickboot_state(&avd_dir, &fp)?;
+            (preserved, Some(fp))
+        } else {
+            // Cold-boot mode: invalidate any prior Quickboot RAM snapshots and transactionally
+            // flatten any leftover QCOW2 userdata overlay back to raw so cold boot succeeds cleanly (P1-03).
+            if avd_dir.join("snapshots").join("default_boot").exists()
+                || avd_dir.join(QUICKBOOT_FINGERPRINT_FILE).exists()
+                || avd_dir.join(QUICKBOOT_SENTINEL_FILE).exists()
+            {
+                invalidate_quickboot_snapshots(&avd_dir)?;
+            }
+            let _ = flatten_qcow2_userdata_to_raw(&avd_dir, rt.qemu_img.as_deref())?;
+            (false, None)
+        };
 
         let mut args: Vec<String> = vec![
             "-avd".into(),
@@ -894,6 +1343,19 @@ impl RunningAetherInstance {
             "-feature".into(),
             features,
         ];
+
+        if !cfg.quickboot_enabled {
+            args.push("-no-snapshot".into());
+        } else if !quickboot_preserved {
+            // Safe cold boot that still saves a fresh Quickboot RAM snapshot on clean stop.
+            args.push("-no-snapshot-load".into());
+        }
+
+        // Honor sub-2560 MB guest RAM targets (e.g., 1024-2048 MB AFK/Eco/MultiInstance profiles):
+        // Android API >= 34 enforces a 2560 MB CDD floor in main-common.c unless `-lowram` is passed.
+        if cfg.ram_mb < 2560 {
+            args.push("-lowram".into());
+        }
 
         // Android defaults to enforcing SELinux when `-selinux` is omitted; only pass
         // `-selinux permissive` for explicit Developer edition (P1-08).
@@ -937,9 +1399,22 @@ impl RunningAetherInstance {
             .env("AETHER_SHM_FB_NAME", &shm_name)
             .env("AETHER_SHM_FB_EVT", &evt_name)
             .env("AETHER_SHM_SLOT_BYTES", shm_slot_bytes.to_string())
+            // Shield headless Vulkan VM process from third-party desktop overlay hooks
+            // (OBS/Wallpaper Engine/Steam/Epic implicit Vulkan layers).
+            .env("VK_LOADER_LAYERS_DISABLE", "~implicit~")
+            .env("DISABLE_VK_LAYER_VALVE_steam_overlay_1", "1")
+            .env("DISABLE_VK_LAYER_VALVE_steam_fossilize_1", "1")
+            .env("DISABLE_VK_LAYER_EOS_OVERLAY_1", "1")
+            .env("DISABLE_VK_LAYER_OBS_HOOK_1", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::from(log_file))
             .stderr(Stdio::from(log_err));
+        if cfg.quickboot_enabled {
+            cmd.env("AETHER_ENABLE_QUICKBOOT", "1");
+        } else {
+            // Explicitly scrub inherited AETHER_ENABLE_QUICKBOOT so Rust and native VM never disagree (P1-04).
+            cmd.env_remove("AETHER_ENABLE_QUICKBOOT");
+        }
 
         #[cfg(windows)]
         let job = win_job::ProcessJobObject::new().map_err(|e| {
@@ -992,6 +1467,9 @@ impl RunningAetherInstance {
             runtime_root: rt.root_dir.clone(),
             qemu_img: rt.qemu_img.clone(),
             log_path,
+            quickboot_enabled: cfg.quickboot_enabled,
+            quickboot_fingerprint,
+            last_stop_outcome: QuickbootStopOutcome::ColdShutdown,
         })
     }
 
@@ -1004,8 +1482,22 @@ impl RunningAetherInstance {
         matches!(self.child.try_wait(), Ok(None))
     }
 
-    /// Bounded graceful shutdown (3s ADB emu kill -> wait up to 4s -> hard Job Object / kill termination).
+    /// Bounded graceful shutdown (3s ADB emu kill -> wait up to 4s/14s -> hard Job Object / kill termination).
+    /// Requires positive graceful exit (`status.success()`), non-empty `snapshot.pb`, and clean VM log
+    /// before committing Quickboot eligibility; abnormal/pre-existing exits always keep the crash sentinel (P1-01).
     pub fn stop(&mut self) -> Result<()> {
+        // Check whether VM already exited/crashed BEFORE graceful shutdown was even requested (P1-01).
+        if let Ok(Some(pre_status)) = self.child.try_wait() {
+            self.last_stop_outcome = finalize_quickboot_on_stop(
+                &self.avd_dir,
+                &self.log_path,
+                self.quickboot_fingerprint.as_deref(),
+                Some(pre_status),
+                false,
+            );
+            return Ok(());
+        }
+
         if let Ok(mut adb_child) = Command::new(&self.adb_bin)
             .args(["-s", &self.adb_serial, "emu", "kill"])
             .stdin(Stdio::null())
@@ -1024,10 +1516,18 @@ impl RunningAetherInstance {
             let _ = adb_child.wait();
         }
 
-        // Wait up to 4 seconds for clean VM userdata flush & atexit SHM shutdown
-        let wait_deadline = Instant::now() + Duration::from_secs(4);
+        // Wait up to 4s (or 14s when Quickboot is saving RAM state) for clean VM flush & exit.
+        let graceful_secs = if self.quickboot_enabled { 14 } else { 4 };
+        let wait_deadline = Instant::now() + Duration::from_secs(graceful_secs);
         while Instant::now() < wait_deadline {
-            if matches!(self.child.try_wait(), Ok(Some(_))) {
+            if let Ok(Some(status)) = self.child.try_wait() {
+                self.last_stop_outcome = finalize_quickboot_on_stop(
+                    &self.avd_dir,
+                    &self.log_path,
+                    self.quickboot_fingerprint.as_deref(),
+                    Some(status),
+                    true,
+                );
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -1040,14 +1540,30 @@ impl RunningAetherInstance {
         // Confirm child process actually exited before reporting stopped (P1-03).
         let term_deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < term_deadline {
-            if matches!(self.child.try_wait(), Ok(Some(_))) {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                self.last_stop_outcome = finalize_quickboot_on_stop(
+                    &self.avd_dir,
+                    &self.log_path,
+                    self.quickboot_fingerprint.as_deref(),
+                    None,
+                    false,
+                );
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(50));
         }
 
         match self.child.try_wait() {
-            Ok(Some(_)) => Ok(()),
+            Ok(Some(_)) => {
+                self.last_stop_outcome = finalize_quickboot_on_stop(
+                    &self.avd_dir,
+                    &self.log_path,
+                    self.quickboot_fingerprint.as_deref(),
+                    None,
+                    false,
+                );
+                Ok(())
+            }
             Ok(None) => {
                 #[cfg(windows)]
                 let detail = format!(
@@ -1391,6 +1907,8 @@ pub fn restore_avd_userdata_snapshot(
         ));
     }
     recover_interrupted_userdata_restore(&canon_avd_dir)?;
+    // Always invalidate Quickboot RAM snapshots & advance userdata generation BEFORE replacing disk (P1-03).
+    invalidate_quickboot_snapshots(&canon_avd_dir)?;
 
     let target = ["userdata-qemu.img.qcow2", "userdata-qemu.img"]
         .into_iter()
@@ -1749,6 +2267,191 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("aether-img-test-{}", Uuid::new_v4()));
         fs::create_dir_all(&tmp).unwrap();
         assert!(resolve_aether_os_image(Some(&tmp), "nonexistent-edition-99").is_err());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn extra_features_allowlist_rejects_disallowed_and_oversized_overrides() {
+        assert!(parse_validated_extra_features("").unwrap().is_empty());
+        assert_eq!(
+            parse_validated_extra_features("VulkanSnapshots,-GuestAngle").unwrap(),
+            vec!["VulkanSnapshots", "-GuestAngle"]
+        );
+        // Reject security-sensitive or unknown feature toggles (P1-04)
+        assert!(parse_validated_extra_features("-EncryptUserData").is_err());
+        assert!(parse_validated_extra_features("EncryptUserData").is_err());
+        assert!(parse_validated_extra_features("FastSnapshotV1").is_err());
+        assert!(parse_validated_extra_features("GuestAngle,,VulkanSnapshots").is_err());
+        assert!(parse_validated_extra_features(&"A".repeat(200)).is_err());
+    }
+
+    #[test]
+    fn quickboot_fingerprint_hashes_artifacts_and_covers_all_inputs() {
+        let tmp = std::env::temp_dir().join(format!("aether-qbfp-test-{}", Uuid::new_v4()));
+        let rt_dir = tmp.join("rt");
+        let img_dir = tmp.join("img");
+        let avd_dir = tmp.join("avd");
+        fs::create_dir_all(&rt_dir).unwrap();
+        fs::create_dir_all(&img_dir).unwrap();
+        fs::create_dir_all(&avd_dir).unwrap();
+
+        let vm_exe = rt_dir.join("aether-vm-x86_64.exe");
+        let gfx_dll = rt_dir.join("libgfxstream_backend.dll");
+        fs::write(&vm_exe, b"vm-bytes-v1").unwrap();
+        fs::write(&gfx_dll, b"gfx-bytes-v1").unwrap();
+        fs::write(img_dir.join("kernel-ranchu"), b"kernel-v1").unwrap();
+        fs::write(img_dir.join("ramdisk.img"), b"ramdisk-v1").unwrap();
+        fs::write(img_dir.join("system.img"), b"system-v1").unwrap();
+        fs::write(img_dir.join("VerifiedBootParams.textproto"), b"vb-v1").unwrap();
+
+        let rt = AetherRuntimePaths {
+            root_dir: rt_dir.clone(),
+            vm_executable: vm_exe,
+            qemu_img: None,
+            gfxstream_dll: Some(gfx_dll),
+            adb_bin: None,
+        };
+        let cfg = InstanceConfig::new("qb-fp-test", "aetheros-16-gaming", 5554);
+        let base = compute_quickboot_fingerprint(
+            &rt,
+            &img_dir,
+            &avd_dir,
+            &cfg,
+            "gaming",
+            "host",
+            false,
+            "-GuestAngle,VulkanSnapshots,-EncryptUserData",
+        )
+        .unwrap();
+        assert!(base.starts_with("v2:"));
+
+        // Same-length byte edit in ramdisk.img MUST change SHA-256 fingerprint (P1-02)
+        fs::write(img_dir.join("ramdisk.img"), b"ramdisk-v2").unwrap();
+        let after_ramdisk = compute_quickboot_fingerprint(
+            &rt,
+            &img_dir,
+            &avd_dir,
+            &cfg,
+            "gaming",
+            "host",
+            false,
+            "-GuestAngle,VulkanSnapshots,-EncryptUserData",
+        )
+        .unwrap();
+        assert_ne!(base, after_ramdisk);
+
+        // EncryptUserData flag change MUST change fingerprint
+        let after_enc = compute_quickboot_fingerprint(
+            &rt,
+            &img_dir,
+            &avd_dir,
+            &cfg,
+            "gaming",
+            "host",
+            true,
+            "-GuestAngle,VulkanSnapshots,EncryptUserData",
+        )
+        .unwrap();
+        assert_ne!(after_ramdisk, after_enc);
+
+        // Userdata generation bump MUST change fingerprint (P1-03)
+        bump_userdata_generation(&avd_dir).unwrap();
+        let after_gen = compute_quickboot_fingerprint(
+            &rt,
+            &img_dir,
+            &avd_dir,
+            &cfg,
+            "gaming",
+            "host",
+            false,
+            "-GuestAngle,VulkanSnapshots,-EncryptUserData",
+        )
+        .unwrap();
+        assert_ne!(after_ramdisk, after_gen);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn quickboot_lifecycle_requires_positive_save_and_handles_mode_transitions() {
+        let tmp = std::env::temp_dir().join(format!("aether-qb-test-{}", Uuid::new_v4()));
+        let avd = tmp.join("avd").join("aether_qb.avd");
+        let snap = avd.join("snapshots").join("default_boot");
+        let log_path = tmp.join("vm.log");
+        fs::create_dir_all(&snap).unwrap();
+        fs::write(snap.join("ram.img"), b"stale-ram").unwrap();
+
+        // First boot with no committed fingerprint must invalidate any pre-existing default_boot
+        // and MUST NOT write eligibility fingerprint before clean save (P1-02).
+        assert!(!prepare_quickboot_state(&avd, "v2:fp1").unwrap());
+        assert!(!snap.exists());
+        assert!(avd.join(QUICKBOOT_SENTINEL_FILE).is_file());
+        assert!(!avd.join(QUICKBOOT_FINGERPRINT_FILE).exists());
+
+        // Simulate WHPX Vulkan save failure: VM exits 0, leaves orphaned ram.img, NO snapshot.pb,
+        // and logs "unable to save default_boot" (P1-01).
+        fs::create_dir_all(&snap).unwrap();
+        fs::write(snap.join("ram.img"), b"partial-ram").unwrap();
+        fs::write(&log_path, "The emulator was unable to save default_boot").unwrap();
+        let ok_status = Command::new("cmd.exe")
+            .args(["/C", "exit", "0"])
+            .status()
+            .unwrap();
+        assert_eq!(
+            finalize_quickboot_on_stop(&avd, &log_path, Some("v2:fp1"), Some(ok_status), true),
+            QuickbootStopOutcome::QuickbootInvalidated
+        );
+        assert!(
+            !snap.exists(),
+            "partial default_boot + orphaned ram.img must be erased"
+        );
+        assert!(
+            avd.join(QUICKBOOT_SENTINEL_FILE).is_file(),
+            "sentinel must stay armed"
+        );
+        assert!(!avd.join(QUICKBOOT_FINGERPRINT_FILE).exists());
+
+        // Simulate abnormal/non-zero VM exit EVEN if snapshot.pb happened to exist -> invalidated (P1-01)
+        fs::create_dir_all(&snap).unwrap();
+        fs::write(snap.join("snapshot.pb"), b"pb-bytes").unwrap();
+        fs::write(&log_path, "clean log").unwrap();
+        let err_status = Command::new("cmd.exe")
+            .args(["/C", "exit", "1"])
+            .status()
+            .unwrap();
+        assert_eq!(
+            finalize_quickboot_on_stop(&avd, &log_path, Some("v2:fp1"), Some(err_status), true),
+            QuickbootStopOutcome::QuickbootInvalidated
+        );
+        assert!(!snap.exists());
+        assert!(avd.join(QUICKBOOT_SENTINEL_FILE).is_file());
+
+        // Simulate genuinely successful graceful save (exit 0 + non-empty snapshot.pb + clean log)
+        fs::create_dir_all(&snap).unwrap();
+        fs::write(snap.join("snapshot.pb"), b"valid-snapshot-proto").unwrap();
+        fs::write(snap.join("ram.img"), b"valid-ram").unwrap();
+        assert_eq!(
+            finalize_quickboot_on_stop(&avd, &log_path, Some("v2:fp1"), Some(ok_status), true),
+            QuickbootStopOutcome::QuickbootSaved
+        );
+        assert!(!avd.join(QUICKBOOT_SENTINEL_FILE).exists());
+        assert!(avd.join(QUICKBOOT_FINGERPRINT_FILE).is_file());
+
+        // Next boot with matching fingerprint preserves snapshot and consumes eligibility pre-launch
+        assert!(prepare_quickboot_state(&avd, "v2:fp1").unwrap());
+        assert!(snap.join("snapshot.pb").is_file());
+        assert!(!avd.join(QUICKBOOT_FINGERPRINT_FILE).exists());
+        assert!(avd.join(QUICKBOOT_SENTINEL_FILE).is_file());
+
+        // Mode toggle off with QCOW2 overlay present and no qemu-img MUST fail closed (P1-03)
+        fs::write(avd.join("userdata-qemu.img.qcow2"), b"QFI\xfbplaceholder").unwrap();
+        assert!(transition_quickboot_mode(&tmp, false, None).is_err());
+        // Removing QCOW2 overlay lets mode toggle off succeed cleanly and invalidates snapshots
+        fs::remove_file(avd.join("userdata-qemu.img.qcow2")).unwrap();
+        transition_quickboot_mode(&tmp, false, None).unwrap();
+        assert!(!snap.exists());
+        assert!(!avd.join(QUICKBOOT_SENTINEL_FILE).exists());
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

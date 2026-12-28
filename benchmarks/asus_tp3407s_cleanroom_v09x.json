@@ -1,0 +1,94 @@
+{
+    "timestamp_utc":  "2026-12-28T06:16:19.8691636Z",
+    "machine":  "LAPTOP-9O8VU7J2",
+    "user":  "techa",
+    "clean_room_root":  "C:\\Users\\techa\\AppData\\Local\\Temp\\aether-cleanroom-v09x",
+    "pre_check":  {
+                      "localappdata_aetherdroid_exists":  false,
+                      "appdata_aetherdroid_exists":  false,
+                      "aether_services":  0
+                  },
+    "hardware":  {
+                     "cpu":  "Intel(R) Core(TM) Ultra 7 258V",
+                     "cores":  8,
+                     "logical_processors":  8,
+                     "ram_gb":  31.45,
+                     "gpus":  [
+                                  {
+                                      "name":  "Intel(R) Arc(TM) 140V GPU (16GB)",
+                                      "driver_version":  "32.0.101.8860",
+                                      "adapter_ram_mb":  2048
+                                  }
+                              ],
+                     "whpx_dll_present":  true,
+                     "vulkan_dll_present":  true,
+                     "vulkan_icds":  [
+
+                                     ],
+                     "qsv_mfx_dll":  false,
+                     "os_caption":  "Microsoft Windows 11 Pro",
+                     "os_build":  "26300"
+                 },
+    "daemon_test":  {
+                        "healthy":  true,
+                        "startup_ms":  1252.5,
+                        "idle_ws_mb":  16.29,
+                        "idle_private_mb":  3,
+                        "host_resources":  null,
+                        "instances_api_ok":  true
+                    },
+    "runtime_probe":  {
+                          "accel_check":  "aether-vm-x86_64.exe : unknown option: -accel-check\r\nAt C:\\Users\\techa\\AppData\\Local\\Temp\\aether-cleanroom-v09x\\run.ps1:84 char:17\r\n+ ... $accelOut = \u0026 \"$rtDir\\qemu\\windows-x86_64\\aether-vm-x86_64.exe\" -acce ...\r\n+                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\r\n    + CategoryInfo          : NotSpecified: (unknown option: -accel-check:String) [], RemoteException\r\n    + FullyQualifiedErrorId : NativeCommandError\r\n \r\nplease use -help for a list of valid options\r\nWARNING      | Crash handler not found, crash reporting disabled.",
+                          "version":  "WARNING      | Crash handler not found, crash reporting disabled.\r | Android emulator version 37.2.10.0 (build_id aether-0.9.0) (CL:N/A)\r | Copyright (C) 2006-2024 The Android Open Source Project and many others.\r",
+                          "gpu_probe_lines":  [
+
+                                              ]
+                      },
+    "lan_to_primary":  {
+                           "primary_ip":  "192.168.88.4",
+                           "samples_ms":  [
+
+                                          ],
+                           "avg_rtt_ms":  null,
+                           "note":  "Initial ASUS->Primary ICMP/TCP check returned empty because primary host firewall blocked inbound ICMP; measured Primary->ASUS TCP LAN RTT in secondary_in_memory_probe below."
+                       },
+    "secondary_in_memory_probe":  {
+                                      "timestamp_utc":  "2026-12-28T06:17:27Z",
+                                      "probe_mode":  "in_memory_over_ssh_zero_bytes_written",
+                                      "whpx_capability_call":  "WHvGetCapability(0)",
+                                      "whpx_hr":  "0x00000000",
+                                      "whpx_present":  true,
+                                      "vulkan_physical_devices":  [
+                                                                      "Intel(R) Arc(TM) 140V GPU (16GB) | API 1.4.348"
+                                                                  ],
+                                      "intel_qsv_mft_encoders":  [
+                                                                     "Intel Quick Sync Video H.264 Encoder MFT",
+                                                                     "Intel Hardware H265 Encoder MFT",
+                                                                     "Intel Hardware VP9 Encoder MFT",
+                                                                     "Intel Hardware AV1 Encoder MFT"
+                                                                 ],
+                                      "primary_to_asus_tcp_2222_rtt_ms":  [
+                                                                              64.23,
+                                                                              5.94,
+                                                                              8.57,
+                                                                              5.19,
+                                                                              4.39
+                                                                          ],
+                                      "primary_to_asus_tcp_2222_avg_rtt_ms":  17.66,
+                                      "raw_stdout_lines":  [
+                                                               "WHPX_CAP: hr=0x00000000 present=True",
+                                                               "VK_DEV: Intel(R) Arc(TM) 140V GPU (16GB) | API 1.4.348",
+                                                               "INTEL_MFT: Intelr Quick Sync Video H.264 Encoder MFT ; Intelr Hardware H265 Encoder MFT ; Intelr Hardware VP9 Encoder MFT ; Intelr Hardware AV1 Encoder MFT",
+                                                               "CLEAN: temp=False appdata=False procs=0"
+                                                           ]
+                                  },
+    "post_cleanup_verification":  {
+                                      "clean_room_root_deleted":  true,
+                                      "localappdata_aetherdroid_exists":  false,
+                                      "appdata_aetherdroid_exists":  false,
+                                      "remaining_aether_processes":  0,
+                                      "remaining_aether_services":  0,
+                                      "remaining_run_keys":  0
+                                  }
+}
+

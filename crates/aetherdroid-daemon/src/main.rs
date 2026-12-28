@@ -15,9 +15,9 @@ use aetherdroid_backend::{
     adb_vulkan_vkjson, aether_os_image_catalog, capture_windows_desktop_png, clone_avd_userdata,
     create_avd_userdata_snapshot, install_android_package, install_sdk_image, list_avd_snapshots,
     official_sdk_image_catalog, provision_aether_home, resolve_aether_os_image,
-    restore_avd_userdata_snapshot, uninstall_sdk_image, BackendProbe, EmulatorGrpcClient,
-    GrpcTouch, RunningAetherInstance, RunningAospInstance, RunningQemuInstance, CONSOLE_PORT_MAX,
-    CONSOLE_PORT_MIN,
+    restore_avd_userdata_snapshot, transition_quickboot_mode, uninstall_sdk_image, BackendProbe,
+    EmulatorGrpcClient, GrpcTouch, RunningAetherInstance, RunningAospInstance, RunningQemuInstance,
+    CONSOLE_PORT_MAX, CONSOLE_PORT_MIN,
 };
 use aetherdroid_core::{
     BackendKind, GlobalConfig, GraphicsBackend, InstanceConfig, InstanceMetrics, InstanceState,
@@ -2531,6 +2531,7 @@ struct UpdateConfigReq {
     dpi: Option<u32>,
     fps_limit: Option<u32>,
     headless: Option<bool>,
+    quickboot_enabled: Option<bool>,
     manufacturer: Option<String>,
     model: Option<String>,
 }
@@ -2540,6 +2541,47 @@ async fn update_instance_config(
     AxumPath(id): AxumPath<Uuid>,
     Json(req): Json<UpdateConfigReq>,
 ) -> Result<Json<InstanceConfig>, StatusCode> {
+    let prev_cfg = state
+        .instances
+        .read()
+        .get(&id)
+        .cloned()
+        .ok_or(StatusCode::NOT_FOUND)?;
+
+    // Explicit offline Quickboot mode transition gate (P1-03):
+    // Refuse toggling Quickboot while running; when offline, invalidate RAM snapshots and
+    // transactionally flatten QCOW2 userdata back to raw before accepting the config change.
+    if let Some(new_qb) = req.quickboot_enabled {
+        if new_qb != prev_cfg.quickboot_enabled {
+            let is_running = state.runtimes.read().contains_key(&id);
+            if is_running {
+                state.audit.record(
+                    "api",
+                    "update_config",
+                    &id.to_string(),
+                    false,
+                    "cannot toggle quickboot while instance is running",
+                );
+                return Err(StatusCode::CONFLICT);
+            }
+            let inst_dir = state.storage.instance_dir(id);
+            let qimg = BackendProbe::detect()
+                .aether_runtime
+                .and_then(|r| r.qemu_img);
+            if let Err(e) = transition_quickboot_mode(&inst_dir, new_qb, qimg.as_deref()) {
+                tracing::error!(instance = %id, error = %e, "quickboot mode transition rejected");
+                state.audit.record(
+                    "api",
+                    "update_config",
+                    &id.to_string(),
+                    false,
+                    &format!("quickboot transition failed: {e}"),
+                );
+                return Err(StatusCode::CONFLICT);
+            }
+        }
+    }
+
     let mut instances = state.instances.write();
     let cfg = instances.get_mut(&id).ok_or(StatusCode::NOT_FOUND)?;
     if let Some(n) = req.name {
@@ -2583,6 +2625,9 @@ async fn update_instance_config(
     if let Some(hl) = req.headless {
         cfg.display.headless = hl;
     }
+    if let Some(qb) = req.quickboot_enabled {
+        cfg.quickboot_enabled = qb;
+    }
     if let Some(mfg) = req.manufacturer {
         cfg.device.manufacturer = mfg;
     }
@@ -2591,7 +2636,19 @@ async fn update_instance_config(
     }
     let updated = cfg.clone();
     drop(instances);
-    let _ = state.save_instances();
+    if let Err(e) = state.save_instances() {
+        // Roll back in-memory mutation if persistence fails so state never diverges from disk (P2-04).
+        state.instances.write().insert(id, prev_cfg);
+        tracing::error!(instance = %id, error = %e, "failed to persist instance config update");
+        state.audit.record(
+            "api",
+            "update_config",
+            &id.to_string(),
+            false,
+            &format!("persist failed: {e}"),
+        );
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    }
     state
         .audit
         .record("api", "update_config", &id.to_string(), true, "saved");
@@ -2838,35 +2895,120 @@ async fn stream_instance_h264(
         }
     });
 
-    // 1. Primary path: hitch-free host-GPU H.264 fed directly by EmulatorController gRPC RGBA stream!
-    if let Some(port) = grpc_port {
-        let (def_w, def_h) = state
-            .instances
+    let (def_w, def_h) = state
+        .instances
+        .read()
+        .get(&id)
+        .map(|c| (c.display.width, c.display.height))
+        .unwrap_or((1280, 720));
+    let (req_w, req_h) = q
+        .size
+        .as_deref()
+        .and_then(|s| s.split_once('x'))
+        .and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)))
+        .unwrap_or((q.width.unwrap_or(def_w), q.height.unwrap_or(def_h)));
+    let bitrate = q.bitrate.unwrap_or(6_000_000);
+
+    let session_key = format!("inst:{id}");
+
+    // 0. Fastest path (independent AetherRuntime): direct Win32 SHM v2 -> host GPU H.264 encoder!
+    // Awaits verified startup handshake before committing HTTP 200 so failures fall through cleanly (P1-07).
+    #[cfg(windows)]
+    {
+        let shm_info = state
+            .runtimes
             .read()
             .get(&id)
-            .map(|c| (c.display.width, c.display.height))
-            .unwrap_or((1280, 720));
-        let (req_w, req_h) = q
-            .size
-            .as_deref()
-            .and_then(|s| s.split_once('x'))
-            .and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)))
-            .unwrap_or((q.width.unwrap_or(def_w), q.height.unwrap_or(def_h)));
-        if let Some(body) = stream::stream_android_h264_from_grpc(
+            .and_then(|r| Some((r.shm_names()?, r.pid()?)));
+        if let Some(((shm_map, shm_evt), pid)) = shm_info {
+            match stream::stream_android_h264_from_shm(
+                session_key.clone(),
+                shm_map,
+                shm_evt,
+                pid,
+                req_w,
+                req_h,
+                bitrate,
+                is_still_authorized.clone(),
+            )
+            .await
+            {
+                Ok(Some(res)) => {
+                    return (
+                        [
+                            (header::CONTENT_TYPE, "video/h264"),
+                            (header::CACHE_CONTROL, "no-store"),
+                            (
+                                header::HeaderName::from_static("x-aether-stream-transport"),
+                                res.transport,
+                            ),
+                            (
+                                header::HeaderName::from_static("x-aether-stream-encoder"),
+                                res.encoder,
+                            ),
+                        ],
+                        res.body,
+                    )
+                        .into_response();
+                }
+                Err(stream::StreamStartError::TooManySessions) => {
+                    return (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        Json(serde_json::json!({
+                            "error": "Concurrent H.264 streaming session limit exceeded"
+                        })),
+                    )
+                        .into_response();
+                }
+                Ok(None) => {
+                    tracing::warn!(instance = %id, "SHM H.264 startup failed; falling back to gRPC/ADB");
+                }
+            }
+        }
+    }
+
+    // 1. Secondary path: hitch-free host-GPU H.264 fed by EmulatorController gRPC RGBA stream
+    if let Some(port) = grpc_port {
+        match stream::stream_android_h264_from_grpc(
+            session_key,
             port,
             req_w,
             req_h,
-            q.bitrate.unwrap_or(6_000_000),
+            bitrate,
             is_still_authorized.clone(),
-        ) {
-            return (
-                [
-                    (header::CONTENT_TYPE, "video/h264"),
-                    (header::CACHE_CONTROL, "no-store"),
-                ],
-                body,
-            )
-                .into_response();
+        )
+        .await
+        {
+            Ok(Some(res)) => {
+                return (
+                    [
+                        (header::CONTENT_TYPE, "video/h264"),
+                        (header::CACHE_CONTROL, "no-store"),
+                        (
+                            header::HeaderName::from_static("x-aether-stream-transport"),
+                            res.transport,
+                        ),
+                        (
+                            header::HeaderName::from_static("x-aether-stream-encoder"),
+                            res.encoder,
+                        ),
+                    ],
+                    res.body,
+                )
+                    .into_response();
+            }
+            Err(stream::StreamStartError::TooManySessions) => {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(serde_json::json!({
+                        "error": "Concurrent H.264 streaming session limit exceeded"
+                    })),
+                )
+                    .into_response();
+            }
+            Ok(None) => {
+                tracing::warn!(instance = %id, "gRPC H.264 startup failed; falling back to ADB screenrecord");
+            }
         }
     }
 
@@ -2889,6 +3031,14 @@ async fn stream_instance_h264(
         [
             (header::CONTENT_TYPE, "video/h264"),
             (header::CACHE_CONTROL, "no-store"),
+            (
+                header::HeaderName::from_static("x-aether-stream-transport"),
+                "adb_screenrecord",
+            ),
+            (
+                header::HeaderName::from_static("x-aether-stream-encoder"),
+                "guest_screenrecord",
+            ),
         ],
         body,
     )
@@ -3040,16 +3190,31 @@ async fn desktop_stream_h264(
                 .is_some_and(|dev| dev.desktop_authorized),
         }
     });
-    match stream::stream_desktop_h264(w, h, fps, mbps, ox, oy, src_sz, is_still_authorized) {
-        Some(body) => (
+    match stream::stream_desktop_h264(w, h, fps, mbps, ox, oy, src_sz, is_still_authorized).await {
+        Ok(Some(res)) => (
             [
                 (header::CONTENT_TYPE, "video/h264"),
                 (header::CACHE_CONTROL, "no-store"),
+                (
+                    header::HeaderName::from_static("x-aether-stream-transport"),
+                    res.transport,
+                ),
+                (
+                    header::HeaderName::from_static("x-aether-stream-encoder"),
+                    res.encoder,
+                ),
             ],
-            body,
+            res.body,
         )
             .into_response(),
-        None => (
+        Err(stream::StreamStartError::TooManySessions) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({
+                "error": "Concurrent desktop H.264 streaming session limit exceeded"
+            })),
+        )
+            .into_response(),
+        Ok(None) => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "FFmpeg H.264 encoder unavailable on host" })),
         )
