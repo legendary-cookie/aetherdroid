@@ -198,143 +198,119 @@ impl InputProvider for DaemonRuntimeAdapter {
         }
 
         // Primary fast path: persistent loopback gRPC (<5 ms, true 10-slot multi-touch)
-        let grpc_opt = self
-            .rt_handle
-            .block_on(self.state.get_or_connect_grpc(instance_id));
-        if let Some(mut grpc) = grpc_opt {
-            let grpc_res: Result<(), String> = self.rt_handle.block_on(async {
-                match &cmd {
-                    InputCommand::TouchBatch { points } => {
-                        // Split same-pointer Down+Up tap pairs into ordered gRPC calls so Android
-                        // always registers deterministic press-then-release taps (P2-03).
-                        let has_same_ptr_down_up = points.iter().any(|p| {
-                            p.phase == TouchPhase::Down
-                                && points.iter().any(|q| {
-                                    q.pointer_id == p.pointer_id && q.phase == TouchPhase::Up
-                                })
+        // Serialized per-instance via `input_lock` so manual touches, gamepad, sync, and macros never interleave.
+        let input_lock = self.state.input_lock(instance_id);
+        let grpc_res: Option<Result<(), String>> = self.rt_handle.block_on(async {
+            let _ig = input_lock.lock().await;
+            if matches!(cmd, InputCommand::ReleaseAll) {
+                self.state.stop_macros_for_instance(instance_id);
+                self.state.gamepad_slots.lock().remove(&instance_id);
+            }
+            let mut grpc = self.state.get_or_connect_grpc(instance_id).await?;
+            let r: Result<(), String> = match &cmd {
+                InputCommand::TouchBatch { points } => {
+                    // Preserve strict chronological ordering when any pointer_id repeats
+                    // (e.g. Down + Move + Up or Down + Up tap pairs) across ordered gRPC calls.
+                    let mut batches: Vec<Vec<GrpcTouch>> = Vec::new();
+                    let mut current: Vec<GrpcTouch> = Vec::new();
+                    let mut seen: std::collections::HashSet<i32> = std::collections::HashSet::new();
+                    for p in points {
+                        let ptr = (p.pointer_id as i32).clamp(0, 9);
+                        if !current.is_empty() && seen.contains(&ptr) {
+                            batches.push(std::mem::take(&mut current));
+                            seen.clear();
+                        }
+                        seen.insert(ptr);
+                        let is_up = p.phase == TouchPhase::Up;
+                        current.push(GrpcTouch {
+                            x: p.x,
+                            y: p.y,
+                            identifier: ptr,
+                            pressure: if is_up { 0 } else { (p.pressure as i32).max(1) },
+                            touch_major: if is_up { 0 } else { 16 },
+                            touch_minor: if is_up { 0 } else { 16 },
+                            expiration: 0,
+                            orientation: 0,
                         });
-                        if has_same_ptr_down_up {
-                            let downs: Vec<GrpcTouch> = points
-                                .iter()
-                                .filter(|p| p.phase != TouchPhase::Up)
-                                .map(|p| GrpcTouch {
-                                    x: p.x,
-                                    y: p.y,
-                                    identifier: (p.pointer_id as i32).clamp(0, 9),
-                                    pressure: (p.pressure as i32).max(1),
-                                    touch_major: 16,
-                                    touch_minor: 16,
-                                    expiration: 0,
-                                    orientation: 0,
-                                })
-                                .collect();
-                            let ups: Vec<GrpcTouch> = points
-                                .iter()
-                                .filter(|p| p.phase == TouchPhase::Up)
-                                .map(|p| GrpcTouch {
-                                    x: p.x,
-                                    y: p.y,
-                                    identifier: (p.pointer_id as i32).clamp(0, 9),
-                                    pressure: 0,
-                                    touch_major: 0,
-                                    touch_minor: 0,
-                                    expiration: 0,
-                                    orientation: 0,
-                                })
-                                .collect();
-                            if !downs.is_empty() {
-                                grpc.send_touch(downs).await.map_err(|e| e.to_string())?;
-                                tokio::time::sleep(Duration::from_millis(12)).await;
-                            }
-                            if !ups.is_empty() {
-                                grpc.send_touch(ups).await.map_err(|e| e.to_string())?;
-                            }
-                            Ok(())
-                        } else {
-                            let list: Vec<GrpcTouch> = points
-                                .iter()
-                                .map(|p| {
-                                    let is_up = p.phase == TouchPhase::Up;
-                                    GrpcTouch {
-                                        x: p.x,
-                                        y: p.y,
-                                        identifier: (p.pointer_id as i32).clamp(0, 9),
-                                        pressure: if is_up {
-                                            0
-                                        } else {
-                                            (p.pressure as i32).max(1)
-                                        },
-                                        touch_major: if is_up { 0 } else { 16 },
-                                        touch_minor: if is_up { 0 } else { 16 },
-                                        expiration: 0,
-                                        orientation: 0,
-                                    }
-                                })
-                                .collect();
-                            grpc.send_touch(list).await.map_err(|e| e.to_string())
+                    }
+                    if !current.is_empty() {
+                        batches.push(current);
+                    }
+                    let mut batch_res = Ok(());
+                    for (idx, batch) in batches.into_iter().enumerate() {
+                        if idx > 0 {
+                            tokio::time::sleep(Duration::from_millis(12)).await;
+                        }
+                        if let Err(e) = grpc.send_touch(batch).await {
+                            batch_res = Err(e.to_string());
+                            break;
                         }
                     }
-                    InputCommand::Swipe {
-                        x1,
-                        y1,
-                        x2,
-                        y2,
-                        duration_ms,
-                    } => grpc
-                        .send_swipe(*x1, *y1, *x2, *y2, *duration_ms)
-                        .await
-                        .map_err(|e| e.to_string()),
-                    InputCommand::Key { keycode, down } => {
-                        if let Some(w3c) = android_keycode_to_w3c(*keycode) {
-                            let ev_type = if *down { 0 } else { 1 };
-                            grpc.send_key(w3c, ev_type).await.map_err(|e| e.to_string())
-                        } else if *down {
-                            // Fall through to ADB for uncommon Android keycodes on keydown
-                            Err("fallback-adb".into())
-                        } else {
-                            Ok(())
-                        }
-                    }
-                    InputCommand::TypeText { text } => grpc
-                        .send_text(text.clone())
-                        .await
-                        .map_err(|e| e.to_string()),
-                    InputCommand::MouseMove { x, y } => {
-                        grpc.send_mouse(*x, *y, 0).await.map_err(|e| e.to_string())
-                    }
-                    InputCommand::MouseClick { x, y, button, down } => {
-                        let bit = match button {
-                            MouseButtonKind::Left => 1,
-                            MouseButtonKind::Right => 2,
-                            MouseButtonKind::Middle => 4,
-                        };
-                        grpc.send_mouse(*x, *y, if *down { bit } else { 0 })
-                            .await
-                            .map_err(|e| e.to_string())
-                    }
-                    InputCommand::MouseScroll {
-                        x,
-                        y,
-                        delta_x,
-                        delta_y,
-                    } => {
-                        let x2 = x.saturating_add(*delta_x * 40);
-                        let y2 = y.saturating_add(*delta_y * 40);
-                        grpc.send_swipe(*x, *y, x2, y2, 120)
-                            .await
-                            .map_err(|e| e.to_string())
-                    }
-                    InputCommand::Tilt(_) => Ok(()),
-                    InputCommand::ReleaseAll => {
-                        grpc.release_all_touches().await.map_err(|e| e.to_string())
+                    batch_res
+                }
+                InputCommand::Swipe {
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    duration_ms,
+                } => grpc
+                    .send_swipe(*x1, *y1, *x2, *y2, *duration_ms)
+                    .await
+                    .map_err(|e| e.to_string()),
+                InputCommand::Key { keycode, down } => {
+                    if let Some(w3c) = android_keycode_to_w3c(*keycode) {
+                        let ev_type = if *down { 0 } else { 1 };
+                        grpc.send_key(w3c, ev_type).await.map_err(|e| e.to_string())
+                    } else if *down {
+                        // Fall through to ADB for uncommon Android keycodes on keydown
+                        Err("fallback-adb".into())
+                    } else {
+                        Ok(())
                     }
                 }
-            });
+                InputCommand::TypeText { text } => grpc
+                    .send_text(text.clone())
+                    .await
+                    .map_err(|e| e.to_string()),
+                InputCommand::MouseMove { x, y } => {
+                    grpc.send_mouse(*x, *y, 0).await.map_err(|e| e.to_string())
+                }
+                InputCommand::MouseClick { x, y, button, down } => {
+                    let bit = match button {
+                        MouseButtonKind::Left => 1,
+                        MouseButtonKind::Right => 2,
+                        MouseButtonKind::Middle => 4,
+                    };
+                    grpc.send_mouse(*x, *y, if *down { bit } else { 0 })
+                        .await
+                        .map_err(|e| e.to_string())
+                }
+                InputCommand::MouseScroll {
+                    x,
+                    y,
+                    delta_x,
+                    delta_y,
+                } => {
+                    let x2 = x.saturating_add(*delta_x * 40);
+                    let y2 = y.saturating_add(*delta_y * 40);
+                    grpc.send_swipe(*x, *y, x2, y2, 120)
+                        .await
+                        .map_err(|e| e.to_string())
+                }
+                InputCommand::Tilt(_) => Ok(()),
+                InputCommand::ReleaseAll => {
+                    grpc.release_all_touches().await.map_err(|e| e.to_string())
+                }
+            };
+            Some(r)
+        });
 
-            if grpc_res.is_ok() {
+        if let Some(res) = grpc_res {
+            if res.is_ok() {
                 return Ok(());
             }
-            if grpc_res.as_ref().err().map(String::as_str) != Some("fallback-adb") {
+            if res.as_ref().err().map(String::as_str) != Some("fallback-adb") {
                 self.rt_handle
                     .block_on(self.state.drop_grpc_client(instance_id));
             }

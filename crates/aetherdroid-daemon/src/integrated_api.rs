@@ -485,7 +485,7 @@ pub async fn run_visual_macro_handler(
                 ),
             ));
         }
-        stops.insert(macro_name.clone(), stop_flag.clone());
+        stops.insert(macro_name.clone(), (req.instance_id, stop_flag.clone()));
     }
 
     let cfg = MacroRunConfig {
@@ -503,7 +503,7 @@ pub async fn run_visual_macro_handler(
         let mut stops = st_cleanup.macro_stops.write();
         if stops
             .get(&name_cleanup)
-            .is_some_and(|cur| Arc::ptr_eq(cur, &flag_cleanup))
+            .is_some_and(|(_, cur)| Arc::ptr_eq(cur, &flag_cleanup))
         {
             stops.remove(&name_cleanup);
         }
@@ -528,15 +528,24 @@ pub async fn run_visual_macro_handler(
 
 pub async fn stop_visual_macro_handler(
     State(state): State<Arc<DaemonState>>,
+    Extension(principal): Extension<AuthPrincipal>,
     AxumPath(macro_name): AxumPath<String>,
-) -> Json<serde_json::Value> {
-    let stopped = if let Some(flag) = state.macro_stops.read().get(&macro_name) {
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let target = state
+        .macro_stops
+        .read()
+        .get(&macro_name)
+        .map(|(tid, flag)| (*tid, flag.clone()));
+    let stopped = if let Some((target_id, flag)) = target {
+        verify_principal_instances(&principal, &[target_id])?;
         flag.store(true, Ordering::SeqCst);
         true
     } else {
         false
     };
-    Json(serde_json::json!({ "stopped": stopped, "macro_name": macro_name }))
+    Ok(Json(
+        serde_json::json!({ "stopped": stopped, "macro_name": macro_name }),
+    ))
 }
 
 // --- Opt-In Aether Agent Host-Admin Control ---

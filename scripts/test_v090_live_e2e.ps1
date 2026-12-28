@@ -17,6 +17,7 @@ param(
     [string]$BinDir = "$PSScriptRoot\..\target\debug",
     [string]$WorkRoot = "$env:TEMP\aetherdroid-v090-live-e2e",
     [int]$Port = 47492,
+    [int]$ConsolePortMin = 5610,
     [string]$RuntimeRoot = $env:AETHERDROID_RUNTIME_ROOT,
     [string]$OsImagesDir = $env:AETHERDROID_OS_IMAGES_DIR,
     [string]$AdbBin = "C:\Android\Sdk\platform-tools\adb.exe",
@@ -46,6 +47,7 @@ Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $DataDir "instances.
 $env:AETHERDROID_RUNTIME_ROOT = $RuntimeRoot
 $env:AETHERDROID_OS_IMAGES_DIR = $OsImagesDir
 $env:ANDROID_AVD_HOME = $AvdDir
+$env:AETHERDROID_CONSOLE_PORT_MIN = "$ConsolePortMin"
 
 function Invoke-Api {
     param([string]$Method, [string]$Path, [object]$Body = $null, [string]$Token)
@@ -143,16 +145,19 @@ try {
     Invoke-WebRequest -Uri "$BaseUrl/api/v1/instances/$instanceId/screen.jpg?q=85" -Headers @{ Authorization = "Bearer $apiToken" } -OutFile (Join-Path $TmpDir "shm_frame.jpg") -TimeoutSec 15
     Write-Host "SHM v2 snapshot: $((Get-Item (Join-Path $TmpDir 'shm_frame.jpg')).Length) bytes"
 
-    $mtDown = Invoke-Api POST "/api/v1/instances/$instanceId/touch" @{
+    # Verify direct HTTP multi-touch same-pointer Down+Up ordering + 3-slot simultaneous multi-touch
+    $mtSeq = Invoke-Api POST "/api/v1/instances/$instanceId/touch" @{
         touches = @(
             @{ pointer_id = 1; x = 220; y = 520; action = "down"; pressure = 1024 },
             @{ pointer_id = 2; x = 980; y = 520; action = "down"; pressure = 1024 },
-            @{ pointer_id = 3; x = 1080; y = 440; action = "down"; pressure = 1024 }
+            @{ pointer_id = 3; x = 1080; y = 440; action = "down"; pressure = 1024 },
+            @{ pointer_id = 1; x = 220; y = 520; action = "up"; pressure = 0 },
+            @{ pointer_id = 2; x = 980; y = 520; action = "up"; pressure = 0 },
+            @{ pointer_id = 3; x = 1080; y = 440; action = "up"; pressure = 0 }
         )
     } $apiToken
-    Start-Sleep -Milliseconds 50
     $mtRel = Invoke-Api POST "/api/v1/instances/$instanceId/release-inputs" $null $apiToken
-    Write-Host "Multi-touch gRPC: transport=$($mtDown.transport), released=$($mtRel.released)"
+    Write-Host "Multi-touch gRPC (3-slot + same-ptr Down/Up split): transport=$($mtSeq.transport), released=$($mtRel.released)"
 
     $gp1 = Invoke-Api POST "/api/v1/instances/$instanceId/gamepad" @{
         sequence = 1; controller_id = 0; buttons = 4096; lx = 18000; ly = 0; rx = -16000; ry = 4000; lt = 0; rt = 45; client_ts_ms = 10

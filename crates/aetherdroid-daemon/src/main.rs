@@ -206,8 +206,9 @@ pub(crate) struct DaemonState {
     pub(crate) keymaps: RwLock<Vec<KeymapProfile>>,
     macros: RwLock<Vec<MacroScript>>,
     pub(crate) visual_macros: RwLock<Vec<aetherdroid_gaming::VisualMacro>>,
-    pub(crate) macro_stops: RwLock<BTreeMap<String, Arc<std::sync::atomic::AtomicBool>>>,
+    pub(crate) macro_stops: RwLock<BTreeMap<String, (Uuid, Arc<std::sync::atomic::AtomicBool>)>>,
     pub(crate) gamepad_slots: parking_lot::Mutex<BTreeMap<Uuid, GamepadSlotTable>>,
+    pub(crate) input_locks: parking_lot::Mutex<BTreeMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) agent_coordinator: RwLock<
         Option<Arc<aetherdroid_agent::AgentCoordinator<runtime_adapter::DaemonRuntimeAdapter>>>,
     >,
@@ -216,13 +217,41 @@ pub(crate) struct DaemonState {
 }
 
 /// Atomically select an unused even console port strictly inside `5554..=5682` (65 slots max).
-/// Rejects exhausted port pools instead of colliding on 5682 (resolves P0-03).
+/// Respects optional `AETHERDROID_CONSOLE_PORT_MIN` for isolated parallel daemons and skips
+/// console/ADB/gRPC ports currently bound by other host emulators.
 fn allocate_console_port_locked(
     instances: &BTreeMap<Uuid, InstanceConfig>,
 ) -> Result<u16, (StatusCode, Json<serde_json::Value>)> {
-    let mut port = CONSOLE_PORT_MIN;
+    let base = std::env::var("AETHERDROID_CONSOLE_PORT_MIN")
+        .ok()
+        .and_then(|s| s.parse::<u16>().ok())
+        .map(|p| {
+            let clamped = p.clamp(CONSOLE_PORT_MIN, CONSOLE_PORT_MAX);
+            if clamped % 2 == 0 {
+                clamped
+            } else {
+                clamped.saturating_add(1).min(CONSOLE_PORT_MAX)
+            }
+        })
+        .unwrap_or(CONSOLE_PORT_MIN);
+    allocate_console_port_from(instances, base, true)
+}
+
+fn allocate_console_port_from(
+    instances: &BTreeMap<Uuid, InstanceConfig>,
+    start_port: u16,
+    check_host_ports: bool,
+) -> Result<u16, (StatusCode, Json<serde_json::Value>)> {
+    let mut port = start_port;
     while port <= CONSOLE_PORT_MAX {
-        if !instances.values().any(|i| i.network.adb_host_port == port) {
+        let in_registry = instances.values().any(|i| i.network.adb_host_port == port);
+        let host_free = !check_host_ports || {
+            let grpc_port = 8554 + (port - CONSOLE_PORT_MIN);
+            std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+                && std::net::TcpListener::bind(("127.0.0.1", port + 1)).is_ok()
+                && std::net::TcpListener::bind(("127.0.0.1", grpc_port)).is_ok()
+        };
+        if !in_registry && host_free {
             return Ok(port);
         }
         port = port.saturating_add(2);
@@ -231,13 +260,36 @@ fn allocate_console_port_locked(
         StatusCode::CONFLICT,
         Json(serde_json::json!({
             "error": format!(
-                "console port pool exhausted ({CONSOLE_PORT_MIN}..={CONSOLE_PORT_MAX}, max 65 instances); delete an unused instance first"
+                "console port pool exhausted ({start_port}..={CONSOLE_PORT_MAX}); delete an unused instance first"
             )
         })),
     ))
 }
 
 impl DaemonState {
+    /// Per-instance async mutex serializing manual touches, gamepad packets, sync batches,
+    /// visual macro actions, and `/release-inputs` so concurrent inputs never interleave.
+    pub(crate) fn input_lock(&self, id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
+        self.input_locks
+            .lock()
+            .entry(id)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    /// Signal stop on every running visual macro targeting `id` (never cancels other instances).
+    pub(crate) fn stop_macros_for_instance(&self, id: Uuid) -> usize {
+        let stops = self.macro_stops.read();
+        let mut stopped = 0usize;
+        for (target_id, flag) in stops.values() {
+            if *target_id == id {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                stopped += 1;
+            }
+        }
+        stopped
+    }
+
     pub(crate) fn try_lock_instance(
         &self,
         id: Uuid,
@@ -1503,32 +1555,62 @@ enum TouchInputPayload {
     Legacy(TouchEvent),
 }
 
+/// Split a chronological sequence of HTTP multi-touch points into ordered gRPC batches so
+/// duplicate pointer IDs (e.g., Down + Up tap or Down + Move + Up on slot 1) never collapse
+/// into one `EmulatorController::sendTouch` frame.
+fn split_grpc_touch_batches(touches: &[TouchPointInput]) -> Vec<Vec<GrpcTouch>> {
+    let mut batches: Vec<Vec<GrpcTouch>> = Vec::new();
+    let mut current: Vec<GrpcTouch> = Vec::new();
+    let mut seen: HashSet<i32> = HashSet::new();
+    for t in touches {
+        let id = t.pointer_id.unwrap_or(0).clamp(0, 9);
+        if !current.is_empty() && seen.contains(&id) {
+            batches.push(std::mem::take(&mut current));
+            seen.clear();
+        }
+        seen.insert(id);
+        let is_up = t.action.as_deref() == Some("up");
+        current.push(GrpcTouch {
+            x: t.x,
+            y: t.y,
+            identifier: id,
+            pressure: if is_up { 0 } else { t.pressure.unwrap_or(1024) },
+            touch_major: if is_up { 0 } else { 16 },
+            touch_minor: if is_up { 0 } else { 16 },
+            expiration: 0,
+            orientation: 0,
+        });
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    batches
+}
+
 async fn send_touch(
     State(state): State<Arc<DaemonState>>,
     AxumPath(id): AxumPath<Uuid>,
     Json(payload): Json<TouchInputPayload>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let input_lock = state.input_lock(id);
+    let _input_guard = input_lock.lock().await;
+
     // 1. Primary path: persistent loopback gRPC `EmulatorController::sendTouch` (<5 ms, true multi-touch!)
     if let Some(mut grpc) = state.get_or_connect_grpc(id).await {
         let grpc_res = match &payload {
             TouchInputPayload::Multi { touches } => {
-                let list: Vec<GrpcTouch> = touches
-                    .iter()
-                    .map(|t| {
-                        let is_up = t.action.as_deref() == Some("up");
-                        GrpcTouch {
-                            x: t.x,
-                            y: t.y,
-                            identifier: t.pointer_id.unwrap_or(0).clamp(0, 9),
-                            pressure: if is_up { 0 } else { t.pressure.unwrap_or(1024) },
-                            touch_major: if is_up { 0 } else { 16 },
-                            touch_minor: if is_up { 0 } else { 16 },
-                            expiration: 0,
-                            orientation: 0,
-                        }
-                    })
-                    .collect();
-                grpc.send_touch(list).await
+                let batches = split_grpc_touch_batches(touches);
+                let mut res = Ok(());
+                for (idx, batch) in batches.into_iter().enumerate() {
+                    if idx > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(12)).await;
+                    }
+                    if let Err(e) = grpc.send_touch(batch).await {
+                        res = Err(e);
+                        break;
+                    }
+                }
+                res
             }
             TouchInputPayload::Single(t) => match t.action.as_deref().unwrap_or("tap") {
                 "down" | "move" => {
@@ -2977,12 +3059,23 @@ async fn release_inputs_handler(
     State(state): State<Arc<DaemonState>>,
     AxumPath(id): AxumPath<Uuid>,
 ) -> Json<serde_json::Value> {
+    let input_lock = state.input_lock(id);
+    let _input_guard = input_lock.lock().await;
+    let macros_stopped = state.stop_macros_for_instance(id);
     state.gamepad_slots.lock().remove(&id);
     if let Some(mut grpc) = state.get_or_connect_grpc(id).await {
         let ok = grpc.release_all_touches().await.is_ok();
-        return Json(serde_json::json!({ "released": ok, "transport": "grpc" }));
+        return Json(serde_json::json!({
+            "released": ok,
+            "macros_stopped": macros_stopped,
+            "transport": "grpc"
+        }));
     }
-    Json(serde_json::json!({ "released": false, "transport": "none" }))
+    Json(serde_json::json!({
+        "released": false,
+        "macros_stopped": macros_stopped,
+        "transport": "none"
+    }))
 }
 
 async fn stream_instance_rgba(
@@ -3620,6 +3713,7 @@ async fn main() -> anyhow::Result<()> {
         visual_macros: RwLock::new(Vec::new()),
         macro_stops: RwLock::new(BTreeMap::new()),
         gamepad_slots: parking_lot::Mutex::new(BTreeMap::new()),
+        input_locks: parking_lot::Mutex::new(BTreeMap::new()),
         agent_coordinator: RwLock::new(None),
         plugins: RwLock::new(Vec::new()),
         sys: parking_lot::Mutex::new(System::new()),
@@ -4029,12 +4123,14 @@ mod tests {
     fn console_port_pool_rejects_exhaustion_after_65_slots() {
         let mut map = BTreeMap::new();
         for idx in 0..65usize {
-            let port = allocate_console_port_locked(&map).expect("slot available");
+            let port =
+                allocate_console_port_from(&map, CONSOLE_PORT_MIN, false).expect("slot available");
             assert_eq!(port, CONSOLE_PORT_MIN + (idx as u16) * 2);
             let cfg = InstanceConfig::new(format!("inst-{idx}"), "aetheros-16-gaming", port);
             map.insert(cfg.id, cfg);
         }
-        let err = allocate_console_port_locked(&map).expect_err("66th slot must be rejected");
+        let err = allocate_console_port_from(&map, CONSOLE_PORT_MIN, false)
+            .expect_err("66th slot must be rejected");
         assert_eq!(err.0, StatusCode::CONFLICT);
     }
 
@@ -4084,5 +4180,50 @@ mod tests {
             "tok_rotated_secret_0987654321"
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn direct_http_multitouch_splits_same_pointer_down_up_in_order() {
+        let pts = vec![
+            TouchPointInput {
+                pointer_id: Some(1),
+                x: 100,
+                y: 200,
+                action: Some("down".into()),
+                pressure: Some(1024),
+            },
+            TouchPointInput {
+                pointer_id: Some(2),
+                x: 500,
+                y: 600,
+                action: Some("down".into()),
+                pressure: Some(1024),
+            },
+            TouchPointInput {
+                pointer_id: Some(1),
+                x: 100,
+                y: 200,
+                action: Some("up".into()),
+                pressure: Some(0),
+            },
+            TouchPointInput {
+                pointer_id: Some(2),
+                x: 500,
+                y: 600,
+                action: Some("up".into()),
+                pressure: Some(0),
+            },
+        ];
+        let batches = split_grpc_touch_batches(&pts);
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].len(), 2);
+        assert_eq!(batches[0][0].identifier, 1);
+        assert_eq!(batches[0][0].pressure, 1024);
+        assert_eq!(batches[0][1].identifier, 2);
+        assert_eq!(batches[1].len(), 2);
+        assert_eq!(batches[1][0].identifier, 1);
+        assert_eq!(batches[1][0].pressure, 0);
+        assert_eq!(batches[1][1].identifier, 2);
+        assert_eq!(batches[1][1].pressure, 0);
     }
 }

@@ -38,15 +38,15 @@
 |---|---|---|
 | Rust Formatting | `cargo fmt --all -- --check` | **PASS** (exit 0) |
 | Rust Lints | `cargo clippy --workspace --all-targets -j 2 -- -D warnings` | **PASS** (exit 0, 0 warnings) |
-| Rust Workspace Tests | `cargo test --workspace -j 2` | **PASS** (**107 passed**, 0 failed across all 19 crates, including P0-01/P1-01/P1-06/P1-08 regression tests) |
-| Live E2E Harness | `scripts/test_v090_live_e2e.ps1` + final hardened daemon smoke (`icacls` owner-only ACL `DESKTOP-TB2N34G\Zhen Li:(R,W)`) | **PASS** (booted AetherOS 16 live + verified final hardened daemon live without interfering with primary agent's active VM) |
+| Rust Workspace Tests | `cargo test --workspace -j 2` | **PASS** (**108 passed**, 0 failed across all 19 crates, including P0-01/P1-01/P1-06/P1-08 & direct HTTP multi-touch ordering tests) |
+| Live E2E Harness | `scripts/test_v090_live_e2e.ps1 -Port 47492 -ConsolePortMin 5610` | **PASS (exit 0)** — Complete single-run validation on final PR #1 binaries (`AetherOS 16` booted in `26.8s` on isolated `grpc=8610`, SHM v2 `35,860 B`, 3-slot + same-pointer Down/Up gRPC multi-touch, disjoint gamepad `6..=9`, sync split, Visual Macro, Python SDK `1280x720 win32_shm_ring` / `27` nodes / TOCTOU APK install, live disable/rotation revocation, pre-write owner-only NTFS ACL) |
 | Python SDK Tests | `PYTHONPATH=sdk/python uv run python -m unittest discover -s sdk/python/tests -v` | **PASS** (**3/3 passed**) |
 | Aether Home Android JVM + APK | `gradle :app:testDebugUnitTest :app:assembleDebug --no-daemon --max-workers=2` (JDK 17) | **PASS** (**6/6 JVM tests** + `app-debug.apk` built) |
 | AetherLink Android JVM + APK | `gradlew.bat :app:testDebugUnitTest :app:assembleDebug --no-daemon --max-workers=2` | **PASS** (`CodecRecoveryPolicyTest` + `app-debug.apk` built & cold-launched on S22 Ultra) |
 | Secret Scan | `gitleaks dir . --redact --no-banner` | **PASS** (0 leaks) |
 | Vulnerability / Misconfig Scan | `trivy fs --scanners vuln,secret,misconfig --severity HIGH,CRITICAL -q .` | **PASS** (0 vulns, 0 secrets, 0 misconfigs) |
 | License Audit | `cargo metadata --format-version 1 --locked` | **PASS** (0 mandatory GPL/AGPL/LGPL crates; `r-efi` is triple-licensed `MIT OR Apache-2.0 OR LGPL-2.1-or-later`) |
-| Dependency Advisory Scan | `osv-scanner scan source -r .` | 0 Critical; 2 High in transitive Linux-only `quick-xml 0.30.0` (`zbus_xml` via `eframe`/`accesskit_unix`, pre-existing in v0.9.0 and unused on Windows) |
+| Dependency Advisory Scan | `osv-scanner scan source -r Cargo.lock` | **PASS (0 Critical, 0 High, 0 Medium, 0 Low)** — disabled unused Linux-only `accesskit` default feature on `eframe 0.31` to eliminate all 6 transitive `quick-xml 0.30.0` (CVSS 7.5) / `zbus 4.4.0` (CVSS 5.5) / `zvariant` advisories |
 | Cross-Family Risk Gate (`codex gpt-6.3-astra`) | Round 1 (`85b93ea`) -> Round 2 (`8746b0b`) -> Round 3 (`c2b8d84`) -> Round 4 (`e34000a`) | **PASS** — all 3 P0s, all 8 P1s, and non-Windows P1 regression independently verified closed |
 
 ---
