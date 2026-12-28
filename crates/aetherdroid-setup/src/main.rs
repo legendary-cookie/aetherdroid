@@ -66,6 +66,18 @@ enum Cmd {
         #[arg(long)]
         dir: Option<PathBuf>,
     },
+    /// Roll back to the previous verified installation snapshot saved before upgrade/repair
+    Rollback {
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// Check host hardware/virtualization readiness, storage location, and existing instance migration
+    Preflight {
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
     /// Cleanly uninstall binaries, shortcuts, and Add/Remove Programs registration
     Uninstall {
         #[arg(long)]
@@ -178,6 +190,9 @@ pub fn install_from_payload_checked(
     };
 
     fs::create_dir_all(dest_dir).with_context(|| format!("create {}", dest_dir.display()))?;
+    // Snapshot any existing verified installation into `.rollback/` before mutating files so
+    // interrupted or unwanted upgrades can roll back cleanly (Section 11).
+    let _ = snapshot_for_rollback(dest_dir);
     let mut files = BTreeMap::new();
 
     if payload.is_file()
@@ -270,6 +285,110 @@ pub fn install_from_payload_checked(
         serde_json::to_string_pretty(&manifest)?,
     )?;
     Ok(manifest)
+}
+
+pub fn snapshot_for_rollback(install_dir: &Path) -> Result<bool> {
+    let manifest_path = install_dir.join("install_manifest.json");
+    if !manifest_path.is_file() {
+        return Ok(false);
+    }
+    let raw = fs::read_to_string(&manifest_path)?;
+    let manifest: InstallManifest = serde_json::from_str(&raw)?;
+    let rb_dir = install_dir.join(".rollback");
+    let _ = fs::remove_dir_all(&rb_dir);
+    fs::create_dir_all(&rb_dir)?;
+    for rel in manifest.files.keys() {
+        if !is_safe_relative_path(rel) {
+            continue;
+        }
+        let src = install_dir.join(rel);
+        if src.is_file() {
+            let dst = rb_dir.join(rel);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(&src, &dst)?;
+        }
+    }
+    fs::write(rb_dir.join("install_manifest.json"), raw)?;
+    Ok(true)
+}
+
+pub fn rollback_installation(install_dir: &Path) -> Result<usize> {
+    let rb_dir = install_dir.join(".rollback");
+    let rb_manifest = rb_dir.join("install_manifest.json");
+    if !rb_manifest.is_file() {
+        bail!("No rollback snapshot found in {}", rb_dir.display());
+    }
+    let raw = fs::read_to_string(&rb_manifest)?;
+    let manifest: InstallManifest = serde_json::from_str(&raw)?;
+    let mut restored = 0usize;
+    for (rel, expected) in &manifest.files {
+        if !is_safe_relative_path(rel) {
+            bail!("Unsafe rollback manifest path rejected: {rel}");
+        }
+        let src = rb_dir.join(rel);
+        if !src.is_file() {
+            bail!("Rollback file missing: {}", src.display());
+        }
+        let actual = sha256_file(&src)?;
+        if actual != *expected {
+            bail!("Rollback checksum mismatch for {rel}");
+        }
+        let dst = install_dir.join(rel);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(&src, &dst)?;
+        restored += 1;
+    }
+    fs::write(install_dir.join("install_manifest.json"), raw)?;
+    Ok(restored)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PreflightReport {
+    pub install_dir: String,
+    pub data_dir: String,
+    pub os_arch: String,
+    pub existing_instances_detected: usize,
+    pub ffmpeg_detected: bool,
+    pub adb_detected: bool,
+    pub whpx_dll_present: bool,
+    pub runtime_licensing_note: String,
+}
+
+pub fn run_preflight(install_dir: &Path, data_dir: &Path) -> PreflightReport {
+    let existing_instances_detected = data_dir
+        .join("instances.json")
+        .is_file()
+        .then(|| fs::read_to_string(data_dir.join("instances.json")).ok())
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<Vec<serde_json::Value>>(&raw).ok())
+        .map(|v| v.len())
+        .unwrap_or(0);
+    let ffmpeg_detected = Command::new("where")
+        .arg("ffmpeg.exe")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let adb_detected = Command::new("where")
+        .arg("adb.exe")
+        .output()
+        .is_ok_and(|o| o.status.success())
+        || Path::new(r"C:\Android\Sdk\platform-tools\adb.exe").is_file();
+    let whpx_dll_present = Path::new(r"C:\Windows\System32\WinHvPlatform.dll").is_file();
+    PreflightReport {
+        install_dir: install_dir.to_string_lossy().into_owned(),
+        data_dir: data_dir.to_string_lossy().into_owned(),
+        os_arch: format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH),
+        existing_instances_detected,
+        ffmpeg_detected,
+        adb_detected,
+        whpx_dll_present,
+        runtime_licensing_note:
+            "Installer distributes only Apache/MIT-cleared AetherDroid desktop/companion binaries; runtime binary bundling remains gated on Agent 1 provenance sign-off."
+                .into(),
+    }
 }
 
 pub fn verify_installation(install_dir: &Path) -> Result<usize> {
@@ -484,6 +603,24 @@ fn main() -> Result<()> {
                 dest.display()
             );
         }
+        Cmd::Rollback { dir } => {
+            let dest = dir.unwrap_or_else(default_install_dir);
+            let restored = rollback_installation(&dest)?;
+            println!(
+                "Rolled back {restored} verified files in {}",
+                dest.display()
+            );
+        }
+        Cmd::Preflight { dir, data_dir } => {
+            let dest = dir.unwrap_or_else(default_install_dir);
+            let data = data_dir.unwrap_or_else(|| {
+                std::env::var("LOCALAPPDATA")
+                    .map(|p| PathBuf::from(p).join(APP_NAME))
+                    .unwrap_or_else(|_| PathBuf::from(".").join("data"))
+            });
+            let report = run_preflight(&dest, &data);
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
         Cmd::Uninstall {
             dir,
             no_registry,
@@ -627,5 +764,42 @@ mod tests {
         .unwrap();
         assert!(uninstall_files(dest_dir.path()).is_err());
         assert!(victim_file.exists());
+    }
+
+    #[test]
+    fn install_upgrade_and_rollback_restores_previous_verified_release() {
+        let v1_dir = tempdir().unwrap();
+        let v2_dir = tempdir().unwrap();
+        let dest_dir = tempdir().unwrap();
+
+        fs::write(v1_dir.path().join("AetherDroid.exe"), b"gui-v1").unwrap();
+        fs::write(v1_dir.path().join("aetherdroidd.exe"), b"daemon-v1").unwrap();
+        fs::write(v2_dir.path().join("AetherDroid.exe"), b"gui-v2").unwrap();
+        fs::write(v2_dir.path().join("aetherdroidd.exe"), b"daemon-v2").unwrap();
+
+        install_from_payload(v1_dir.path(), dest_dir.path(), true).unwrap();
+        assert_eq!(
+            fs::read(dest_dir.path().join("AetherDroid.exe")).unwrap(),
+            b"gui-v1"
+        );
+
+        // Upgrade to v2 automatically snapshots v1 into `.rollback/`
+        install_from_payload(v2_dir.path(), dest_dir.path(), true).unwrap();
+        assert_eq!(
+            fs::read(dest_dir.path().join("AetherDroid.exe")).unwrap(),
+            b"gui-v2"
+        );
+
+        // Rollback restores verified v1 binaries & manifest
+        let restored = rollback_installation(dest_dir.path()).unwrap();
+        assert_eq!(restored, 2);
+        assert_eq!(
+            fs::read(dest_dir.path().join("AetherDroid.exe")).unwrap(),
+            b"gui-v1"
+        );
+        assert_eq!(verify_installation(dest_dir.path()).unwrap(), 2);
+
+        let pf = run_preflight(dest_dir.path(), dest_dir.path());
+        assert_eq!(pf.existing_instances_detected, 0);
     }
 }
