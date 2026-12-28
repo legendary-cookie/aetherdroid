@@ -1013,12 +1013,16 @@ pub fn settings_group_row(
     egui::Frame::new()
         .inner_margin(Margin::symmetric(14, 10))
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
+            let row_w = ui.available_width();
+            ui.set_width(row_w);
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    ui.label(RichText::new(title).size(13.0).color(p.text));
+                    ui.set_max_width((row_w * 0.60).max(180.0));
+                    ui.add(egui::Label::new(RichText::new(title).size(13.0).color(p.text)).wrap());
                     if let Some(sub) = subtitle {
-                        ui.label(RichText::new(sub).size(11.5).color(p.muted));
+                        ui.add(
+                            egui::Label::new(RichText::new(sub).size(11.5).color(p.muted)).wrap(),
+                        );
                     }
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), right);
