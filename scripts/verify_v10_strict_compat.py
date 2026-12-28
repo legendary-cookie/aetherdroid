@@ -446,7 +446,7 @@ def verify_unified_v10_daemon_contracts_zero_vm() -> dict:
         )
 
         # 6. Explicit Lab Coordinator zero-VM validate_only preflight check (P2-07)
-        st_lab_status, b_lab_status = http_req(base, "GET", "/api/v1/lab/status", token)
+        st_lab_status_before, b_lab_status_before = http_req(base, "GET", "/api/v1/lab/status", token)
         st_lab_val, b_lab_val = (
             http_req(
                 base,
@@ -458,16 +458,17 @@ def verify_unified_v10_daemon_contracts_zero_vm() -> dict:
             if inst_id
             else (-1, "{}")
         )
+        st_lab_status_after, b_lab_status_after = http_req(base, "GET", "/api/v1/lab/status", token)
+        lab_status_before = json.loads(b_lab_status_before) if st_lab_status_before == 200 else {}
         lab_val_json = json.loads(b_lab_val) if b_lab_val.startswith("{") else {}
-        lab_status_json = json.loads(b_lab_status) if st_lab_status == 200 else {}
-        coord_state = lab_status_json.get("coordinator") or {}
-        active_leases = coord_state.get("active_leases") if isinstance(coord_state.get("active_leases"), list) else []
-        lab_validate_only_ok = (
-            st_lab_status == 200
-            and lab_status_json.get("daemon_graphics_policy") == "safe_software_qa"
-            and st_lab_val in (200, 409, 423)
-            and lab_val_json.get("launched", False) is False
-            and len(active_leases) == 0
+        lab_status_after = json.loads(b_lab_status_after) if st_lab_status_after == 200 else {}
+        lab_validate_only_ok, observed_vm_launched = validate_lab_preflight_evidence(
+            st_lab_status_before,
+            lab_status_before,
+            st_lab_val,
+            lab_val_json,
+            st_lab_status_after,
+            lab_status_after,
         )
 
         return {
@@ -486,8 +487,10 @@ def verify_unified_v10_daemon_contracts_zero_vm() -> dict:
             "instance_audio_paired_denied_http": st_ia_paired_denied,
             "audio_routes_ok": audio_routes_ok,
             "lab_validate_only_http": st_lab_val,
+            "lab_validate_only_body_validated_only": lab_val_json.get("validated_only"),
+            "lab_validate_only_body_vm_launched": lab_val_json.get("vm_launched"),
             "lab_validate_only_ok": lab_validate_only_ok,
-            "vm_launched": False,
+            "vm_launched": observed_vm_launched,
             "passed": (
                 health_ok
                 and tls_ok
@@ -496,6 +499,7 @@ def verify_unified_v10_daemon_contracts_zero_vm() -> dict:
                 and profiler_ok
                 and audio_routes_ok
                 and lab_validate_only_ok
+                and not observed_vm_launched
             ),
         }
     finally:
@@ -508,12 +512,86 @@ def verify_unified_v10_daemon_contracts_zero_vm() -> dict:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+def validate_lab_preflight_evidence(
+    st_status_before: int,
+    status_before: dict,
+    st_val: int,
+    val_json: dict,
+    st_status_after: int,
+    status_after: dict,
+) -> tuple[bool, bool]:
+    """
+    Strict zero-VM Lab Coordinator validation predicate (P2-07).
+    Never defaults missing keys to passing values.
+    Returns `(passed, observed_vm_launched)`.
+    """
+    def extract_vm_leases(status_obj: dict) -> dict | None:
+        if not isinstance(status_obj, dict):
+            return None
+        coord = status_obj.get("coordinator")
+        if not isinstance(coord, dict):
+            return None
+        state = coord.get("state")
+        if not isinstance(state, dict):
+            return None
+        leases = state.get("vm_leases")
+        return leases if isinstance(leases, dict) else None
+
+    leases_before = extract_vm_leases(status_before)
+    leases_after = extract_vm_leases(status_after)
+    observed_vm_launched = (
+        val_json.get("vm_launched") is True
+        or (leases_after is not None and len(leases_after) > 0)
+    )
+    passed = (
+        st_status_before == 200
+        and st_status_after == 200
+        and status_before.get("daemon_graphics_policy") == "safe_software_qa"
+        and status_after.get("daemon_graphics_policy") == "safe_software_qa"
+        and leases_before is not None
+        and leases_after is not None
+        and len(leases_before) == 0
+        and len(leases_after) == 0
+        and st_val in (200, 423)
+        and isinstance(val_json, dict)
+        and val_json.get("validated_only") is True
+        and val_json.get("vm_launched") is False
+    )
+    return passed, observed_vm_launched
+
+
+def self_test_lab_preflight_predicate() -> dict:
+    """Prove empty objects and `vm_launched=true` payloads can NEVER false-pass (P2-07)."""
+    ok_status = {
+        "daemon_graphics_policy": "safe_software_qa",
+        "coordinator": {"state": {"vm_leases": {}}},
+    }
+    cases = {
+        "empty_payload_rejected": not validate_lab_preflight_evidence(
+            200, ok_status, 200, {}, 200, ok_status
+        )[0],
+        "vm_launched_true_rejected": not validate_lab_preflight_evidence(
+            200, ok_status, 200, {"validated_only": False, "vm_launched": True}, 200, ok_status
+        )[0],
+        "missing_vm_leases_rejected": not validate_lab_preflight_evidence(
+            200, {"daemon_graphics_policy": "safe_software_qa", "coordinator": {}},
+            200, {"validated_only": True, "vm_launched": False},
+            200, ok_status,
+        )[0],
+        "valid_locked_preflight_accepted": validate_lab_preflight_evidence(
+            200, ok_status, 423, {"validated_only": True, "vm_launched": False}, 200, ok_status
+        ) == (True, False),
+    }
+    return {"passed": all(cases.values()), "cases": cases}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--verify-contracts", action="store_true", help="Run zero-VM Level-4 grader, APK provenance, and unified v1.0 daemon contract verification")
     args = parser.parse_args()
 
     grader_test = self_test_level4_grader()
+    lab_pred_test = self_test_lab_preflight_predicate()
     apks = []
     for entry in PINNED_CORPUS:
         p = APK_DIR / entry["apk"]
@@ -537,19 +615,21 @@ def main() -> int:
             "aether-lab.exe": sha256_file(LAB_EXE)[:16],
         },
         "level4_grader_self_test": grader_test,
+        "lab_preflight_predicate_self_test": lab_pred_test,
         "apk_provenance": apks,
         "all_apks_sha256_verified": apks_ok,
         "unified_v10_daemon_contracts": daemon_contracts,
-        "vm_launched": False,
-        "overall_pass": grader_test["passed"] and apks_ok and daemon_contracts["passed"],
+        "vm_launched": daemon_contracts["vm_launched"],
+        "overall_pass": grader_test["passed"] and lab_pred_test["passed"] and apks_ok and daemon_contracts["passed"],
     }
     OUT_JSON.parent.mkdir(parents=True, exist_ok=True)
     OUT_JSON.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(
         f"V10 STRICT COMPAT & UNIFIED CONTRACTS: overall_pass={report['overall_pass']} "
-        f"grader={grader_test['passed']} apks={apks_ok} tls={daemon_contracts['pinned_tls_handshake_verified']} "
-        f"profiles={daemon_contracts['profiles_ok']} commit={daemon_contracts['host_commit_telemetry_ok']} "
-        f"audio={daemon_contracts['audio_routes_ok']} vm_launched=False"
+        f"grader={grader_test['passed']} lab_pred={lab_pred_test['passed']} apks={apks_ok} "
+        f"tls={daemon_contracts['pinned_tls_handshake_verified']} profiles={daemon_contracts['profiles_ok']} "
+        f"commit={daemon_contracts['host_commit_telemetry_ok']} audio={daemon_contracts['audio_routes_ok']} "
+        f"lab={daemon_contracts['lab_validate_only_ok']} vm_launched={report['vm_launched']}"
     )
     return 0 if report["overall_pass"] else 1
 

@@ -1,8 +1,8 @@
 {
-  "timestamp_utc": "2026-12-28T14:43:30.676698+00:00",
+  "timestamp_utc": "2026-12-28T14:52:14.266775+00:00",
   "mode": "verify_contracts_zero_vm",
   "binaries": {
-    "aetherdroidd.exe": "c47903ab80190e68",
+    "aetherdroidd.exe": "a62cfc912f4acf94",
     "aether-lab.exe": "2e4d2608170ac236"
   },
   "level4_grader_self_test": {
@@ -48,6 +48,15 @@
         "got": "PASS_LEVEL4",
         "pass": true
       }
+    }
+  },
+  "lab_preflight_predicate_self_test": {
+    "passed": true,
+    "cases": {
+      "empty_payload_rejected": true,
+      "vm_launched_true_rejected": true,
+      "missing_vm_leases_rejected": true,
+      "valid_locked_preflight_accepted": true
     }
   },
   "apk_provenance": [
@@ -116,6 +125,8 @@
     "instance_audio_paired_denied_http": 403,
     "audio_routes_ok": true,
     "lab_validate_only_http": 423,
+    "lab_validate_only_body_validated_only": true,
+    "lab_validate_only_body_vm_launched": false,
     "lab_validate_only_ok": true,
     "vm_launched": false,
     "passed": true

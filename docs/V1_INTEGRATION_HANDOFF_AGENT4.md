@@ -29,10 +29,10 @@ Built with `CARGO_ENCODED_RUSTFLAGS` (`-C control-flow-guard=yes` + `--remap-pat
 
 | Binary | SHA-256 Prefix (16) | Full SHA-256 | CFG / ASLR / DEP | Local User Path Leak |
 | :--- | :--- | :--- | :---: | :---: |
-| `target\release\aetherdroidd.exe` | `c47903ab80190e68` | `c47903ab80190e681ad062227341bd2c5029e593e4ad41f08f6866710dbbe224` | **True / True / True** | **False** |
+| `target\release\aetherdroidd.exe` | `a62cfc912f4acf94` | `a62cfc912f4acf9467eb67cc485bae06daef0cc4cdaacfa3195b46f2dfe2d0a3` | **True / True / True** | **False** |
 | `target\release\aether-lab.exe` | `2e4d2608170ac236` | `2e4d2608170ac23604504e79c66f276fc284bcd369984f36facfd41cec1016e6` | **True / True / True** | **False** |
 | `target\release\AetherDroid-Setup.exe` | `d092272a894bbe0d` | `d092272a894bbe0d5a196b0f0c9937d51c69893db033abee8b31da142f6fcefc` | **True / True / True** | **False** |
-| `target\release\AetherDroid.exe` | `65d296bf5413434c` | `65d296bf5413434cc7e7497c8d61215db4cb79f15d27d326d076e053ce7307d9` | **True / True / True** | **False** |
+| `target\release\AetherDroid.exe` | `3dbd09dfdb99cd19` | `3dbd09dfdb99cd1978b925eaf5fca6e30c08283bac2c8b9fd7b809afb203077a` | **True / True / True** | **False** |
 
 ---
 

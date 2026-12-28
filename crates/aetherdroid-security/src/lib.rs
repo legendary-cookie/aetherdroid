@@ -158,31 +158,234 @@ fn is_reparse_point_attr(attrs: u32) -> bool {
     (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
 }
 
-/// Validate that a directory exists, is a real directory, and is NOT a symlink or NTFS reparse point.
-pub fn validate_reparse_safe_dir(dir: &Path) -> Result<()> {
-    let meta = fs::symlink_metadata(dir)?;
+/// Handle-pinned directory guard that prevents TOCTOU directory-swap / NTFS junction replacement
+/// across subsequent child file operations (P1-03).
+/// - On Windows, holds an open directory handle without `FILE_SHARE_DELETE` (preventing rename or
+///   deletion while held), verifies the handle is a real non-reparse directory, and records its
+///   canonical `GetFinalPathNameByHandleW` prefix so every child file opened inside it is verified
+///   to resolve strictly as a direct child of the exact same pinned directory handle.
+pub struct ReparseSafeDir {
+    path: PathBuf,
+    canonical_prefix: String,
     #[cfg(windows)]
-    let is_reparse = {
-        use std::os::windows::fs::MetadataExt;
-        is_reparse_point_attr(meta.file_attributes())
+    _handle: fs::File,
+}
+
+impl ReparseSafeDir {
+    pub fn child_path(&self, file_name: &str) -> Result<PathBuf> {
+        if file_name.is_empty()
+            || file_name.contains('/')
+            || file_name.contains('\\')
+            || file_name == "."
+            || file_name == ".."
+        {
+            return Err(SecurityError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid direct child file name `{file_name}`"),
+            )));
+        }
+        Ok(self.path.join(file_name))
+    }
+
+    pub fn read_reparse_safe_bytes(&self, file_name: &str) -> Result<Vec<u8>> {
+        let child = self.child_path(file_name)?;
+        read_reparse_safe_bytes_verified(&child, Some(&self.canonical_prefix))
+    }
+
+    pub fn read_owner_only_secret(&self, file_name: &str) -> Result<String> {
+        let child = self.child_path(file_name)?;
+        read_owner_only_secret_verified(&child, Some(&self.canonical_prefix))
+    }
+}
+
+#[cfg(windows)]
+fn final_path_from_handle(handle: *mut std::ffi::c_void) -> Result<String> {
+    use std::ffi::c_void;
+    const FILE_NAME_NORMALIZED: u32 = 0x0;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFinalPathNameByHandleW(
+            h_file: *mut c_void,
+            lpsz_file_path: *mut u16,
+            cch_file_path: u32,
+            dw_flags: u32,
+        ) -> u32;
+    }
+    let needed =
+        unsafe { GetFinalPathNameByHandleW(handle, std::ptr::null_mut(), 0, FILE_NAME_NORMALIZED) };
+    if needed == 0 {
+        return Err(SecurityError::Io(std::io::Error::last_os_error()));
+    }
+    let mut buf = vec![0u16; (needed as usize) + 1];
+    let written = unsafe {
+        GetFinalPathNameByHandleW(
+            handle,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            FILE_NAME_NORMALIZED,
+        )
     };
-    #[cfg(not(windows))]
-    let is_reparse = false;
-    if meta.file_type().is_symlink() || is_reparse || !meta.is_dir() {
+    if written == 0 || (written as usize) >= buf.len() {
+        return Err(SecurityError::Io(std::io::Error::last_os_error()));
+    }
+    Ok(String::from_utf16_lossy(&buf[..written as usize]).to_ascii_lowercase())
+}
+
+#[cfg(windows)]
+fn verify_child_in_pinned_dir(
+    handle: *mut std::ffi::c_void,
+    expected_dir_prefix: &str,
+    display_path: &Path,
+) -> Result<()> {
+    let actual = final_path_from_handle(handle)?;
+    let prefix = if expected_dir_prefix.ends_with('\\') {
+        expected_dir_prefix.to_string()
+    } else {
+        format!("{expected_dir_prefix}\\")
+    };
+    let rest = actual.strip_prefix(&prefix).ok_or_else(|| {
+        SecurityError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "TOCTOU/symlink escape detected: {} resolved outside pinned directory",
+                display_path.display()
+            ),
+        ))
+    })?;
+    if rest.is_empty() || rest.contains('\\') {
         return Err(SecurityError::Io(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             format!(
-                "refusing symlink, reparse point, or non-directory {}",
-                dir.display()
+                "TOCTOU/symlink escape detected: {} is not a direct child of pinned directory",
+                display_path.display()
             ),
         )));
     }
     Ok(())
 }
 
+/// Open and pin a real non-reparse directory handle preventing TOCTOU directory swap (P1-03).
+pub fn open_reparse_safe_dir(dir: &Path) -> Result<ReparseSafeDir> {
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::io::{FromRawHandle, RawHandle};
+
+        const FILE_LIST_DIRECTORY: u32 = 0x0000_0001;
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+        const OPEN_EXISTING: u32 = 3;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+        const INVALID_HANDLE_VALUE: isize = -1;
+
+        #[repr(C)]
+        #[derive(Default)]
+        struct ByHandleFileInfo {
+            file_attributes: u32,
+            creation_time: [u32; 2],
+            last_access_time: [u32; 2],
+            last_write_time: [u32; 2],
+            volume_serial_number: u32,
+            file_size_high: u32,
+            file_size_low: u32,
+            number_of_links: u32,
+            file_index_high: u32,
+            file_index_low: u32,
+        }
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateFileW(
+                file_name: *const u16,
+                desired_access: u32,
+                share_mode: u32,
+                security_attributes: *mut c_void,
+                creation_disposition: u32,
+                flags_and_attributes: u32,
+                template_file: *mut c_void,
+            ) -> *mut c_void;
+            fn GetFileInformationByHandle(file: *mut c_void, info: *mut ByHandleFileInfo) -> i32;
+        }
+
+        let wide: Vec<u16> = dir
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // Omit FILE_SHARE_DELETE so this directory cannot be renamed or swapped while held.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_LIST_DIRECTORY,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null_mut(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle.is_null() || (handle as isize) == INVALID_HANDLE_VALUE {
+            return Err(SecurityError::Io(std::io::Error::last_os_error()));
+        }
+        let dir_file = unsafe { fs::File::from_raw_handle(handle as RawHandle) };
+        let mut info = ByHandleFileInfo::default();
+        if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+            return Err(SecurityError::Io(std::io::Error::last_os_error()));
+        }
+        if is_reparse_point_attr(info.file_attributes)
+            || (info.file_attributes & FILE_ATTRIBUTE_DIRECTORY) == 0
+        {
+            return Err(SecurityError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing symlink, reparse point, or non-directory {}",
+                    dir.display()
+                ),
+            )));
+        }
+        let canonical_prefix = final_path_from_handle(handle)?;
+        Ok(ReparseSafeDir {
+            path: dir.to_path_buf(),
+            canonical_prefix,
+            _handle: dir_file,
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let meta = fs::symlink_metadata(dir)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(SecurityError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("refusing symlink or non-directory {}", dir.display()),
+            )));
+        }
+        let canonical_prefix = fs::canonicalize(dir)?.to_string_lossy().to_string();
+        Ok(ReparseSafeDir {
+            path: dir.to_path_buf(),
+            canonical_prefix,
+        })
+    }
+}
+
+/// Validate that a directory exists, is a real directory, and is NOT a symlink or NTFS reparse point.
+pub fn validate_reparse_safe_dir(dir: &Path) -> Result<()> {
+    let _guard = open_reparse_safe_dir(dir)?;
+    Ok(())
+}
+
 /// Read a non-secret file (e.g. public TLS certificate) via a reparse-safe handle, failing closed
 /// if the path is a symlink, NTFS junction/reparse point, or non-regular file.
 pub fn read_reparse_safe_bytes(path: &Path) -> Result<Vec<u8>> {
+    read_reparse_safe_bytes_verified(path, None)
+}
+
+fn read_reparse_safe_bytes_verified(
+    path: &Path,
+    expected_dir_prefix: Option<&str>,
+) -> Result<Vec<u8>> {
     #[cfg(windows)]
     {
         use std::ffi::c_void;
@@ -262,12 +465,16 @@ pub fn read_reparse_safe_bytes(path: &Path) -> Result<Vec<u8>> {
                 ),
             )));
         }
+        if let Some(dir_prefix) = expected_dir_prefix {
+            verify_child_in_pinned_dir(handle, dir_prefix, path)?;
+        }
         let mut buf = Vec::new();
         file.read_to_end(&mut buf)?;
         Ok(buf)
     }
     #[cfg(not(windows))]
     {
+        let _ = expected_dir_prefix;
         let meta = fs::symlink_metadata(path)?;
         if meta.file_type().is_symlink() || !meta.is_file() {
             return Err(SecurityError::Io(std::io::Error::new(
@@ -284,6 +491,13 @@ pub fn read_reparse_safe_bytes(path: &Path) -> Result<Vec<u8>> {
 /// protected DACL (`D:P(A;;FA;;;OW)(A;;FA;;;SY)` on Windows; `0600` on Unix) on the open handle
 /// BEFORE reading secret bytes (P1-03).
 pub fn read_owner_only_secret(path: &Path) -> Result<String> {
+    read_owner_only_secret_verified(path, None)
+}
+
+fn read_owner_only_secret_verified(
+    path: &Path,
+    expected_dir_prefix: Option<&str>,
+) -> Result<String> {
     #[cfg(windows)]
     {
         use std::ffi::c_void;
@@ -427,6 +641,9 @@ pub fn read_owner_only_secret(path: &Path) -> Result<String> {
                 ),
             )));
         }
+        if let Some(dir_prefix) = expected_dir_prefix {
+            verify_child_in_pinned_dir(handle, dir_prefix, path)?;
+        }
 
         // Verify file owner matches current process user SID on the exact open handle (TOCTOU-free).
         let mut token: *mut c_void = std::ptr::null_mut();
@@ -546,6 +763,7 @@ pub fn read_owner_only_secret(path: &Path) -> Result<String> {
     }
     #[cfg(not(windows))]
     {
+        let _ = expected_dir_prefix;
         let meta = fs::symlink_metadata(path)?;
         if meta.file_type().is_symlink() || !meta.is_file() {
             return Err(SecurityError::Io(std::io::Error::new(
@@ -1148,12 +1366,23 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         validate_reparse_safe_dir(&dir).unwrap();
 
-        // Reload an existing user-owned file written with plain fs::write -> MUST succeed and
-        // harden the handle's DACL before returning secret bytes.
+        // Reload an existing user-owned file through a pinned ReparseSafeDir handle -> MUST
+        // prevent renaming/swapping the directory while held and harden the file handle DACL!
         let key_path = dir.join("server.key.hex");
         fs::write(&key_path, "deadbeef").unwrap();
-        let reloaded = read_owner_only_secret(&key_path).unwrap();
+        let pinned = open_reparse_safe_dir(&dir).unwrap();
+        #[cfg(windows)]
+        {
+            let swapped = dir.with_extension("swapped");
+            assert!(
+                fs::rename(&dir, &swapped).is_err(),
+                "pinned directory handle must block TOCTOU rename/swap while held"
+            );
+        }
+        let reloaded = pinned.read_owner_only_secret("server.key.hex").unwrap();
         assert_eq!(reloaded, "deadbeef");
+        assert!(pinned.read_owner_only_secret("../escape").is_err());
+        drop(pinned);
 
         // Non-regular file (directory) must fail closed on both helpers.
         let sub = dir.join("subdir");

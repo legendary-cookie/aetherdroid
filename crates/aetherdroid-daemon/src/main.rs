@@ -3248,8 +3248,8 @@ async fn link_complete_pair(
     State(state): State<Arc<DaemonState>>,
     body: axum::body::Bytes,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    // P1-01: Enforce pairing rate limit & enabled check BEFORE deserializing untrusted JSON!
-    state.link.check_pairing_rate_limit().map_err(|e| {
+    // P1-01: Atomically reserve a pairing attempt slot BEFORE deserializing untrusted JSON!
+    state.link.reserve_pairing_attempt_slot().map_err(|e| {
         let status = match e {
             aetherdroid_link::LinkError::RateLimited => StatusCode::TOO_MANY_REQUESTS,
             aetherdroid_link::LinkError::Disabled => StatusCode::FORBIDDEN,
@@ -3260,7 +3260,7 @@ async fn link_complete_pair(
     let req: LinkCompleteReq = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(_) => {
-            state.link.record_invalid_pairing_payload();
+            state.link.log_malformed_pairing_payload();
             return Err((
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({ "error": "invalid pairing payload" })),
@@ -3269,7 +3269,7 @@ async fn link_complete_pair(
     };
     let (dev, session_token) = state
         .link
-        .complete_pairing(&req.code, req.device_name, req.platform)
+        .complete_pairing_with_reserved_slot(&req.code, req.device_name, req.platform)
         .map_err(|e| {
             let status = match e {
                 aetherdroid_link::LinkError::RateLimited => StatusCode::TOO_MANY_REQUESTS,

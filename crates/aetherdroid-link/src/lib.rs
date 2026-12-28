@@ -325,8 +325,9 @@ impl AetherLinkService {
         Ok(p)
     }
 
-    /// Check pairing rate limit & enabled state BEFORE deserializing untrusted JSON payloads (P1-01).
-    pub fn check_pairing_rate_limit(&self) -> Result<()> {
+    /// Atomically verify pairing is enabled, check the 60s sliding window, AND reserve an attempt
+    /// slot in one critical section BEFORE untrusted JSON deserialization (P1-01).
+    pub fn reserve_pairing_attempt_slot(&self) -> Result<()> {
         let cfg = self.config.read().clone();
         if !cfg.enabled {
             return Err(LinkError::Disabled);
@@ -338,30 +339,22 @@ impl AetherLinkService {
             win.pop_front();
         }
         if win.len() >= MAX_PAIR_ATTEMPTS_PER_MIN {
+            drop(win);
             self.log(None, "pair_complete", false, "pairing rate limit exceeded");
             return Err(LinkError::RateLimited);
         }
+        win.push_back(now);
         Ok(())
     }
 
-    /// Charge a slot against the pairing rate-limit window when an unauthenticated client sends
-    /// malformed JSON to `/api/v1/link/complete` (P1-01).
-    pub fn record_invalid_pairing_payload(&self) {
-        let now = Utc::now();
-        let cutoff = now - Duration::seconds(60);
-        let mut win = self.pair_rate_window.write();
-        while win.front().is_some_and(|t| *t < cutoff) {
-            win.pop_front();
-        }
-        win.push_back(now);
-        drop(win);
+    /// Log a malformed pairing payload whose rate-limit slot was already atomically reserved.
+    pub fn log_malformed_pairing_payload(&self) {
         self.log(None, "pair_complete", false, "malformed pairing payload");
     }
 
-    /// Complete pairing from a mobile/remote client and issue a 256-bit cryptographic session token.
-    /// Rate-limited and preserves pending code for up to 5 attempts so a single wrong guess cannot
-    /// DoS legitimate pairing (DEF-SEC-003).
-    pub fn complete_pairing(
+    /// Complete pairing using an attempt slot already atomically reserved via
+    /// [`reserve_pairing_attempt_slot`] (P1-01).
+    pub fn complete_pairing_with_reserved_slot(
         &self,
         code: &str,
         device_name: impl Into<String>,
@@ -370,19 +363,6 @@ impl AetherLinkService {
         let cfg = self.config.read().clone();
         if !cfg.enabled {
             return Err(LinkError::Disabled);
-        }
-        {
-            let now = Utc::now();
-            let cutoff = now - Duration::seconds(60);
-            let mut win = self.pair_rate_window.write();
-            while win.front().is_some_and(|t| *t < cutoff) {
-                win.pop_front();
-            }
-            if win.len() >= MAX_PAIR_ATTEMPTS_PER_MIN {
-                self.log(None, "pair_complete", false, "pairing rate limit exceeded");
-                return Err(LinkError::RateLimited);
-            }
-            win.push_back(now);
         }
 
         let pending = {
@@ -424,6 +404,19 @@ impl AetherLinkService {
         self.devices.write().insert(dev.device_id, dev.clone());
         self.log(Some(dev.device_id), "pair_complete", true, &dev.device_name);
         Ok((dev, session_token))
+    }
+
+    /// Complete pairing from a mobile/remote client and issue a 256-bit cryptographic session token.
+    /// Rate-limited and preserves pending code for up to 5 attempts so a single wrong guess cannot
+    /// DoS legitimate pairing (DEF-SEC-003).
+    pub fn complete_pairing(
+        &self,
+        code: &str,
+        device_name: impl Into<String>,
+        platform: impl Into<String>,
+    ) -> Result<(PairedDevice, String)> {
+        self.reserve_pairing_attempt_slot()?;
+        self.complete_pairing_with_reserved_slot(code, device_name, platform)
     }
 
     /// Enforce post-authentication per-device sliding-window rate limiting and bounded TTL

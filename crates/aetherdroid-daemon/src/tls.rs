@@ -54,24 +54,27 @@ fn compute_sha256_hex(der: &[u8]) -> String {
 
 impl TlsIdentity {
     /// Load persisted DER cert/key from `tls_dir`, or generate a new ECDSA P-256 identity.
-    /// Validates `tls_dir`, certificate, and private key through reparse-safe handles, verifying
-    /// ownership and enforcing owner-only protected DACL BEFORE reading existing secret bytes (P1-03).
+    /// Holds a pinned non-reparse directory handle (`ReparseSafeDir`, omitting `FILE_SHARE_DELETE`)
+    /// across the entire reload/create flow and verifies child file handles resolve strictly inside
+    /// that pinned directory with owner-only protected DACL enforced BEFORE reading secret bytes (P1-03).
     pub fn load_or_create(tls_dir: &Path) -> Result<Self> {
         fs::create_dir_all(tls_dir)
             .with_context(|| format!("create TLS directory {}", tls_dir.display()))?;
-        aetherdroid_security::validate_reparse_safe_dir(tls_dir)
-            .map_err(|e| anyhow::anyhow!("validate TLS directory {}: {e}", tls_dir.display()))?;
-        let cert_path = tls_dir.join("server.cert.der");
-        let key_path = tls_dir.join("server.key.hex");
+        let dir_guard = aetherdroid_security::open_reparse_safe_dir(tls_dir)
+            .map_err(|e| anyhow::anyhow!("open pinned TLS directory {}: {e}", tls_dir.display()))?;
+        let cert_path = dir_guard.child_path("server.cert.der")?;
+        let key_path = dir_guard.child_path("server.key.hex")?;
 
         let cert_exists = fs::symlink_metadata(&cert_path).is_ok();
         let key_exists = fs::symlink_metadata(&key_path).is_ok();
 
         let (cert_der, key_der): (Vec<u8>, Vec<u8>) = if cert_exists && key_exists {
-            let cert = aetherdroid_security::read_reparse_safe_bytes(&cert_path)
-                .map_err(|e| anyhow::anyhow!("read TLS cert via reparse-safe handle: {e}"))?;
-            let hex_str = aetherdroid_security::read_owner_only_secret(&key_path)
-                .map_err(|e| anyhow::anyhow!("read hardened TLS private key: {e}"))?;
+            let cert = dir_guard
+                .read_reparse_safe_bytes("server.cert.der")
+                .map_err(|e| anyhow::anyhow!("read TLS cert via pinned dir handle: {e}"))?;
+            let hex_str = dir_guard
+                .read_owner_only_secret("server.key.hex")
+                .map_err(|e| anyhow::anyhow!("read hardened TLS key via pinned dir handle: {e}"))?;
             let key = hex::decode(hex_str.trim()).context("decode persisted TLS private key")?;
             (cert, key)
         } else if cert_exists || key_exists {
@@ -94,6 +97,7 @@ impl TlsIdentity {
                 .map_err(|e| anyhow::anyhow!("write owner-only TLS key: {e}"))?;
             (cert_bytes, key_bytes)
         };
+        drop(dir_guard);
 
         let fingerprint_sha256 = compute_sha256_hex(&cert_der);
         #[allow(deprecated)]
