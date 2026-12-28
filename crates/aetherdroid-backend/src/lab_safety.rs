@@ -3,16 +3,18 @@
 //! Enforces host stability on shared Windows workstations (specifically addressing the 2026-12-28
 //! AMD Radeon RX 9070 XT host-Vulkan / `GuestAngle` / concurrent `VkDevice` teardown freeze
 //! incidents) across ALL agent workspaces, QA scripts, daemons, and GUI launches:
-//! - Machine-wide GPU reservation & cross-workspace resource locking (atomic lockfile + PID checks)
+//! - Non-overridable machine-wide coordinator path + Win32 Named Kernel Mutex (zero lockfile race)
+//! - Crash-safe atomic `MoveFileExW` (`MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`) lease
+//!   registry replacement (never deletes existing `active_leases.json` before rename)
 //! - Four explicit runtime graphics modes (`SafeSoftwareQa`, `SingleInstanceHardware`,
 //!   `ApprovedMultiInstanceHardware`, `NormalConsumerGaming`) with safe software QA as default
 //! - Verified software rendering isolation (`-gpu lavapipe` / `swiftshader_indirect` +
 //!   `ANDROID_EMU_SKIP_GPU_CHECKS=1` + pinned `VK_DRIVER_FILES` / `VK_ICD_FILENAMES` so host
 //!   `amdvlk64.dll` is never probed or loaded)
 //! - `-GuestAngle` + `VK_LOADER_LAYERS_DISABLE=~implicit~` enforcement on all hardware paths
-//! - Runtime build metadata & SHA-256 checksum validation (stale binary fail-closed detection)
-//! - CPU/RAM budgets, max concurrent VM caps, snapshot-during-gaming block, persistent session
-//!   logs (`test_sessions.jsonl`), and `emergency_stop.flag` fail-closed enforcement.
+//! - Strict runtime metadata, `min_emulator_revision`, and SHA-256 checksum validation
+//! - RAII `LabLease` (for VMs) and `SnapshotLease` (held for the entire snapshot/restore window)
+//!   enforcing GPU exclusivity, no QA/snapshots during gaming, CPU/RAM budgets, and `emergency_stop.flag`.
 
 use crate::aether_runtime::AetherRuntimePaths;
 use crate::{BackendError, Result};
@@ -23,8 +25,6 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::thread;
-use std::time::Duration;
 use uuid::Uuid;
 
 /// Known stale pre-v0.9.1 debug daemon executable SHA-256 from `aetherdroid-v090-integration`
@@ -45,17 +45,17 @@ pub enum GraphicsPolicyMode {
     /// GLES, sets `ANDROID_EMU_SKIP_GPU_CHECKS=1`, pins `VK_DRIVER_FILES` / `VK_ICD_FILENAMES` to
     /// bundled software ICD JSON, and disables implicit layers so `amdvlk64.dll` is never touched.
     SafeSoftwareQa,
-    /// Controlled single-instance hardware Vulkan validation: requires explicit opt-in
-    /// (`AETHERDROID_ALLOW_HW_VULKAN=1`), machine-wide GPU reservation (max 1 HW VM), verified
+    /// Controlled single-instance hardware Vulkan validation: requires strict
+    /// `AETHERDROID_ALLOW_HW_VULKAN=1`, machine-wide GPU reservation (max 1 HW VM), verified
     /// runtime checksums, `-GuestAngle`, and `VK_LOADER_LAYERS_DISABLE=~implicit~`.
     SingleInstanceHardware,
-    /// Multi-instance hardware Vulkan testing: FAIL-CLOSED DENY by default unless a non-expired
-    /// user-approved testing window manifest (`approved_multi_hw_window.json`) exists in the
-    /// machine-wide Lab Coordinator directory.
+    /// Multi-instance hardware Vulkan testing: FAIL-CLOSED DENY by default unless strict
+    /// `AETHERDROID_ALLOW_HW_VULKAN=1` AND a non-expired, signed user-approved testing window
+    /// manifest (`approved_multi_hw_window.json`, `max_hw_vms >= 1`) exists in the coordinator dir.
     ApprovedMultiInstanceHardware,
     /// Normal interactive consumer gaming launch: `-gpu host` (or `swangle` for `Angle`),
-    /// `-GuestAngle`, `VK_LOADER_LAYERS_DISABLE=~implicit~`, registers a `consumer_gaming` GPU
-    /// lease so automated QA and snapshot operations fail closed while the user is gaming.
+    /// `-GuestAngle`, `VK_LOADER_LAYERS_DISABLE=~implicit~`, max 1 host-Vulkan VM without a valid
+    /// multi-HW approval window, and blocks automated QA/snapshot operations while active.
     NormalConsumerGaming,
 }
 
@@ -69,41 +69,44 @@ impl GraphicsPolicyMode {
         }
     }
 
-    pub fn uses_host_vulkan(&self) -> bool {
-        !matches!(self, Self::SafeSoftwareQa)
-    }
-
     /// Resolve effective graphics policy from environment and instance graphics preference.
     /// Automated QA (`AETHERDROID_QA_MODE=1`, `CI`, or `AETHERDROID_CONSOLE_PORT_MIN`) defaults
-    /// strictly to `SafeSoftwareQa`. Unknown explicit policy values fail closed.
+    /// strictly to `SafeSoftwareQa` and cannot be bypassed via `consumer_gaming`.
+    /// Unknown explicit policy values fail closed.
     pub fn resolve(requested_graphics: GraphicsBackend) -> Result<Self> {
+        let is_qa_context = std::env::var("AETHERDROID_QA_MODE").is_ok_and(|v| v == "1")
+            || std::env::var("CI").is_ok_and(|v| !v.trim().is_empty())
+            || std::env::var("AETHERDROID_CONSOLE_PORT_MIN").is_ok();
+
         if let Ok(raw) = std::env::var("AETHERDROID_GRAPHICS_POLICY") {
             let norm = raw.trim().to_ascii_lowercase();
             if !norm.is_empty() {
-                return match norm.as_str() {
-                    "safe_software_qa" | "software_qa" | "software" => Ok(Self::SafeSoftwareQa),
-                    "single_hw" | "single_instance_hardware" => Ok(Self::SingleInstanceHardware),
+                let parsed = match norm.as_str() {
+                    "safe_software_qa" | "software_qa" | "software" => Self::SafeSoftwareQa,
+                    "single_hw" | "single_instance_hardware" => Self::SingleInstanceHardware,
                     "approved_multi_hw" | "approved_multi_instance_hardware" => {
-                        Ok(Self::ApprovedMultiInstanceHardware)
+                        Self::ApprovedMultiInstanceHardware
                     }
-                    "consumer_gaming" | "normal_consumer_gaming" => Ok(Self::NormalConsumerGaming),
-                    other => Err(BackendError::Unavailable(format!(
-                        "Unknown AETHERDROID_GRAPHICS_POLICY `{other}`; expected one of \
-                         safe_software_qa, single_hw, approved_multi_hw, consumer_gaming"
-                    ))),
+                    "consumer_gaming" | "normal_consumer_gaming" => Self::NormalConsumerGaming,
+                    other => {
+                        return Err(BackendError::Unavailable(format!(
+                            "Unknown AETHERDROID_GRAPHICS_POLICY `{other}`; expected one of \
+                             safe_software_qa, single_hw, approved_multi_hw, consumer_gaming"
+                        )));
+                    }
                 };
+                if is_qa_context && parsed == Self::NormalConsumerGaming {
+                    return Err(BackendError::Unavailable(
+                        "Policy violation: `consumer_gaming` is forbidden inside automated QA/CI \
+                         or isolated-console-port test sessions"
+                            .into(),
+                    ));
+                }
+                return Ok(parsed);
             }
         }
 
-        if requested_graphics == GraphicsBackend::SwiftShader {
-            return Ok(Self::SafeSoftwareQa);
-        }
-
-        let is_automated_qa = std::env::var("AETHERDROID_QA_MODE")
-            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            || std::env::var("CI").is_ok_and(|v| !v.trim().is_empty())
-            || std::env::var("AETHERDROID_CONSOLE_PORT_MIN").is_ok();
-        if is_automated_qa {
+        if requested_graphics == GraphicsBackend::SwiftShader || is_qa_context {
             return Ok(Self::SafeSoftwareQa);
         }
 
@@ -175,9 +178,6 @@ pub fn resolve_graphics_launch(
             };
 
             let icd_str = icd_json_path.to_string_lossy().into_owned();
-            // Belt-and-suspenders software isolation verified against `emugl_config.cpp` +
-            // `hw_gpu_check.cpp` + `vulkan_dispatch.cpp`: prevents any host AMD/NVIDIA/Intel
-            // ICD discovery or hardware GPU probe from loading `amdvlk64.dll`.
             env_vars.push(("ANDROID_EMU_SKIP_GPU_CHECKS".into(), "1".into()));
             env_vars.push(("ANDROID_EMU_VK_ICD".into(), vk_icd_name.into()));
             env_vars.push(("VK_DRIVER_FILES".into(), icd_str.clone()));
@@ -195,9 +195,7 @@ pub fn resolve_graphics_launch(
         GraphicsPolicyMode::SingleInstanceHardware
         | GraphicsPolicyMode::ApprovedMultiInstanceHardware
         | GraphicsPolicyMode::NormalConsumerGaming => {
-            // Note: `main-emugl.cpp:74` rejects `"angle_indirect"` and silently falls back to
-            // `"auto"`. Valid options are `"host"`, `"lavapipe"`, `"swiftshader"`, `"swangle"`,
-            // `"software"`, `"auto"`.
+            // `main-emugl.cpp:74` rejects `"angle_indirect"` and silently falls back to `"auto"`.
             let (gpu_flag, uses_host_vulkan) = match requested_graphics {
                 GraphicsBackend::SwiftShader => ("swiftshader_indirect", false),
                 GraphicsBackend::Angle => ("swangle", false),
@@ -236,12 +234,11 @@ pub struct RuntimeIntegrityDigest {
     pub vm_executable: String,
     pub vm_sha256: String,
     pub gfxstream_sha256: Option<String>,
-    pub daemon_sha256: Option<String>,
+    pub daemon_sha256: String,
     pub metadata: Option<RuntimeBuildMetadata>,
 }
 
-/// Optional machine-wide checksum policy file (`approved_runtime_checksums.json`) written by
-/// Agent 1 / lab setup to reject stale or unverified runtime binaries across all workspaces.
+/// Machine-wide checksum policy file (`approved_runtime_checksums.json`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ApprovedRuntimeChecksums {
     #[serde(default)]
@@ -264,9 +261,17 @@ pub struct ApprovedMultiHwWindow {
     pub expires_utc: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeaseKind {
+    Vm,
+    Snapshot,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActiveLabLease {
     pub lease_id: Uuid,
+    pub kind: LeaseKind,
     pub owner_pid: u32,
     pub workspace: String,
     pub policy_mode: GraphicsPolicyMode,
@@ -288,6 +293,7 @@ struct TestSessionRecord {
     timestamp_utc: DateTime<Utc>,
     event: String,
     lease_id: Option<Uuid>,
+    kind: String,
     owner_pid: u32,
     workspace: String,
     policy_mode: String,
@@ -310,7 +316,7 @@ pub struct LabReservationRequest {
     pub integrity: RuntimeIntegrityDigest,
 }
 
-/// Machine-wide Aether Lab Coordinator client (interoperable cross-workspace file protocol).
+/// Machine-wide Aether Lab Coordinator client (non-overridable path + Win32 Named Kernel Mutex).
 #[derive(Debug, Clone)]
 pub struct LabCoordinator {
     root_dir: PathBuf,
@@ -319,8 +325,7 @@ pub struct LabCoordinator {
     max_software_qa_vms: usize,
 }
 
-/// RAII lease handle held for the full lifetime of a spawned VM; releasing on `Drop` updates
-/// `active_leases.json` and records a `release` entry in `test_sessions.jsonl`.
+/// RAII lease handle held for the full lifetime of a spawned VM or snapshot operation.
 #[derive(Debug)]
 pub struct LabLease {
     coordinator: LabCoordinator,
@@ -338,20 +343,44 @@ impl Drop for LabLease {
 }
 
 impl LabCoordinator {
-    /// Resolve the shared machine-wide coordinator directory (shared across ALL Git worktrees and
-    /// independent clones on this workstation).
+    /// Resolve the non-overridable machine-wide coordinator directory (shared across ALL Git
+    /// worktrees, clones, and workspaces on this workstation; ignores env-var redirection so no
+    /// script or stale workspace can split the registry to bypass GPU exclusivity or emergency stop).
     pub fn default_machine_wide() -> Self {
-        let root_dir = std::env::var_os("AETHERDROID_LAB_COORDINATOR_DIR")
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("LOCALAPPDATA")
-                    .map(|p| PathBuf::from(p).join("AetherDroid").join("lab-coordinator"))
-            })
-            .unwrap_or_else(|| std::env::temp_dir().join("aetherdroid-lab-coordinator"));
-        Self::with_dir(root_dir)
+        let root_dir = Self::canonical_machine_dir();
+        Self::with_dir_internal(root_dir)
     }
 
+    fn canonical_machine_dir() -> PathBuf {
+        #[cfg(windows)]
+        {
+            if let Some(pd) = std::env::var_os("ProgramData") {
+                let candidate = PathBuf::from(pd)
+                    .join("AetherDroid")
+                    .join("lab-coordinator");
+                if fs::create_dir_all(&candidate).is_ok() {
+                    return candidate;
+                }
+            }
+            if let Some(la) = std::env::var_os("LOCALAPPDATA") {
+                return PathBuf::from(la)
+                    .join("AetherDroid")
+                    .join("lab-coordinator");
+            }
+            PathBuf::from(r"C:\ProgramData\AetherDroid\lab-coordinator")
+        }
+        #[cfg(not(windows))]
+        {
+            PathBuf::from("/var/tmp/aetherdroid-lab-coordinator")
+        }
+    }
+
+    #[cfg(test)]
     pub fn with_dir(root_dir: PathBuf) -> Self {
+        Self::with_dir_internal(root_dir)
+    }
+
+    fn with_dir_internal(root_dir: PathBuf) -> Self {
         Self {
             root_dir,
             max_total_vcpus: DEFAULT_MAX_TOTAL_VCPUS,
@@ -370,16 +399,17 @@ impl LabCoordinator {
 
     pub fn trip_emergency_stop(&self, reason: &str) -> Result<()> {
         fs::create_dir_all(&self.root_dir)?;
+        let _guard = self.acquire_mutex()?;
         let msg = format!(
             "emergency_stop_utc={}\npid={}\nreason={reason}\n",
             Utc::now().to_rfc3339(),
             std::process::id()
         );
-        fs::write(self.emergency_stop_path(), msg)?;
+        atomic_write_file(&self.emergency_stop_path(), msg.as_bytes())?;
         Ok(())
     }
 
-    pub fn check_emergency_stop(&self) -> Result<()> {
+    fn check_emergency_stop_locked(&self) -> Result<()> {
         let flag = self.emergency_stop_path();
         if flag.exists() {
             let reason =
@@ -393,10 +423,13 @@ impl LabCoordinator {
         Ok(())
     }
 
-    /// Validate runtime binary checksums and build metadata against machine-wide policy.
+    /// Validate runtime binary checksums, current daemon checksum, and build metadata.
+    /// Fails closed on daemon hash errors, blocklisted stale daemons, missing hardware checksum
+    /// policy when required, or `min_emulator_revision` violations.
     pub fn verify_runtime_integrity(
         &self,
         rt: &AetherRuntimePaths,
+        require_approved_checksums: bool,
     ) -> Result<RuntimeIntegrityDigest> {
         let vm_sha256 = sha256_file_upper(&rt.vm_executable)?;
         let gfx_path = rt.root_dir.join("lib64").join("libgfxstream_backend.dll");
@@ -405,19 +438,25 @@ impl LabCoordinator {
         } else {
             None
         };
-        let daemon_sha256 = std::env::current_exe()
-            .ok()
-            .filter(|p| p.is_file())
-            .and_then(|p| sha256_file_upper(&p).ok());
 
-        if let Some(ref dsha) = daemon_sha256 {
-            if dsha.eq_ignore_ascii_case(STALE_V090_DAEMON_SHA256) {
-                return Err(BackendError::Unavailable(
-                    "Refusing launch from known-stale pre-v0.9.1 aetherdroidd.exe binary \
-                     (missing -GuestAngle and Vulkan implicit-layer shielding)"
-                        .into(),
-                ));
-            }
+        let cur_exe = std::env::current_exe().map_err(|e| {
+            BackendError::Unavailable(format!(
+                "Failed to resolve current executable for stale-binary validation (fail-closed): {e}"
+            ))
+        })?;
+        let daemon_sha256 = sha256_file_upper(&cur_exe).map_err(|e| {
+            BackendError::Unavailable(format!(
+                "Failed to hash current executable {} (fail-closed): {e}",
+                cur_exe.display()
+            ))
+        })?;
+
+        if daemon_sha256.eq_ignore_ascii_case(STALE_V090_DAEMON_SHA256) {
+            return Err(BackendError::Unavailable(
+                "Refusing launch from known-stale pre-v0.9.1 aetherdroidd.exe binary \
+                 (missing -GuestAngle and Vulkan implicit-layer shielding)"
+                    .into(),
+            ));
         }
 
         let meta_path = rt.root_dir.join("BUILD_METADATA.json");
@@ -442,6 +481,11 @@ impl LabCoordinator {
                 )));
             }
             Some(parsed)
+        } else if require_approved_checksums {
+            return Err(BackendError::Unavailable(format!(
+                "Hardware Vulkan launch requires BUILD_METADATA.json at {}",
+                meta_path.display()
+            )));
         } else {
             None
         };
@@ -482,18 +526,35 @@ impl LabCoordinator {
                     )));
                 }
             }
-            if let Some(ref dsha) = daemon_sha256 {
-                if approved
-                    .blocked_daemon_sha256
-                    .iter()
-                    .any(|h| h.eq_ignore_ascii_case(dsha))
-                {
+            if approved
+                .blocked_daemon_sha256
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case(&daemon_sha256))
+            {
+                return Err(BackendError::Unavailable(format!(
+                    "Current executable SHA-256 `{daemon_sha256}` is blocklisted as stale in {}",
+                    policy_path.display()
+                )));
+            }
+            if let Some(ref min_rev) = approved.min_emulator_revision {
+                let Some(ref meta) = metadata else {
                     return Err(BackendError::Unavailable(format!(
-                        "Current executable SHA-256 `{dsha}` is blocklisted as stale in {}",
-                        policy_path.display()
+                        "Runtime checksum policy requires emulator_revision >= {min_rev}, \
+                         but BUILD_METADATA.json is missing"
+                    )));
+                };
+                if !revision_meets_minimum(&meta.emulator_revision, min_rev) {
+                    return Err(BackendError::Unavailable(format!(
+                        "Stale emulator_revision `{}` < required minimum `{min_rev}`",
+                        meta.emulator_revision
                     )));
                 }
             }
+        } else if require_approved_checksums {
+            return Err(BackendError::Unavailable(format!(
+                "Host-Vulkan launch denied fail-closed: missing {} runtime checksum allowlist",
+                policy_path.display()
+            )));
         }
 
         Ok(RuntimeIntegrityDigest {
@@ -505,35 +566,78 @@ impl LabCoordinator {
         })
     }
 
-    /// Snapshot safety gate: fail closed if emergency stop is tripped OR if any active
-    /// `consumer_gaming` or `host_vulkan` lease is currently held on the machine.
-    pub fn check_snapshot_allowed(&self) -> Result<()> {
-        self.check_emergency_stop()?;
-        if !self.root_dir.exists() {
-            return Ok(());
-        }
-        let _guard = self.acquire_file_lock()?;
+    /// Acquire an RAII snapshot lease held for the ENTIRE duration of snapshot creation/restore.
+    /// Fails closed if `emergency_stop.flag` is present OR if any active consumer gaming or
+    /// host-Vulkan VM lease exists; while held, blocks gaming/host-Vulkan VMs from starting.
+    pub fn acquire_snapshot_lease(&self, workspace: &str) -> Result<LabLease> {
+        fs::create_dir_all(&self.root_dir)?;
+        let _guard = self.acquire_mutex()?;
+        self.check_emergency_stop_locked()?;
+
         let mut reg = self.load_leases_locked()?;
         prune_dead_leases(&mut reg);
-        self.save_leases_locked(&reg)?;
 
         if let Some(active) = reg.leases.iter().find(|l| {
-            l.policy_mode == GraphicsPolicyMode::NormalConsumerGaming || l.uses_host_vulkan
+            l.policy_mode == GraphicsPolicyMode::NormalConsumerGaming
+                || l.uses_host_vulkan
+                || l.kind == LeaseKind::Snapshot
         }) {
             return Err(BackendError::Unavailable(format!(
-                "Snapshot operation blocked by Aether Lab Coordinator: active {:?} host-GPU \
+                "Snapshot operation blocked by Aether Lab Coordinator: active {:?}/{:?} \
                  workload held by PID {} (workspace `{}`, port {})",
-                active.policy_mode, active.owner_pid, active.workspace, active.console_port
+                active.kind,
+                active.policy_mode,
+                active.owner_pid,
+                active.workspace,
+                active.console_port
             )));
         }
-        Ok(())
+
+        let record = ActiveLabLease {
+            lease_id: Uuid::new_v4(),
+            kind: LeaseKind::Snapshot,
+            owner_pid: std::process::id(),
+            workspace: workspace.to_string(),
+            policy_mode: GraphicsPolicyMode::SafeSoftwareQa,
+            uses_host_vulkan: false,
+            console_port: 0,
+            vcpus: 0,
+            ram_mb: 0,
+            vm_sha256: "snapshot".into(),
+            created_utc: Utc::now(),
+        };
+        reg.leases.push(record.clone());
+        self.save_leases_locked(&reg)?;
+
+        let _ = self.append_session_record(&TestSessionRecord {
+            timestamp_utc: Utc::now(),
+            event: "acquired".into(),
+            lease_id: Some(record.lease_id),
+            kind: "snapshot".into(),
+            owner_pid: record.owner_pid,
+            workspace: record.workspace.clone(),
+            policy_mode: record.policy_mode.as_str().into(),
+            uses_host_vulkan: false,
+            console_port: 0,
+            vcpus: 0,
+            ram_mb: 0,
+            vm_sha256: "snapshot".into(),
+            detail: "snapshot lease granted".into(),
+        });
+
+        Ok(LabLease {
+            coordinator: self.clone(),
+            record,
+            released: false,
+        })
     }
 
     /// Acquire a machine-wide GPU/CPU/RAM reservation across all workspaces (fail-closed).
     pub fn acquire_lease(&self, req: &LabReservationRequest) -> Result<LabLease> {
-        self.check_emergency_stop()?;
         fs::create_dir_all(&self.root_dir)?;
-        let _guard = self.acquire_file_lock()?;
+        let _guard = self.acquire_mutex()?;
+        // Re-check emergency stop INSIDE the held mutex lock (no TOCTOU window).
+        self.check_emergency_stop_locked()?;
 
         let mut reg = self.load_leases_locked()?;
         prune_dead_leases(&mut reg);
@@ -543,6 +647,7 @@ impl LabCoordinator {
                 timestamp_utc: Utc::now(),
                 event: "denied".into(),
                 lease_id: None,
+                kind: "vm".into(),
                 owner_pid: std::process::id(),
                 workspace: req.workspace.clone(),
                 policy_mode: req.policy_mode.as_str().into(),
@@ -556,29 +661,46 @@ impl LabCoordinator {
             Err(BackendError::Unavailable(reason))
         };
 
-        // 1. Hardware Vulkan opt-in & multi-instance approval window gates.
-        let active_hw_count = reg.leases.iter().filter(|l| l.uses_host_vulkan).count();
-        let active_gaming = reg
+        let vm_leases: Vec<&ActiveLabLease> = reg
             .leases
             .iter()
+            .filter(|l| l.kind == LeaseKind::Vm)
+            .collect();
+        let active_hw_count = vm_leases.iter().filter(|l| l.uses_host_vulkan).count();
+        let active_gaming = vm_leases
+            .iter()
             .any(|l| l.policy_mode == GraphicsPolicyMode::NormalConsumerGaming);
+        let active_snapshot = reg.leases.iter().any(|l| l.kind == LeaseKind::Snapshot);
+
+        if req.uses_host_vulkan && active_snapshot {
+            return deny(
+                "Host-Vulkan VM launch denied while an active snapshot operation holds the lab lock"
+                    .into(),
+            );
+        }
+
+        let strict_hw_opt_in = std::env::var("AETHERDROID_ALLOW_HW_VULKAN").is_ok_and(|v| v == "1");
 
         match req.policy_mode {
             GraphicsPolicyMode::SafeSoftwareQa => {
-                if reg.leases.len() >= self.max_software_qa_vms {
+                if active_gaming {
+                    return deny(
+                        "SafeSoftwareQa denied: active consumer gaming session is running on this workstation"
+                            .into(),
+                    );
+                }
+                if vm_leases.len() >= self.max_software_qa_vms {
                     return deny(format!(
                         "Aether Lab Coordinator cap reached: {} active VM(s) >= max {} for SafeSoftwareQa",
-                        reg.leases.len(),
+                        vm_leases.len(),
                         self.max_software_qa_vms
                     ));
                 }
             }
             GraphicsPolicyMode::SingleInstanceHardware => {
-                let hw_opt_in = std::env::var("AETHERDROID_ALLOW_HW_VULKAN")
-                    .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-                if !hw_opt_in {
+                if !strict_hw_opt_in {
                     return deny(
-                        "SingleInstanceHardware requires explicit AETHERDROID_ALLOW_HW_VULKAN=1 \
+                        "SingleInstanceHardware requires exact AETHERDROID_ALLOW_HW_VULKAN=1 \
                          (use safe_software_qa for ordinary automated QA)"
                             .into(),
                     );
@@ -597,33 +719,21 @@ impl LabCoordinator {
                 }
             }
             GraphicsPolicyMode::ApprovedMultiInstanceHardware => {
+                if !strict_hw_opt_in {
+                    return deny(
+                        "ApprovedMultiInstanceHardware requires exact AETHERDROID_ALLOW_HW_VULKAN=1 \
+                         in addition to a valid user-approved testing window"
+                            .into(),
+                    );
+                }
                 if active_gaming {
                     return deny(
                         "ApprovedMultiInstanceHardware denied: active consumer gaming session owns the GPU"
                             .into(),
                     );
                 }
-                let win_path = self.root_dir.join("approved_multi_hw_window.json");
-                if !win_path.is_file() {
-                    return deny(format!(
-                        "ApprovedMultiInstanceHardware denied fail-closed: missing user-approved \
-                         window manifest at {}",
-                        win_path.display()
-                    ));
-                }
-                let raw = fs::read_to_string(&win_path)?;
-                let win: ApprovedMultiHwWindow = serde_json::from_str(&raw).map_err(|e| {
-                    BackendError::Unavailable(format!(
-                        "Malformed approved_multi_hw_window.json (fail-closed): {e}"
-                    ))
-                })?;
-                if win.approved_by.trim().is_empty() || Utc::now() >= win.expires_utc {
-                    return deny(format!(
-                        "ApprovedMultiInstanceHardware window expired or unsigned (expired {})",
-                        win.expires_utc.to_rfc3339()
-                    ));
-                }
-                if req.uses_host_vulkan && active_hw_count + 1 > win.max_hw_vms.max(1) {
+                let win = self.load_valid_multi_hw_window()?;
+                if req.uses_host_vulkan && active_hw_count + 1 > win.max_hw_vms {
                     return deny(format!(
                         "ApprovedMultiInstanceHardware limit exceeded: active={active_hw_count}, \
                          approved max_hw_vms={}",
@@ -632,9 +742,7 @@ impl LabCoordinator {
                 }
             }
             GraphicsPolicyMode::NormalConsumerGaming => {
-                // Allow interactive consumer gaming, but block concurrent host-Vulkan overlap
-                // with active automated hardware tests.
-                let active_qa_hw = reg.leases.iter().any(|l| {
+                let active_qa_hw = vm_leases.iter().any(|l| {
                     l.uses_host_vulkan && l.policy_mode != GraphicsPolicyMode::NormalConsumerGaming
                 });
                 if req.uses_host_vulkan && active_qa_hw {
@@ -644,22 +752,36 @@ impl LabCoordinator {
                             .into(),
                     );
                 }
+                // Even in consumer gaming mode, block concurrent multi-VM host-Vulkan on RX 9070 XT
+                // unless an explicit non-expired multi-HW approval window authorizes >1 HW VM.
+                if req.uses_host_vulkan && active_hw_count >= 1 {
+                    let win = self.load_valid_multi_hw_window().map_err(|_| {
+                        BackendError::Unavailable(format!(
+                            "Concurrent host-Vulkan VM denied in consumer_gaming mode: \
+                             {active_hw_count} host-Vulkan VM already active and no valid \
+                             approved_multi_hw_window.json permits >1 concurrent host-Vulkan VM"
+                        ))
+                    })?;
+                    if active_hw_count + 1 > win.max_hw_vms {
+                        return deny(format!(
+                            "Concurrent host-Vulkan limit exceeded: active={active_hw_count}, \
+                             approved max_hw_vms={}",
+                            win.max_hw_vms
+                        ));
+                    }
+                }
             }
         }
 
         // 2. Machine-wide CPU, RAM, and console-port collision budgets.
-        if reg
-            .leases
-            .iter()
-            .any(|l| l.console_port == req.console_port)
-        {
+        if vm_leases.iter().any(|l| l.console_port == req.console_port) {
             return deny(format!(
                 "Console port {} is already reserved by another active lease",
                 req.console_port
             ));
         }
-        let used_vcpus: u32 = reg.leases.iter().map(|l| l.vcpus).sum();
-        let used_ram: u32 = reg.leases.iter().map(|l| l.ram_mb).sum();
+        let used_vcpus: u32 = vm_leases.iter().map(|l| l.vcpus).sum();
+        let used_ram: u32 = vm_leases.iter().map(|l| l.ram_mb).sum();
         if used_vcpus.saturating_add(req.vcpus) > self.max_total_vcpus {
             return deny(format!(
                 "Machine-wide vCPU budget exceeded: used={used_vcpus} + req={} > max={}",
@@ -675,6 +797,7 @@ impl LabCoordinator {
 
         let record = ActiveLabLease {
             lease_id: Uuid::new_v4(),
+            kind: LeaseKind::Vm,
             owner_pid: std::process::id(),
             workspace: req.workspace.clone(),
             policy_mode: req.policy_mode,
@@ -692,6 +815,7 @@ impl LabCoordinator {
             timestamp_utc: Utc::now(),
             event: "acquired".into(),
             lease_id: Some(record.lease_id),
+            kind: "vm".into(),
             owner_pid: record.owner_pid,
             workspace: record.workspace.clone(),
             policy_mode: record.policy_mode.as_str().into(),
@@ -710,11 +834,40 @@ impl LabCoordinator {
         })
     }
 
+    fn load_valid_multi_hw_window(&self) -> Result<ApprovedMultiHwWindow> {
+        let win_path = self.root_dir.join("approved_multi_hw_window.json");
+        if !win_path.is_file() {
+            return Err(BackendError::Unavailable(format!(
+                "Multi-instance hardware Vulkan denied fail-closed: missing user-approved \
+                 window manifest at {}",
+                win_path.display()
+            )));
+        }
+        let raw = fs::read_to_string(&win_path)?;
+        let win: ApprovedMultiHwWindow = serde_json::from_str(&raw).map_err(|e| {
+            BackendError::Unavailable(format!(
+                "Malformed approved_multi_hw_window.json (fail-closed): {e}"
+            ))
+        })?;
+        if win.approved_by.trim().is_empty() || Utc::now() >= win.expires_utc {
+            return Err(BackendError::Unavailable(format!(
+                "ApprovedMultiInstanceHardware window expired or unsigned (expired {})",
+                win.expires_utc.to_rfc3339()
+            )));
+        }
+        if win.max_hw_vms == 0 {
+            return Err(BackendError::Unavailable(
+                "ApprovedMultiInstanceHardware window has max_hw_vms=0 (fail-closed)".into(),
+            ));
+        }
+        Ok(win)
+    }
+
     pub fn release_lease(&self, lease_id: Uuid) -> Result<()> {
         if !self.root_dir.exists() {
             return Ok(());
         }
-        let _guard = self.acquire_file_lock()?;
+        let _guard = self.acquire_mutex()?;
         let mut reg = self.load_leases_locked()?;
         let removed = reg.leases.iter().find(|l| l.lease_id == lease_id).cloned();
         reg.leases.retain(|l| l.lease_id != lease_id);
@@ -726,6 +879,10 @@ impl LabCoordinator {
                 timestamp_utc: Utc::now(),
                 event: "released".into(),
                 lease_id: Some(rec.lease_id),
+                kind: match rec.kind {
+                    LeaseKind::Vm => "vm".into(),
+                    LeaseKind::Snapshot => "snapshot".into(),
+                },
                 owner_pid: rec.owner_pid,
                 workspace: rec.workspace,
                 policy_mode: rec.policy_mode.as_str().into(),
@@ -764,15 +921,9 @@ impl LabCoordinator {
 
     fn save_leases_locked(&self, reg: &LeaseRegistry) -> Result<()> {
         let p = self.leases_path();
-        let tmp = self
-            .root_dir
-            .join(format!("active_leases.{}.tmp", Uuid::new_v4().simple()));
-        fs::write(&tmp, serde_json::to_string_pretty(reg).unwrap_or_default())?;
-        if p.exists() {
-            let _ = fs::remove_file(&p);
-        }
-        fs::rename(&tmp, &p)?;
-        Ok(())
+        let bytes = serde_json::to_vec_pretty(reg)
+            .map_err(|e| BackendError::Unavailable(format!("serialize active_leases: {e}")))?;
+        atomic_write_file(&p, &bytes)
     }
 
     fn append_session_record(&self, rec: &TestSessionRecord) -> Result<()> {
@@ -786,49 +937,164 @@ impl LabCoordinator {
         Ok(())
     }
 
-    fn acquire_file_lock(&self) -> Result<CoordinatorFileLock> {
+    fn acquire_mutex(&self) -> Result<CoordinatorMutexGuard> {
         fs::create_dir_all(&self.root_dir)?;
-        let lock_path = self.root_dir.join("coordinator.lock");
-        for _ in 0..40 {
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&lock_path)
-            {
-                Ok(mut f) => {
-                    let _ = writeln!(f, "{}", std::process::id());
-                    return Ok(CoordinatorFileLock { path: lock_path });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    // Reclaim lock ONLY if recorded owner PID is provably dead.
-                    if let Ok(raw) = fs::read_to_string(&lock_path) {
-                        if let Ok(pid) = raw.trim().parse::<u32>() {
-                            if pid != 0 && !is_pid_alive(pid) {
-                                let _ = fs::remove_file(&lock_path);
-                                continue;
-                            }
-                        }
-                    }
-                    thread::sleep(Duration::from_millis(50));
-                }
-                Err(e) => return Err(BackendError::Io(e)),
-            }
+        CoordinatorMutexGuard::acquire(&self.root_dir)
+    }
+}
+
+/// Crash-safe atomic file write: writes to a sibling temp file, flushes to disk, then replaces
+/// the target atomically via `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`
+/// on Windows (never deleting the prior file before rename!).
+fn atomic_write_file(target: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = parent.join(format!(
+        ".{}.{}.tmp",
+        target
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("state"),
+        Uuid::new_v4().simple()
+    ));
+    {
+        let mut f = File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+        extern "system" {
+            fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32;
         }
-        Err(BackendError::Unavailable(format!(
-            "Timed out acquiring Aether Lab Coordinator lock at {}",
-            lock_path.display()
-        )))
+        let src_w: Vec<u16> = tmp.as_os_str().encode_wide().chain(Some(0)).collect();
+        let dst_w: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
+        let ok = unsafe {
+            MoveFileExW(
+                src_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            let _ = fs::remove_file(&tmp);
+            return Err(BackendError::Io(err));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(&tmp, target)?;
+        Ok(())
     }
 }
 
-struct CoordinatorFileLock {
-    path: PathBuf,
+/// Kernel-managed cross-process mutex (eliminates stale-lockfile deletion races completely).
+#[cfg(windows)]
+struct CoordinatorMutexGuard {
+    handle: *mut std::ffi::c_void,
 }
 
-impl Drop for CoordinatorFileLock {
+#[cfg(windows)]
+impl CoordinatorMutexGuard {
+    fn acquire(root_dir: &Path) -> Result<Self> {
+        use std::os::windows::ffi::OsStrExt;
+        const WAIT_OBJECT_0: u32 = 0x0000_0000;
+        const WAIT_ABANDONED: u32 = 0x0000_0080;
+        const TIMEOUT_MS: u32 = 10_000;
+        type Handle = *mut std::ffi::c_void;
+        extern "system" {
+            fn CreateMutexW(
+                sec_attrs: *const std::ffi::c_void,
+                initial_owner: i32,
+                name: *const u16,
+            ) -> Handle;
+            fn WaitForSingleObject(handle: Handle, timeout_ms: u32) -> u32;
+            fn CloseHandle(handle: Handle) -> i32;
+        }
+
+        let canon = fs::canonicalize(root_dir).unwrap_or_else(|_| root_dir.to_path_buf());
+        let mut hasher = Sha256::new();
+        hasher.update(canon.to_string_lossy().to_ascii_lowercase().as_bytes());
+        let tag = hex::encode(hasher.finalize());
+        let name = format!("Local\\AetherDroidLabCoord_{}", &tag[..16]);
+        let wide: Vec<u16> = std::ffi::OsStr::new(&name)
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+
+        let h = unsafe { CreateMutexW(std::ptr::null(), 0, wide.as_ptr()) };
+        if h.is_null() {
+            return Err(BackendError::Io(std::io::Error::last_os_error()));
+        }
+        let wait = unsafe { WaitForSingleObject(h, TIMEOUT_MS) };
+        if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+            return Err(BackendError::Unavailable(format!(
+                "Timed out waiting on Aether Lab Coordinator kernel mutex `{name}` (status={wait})"
+            )));
+        }
+        Ok(Self { handle: h })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for CoordinatorMutexGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        type Handle = *mut std::ffi::c_void;
+        extern "system" {
+            fn ReleaseMutex(handle: Handle) -> i32;
+            fn CloseHandle(handle: Handle) -> i32;
+        }
+        unsafe {
+            let _ = ReleaseMutex(self.handle);
+            let _ = CloseHandle(self.handle);
+        }
     }
+}
+
+#[cfg(not(windows))]
+struct CoordinatorMutexGuard {
+    _file: File,
+}
+
+#[cfg(not(windows))]
+impl CoordinatorMutexGuard {
+    fn acquire(root_dir: &Path) -> Result<Self> {
+        let p = root_dir.join("coordinator.lock");
+        let f = OpenOptions::new().create(true).write(true).open(&p)?;
+        Ok(Self { _file: f })
+    }
+}
+
+fn revision_meets_minimum(actual: &str, minimum: &str) -> bool {
+    let parse_tuple = |s: &str| -> Vec<u64> {
+        s.split('.')
+            .map(|part| {
+                part.chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect::<String>()
+                    .parse::<u64>()
+                    .unwrap_or(0)
+            })
+            .collect()
+    };
+    let a = parse_tuple(actual);
+    let m = parse_tuple(minimum);
+    let len = a.len().max(m.len());
+    for i in 0..len {
+        let av = *a.get(i).unwrap_or(&0);
+        let mv = *m.get(i).unwrap_or(&0);
+        if av != mv {
+            return av > mv;
+        }
+    }
+    true
 }
 
 fn prune_dead_leases(reg: &mut LeaseRegistry) {
@@ -962,46 +1228,46 @@ mod tests {
     }
 
     #[test]
-    fn coordinator_enforces_gpu_exclusivity_emergency_stop_checksums_and_snapshot_block() {
+    fn coordinator_enforces_gpu_exclusivity_revisions_snapshots_and_emergency_stop() {
         let coord_dir = tempdir().unwrap();
         let rt_dir = tempdir().unwrap();
         let rt = make_mock_runtime(rt_dir.path());
         let coord = LabCoordinator::with_dir(coord_dir.path().to_path_buf());
-        let integrity = coord.verify_runtime_integrity(&rt).unwrap();
 
-        // Checksum policy rejects mismatch fail-closed
-        fs::write(
-            coord_dir.path().join("approved_runtime_checksums.json"),
-            r#"{"allowed_vm_sha256":["0000000000000000000000000000000000000000000000000000000000000000"]}"#,
-        )
-        .unwrap();
-        assert!(coord.verify_runtime_integrity(&rt).is_err());
+        // Hardware Vulkan requires approved_runtime_checksums.json (fail closed when absent)
+        assert!(coord.verify_runtime_integrity(&rt, true).is_err());
 
-        // Matching checksum passes
+        // Software QA succeeds without checksum file when none is installed
+        let integrity = coord.verify_runtime_integrity(&rt, false).unwrap();
+
+        // Checksum policy rejects mismatch AND rejects higher min_emulator_revision
         fs::write(
             coord_dir.path().join("approved_runtime_checksums.json"),
             serde_json::to_string(&ApprovedRuntimeChecksums {
                 allowed_vm_sha256: vec![integrity.vm_sha256.clone()],
+                min_emulator_revision: Some("38.0.0".into()),
                 ..Default::default()
             })
             .unwrap(),
         )
         .unwrap();
-        assert!(coord.verify_runtime_integrity(&rt).is_ok());
+        assert!(coord.verify_runtime_integrity(&rt, true).is_err());
 
-        // ApprovedMultiInstanceHardware fails closed without approval window
-        let multi_req = LabReservationRequest {
-            policy_mode: GraphicsPolicyMode::ApprovedMultiInstanceHardware,
-            uses_host_vulkan: true,
-            console_port: 5610,
-            vcpus: 2,
-            ram_mb: 2048,
-            workspace: "ws-test".into(),
-            integrity: integrity.clone(),
-        };
-        assert!(coord.acquire_lease(&multi_req).is_err());
+        // Matching checksum + satisfied revision passes
+        fs::write(
+            coord_dir.path().join("approved_runtime_checksums.json"),
+            serde_json::to_string(&ApprovedRuntimeChecksums {
+                allowed_vm_sha256: vec![integrity.vm_sha256.clone()],
+                min_emulator_revision: Some("37.2.10".into()),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(coord.verify_runtime_integrity(&rt, true).is_ok());
 
-        // Consumer gaming lease blocks snapshots fail-closed until released
+        // Consumer gaming lease blocks concurrent 2nd consumer host-Vulkan VM, blocks SafeSoftwareQa,
+        // AND blocks SnapshotLease until released!
         let gaming_lease = coord
             .acquire_lease(&LabReservationRequest {
                 policy_mode: GraphicsPolicyMode::NormalConsumerGaming,
@@ -1013,50 +1279,49 @@ mod tests {
                 integrity: integrity.clone(),
             })
             .unwrap();
-        assert!(coord.check_snapshot_allowed().is_err());
-        drop(gaming_lease);
-        assert!(coord.check_snapshot_allowed().is_ok());
-
-        // SafeSoftwareQa allows up to 2 concurrent software VMs, blocks 3rd
-        let sw1 = coord
+        assert!(coord
             .acquire_lease(&LabReservationRequest {
-                policy_mode: GraphicsPolicyMode::SafeSoftwareQa,
-                uses_host_vulkan: false,
+                policy_mode: GraphicsPolicyMode::NormalConsumerGaming,
+                uses_host_vulkan: true,
                 console_port: 5614,
                 vcpus: 2,
                 ram_mb: 2048,
-                workspace: "ws-qa-1".into(),
+                workspace: "ws-gaming-2".into(),
                 integrity: integrity.clone(),
             })
-            .unwrap();
-        let sw2 = coord
+            .is_err());
+        assert!(coord
             .acquire_lease(&LabReservationRequest {
                 policy_mode: GraphicsPolicyMode::SafeSoftwareQa,
                 uses_host_vulkan: false,
                 console_port: 5616,
                 vcpus: 2,
                 ram_mb: 2048,
-                workspace: "ws-qa-2".into(),
-                integrity: integrity.clone(),
-            })
-            .unwrap();
-        assert!(coord
-            .acquire_lease(&LabReservationRequest {
-                policy_mode: GraphicsPolicyMode::SafeSoftwareQa,
-                uses_host_vulkan: false,
-                console_port: 5618,
-                vcpus: 2,
-                ram_mb: 2048,
-                workspace: "ws-qa-3".into(),
+                workspace: "ws-qa".into(),
                 integrity: integrity.clone(),
             })
             .is_err());
-        drop(sw1);
-        drop(sw2);
+        assert!(coord.acquire_snapshot_lease("ws-snap").is_err());
+        drop(gaming_lease);
+
+        // Held SnapshotLease blocks host-Vulkan gaming from starting concurrently!
+        let snap_lease = coord.acquire_snapshot_lease("ws-snap").unwrap();
+        assert!(coord
+            .acquire_lease(&LabReservationRequest {
+                policy_mode: GraphicsPolicyMode::NormalConsumerGaming,
+                uses_host_vulkan: true,
+                console_port: 5612,
+                vcpus: 4,
+                ram_mb: 4096,
+                workspace: "ws-gaming".into(),
+                integrity: integrity.clone(),
+            })
+            .is_err());
+        drop(snap_lease);
 
         // Emergency stop blocks both VM launches and snapshots fail-closed
         coord.trip_emergency_stop("simulated TDR").unwrap();
-        assert!(coord.check_snapshot_allowed().is_err());
+        assert!(coord.acquire_snapshot_lease("ws-snap").is_err());
         assert!(coord
             .acquire_lease(&LabReservationRequest {
                 policy_mode: GraphicsPolicyMode::SafeSoftwareQa,

@@ -28,14 +28,15 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-# Fail-closed machine-wide Aether Lab Coordinator safety pre-check
-$coordDir = if ($env:AETHERDROID_LAB_COORDINATOR_DIR) { $env:AETHERDROID_LAB_COORDINATOR_DIR } else { Join-Path $env:LOCALAPPDATA "AetherDroid\lab-coordinator" }
+# Fail-closed machine-wide Aether Lab Coordinator safety pre-check (non-overridable canonical path)
+$coordDir = Join-Path $env:ProgramData "AetherDroid\lab-coordinator"
+if (-not (Test-Path $coordDir)) { $coordDir = Join-Path $env:LOCALAPPDATA "AetherDroid\lab-coordinator" }
 $stopFlag = Join-Path $coordDir "emergency_stop.flag"
 if (Test-Path $stopFlag) {
     throw "Aether Lab Coordinator EMERGENCY STOP active ($stopFlag): $((Get-Content $stopFlag -Raw).Trim())"
 }
 if ($GraphicsPolicy -eq "single_hw" -and $env:AETHERDROID_ALLOW_HW_VULKAN -ne "1") {
-    throw "single_hw requires explicit AETHERDROID_ALLOW_HW_VULKAN=1; default automated QA must use safe_software_qa"
+    throw "single_hw requires exact AETHERDROID_ALLOW_HW_VULKAN=1; default automated QA must use safe_software_qa"
 }
 $qaStartTime = Get-Date
 
@@ -147,14 +148,28 @@ try {
 
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $startRes = Invoke-Api POST "/api/v1/instances/$instanceId/start" $null $apiToken
-    $vmPid = $startRes.pid
-    if ($GraphicsPolicy -eq "safe_software_qa" -and $vmPid) {
-        Start-Sleep -Seconds 3
-        $mods = (Get-Process -Id $vmPid -ErrorAction SilentlyContinue).Modules | Select-Object -ExpandProperty ModuleName
+    if ($GraphicsPolicy -eq "safe_software_qa") {
+        Start-Sleep -Seconds 4
+        $vmPid = $startRes.pid
+        if (-not $vmPid) {
+            $childVm = Get-CimInstance Win32_Process -Filter "ParentProcessId = $($daemonProc.Id) AND Name = 'aether-vm-x86_64.exe'" | Select-Object -First 1
+            if ($childVm) { $vmPid = $childVm.ProcessId }
+        }
+        if (-not $vmPid) {
+            throw "SAFETY VERIFICATION FAILED: could not resolve spawned aether-vm-x86_64.exe PID for module audit"
+        }
+        $vmProc = Get-Process -Id $vmPid -ErrorAction Stop
+        $mods = @($vmProc.Modules | Select-Object -ExpandProperty ModuleName)
+        if ($mods.Count -eq 0) {
+            throw "SAFETY VERIFICATION FAILED: loaded module list for pid=$vmPid was empty/unreadable"
+        }
         if ($mods -contains "amdvlk64.dll") {
             throw "SAFETY VIOLATION: SafeSoftwareQa VM pid=$vmPid loaded host amdvlk64.dll!"
         }
-        Write-Host "Software Vulkan isolation VERIFIED: pid=$vmPid has NO amdvlk64.dll loaded"
+        if (-not (($mods -contains "libvulkan_lvp.dll") -or ($mods -contains "vk_swiftshader.dll"))) {
+            throw "SAFETY VERIFICATION FAILED: neither libvulkan_lvp.dll nor vk_swiftshader.dll loaded in pid=$vmPid"
+        }
+        Write-Host "Software Vulkan isolation VERIFIED: pid=$vmPid has NO amdvlk64.dll and uses bundled software ICD"
     }
     $booted = $false
     for ($i = 0; $i -lt 90; $i++) {
@@ -260,7 +275,17 @@ print(f'PYTHON_SDK_OK: screen={scr["width"]}x{scr["height"]} transport={scr["tra
     if (-not $okNew.ok) { throw "Rotated agent token failed!" }
     Write-Host "Agent disable revocation + token rotation OK!"
 
-    Write-Host "=== ALL V0.9.0 LIVE E2E CHECKS PASSED ==="
+    # Mandatory post-run Windows GPU/Display driver TDR check BEFORE declaring pass (fail-closed)
+    $tdrEvents = Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = $qaStartTime } -ErrorAction Stop |
+        Where-Object { $_.ProviderName -match 'Display|amdwddmg|amdkmdag|DxgKrnl' -and $_.Id -in @(4101, 141, 117) }
+    $firstTdr = $tdrEvents | Select-Object -First 1
+    if ($firstTdr) {
+        New-Item -ItemType Directory -Force -Path $coordDir | Out-Null
+        Set-Content -Path $stopFlag -Value "emergency_stop_utc=$((Get-Date).ToUniversalTime().ToString('o'))`nreason=Display/TDR driver error detected during QA: $($firstTdr.ProviderName) id=$($firstTdr.Id)" -Encoding UTF8
+        throw "GPU DRIVER ERROR DETECTED ($($firstTdr.ProviderName) id=$($firstTdr.Id)): tripped emergency stop at $stopFlag"
+    }
+
+    Write-Host "=== ALL V0.9.0 LIVE E2E CHECKS PASSED (0 GPU TDR EVENTS) ==="
 }
 finally {
     if ($null -ne $instanceId -and $null -ne $daemonProc -and -not $daemonProc.HasExited) {
@@ -272,14 +297,5 @@ finally {
     }
     if ($null -ne $daemonProc -and -not $daemonProc.HasExited) {
         Stop-Process -Id $daemonProc.Id -Force -ErrorAction SilentlyContinue
-    }
-    # Post-run Windows GPU/Display driver TDR check: trip emergency_stop.flag fail-closed if seen
-    $tdr = Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = $qaStartTime } -ErrorAction SilentlyContinue |
-        Where-Object { $_.ProviderName -match 'Display|amdwddmg|amdkmdag|DxgKrnl' -and $_.Id -in @(4101, 141, 117) } |
-        Select-Object -First 1
-    if ($tdr) {
-        New-Item -ItemType Directory -Force -Path $coordDir | Out-Null
-        Set-Content -Path $stopFlag -Value "emergency_stop_utc=$((Get-Date).ToUniversalTime().ToString('o'))`nreason=Display/TDR driver error detected during QA: $($tdr.ProviderName) id=$($tdr.Id)" -Encoding UTF8
-        Write-Warning "GPU DRIVER ERROR DETECTED: tripped emergency stop at $stopFlag"
     }
 }
