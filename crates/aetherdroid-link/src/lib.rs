@@ -10,6 +10,7 @@
 //! - Adaptive streaming quality controller (1080p60 / 720p30 / 540p15).
 
 pub mod annexb;
+pub mod streaming;
 
 use chrono::{DateTime, Duration, Utc};
 use parking_lot::RwLock;
@@ -17,6 +18,8 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::time::{Duration as StdDuration, Instant};
+use streaming::{AdaptiveBitrateController, CongestionDecision, RelayAllowlist};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -175,6 +178,8 @@ pub struct AetherLinkService {
     seen_nonces: RwLock<HashSet<String>>,
     rate_windows: RwLock<HashMap<Uuid, VecDeque<DateTime<Utc>>>>,
     logs: RwLock<Vec<LinkAccessLog>>,
+    relay_allowlist: RwLock<RelayAllowlist>,
+    congestion_controllers: RwLock<HashMap<Uuid, AdaptiveBitrateController>>,
 }
 
 impl AetherLinkService {
@@ -186,7 +191,56 @@ impl AetherLinkService {
             seen_nonces: RwLock::new(HashSet::new()),
             rate_windows: RwLock::new(HashMap::new()),
             logs: RwLock::new(Vec::new()),
+            relay_allowlist: RwLock::new(RelayAllowlist::new(32, StdDuration::from_secs(600))),
+            congestion_controllers: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Register a host-advertised public literal IP relay (`ip:port` or `[ipv6]:port`).
+    /// Rejects non-public IPs and unresolved hostnames to prevent SSRF / DNS rebinding.
+    pub fn register_relay(&self, host_port: &str) -> bool {
+        let ok = self
+            .relay_allowlist
+            .write()
+            .register_advertised_relay(host_port, Instant::now());
+        if ok {
+            self.config.write().relay_url = Some(host_port.trim().to_string());
+        }
+        self.log(
+            None,
+            "register_relay",
+            ok,
+            if ok {
+                host_port
+            } else {
+                "rejected by anti-SSRF relay guard"
+            },
+        );
+        ok
+    }
+
+    pub fn is_authorized_relay(&self, host_port: &str) -> bool {
+        self.relay_allowlist
+            .write()
+            .is_authorized_relay(host_port, Instant::now())
+    }
+
+    pub fn active_relays(&self) -> Vec<String> {
+        self.relay_allowlist.write().list_active(Instant::now())
+    }
+
+    /// Update per-instance AIMD congestion controller with client RTT/loss telemetry.
+    pub fn record_stream_telemetry(
+        &self,
+        instance_id: Uuid,
+        rtt_ms: u32,
+        packet_loss: f32,
+    ) -> CongestionDecision {
+        let mut map = self.congestion_controllers.write();
+        let ctrl = map
+            .entry(instance_id)
+            .or_insert_with(|| AdaptiveBitrateController::new(8_000, 1_000, 16_000));
+        ctrl.on_loss_stats(rtt_ms, packet_loss, Instant::now())
     }
 
     pub fn config(&self) -> LinkConfig {
