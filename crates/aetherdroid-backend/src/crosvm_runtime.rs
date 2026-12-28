@@ -154,6 +154,7 @@ pub fn preflight_crosvm_launch(spec: &CrosvmLaunchSpec, _instance_id: &str) -> R
                 .to_string(),
         ));
     }
+    let coordinator = LabCoordinator::open_default()?;
     let status = coordinator.status()?;
     if status.emergency_stop_active
         || status.driver_hold_blocks_hw_qa
