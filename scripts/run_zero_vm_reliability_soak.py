@@ -95,7 +95,10 @@ def main() -> int:
                 lcode, lres = http_json(f"{base_url}/api/v1/instances", token=token)
                 assert lcode == 200, f"List failed: {lcode}"
                 items = lres if isinstance(lres, list) else lres.get("instances", [])
-                assert any(item.get("id") == inst_id for item in items), f"Created id {inst_id} missing from list"
+                assert any(
+                    item.get("id") == inst_id or item.get("config", {}).get("id") == inst_id
+                    for item in items
+                ), f"Created id {inst_id} missing from list"
 
             for inst_id in created_ids:
                 dcode, _ = http_json(
