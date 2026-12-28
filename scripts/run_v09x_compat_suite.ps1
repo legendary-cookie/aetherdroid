@@ -16,12 +16,24 @@ $tok = (Get-Content "$env:LOCALAPPDATA\aetherdroid\AetherDroid\data\api.token" -
 $hdr = @{ Authorization = "Bearer $tok" }
 
 # Authoritatively bind `$Serial` and `$TargetAdbPort` from daemon `InstanceView` response
-# (`config.id` / `config.network.adb_host_port`) so caller-supplied `$Serial` can never target
-# an unrelated emulator instance (R3-P1-02).
-$allInsts = @(Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances" -Headers $hdr -TimeoutSec 8)
-$targetInst = $allInsts | Where-Object { $_.config -and $_.config.id -eq $InstanceId } | Select-Object -First 1
-if (-not $targetInst -or -not $targetInst.config.network -or -not $targetInst.config.network.adb_host_port) {
-    throw "Instance $InstanceId not found in daemon configuration; refusing to target unverified serial '$Serial'."
+# (`config.id` / `config.network.adb_host_port`) by explicitly enumerating the REST JSON array
+# via `ForEach-Object` (avoiding PowerShell single-collection wrapping) and requiring EXACTLY 1 match (R3-P1-02).
+$rawInsts = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances" -Headers $hdr -TimeoutSec 8
+$allInsts = New-Object System.Collections.ArrayList
+foreach ($item in $rawInsts) {
+    if ($item -is [System.Collections.IEnumerable] -and -not ($item -is [string]) -and -not ($item -is [System.Collections.IDictionary])) {
+        foreach ($sub in $item) { [void]$allInsts.Add($sub) }
+    } elseif ($null -ne $item) {
+        [void]$allInsts.Add($item)
+    }
+}
+$matchingInsts = @($allInsts | Where-Object { $null -ne $_.config -and $_.config.id -eq $InstanceId })
+if ($matchingInsts.Count -ne 1) {
+    throw "Expected exactly 1 daemon instance matching $InstanceId (found $($matchingInsts.Count)); refusing to target unverified serial '$Serial'."
+}
+$targetInst = $matchingInsts[0]
+if (-not $targetInst.config.network -or -not $targetInst.config.network.adb_host_port) {
+    throw "Instance $InstanceId lacks network.adb_host_port in daemon configuration; refusing to target unverified serial '$Serial'."
 }
 $TargetAdbPort = [int]$targetInst.config.network.adb_host_port
 $DerivedSerial = "emulator-$TargetAdbPort"
