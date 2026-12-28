@@ -2,15 +2,16 @@
 """Independently reproducible DEF-RT-003 (native/3D) & DEF-RT-004 (pure noarch) compatibility
 regression harness governed strictly by the machine-wide Aether Lab Coordinator.
 
-Hardened against Codex Round 7 findings (R7-P1-05, R7-P1-06, R7-P2-05, R7-P2-06):
-- Exact verified daemon API contracts (`"graphics": "swift_shader"`, `{"graphics_policy": ...}`,
-  `InstanceView.metrics.state`) plus `--verify-contracts` zero-VM live contract self-test.
-- Fail-closed `aether-lab status --json` schema validation (no permissive missing-field defaults).
-- Exact launched `adb_serial` required (never falls back to `emulator-5554`).
-- Pinned expected APK SHA-256 prefixes verified on every corpus entry.
+Hardened against Codex Rounds 7 & 8 (R7-P1-05/06, R7-P2-05/06, R8-P1-02, R8-P2-03/04/06):
+- Structural zero-VM contract check (`--verify-contracts` ALWAYS exits before any VM launch and
+  sends `validate_only: true` on `/api/v1/lab/instances/{id}/start` so a VM can never spawn).
+- Strict `aether-lab status --json` schema validation including every nested `ObservedProcess`
+  record (`pid`, non-empty `name`, `memory_mb`, `start_time_unix`).
+- Full 64-character SHA-256 digest pinning on every corpus APK.
 - Unique per-invocation non-symlink temporary directory confined strictly inside `target/`.
-- Live run verifies install, launch, tap exit code, guest package survival (`pidof`), host VM
-  survival (`metrics.state == "running"`), Lab Coordinator software-isolation status, and uninstall.
+- Live run (only when invoked WITHOUT `--verify-contracts`/`--preflight-only` on an idle host)
+  verifies authoritative non-empty `adb_serial`, policy adoption via `/api/v1/lab/instances/{id}/adopt`,
+  APK install, launch, tap exit code, guest `pidof`, `metrics.state == "running"`, and uninstall.
 """
 from __future__ import annotations
 
@@ -40,12 +41,48 @@ APK_DIR = ROOT / "test-apks"
 OUT_JSON = ROOT / "benchmarks" / "v092_def_rt_003_004_regression.json"
 
 CORPUS = [
-    {"defect": "DEF-RT-003", "category": "native_3d", "apk": "MuPDF-Native.apk", "package": "com.artifex.mupdf.viewer.app", "expected_sha256_prefix": "18c1f0b47d89870d"},
-    {"defect": "DEF-RT-003", "category": "native_3d", "apk": "Luanti-Minetest-3D.apk", "package": "net.minetest.minetest", "expected_sha256_prefix": "6244e68e0d40caec"},
-    {"defect": "DEF-RT-003", "category": "native_3d", "apk": "Kodi-Media.apk", "package": "org.xbmc.kodi", "expected_sha256_prefix": "2ced80c56809f73a"},
-    {"defect": "DEF-RT-003", "category": "native_3d", "apk": "LibreOffice-Viewer.apk", "package": "org.documentfoundation.libreoffice", "expected_sha256_prefix": "17f989dca2296b72"},
-    {"defect": "DEF-RT-004", "category": "noarch_dex", "apk": "2048-OpenSource.apk", "package": "com.uberspot.a2048", "expected_sha256_prefix": "7c66ccdf3d1fb9fd"},
-    {"defect": "DEF-RT-004", "category": "noarch_dex", "apk": "AndorsTrail-RPG.apk", "package": "com.gpl.rpg.AndorsTrail", "expected_sha256_prefix": "a8c755d2851fb617"},
+    {
+        "defect": "DEF-RT-003",
+        "category": "native_3d",
+        "apk": "MuPDF-Native.apk",
+        "package": "com.artifex.mupdf.viewer.app",
+        "expected_sha256": "18c1f0b47d89870ddbf3b93d4f4d444e479c686377c696ef54dbe0e73a7b0a0e",
+    },
+    {
+        "defect": "DEF-RT-003",
+        "category": "native_3d",
+        "apk": "Luanti-Minetest-3D.apk",
+        "package": "net.minetest.minetest",
+        "expected_sha256": "6244e68e0d40caec7864b852aea1a15b8b43d650a6ea21d2e76b925b4d89dfac",
+    },
+    {
+        "defect": "DEF-RT-003",
+        "category": "native_3d",
+        "apk": "Kodi-Media.apk",
+        "package": "org.xbmc.kodi",
+        "expected_sha256": "2ced80c56809f73a21726cefc406233cc143566333cea6882af67576a0852407",
+    },
+    {
+        "defect": "DEF-RT-003",
+        "category": "native_3d",
+        "apk": "LibreOffice-Viewer.apk",
+        "package": "org.documentfoundation.libreoffice",
+        "expected_sha256": "17f989dca2296b7293829e37062a28ba84203fa1ad7d3ff8dee60b57d486434c",
+    },
+    {
+        "defect": "DEF-RT-004",
+        "category": "noarch_dex",
+        "apk": "2048-OpenSource.apk",
+        "package": "com.uberspot.a2048",
+        "expected_sha256": "7c66ccdf3d1fb9fd18d2a088f34bde4069c1107e4fc4b787b18012d7021df17f",
+    },
+    {
+        "defect": "DEF-RT-004",
+        "category": "noarch_dex",
+        "apk": "AndorsTrail-RPG.apk",
+        "package": "com.gpl.rpg.AndorsTrail",
+        "expected_sha256": "a8c755d2851fb617cd9b82d46864b1c75f9a4f443fa098a4b34124ae61577543",
+    },
 ]
 
 
@@ -113,7 +150,8 @@ def api(base: str, method: str, path: str, token: str | None = None, body: dict 
 
 
 def query_lab_status_strict() -> dict:
-    """Query `aether-lab status --json` and fail closed on missing/malformed safety fields (R7-P1-06)."""
+    """Query `aether-lab status --json` and fail closed on missing/malformed top-level OR nested
+    `ObservedProcess` fields (R7-P1-06 / R8-P2-03)."""
     p = subprocess.run([str(LAB_EXE), "status", "--json"], capture_output=True, text=True, timeout=20)
     if p.returncode != 0:
         raise RuntimeError(f"aether-lab status failed ({p.returncode}): {p.stderr.strip()}")
@@ -128,6 +166,20 @@ def query_lab_status_strict() -> dict:
     for key, typ in required_types.items():
         if key not in data or not isinstance(data[key], typ):
             raise RuntimeError(f"aether-lab status missing or malformed required safety field `{key}`")
+    for idx, proc in enumerate(data["active_gaming_processes"]):
+        if not isinstance(proc, dict):
+            raise RuntimeError(f"active_gaming_processes[{idx}] is not an object")
+        pid = proc.get("pid")
+        name = proc.get("name")
+        mem = proc.get("memory_mb")
+        start_ts = proc.get("start_time_unix")
+        if (
+            not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0
+            or not isinstance(name, str) or not name.strip()
+            or not isinstance(mem, int) or isinstance(mem, bool) or mem < 0
+            or not isinstance(start_ts, int) or isinstance(start_ts, bool) or start_ts < 0
+        ):
+            raise RuntimeError(f"active_gaming_processes[{idx}] failed ObservedProcess schema validation: {proc}")
     return data
 
 
@@ -136,8 +188,8 @@ def audit_apk_corpus() -> list[dict]:
     for entry in CORPUS:
         apk_path = APK_DIR / entry["apk"]
         present = apk_path.is_file() and not is_reparse_or_symlink(apk_path)
-        actual_prefix = sha256_file(apk_path)[:16] if present else None
-        expected_prefix = entry["expected_sha256_prefix"]
+        actual_sha256 = sha256_file(apk_path) if present else None
+        expected_sha256 = entry["expected_sha256"]
         items.append({
             "defect": entry["defect"],
             "category": entry["category"],
@@ -145,9 +197,9 @@ def audit_apk_corpus() -> list[dict]:
             "package": entry["package"],
             "present": present,
             "size_bytes": apk_path.stat().st_size if present else 0,
-            "expected_sha256_prefix": expected_prefix,
-            "sha256_prefix": actual_prefix,
-            "sha256_verified": present and actual_prefix == expected_prefix,
+            "expected_sha256": expected_sha256,
+            "sha256": actual_sha256,
+            "sha256_verified": present and actual_sha256 == expected_sha256,
         })
     return items
 
@@ -168,7 +220,9 @@ def build_create_instance_payload(policy: str) -> dict:
 
 
 def verify_daemon_contracts_zero_vm(policy: str) -> dict:
-    """Zero-VM live verification of the exact daemon API payloads used by this harness (R7-P1-05)."""
+    """Deterministic zero-VM verification of exact daemon API contracts (`R8-P1-02`).
+    Sends `validate_only: true` on `/api/v1/lab/instances/{id}/start`, which structurally cannot
+    launch any VM regardless of host gaming or safety-gate transitions."""
     tmp_dir = create_isolated_temp_dir("qa-compat-contract-")
     port = free_port()
     base = f"http://127.0.0.1:{port}"
@@ -202,16 +256,21 @@ def verify_daemon_contracts_zero_vm(policy: str) -> dict:
         metrics_state = view.get("metrics", {}).get("state") if isinstance(view, dict) else None
         view_ok = st_g == 200 and isinstance(metrics_state, str) and metrics_state.lower() == "stopped"
 
-        # Send exact start request ONLY when lab status guarantees fail-closed refusal (zero VM launched!)
-        st_lab = query_lab_status_strict()
-        lab_will_refuse = bool(st_lab["emergency_stop_active"] or st_lab["active_gaming_processes"])
-        start_contract_checked = False
-        start_http = None
-        if create_ok and lab_will_refuse:
-            st_s, _ = api(base, "POST", f"/api/v1/lab/instances/{inst_id}/start", tok, {"graphics_policy": policy})
-            start_http = st_s
-            # 423 Locked proves StartInstanceReq deserialized cleanly (not 400/422) AND hit Lab Coordinator fail-closed!
-            start_contract_checked = st_s == 423
+        # Deterministic validate_only=true probe: NEVER spawns a VM, ALWAYS checks StartInstanceReq
+        # deserialization, RBAC, policy validation, and Lab Coordinator gate!
+        st_s, b_s = api(
+            base,
+            "POST",
+            f"/api/v1/lab/instances/{inst_id}/start",
+            tok,
+            {"graphics_policy": policy, "validate_only": True},
+        ) if create_ok else (-1, "")
+        start_body = json.loads(b_s) if st_s in (200, 423) and b_s.strip().startswith("{") else {}
+        start_contract_ok = (
+            st_s in (200, 423)
+            and start_body.get("validated_only") is True
+            and start_body.get("vm_launched") is False
+        )
 
         return {
             "create_http": st_c,
@@ -219,9 +278,10 @@ def verify_daemon_contracts_zero_vm(policy: str) -> dict:
             "get_instance_http": st_g,
             "instance_view_metrics_state": metrics_state,
             "instance_view_shape_ok": view_ok,
-            "lab_start_contract_checked": start_contract_checked,
-            "lab_start_http_under_gaming_gate": start_http,
-            "passed": create_ok and view_ok and (start_contract_checked if lab_will_refuse else True),
+            "lab_start_validate_only_http": st_s,
+            "lab_start_validate_only_ok": start_contract_ok,
+            "vm_launched": False,
+            "passed": create_ok and view_ok and start_contract_ok,
         }
     finally:
         daemon.terminate()
@@ -236,8 +296,8 @@ def verify_daemon_contracts_zero_vm(policy: str) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description="DEF-RT-003 & DEF-RT-004 reproducible compatibility regression harness")
     parser.add_argument("--policy", default="safe_software_qa", choices=["safe_software_qa", "single_instance_hardware_test"])
-    parser.add_argument("--preflight-only", action="store_true", help="Verify Lab Coordinator gate, APK hashes, and daemon API contracts without launching any VM")
-    parser.add_argument("--verify-contracts", action="store_true", help="Also run zero-VM daemon API contract verification (R7-P1-05)")
+    parser.add_argument("--preflight-only", action="store_true", help="Verify Lab Coordinator gate, full 64-char APK hashes, and deterministic validate_only daemon contracts without launching any VM")
+    parser.add_argument("--verify-contracts", action="store_true", help="Run zero-VM deterministic daemon API contract + APK SHA-256 verification and exit (NEVER launches a VM)")
     args = parser.parse_args()
 
     assert LAB_EXE.is_file(), f"missing {LAB_EXE}"
@@ -246,13 +306,12 @@ def main() -> int:
     corpus_audit = audit_apk_corpus()
     all_apks_verified = all(c["sha256_verified"] for c in corpus_audit)
     lab_status = query_lab_status_strict()
-    active_games = [g.get("name", "unknown") for g in lab_status["active_gaming_processes"]]
+    active_games = [g["name"] for g in lab_status["active_gaming_processes"]]
     estop = lab_status["emergency_stop_active"]
     driver_hold = lab_status["driver_hold_blocks_hw_qa"]
 
-    contract_check = None
-    if args.verify_contracts or args.preflight_only:
-        contract_check = verify_daemon_contracts_zero_vm(args.policy)
+    zero_vm_mode = bool(args.verify_contracts or args.preflight_only)
+    contract_check = verify_daemon_contracts_zero_vm(args.policy) if zero_vm_mode else None
 
     report: dict = {
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
@@ -275,8 +334,10 @@ def main() -> int:
         "results": [],
     }
 
-    if args.preflight_only or estop or active_games or (args.policy != "safe_software_qa" and driver_hold):
+    if zero_vm_mode or estop or active_games or (args.policy != "safe_software_qa" and driver_hold):
         reasons = []
+        if args.verify_contracts:
+            reasons.append("verify_contracts_zero_vm_mode")
         if args.preflight_only:
             reasons.append("preflight_only_requested")
         if estop:
@@ -285,7 +346,7 @@ def main() -> int:
             reasons.append(f"active_host_gaming:{','.join(active_games)}")
         if args.policy != "safe_software_qa" and driver_hold:
             reasons.append("driver_health_hold_active")
-        report["status"] = "deferred_host_safety_gate"
+        report["status"] = "deferred_host_safety_gate" if (estop or active_games or (args.policy != "safe_software_qa" and driver_hold)) else "contracts_verified_zero_vm"
         report["defer_reasons"] = reasons
         OUT_JSON.parent.mkdir(parents=True, exist_ok=True)
         OUT_JSON.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
@@ -298,7 +359,7 @@ def main() -> int:
         OUT_JSON.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         return 2
 
-    # Idle non-gaming execution path: launch isolated VM strictly under Lab Coordinator & chosen policy.
+    # Idle non-gaming live execution path: launch isolated VM strictly under Lab Coordinator & chosen policy.
     tmp_dir = create_isolated_temp_dir("qa-compat-live-")
     port = free_port()
     base = f"http://127.0.0.1:{port}"
@@ -337,6 +398,12 @@ def main() -> int:
         adb_serial = start_info.get("adb_serial")
         if not isinstance(adb_serial, str) or not adb_serial.strip():
             raise RuntimeError(f"start response missing authoritative adb_serial: {start_info}")
+
+        # Verify committed policy/lease identity via /api/v1/lab/instances/{id}/adopt (R8-P2-06)
+        st_ad, b_ad = api(base, "POST", f"/api/v1/lab/instances/{inst_id}/adopt", tok, {"expected_policy": args.policy})
+        if st_ad != 200 or not json.loads(b_ad).get("adopted"):
+            raise RuntimeError(f"policy adoption check failed ({st_ad}): {b_ad[:200]}")
+        report["policy_adoption_verified"] = True
 
         booted = False
         for _ in range(90):

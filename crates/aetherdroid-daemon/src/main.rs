@@ -1527,6 +1527,11 @@ async fn clone_instance(
 struct StartInstanceReq {
     graphics_policy: Option<String>,
     hw_reservation_token: Option<Uuid>,
+    /// Deterministic zero-VM contract/preflight validation mode (`R8-P1-02`): validates payload
+    /// schema, RBAC, instance existence, policy parsing, and Lab Coordinator gate WITHOUT ever
+    /// spawning a VM process.
+    #[serde(default)]
+    validate_only: bool,
 }
 
 /// Resolve server-side effective policy for a start/restart request (P0-1 / NEW-P1-02):
@@ -1582,6 +1587,72 @@ async fn lab_start_instance_handler(
             )
         })?;
     let effective_policy = resolve_effective_start_policy(state.graphics_policy, Some(raw_policy))?;
+    if req.validate_only {
+        let inst_exists = state.instances.read().contains_key(&id);
+        if !inst_exists {
+            return Err((
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "instance not found" })),
+            ));
+        }
+        let coord_status = aetherdroid_lab::LabCoordinator::open_default()
+            .and_then(|c| c.status())
+            .map_err(|e| {
+                (
+                    StatusCode::LOCKED,
+                    Json(serde_json::json!({
+                        "validated_only": true,
+                        "vm_launched": false,
+                        "error": format!("Lab Coordinator unavailable (fail-closed): {e}")
+                    })),
+                )
+            })?;
+        if coord_status.emergency_stop_active {
+            return Err((
+                StatusCode::LOCKED,
+                Json(serde_json::json!({
+                    "validated_only": true,
+                    "vm_launched": false,
+                    "graphics_policy": effective_policy.as_str(),
+                    "error": "EMERGENCY_STOP active"
+                })),
+            ));
+        }
+        if !coord_status.active_gaming_processes.is_empty() {
+            return Err((
+                StatusCode::LOCKED,
+                Json(serde_json::json!({
+                    "validated_only": true,
+                    "vm_launched": false,
+                    "graphics_policy": effective_policy.as_str(),
+                    "error": "active user gaming process detected on host"
+                })),
+            ));
+        }
+        if effective_policy.uses_host_vulkan()
+            && (coord_status.driver_hold_blocks_hw_qa
+                || coord_status
+                    .state
+                    .driver_health_hold
+                    .runtime_device_loss_active)
+        {
+            return Err((
+                StatusCode::LOCKED,
+                Json(serde_json::json!({
+                    "validated_only": true,
+                    "vm_launched": false,
+                    "graphics_policy": effective_policy.as_str(),
+                    "error": "driver_health_hold / runtime device-loss interlock active"
+                })),
+            ));
+        }
+        return Ok(Json(serde_json::json!({
+            "validated_only": true,
+            "vm_launched": false,
+            "instance_id": id,
+            "graphics_policy": effective_policy.as_str(),
+        })));
+    }
     start_instance_with_policy(state, id, effective_policy, req.hw_reservation_token).await
 }
 

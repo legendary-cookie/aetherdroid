@@ -49,7 +49,8 @@ fn default_gpu_lifecycle_cooldown_ms() -> u64 {
 }
 
 /// Inspect VM stderr/stdout runtime logs for Vulkan, gfxstream, or DXGI device-loss signatures.
-/// Uses strict same-line and token-boundary matching to minimize false positives (`R7-P2-01`).
+/// Uses strict same-line and ASCII-token matching so benign success/nonfatal lines never trigger
+/// false positives (`R7-P2-01` / `R8-P2-01`).
 /// Returns a canonical machine-readable signature label when matched, or `None` on normal logs.
 pub fn detect_gpu_device_loss_signature(log_text: &str) -> Option<&'static str> {
     for raw_line in log_text.lines() {
@@ -69,27 +70,33 @@ pub fn detect_gpu_device_loss_signature(log_text: &str) -> Option<&'static str> 
         if line.contains("gfxstream") && line.contains("device lost") {
             return Some("gfxstream_device_lost");
         }
+        let has_fatal_token = line
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| tok == "fatal");
         if line.contains("vkqueuesubmit")
+            && !line.contains("vk_success")
+            && !line.contains("returned success")
             && (line.contains("vkqueuesubmit failed")
                 || line.contains("vkqueuesubmit error")
-                || line.contains("vkqueuesubmit returned")
-                || line.contains("vk_error_"))
+                || line.contains("vkqueuesubmit returned -")
+                || line.contains("vkqueuesubmit returned error")
+                || line.contains("vk_error_")
+                || has_fatal_token)
         {
             return Some("vkQueueSubmit_failure");
         }
         if line.contains("vkcreatedevice")
+            && !line.contains("vk_success")
+            && !line.contains("returned success")
             && (line.contains("vkcreatedevice failed")
                 || line.contains("vkcreatedevice error")
-                || line.contains("vkcreatedevice returned")
-                || line.contains("vk_error_"))
+                || line.contains("vkcreatedevice returned -")
+                || line.contains("vkcreatedevice returned error")
+                || line.contains("vk_error_")
+                || has_fatal_token)
         {
             return Some("vkCreateDevice_failure");
         }
-        let has_fatal_token = line.starts_with("fatal")
-            || line.contains(" fatal:")
-            || line.contains(" fatal ")
-            || line.contains("[fatal]")
-            || line.contains("fatal error");
         if has_fatal_token && line.contains("vulkan") {
             return Some("fatal_vulkan_error");
         }
@@ -613,6 +620,7 @@ pub struct VmLeaseGuard {
     pub owner_token: Uuid,
     pub graphics_plan: GraphicsLaunchPlan,
     hw_reservation_token: Option<Uuid>,
+    unresolved_device_loss_reason: Option<String>,
     released: bool,
 }
 
@@ -682,9 +690,23 @@ impl VmLeaseGuard {
         Ok(audit)
     }
 
+    /// Mark that a GPU device-loss event could not be durably persisted while handling VM exit
+    /// (`R8-P0-01`). Prevents ordinary `release()` AND ordinary `Drop` release from clearing this
+    /// lease; `Drop` instead enforces `CleanupRequired` + runtime interlock or writes a fail-closed
+    /// `EMERGENCY_STOP` sentinel if coordinator storage remains unavailable.
+    pub fn mark_unresolved_device_loss(&mut self, reason: String) {
+        self.unresolved_device_loss_reason = Some(reason);
+    }
+
     /// Explicitly release the VM lease ONLY after confirming the VM process has exited (or was never committed).
     /// Marks `released = true` ONLY AFTER persistence succeeds so failed releases never bypass `Drop` cleanup (P1-14).
     pub fn release(mut self) -> Result<()> {
+        if let Some(ref reason) = self.unresolved_device_loss_reason {
+            return Err(LabError::SafetyBlocked(format!(
+                "refusing ordinary release of lease {} with unresolved GPU device-loss incident: {reason}",
+                self.lease.lease_id
+            )));
+        }
         if !self.released {
             self.coordinator
                 .release_vm_lease(self.lease.lease_id, self.owner_token)?;
@@ -698,6 +720,17 @@ impl Drop for VmLeaseGuard {
     fn drop(&mut self) {
         if !self.released {
             self.released = true;
+            if let Some(reason) = self.unresolved_device_loss_reason.take() {
+                self.coordinator.retain_unresolved_device_loss_on_drop(
+                    self.lease.lease_id,
+                    self.owner_token,
+                    &self.lease.instance_id,
+                    self.lease.vm_pid.unwrap_or(0),
+                    self.lease.mode,
+                    &reason,
+                );
+                return;
+            }
             let _ = self
                 .coordinator
                 .release_or_mark_cleanup_on_drop(self.lease.lease_id, self.owner_token);
@@ -918,11 +951,18 @@ impl LabCoordinator {
         }
     }
 
-    /// Reap ONLY leases whose owner AND attached VM (if any) are BOTH `ConfirmedDead` (P1-13 / P1-14).
-    /// Uncertain/mismatched identities are NEVER silently reaped.
-    fn reconcile_dead_leases_locked(&self, state: &mut CoordinatorState) -> Vec<Uuid> {
+    /// Reap ONLY non-`CleanupRequired` leases whose owner AND attached VM (if any) are BOTH
+    /// `ConfirmedDead` (P1-13 / P1-14 / R8-P0-01). Uncertain/mismatched identities and
+    /// `CleanupRequired` safety-retained leases are NEVER silently reaped.
+    /// Returns `true` if ANY state mutation occurred (VM lease, snapshot op, HW reservation, or window, R8-P1-03).
+    fn reconcile_dead_leases_locked(&self, state: &mut CoordinatorState) -> bool {
+        let mut mutated = false;
         let mut expired = Vec::new();
         for (&id, lease) in &state.vm_leases {
+            // Never silently reap a CleanupRequired lease (R8-P0-01): operator action is required.
+            if lease.phase == VmLeasePhase::CleanupRequired {
+                continue;
+            }
             let owner_state = query_process_liveness(
                 lease.owner_pid,
                 lease.owner_creation_filetime,
@@ -944,6 +984,7 @@ impl LabCoordinator {
             }
         }
         for id in &expired {
+            mutated = true;
             if let Some(removed) = state.vm_leases.remove(id) {
                 if removed.uses_host_gpu && removed.phase != VmLeasePhase::Pending {
                     state.last_gpu_lifecycle_utc = Some(Utc::now().to_rfc3339());
@@ -966,6 +1007,7 @@ impl LabCoordinator {
             .map(|(&id, _)| id)
             .collect();
         for id in dead_snaps {
+            mutated = true;
             if let Some(removed_snap) = state.active_snapshot_ops.remove(&id) {
                 if removed_snap.policy_mode.uses_host_vulkan() {
                     state.last_gpu_lifecycle_utc = Some(Utc::now().to_rfc3339());
@@ -989,6 +1031,7 @@ impl LabCoordinator {
             .map(|(k, _)| k.clone())
             .collect();
         for k in dead_hw {
+            mutated = true;
             state.hardware_reservations.remove(&k);
             self.append_session_event(
                 "reap_expired_hw_reservation",
@@ -1001,9 +1044,23 @@ impl LabCoordinator {
             .as_ref()
             .is_some_and(|w| !w.is_valid_now())
         {
+            mutated = true;
             state.hw_approval_window = None;
         }
-        expired
+        mutated
+    }
+
+    /// Reconcile dead leases/snapshots/reservations/windows and durably persist state immediately
+    /// whenever ANY entry was reaped, independent of subsequent gate failures (R8-P1-03).
+    fn reconcile_and_persist_dead_leases_locked(
+        &self,
+        state: &mut CoordinatorState,
+    ) -> Result<bool> {
+        let mutated = self.reconcile_dead_leases_locked(state);
+        if mutated {
+            self.save_state_locked(state)?;
+        }
+        Ok(mutated)
     }
 
     /// Inspect full machine-wide status.
@@ -1011,8 +1068,8 @@ impl LabCoordinator {
         fs::create_dir_all(&self.root_dir)?;
         let _lock = ExclusiveFileLock::acquire(&self.lock_path(), LOCK_TIMEOUT)?;
         let mut state = self.load_state_locked()?;
-        let reaped = self.reconcile_dead_leases_locked(&mut state);
-        if !reaped.is_empty() || !self.state_path().exists() {
+        let mutated = self.reconcile_and_persist_dead_leases_locked(&mut state)?;
+        if !mutated && !self.state_path().exists() {
             self.save_state_locked(&mut state)?;
         }
         let sentinels = self.active_sentinel_files()?;
@@ -1215,7 +1272,7 @@ impl LabCoordinator {
         fs::create_dir_all(&self.root_dir)?;
         let _lock = ExclusiveFileLock::acquire(&self.lock_path(), LOCK_TIMEOUT)?;
         let mut state = self.load_state_locked()?;
-        self.reconcile_dead_leases_locked(&mut state);
+        self.reconcile_and_persist_dead_leases_locked(&mut state)?;
         self.check_emergency_stop_locked(&state)?;
 
         #[cfg(test)]
@@ -1571,7 +1628,7 @@ impl LabCoordinator {
         fs::create_dir_all(&self.root_dir)?;
         let _lock = ExclusiveFileLock::acquire(&self.lock_path(), LOCK_TIMEOUT)?;
         let mut state = self.load_state_locked()?;
-        self.reconcile_dead_leases_locked(&mut state);
+        self.reconcile_and_persist_dead_leases_locked(&mut state)?;
         self.check_emergency_stop_locked(&state)?;
 
         if let Some(existing) = state.hardware_reservations.get(&key) {
@@ -1699,7 +1756,7 @@ impl LabCoordinator {
         fs::create_dir_all(&self.root_dir)?;
         let _lock = ExclusiveFileLock::acquire(&self.lock_path(), LOCK_TIMEOUT)?;
         let mut state = self.load_state_locked()?;
-        self.reconcile_dead_leases_locked(&mut state);
+        self.reconcile_and_persist_dead_leases_locked(&mut state)?;
         self.check_emergency_stop_locked(&state)?;
 
         let res = state.hardware_reservations.get(&key).ok_or_else(|| {
@@ -1802,7 +1859,7 @@ impl LabCoordinator {
         fs::create_dir_all(&self.root_dir)?;
         let lock = ExclusiveFileLock::acquire(&self.lock_path(), LOCK_TIMEOUT)?;
         let mut state = self.load_state_locked()?;
-        self.reconcile_dead_leases_locked(&mut state);
+        self.reconcile_and_persist_dead_leases_locked(&mut state)?;
         self.check_emergency_stop_locked(&state)?;
         if let Some(res) = state.hardware_reservations.get(PRIMARY_GPU_RESOURCE) {
             return Err(LabError::ReservationConflict(format!(
@@ -1990,7 +2047,7 @@ impl LabCoordinator {
         fs::create_dir_all(&self.root_dir)?;
         let _lock = ExclusiveFileLock::acquire(&self.lock_path(), LOCK_TIMEOUT)?;
         let mut state = self.load_state_locked()?;
-        self.reconcile_dead_leases_locked(&mut state);
+        self.reconcile_and_persist_dead_leases_locked(&mut state)?;
         self.check_emergency_stop_locked(&state)?;
 
         #[cfg(test)]
@@ -2531,7 +2588,7 @@ impl LabCoordinator {
         fs::create_dir_all(&self.root_dir)?;
         let _lock = ExclusiveFileLock::acquire(&self.lock_path(), LOCK_TIMEOUT)?;
         let mut state = self.load_state_locked()?;
-        self.reconcile_dead_leases_locked(&mut state);
+        self.reconcile_and_persist_dead_leases_locked(&mut state)?;
 
         // 1. Validate runtime & backend integrity (P1-5 / P1-6)
         let manifest = self.load_manifest()?;
@@ -2836,6 +2893,7 @@ impl LabCoordinator {
             owner_token,
             graphics_plan: plan,
             hw_reservation_token: req.hw_reservation_token,
+            unresolved_device_loss_reason: None,
             released: false,
         })
     }
@@ -2906,7 +2964,7 @@ impl LabCoordinator {
         fs::create_dir_all(&self.root_dir)?;
         let _lock = ExclusiveFileLock::acquire(&self.lock_path(), LOCK_TIMEOUT)?;
         let mut state = self.load_state_locked()?;
-        self.reconcile_dead_leases_locked(&mut state);
+        self.reconcile_and_persist_dead_leases_locked(&mut state)?;
 
         let lease_snapshot = state
             .vm_leases
@@ -3162,6 +3220,99 @@ impl LabCoordinator {
         self.save_state_locked(&mut state)?;
         self.append_session_event("release_vm", serde_json::json!({ "lease_id": lease_id }));
         Ok(true)
+    }
+
+    /// Fail-closed handler invoked by `VmLeaseGuard::drop` when an unresolved GPU device-loss
+    /// incident could not be recorded earlier (`R8-P0-01`). NEVER performs ordinary lease release:
+    /// attempts to mark the lease `CleanupRequired` AND arm `runtime_device_loss_active = true`;
+    /// if coordinator state remains inaccessible/corrupted, writes durable `EMERGENCY_STOP` sentinel
+    /// files directly so recovery of `state.json` still fails closed until operator inspection.
+    fn retain_unresolved_device_loss_on_drop(
+        &self,
+        lease_id: Uuid,
+        owner_token: Uuid,
+        instance_id: &str,
+        vm_pid: u32,
+        mode: GraphicsPolicyMode,
+        reason: &str,
+    ) {
+        let token_hash = sha256_bytes_hex(owner_token.as_bytes());
+        let persist_attempt = (|| -> Result<()> {
+            fs::create_dir_all(&self.root_dir)?;
+            let _lock = ExclusiveFileLock::acquire(&self.lock_path(), LOCK_TIMEOUT)?;
+            let mut state = self.load_state_locked()?;
+            let now = Utc::now().to_rfc3339();
+            if let Some(lease) = state.vm_leases.get_mut(&lease_id) {
+                if lease.owner_token_sha256 == token_hash {
+                    let has_full_vm_ident = lease.vm_pid.is_some_and(|p| p > 0)
+                        && lease.vm_creation_filetime.is_some_and(|ft| ft > 0)
+                        && lease
+                            .vm_image_path
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty());
+                    if has_full_vm_ident {
+                        lease.phase = VmLeasePhase::CleanupRequired;
+                    }
+                }
+            }
+            let detail = format!(
+                "Unresolved GPU device-loss incident retained on guard drop (instance={instance_id}, pid={vm_pid}, mode={}): {reason}",
+                mode.as_str()
+            );
+            state.driver_health_hold.active = true;
+            state.driver_health_hold.runtime_device_loss_active = true;
+            state.driver_health_hold.runtime_device_loss_count = state
+                .driver_health_hold
+                .runtime_device_loss_count
+                .saturating_add(1);
+            state.driver_health_hold.runtime_device_loss_utc = Some(now.clone());
+            state.driver_health_hold.runtime_device_loss_reason = Some(detail.clone());
+            state.driver_health_hold.events_detected =
+                state.driver_health_hold.events_detected.saturating_add(1);
+            state.driver_health_hold.latest_event_utc = Some(now.clone());
+            state.driver_health_hold.acknowledged_event_utc = None;
+            state.driver_health_hold.acknowledged_until_utc = None;
+            state.driver_health_hold.reason = Some(detail);
+            state.last_gpu_lifecycle_utc = Some(now);
+            self.save_state_locked(&mut state)?;
+            self.append_session_event(
+                "unresolved_gpu_device_loss_retained",
+                serde_json::json!({
+                    "lease_id": lease_id,
+                    "instance_id": instance_id,
+                    "vm_pid": vm_pid,
+                    "reason": reason,
+                }),
+            );
+            Ok(())
+        })();
+
+        if let Err(e) = persist_attempt {
+            // Coordinator storage still unavailable/corrupted: write fail-closed EMERGENCY_STOP sentinel files
+            // directly so recovering state.json CANNOT silently admit hardware launches (R8-P0-01).
+            let now = Utc::now().to_rfc3339();
+            let body = format!(
+                "reason=unresolved GPU device-loss retention failed ({e}): {reason}\ntriggered_by=aetherdroid-lab-drop-failsafe\nlease_id={lease_id}\ninstance_id={instance_id}\nutc={now}\n"
+            );
+            let _ = fs::create_dir_all(&self.root_dir);
+            let _ = fs::write(self.root_dir.join("EMERGENCY_STOP"), &body);
+            if self.check_global_sentinels {
+                if let Ok(prog) = resolve_windows_program_data_dir() {
+                    let p = prog.join("aetherdroid").join("EMERGENCY_STOP");
+                    if let Some(parent) = p.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    let _ = fs::write(p, &body);
+                }
+                if let Ok(local) = resolve_windows_local_app_data_dir() {
+                    let p = local.join("aetherdroid").join("EMERGENCY_STOP");
+                    if let Some(parent) = p.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    let _ = fs::write(p, &body);
+                }
+            }
+        }
     }
 
     /// Called by `VmLeaseGuard::drop`: releases if dead/pending, otherwise marks `CleanupRequired`
@@ -4386,9 +4537,21 @@ mod tests {
             detect_gpu_device_loss_signature("Normal boot completed: boot_completed=1"),
             None
         );
-        // R7-P2-01 false-positive resistance checks:
+        // R7-P2-01 / R8-P2-01 false-positive resistance checks:
         assert_eq!(
             detect_gpu_device_loss_signature("info: nonfatal vulkan extension skipped"),
+            None
+        );
+        assert_eq!(
+            detect_gpu_device_loss_signature("nonfatal error initializing Vulkan diagnostics"),
+            None
+        );
+        assert_eq!(
+            detect_gpu_device_loss_signature("vkQueueSubmit returned VK_SUCCESS"),
+            None
+        );
+        assert_eq!(
+            detect_gpu_device_loss_signature("vkCreateDevice returned success"),
             None
         );
         assert_eq!(
@@ -4593,7 +4756,8 @@ mod tests {
         };
         assert!(st_bad.validate_invariants().is_err());
 
-        // R7-P2-03: Legacy schema-v2 JSON missing new fields deserializes cleanly with defaults!
+        // R7-P2-03 / R8-P2-02: Legacy schema-v2 JSON missing new fields deserializes cleanly AND
+        // survives a full serialize -> deserialize round trip with invariants intact!
         let legacy_json = serde_json::json!({
             "schema_version": 2,
             "updated_utc": Utc::now().to_rfc3339(),
@@ -4616,5 +4780,165 @@ mod tests {
         );
         assert!(!parsed.driver_health_hold.runtime_device_loss_active);
         assert!(parsed.validate_invariants().is_ok());
+        let roundtrip_str = serde_json::to_string(&parsed).unwrap();
+        let reloaded: CoordinatorState = serde_json::from_str(&roundtrip_str).unwrap();
+        assert_eq!(
+            reloaded.gpu_lifecycle_cooldown_ms,
+            DEFAULT_GPU_LIFECYCLE_COOLDOWN_MS
+        );
+        assert!(!reloaded.driver_health_hold.runtime_device_loss_active);
+        assert_eq!(reloaded.last_gpu_lifecycle_utc, None);
+        assert!(reloaded.validate_invariants().is_ok());
+    }
+
+    #[test]
+    fn unresolved_device_loss_guard_drop_survives_storage_failure_and_recovery_and_dead_snapshot_reap_persists(
+    ) {
+        let tmp = TempDir::new().unwrap();
+        let rt = tmp.path().join("rt");
+        make_fake_runtime(&rt);
+        let coord_dir = tmp.path().join("coord");
+        let coord = LabCoordinator::open_isolated(coord_dir.clone());
+
+        coord
+            .grant_hw_approval_window(
+                GraphicsPolicyMode::SingleInstanceHardwareTest,
+                1,
+                30,
+                "user",
+                "r8-p0-01 test",
+                false,
+            )
+            .unwrap();
+        let hw_probe = SyntheticHostProbe {
+            hw_vulkan_env_approved: true,
+            ..Default::default()
+        };
+        let hw_req = base_req(
+            &rt,
+            GraphicsPolicyMode::SingleInstanceHardwareTest,
+            hw_probe,
+        );
+
+        // Case A (R8-P0-01): Coordinator state.json is corrupted during drop -> Drop writes
+        // EMERGENCY_STOP sentinel -> even after state.json is restored to clean default, HW admission
+        // remains strictly blocked!
+        let mut guard = coord.preflight_and_acquire_vm(&hw_req).unwrap();
+        let clean_backup = fs::read_to_string(coord_dir.join("state.json")).unwrap();
+        fs::write(coord_dir.join("state.json"), "{corrupt-during-exit").unwrap();
+        guard.mark_unresolved_device_loss("VK_ERROR_DEVICE_LOST persist failed".into());
+        drop(guard);
+        assert!(
+            coord_dir.join("EMERGENCY_STOP").is_file(),
+            "Drop must write fail-closed EMERGENCY_STOP sentinel when state.json is unreadable"
+        );
+        // Simulate coordinator state.json recovery without clearing incident:
+        fs::write(coord_dir.join("state.json"), &clean_backup).unwrap();
+        assert!(matches!(
+            coord.preflight_and_acquire_vm(&hw_req).err().unwrap(),
+            LabError::EmergencyStop(_)
+        ));
+        coord.clear_emergency_stop("user").unwrap();
+        // Clean the previous pending lease left in restored backup before Case B
+        let mut st_clean = coord.status().unwrap().state;
+        st_clean.vm_leases.clear();
+        st_clean.last_gpu_lifecycle_utc = None;
+        atomic_write_json(&coord_dir.join("state.json"), &st_clean).unwrap();
+
+        // Case B (R8-P0-01): Committed HW VM lease where coordinator recovers BEFORE guard drop ->
+        // Drop MUST NOT perform ordinary release; it marks lease CleanupRequired + arms
+        // runtime_device_loss_active, AND dead-lease reconciliation does not erase CleanupRequired.
+        let mut guard2 = coord.preflight_and_acquire_vm(&hw_req).unwrap();
+        let owner_pid = std::process::id();
+        let hooks2 = CommitTestHooks {
+            vm_ident: crate::win_probe::WinProcessIdentity {
+                pid: 4_194_111, // confirmed-dead nonexistent PID
+                creation_filetime: guard2.lease.owner_creation_filetime.saturating_add(10),
+                image_path: r"C:\aether\aether-vm-x86_64.exe".into(),
+                executable_name: "aether-vm-x86_64.exe".into(),
+            },
+            actual_parent_pid: owner_pid,
+            synthetic_probe: Some(SyntheticHostProbe {
+                hw_vulkan_env_approved: true,
+                ..Default::default()
+            }),
+            resume_result: Some(Ok(())),
+        };
+        guard2.lease = coord
+            .commit_attach_and_resume_vm_pid_inner(
+                guard2.lease.lease_id,
+                guard2.owner_token,
+                4_194_111,
+                None,
+                true,
+                Some(hooks2),
+            )
+            .unwrap();
+        guard2.mark_unresolved_device_loss("VK_ERROR_DEVICE_LOST".into());
+        drop(guard2);
+        let st_after = coord.status().unwrap().state;
+        assert!(st_after.driver_health_hold.runtime_device_loss_active);
+        assert_eq!(st_after.vm_leases.len(), 1);
+        assert_eq!(
+            st_after.vm_leases.values().next().unwrap().phase,
+            VmLeasePhase::CleanupRequired
+        );
+        assert!(matches!(
+            coord.preflight_and_acquire_vm(&hw_req).err().unwrap(),
+            LabError::SafetyBlocked(_)
+        ));
+
+        // Case C (R8-P1-03): Snapshot-only dead-owner reap MUST persist state.json & cooldown timestamp
+        // so reloading coordinator observes empty active_snapshot_ops, and once cooldown expires, HW admission succeeds.
+        let coord2_dir = tmp.path().join("coord-snap-reap");
+        let coord2 = LabCoordinator::open_isolated(coord2_dir.clone());
+        coord2
+            .grant_hw_approval_window(
+                GraphicsPolicyMode::SingleInstanceHardwareTest,
+                1,
+                30,
+                "user",
+                "r8-p1-03 test",
+                true,
+            )
+            .unwrap();
+        let mut st_snap = coord2.status().unwrap().state;
+        let dead_op_id = Uuid::new_v4();
+        st_snap.active_snapshot_ops.insert(
+            dead_op_id,
+            SnapshotOperationLease {
+                op_id: dead_op_id,
+                owner_token_sha256: "b".repeat(64),
+                agent_id: "dead-agent".into(),
+                instance_id: "inst-snap".into(),
+                policy_mode: GraphicsPolicyMode::SingleInstanceHardwareTest,
+                operation: "offline_snapshot".into(),
+                qemu_img_sha256: "0".repeat(64),
+                owner_pid: 4_194_000, // nonexistent dead PID
+                owner_creation_filetime: 12345,
+                owner_image_path: r"C:\nonexistent\dead.exe".into(),
+                created_utc: Utc::now().to_rfc3339(),
+            },
+        );
+        atomic_write_json(&coord2_dir.join("state.json"), &st_snap).unwrap();
+
+        // First admission hits cooldown (reap persisted!) instead of leaving dead_op_id on disk:
+        let err = coord2.preflight_and_acquire_vm(&hw_req).err().unwrap();
+        assert!(matches!(err, LabError::ReservationConflict(_)));
+        let persisted_raw = fs::read_to_string(coord2_dir.join("state.json")).unwrap();
+        let persisted_st: CoordinatorState = serde_json::from_str(&persisted_raw).unwrap();
+        assert!(
+            persisted_st.active_snapshot_ops.is_empty(),
+            "dead snapshot MUST be removed from persisted state.json even when cooldown rejects launch"
+        );
+        assert!(persisted_st.last_gpu_lifecycle_utc.is_some());
+
+        // Backdate persisted last_gpu_lifecycle_utc past 3000 ms cooldown -> HW admission now succeeds!
+        let mut st_aged = persisted_st;
+        st_aged.last_gpu_lifecycle_utc =
+            Some((Utc::now() - ChronoDuration::seconds(10)).to_rfc3339());
+        atomic_write_json(&coord2_dir.join("state.json"), &st_aged).unwrap();
+        let ok_guard = coord2.preflight_and_acquire_vm(&hw_req).unwrap();
+        ok_guard.release().unwrap();
     }
 }

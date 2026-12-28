@@ -1,9 +1,9 @@
 {
-  "timestamp_utc": "2026-12-28T13:11:08.588824+00:00",
+  "timestamp_utc": "2026-12-28T13:23:06.605602+00:00",
   "policy_requested": "safe_software_qa",
   "binaries": {
-    "aether-lab.exe": "eacfc4763a438549",
-    "aetherdroidd.exe": "5eec99e52426950c"
+    "aether-lab.exe": "221897472263f644",
+    "aetherdroidd.exe": "2ec3322227b592ed"
   },
   "lab_gate": {
     "emergency_stop_active": false,
@@ -20,8 +20,8 @@
       "package": "com.artifex.mupdf.viewer.app",
       "present": true,
       "size_bytes": 17128961,
-      "expected_sha256_prefix": "18c1f0b47d89870d",
-      "sha256_prefix": "18c1f0b47d89870d",
+      "expected_sha256": "18c1f0b47d89870ddbf3b93d4f4d444e479c686377c696ef54dbe0e73a7b0a0e",
+      "sha256": "18c1f0b47d89870ddbf3b93d4f4d444e479c686377c696ef54dbe0e73a7b0a0e",
       "sha256_verified": true
     },
     {
@@ -31,8 +31,8 @@
       "package": "net.minetest.minetest",
       "present": true,
       "size_bytes": 43564723,
-      "expected_sha256_prefix": "6244e68e0d40caec",
-      "sha256_prefix": "6244e68e0d40caec",
+      "expected_sha256": "6244e68e0d40caec7864b852aea1a15b8b43d650a6ea21d2e76b925b4d89dfac",
+      "sha256": "6244e68e0d40caec7864b852aea1a15b8b43d650a6ea21d2e76b925b4d89dfac",
       "sha256_verified": true
     },
     {
@@ -42,8 +42,8 @@
       "package": "org.xbmc.kodi",
       "present": true,
       "size_bytes": 181782325,
-      "expected_sha256_prefix": "2ced80c56809f73a",
-      "sha256_prefix": "2ced80c56809f73a",
+      "expected_sha256": "2ced80c56809f73a21726cefc406233cc143566333cea6882af67576a0852407",
+      "sha256": "2ced80c56809f73a21726cefc406233cc143566333cea6882af67576a0852407",
       "sha256_verified": true
     },
     {
@@ -53,8 +53,8 @@
       "package": "org.documentfoundation.libreoffice",
       "present": true,
       "size_bytes": 90852479,
-      "expected_sha256_prefix": "17f989dca2296b72",
-      "sha256_prefix": "17f989dca2296b72",
+      "expected_sha256": "17f989dca2296b7293829e37062a28ba84203fa1ad7d3ff8dee60b57d486434c",
+      "sha256": "17f989dca2296b7293829e37062a28ba84203fa1ad7d3ff8dee60b57d486434c",
       "sha256_verified": true
     },
     {
@@ -64,8 +64,8 @@
       "package": "com.uberspot.a2048",
       "present": true,
       "size_bytes": 878975,
-      "expected_sha256_prefix": "7c66ccdf3d1fb9fd",
-      "sha256_prefix": "7c66ccdf3d1fb9fd",
+      "expected_sha256": "7c66ccdf3d1fb9fd18d2a088f34bde4069c1107e4fc4b787b18012d7021df17f",
+      "sha256": "7c66ccdf3d1fb9fd18d2a088f34bde4069c1107e4fc4b787b18012d7021df17f",
       "sha256_verified": true
     },
     {
@@ -75,8 +75,8 @@
       "package": "com.gpl.rpg.AndorsTrail",
       "present": true,
       "size_bytes": 115260092,
-      "expected_sha256_prefix": "a8c755d2851fb617",
-      "sha256_prefix": "a8c755d2851fb617",
+      "expected_sha256": "a8c755d2851fb617cd9b82d46864b1c75f9a4f443fa098a4b34124ae61577543",
+      "sha256": "a8c755d2851fb617cd9b82d46864b1c75f9a4f443fa098a4b34124ae61577543",
       "sha256_verified": true
     }
   ],
@@ -88,14 +88,16 @@
     "get_instance_http": 200,
     "instance_view_metrics_state": "stopped",
     "instance_view_shape_ok": true,
-    "lab_start_contract_checked": true,
-    "lab_start_http_under_gaming_gate": 423,
+    "lab_start_validate_only_http": 423,
+    "lab_start_validate_only_ok": true,
+    "vm_launched": false,
     "passed": true
   },
   "vm_launched": false,
   "status": "deferred_host_safety_gate",
   "results": [],
   "defer_reasons": [
+    "verify_contracts_zero_vm_mode",
     "active_host_gaming:RobloxPlayerBeta.exe"
   ]
 }

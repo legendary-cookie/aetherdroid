@@ -1635,6 +1635,8 @@ pub struct RunningAetherInstance {
     pub last_stop_outcome: QuickbootStopOutcome,
     exited_status: Option<std::process::ExitStatus>,
     device_loss_reported: bool,
+    quickboot_finalized: bool,
+    exit_finalized: bool,
 }
 
 /// Inspect the trailing 256 KiB of a VM runtime log for Vulkan/DXGI/gfxstream device-loss signatures.
@@ -2302,6 +2304,8 @@ impl RunningAetherInstance {
             last_stop_outcome: QuickbootStopOutcome::ColdShutdown,
             exited_status: None,
             device_loss_reported: false,
+            quickboot_finalized: false,
+            exit_finalized: false,
         })
     }
 
@@ -2399,33 +2403,44 @@ impl RunningAetherInstance {
         Ok(None)
     }
 
-    /// Centralized confirmed-exit cleanup across ALL exit paths (`stop`, emergency Quickboot stop,
-    /// reconciliation, adoption-time cleanup, and `Drop`, R7-P1-02 / R7-P1-03 / R7-P0-02).
-    /// Invalidates Quickboot whenever device loss is detected or coordinator persistence fails,
-    /// and withholds lease release on coordinator persistence failure (failing closed).
+    /// Centralized, idempotent confirmed-exit cleanup across ALL exit paths (`stop`, emergency Quickboot stop,
+    /// reconciliation, adoption-time cleanup, and `Drop`, R7-P1-02 / R7-P1-03 / R7-P0-02 / R8-P0-01 / R8-P1-01).
+    /// - Preserves completed outcomes: subsequent `Drop` after a completed graceful stop NEVER re-runs
+    ///   Quickboot invalidation or reclassifies intentional stops (`R8-P1-01`).
+    /// - On coordinator device-loss persistence failure: marks `lease_guard` with `mark_unresolved_device_loss`
+    ///   so neither `release()` nor `Drop` can ever silently clear the lease (`R8-P0-01`).
     fn finalize_confirmed_exit(
         &mut self,
         exit_status: Option<std::process::ExitStatus>,
         graceful_requested: bool,
         unexpected_pre_stop: bool,
     ) -> Result<Option<String>> {
+        if self.exit_finalized {
+            return Ok(None);
+        }
         crate::grpc::cleanup_emulator_discovery_file(self.pid());
         self.watchdog_stop.store(true, Ordering::SeqCst);
 
         let dl_res = self.report_gpu_device_loss_if_needed(exit_status, unexpected_pre_stop);
         let effective_graceful = graceful_requested && matches!(&dl_res, Ok(None));
 
-        let qb_res = finalize_quickboot_on_stop(
-            &self.avd_dir,
-            &self.log_path,
-            self.quickboot_fingerprint.as_deref(),
-            self.pre_launch_snapshot_pb_sha256.as_deref(),
-            exit_status,
-            effective_graceful,
-        );
-        if let Ok(outcome) = qb_res {
-            self.last_stop_outcome = outcome;
-        }
+        let qb_res = if self.quickboot_finalized {
+            Ok(self.last_stop_outcome)
+        } else {
+            let res = finalize_quickboot_on_stop(
+                &self.avd_dir,
+                &self.log_path,
+                self.quickboot_fingerprint.as_deref(),
+                self.pre_launch_snapshot_pb_sha256.as_deref(),
+                exit_status,
+                effective_graceful,
+            );
+            if let Ok(outcome) = res {
+                self.last_stop_outcome = outcome;
+                self.quickboot_finalized = true;
+            }
+            res
+        };
 
         match dl_res {
             Ok(sig) => {
@@ -2433,15 +2448,20 @@ impl RunningAetherInstance {
                     g.release()?;
                 }
                 qb_res?;
+                self.exit_finalized = true;
                 Ok(sig)
             }
             Err(dl_err) => {
-                // Fail closed: do NOT release lease silently when device-loss hold could not be persisted (R7-P0-02).
+                // Fail closed (R8-P0-01): mark lease_guard with unresolved device-loss so Drop will
+                // enforce CleanupRequired + interlock / EMERGENCY_STOP sentinel instead of ordinary release!
+                if let Some(ref mut g) = self.lease_guard {
+                    g.mark_unresolved_device_loss(dl_err.clone());
+                }
                 tracing::error!(
                     instance_id = %self.instance_id,
                     vm_pid = self.pid(),
                     error = %dl_err,
-                    "CRITICAL: failed persisting GPU device-loss interlock; retaining blocking safety state"
+                    "CRITICAL: failed persisting GPU device-loss interlock; marked lease guard unresolved fail-closed"
                 );
                 Err(BackendError::Unavailable(dl_err))
             }
@@ -2596,8 +2616,11 @@ impl RunningAetherInstance {
 
 impl Drop for RunningAetherInstance {
     fn drop(&mut self) {
+        if self.exit_finalized {
+            return;
+        }
         // Treat BOTH running (`Ok(None)`) AND uncertain (`Err(_)`) liveness as requiring owned-job
-        // termination, and route ALL confirmed exits through centralized device-loss & cleanup handling (R7-P1-02).
+        // termination, and route ALL confirmed exits through centralized idempotent cleanup (R7-P1-02 / R8-P1-01).
         if let VmPollState::ConfirmedExited(status) = self.poll_liveness() {
             let _ = self.finalize_confirmed_exit(Some(status), false, true);
             return;
@@ -3908,6 +3931,82 @@ mod tests {
             .unwrap();
         assert_eq!(sig, Some("VK_ERROR_DEVICE_LOST"));
         assert!(reported);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn graceful_quickboot_save_followed_by_drop_preserves_saved_snapshot_idempotently() {
+        // R8-P1-01: Verify that Dropping a RunningAetherInstance after a completed graceful Quickboot
+        // save NEVER re-finalizes or destroys the saved snapshot, fingerprint, or outcome!
+        let tmp = std::env::temp_dir().join(format!("aether-r8-qb-drop-{}", uuid::Uuid::new_v4()));
+        let avd = tmp.join("avd");
+        let snap = avd.join("snapshots").join("default_boot");
+        fs::create_dir_all(&snap).unwrap();
+        fs::write(snap.join("snapshot.pb"), b"fresh-saved-ram-snapshot").unwrap();
+        let log_path = tmp.join("vm.log");
+        fs::write(&log_path, "Normal graceful Quickboot save completed\n").unwrap();
+        fs::write(avd.join(QUICKBOOT_SENTINEL_FILE), "v2:expected_fp").unwrap();
+
+        #[cfg(windows)]
+        let child = Command::new("cmd").args(["/C", "exit 0"]).spawn().unwrap();
+        #[cfg(not(windows))]
+        let child = Command::new("true").spawn().unwrap();
+
+        let mut rt = RunningAetherInstance {
+            child,
+            #[cfg(windows)]
+            job: Arc::new(win_job::ProcessJobObject::new().unwrap()),
+            lease_guard: None,
+            instance_id: "inst-qb-drop".into(),
+            watchdog_stop: Arc::new(AtomicBool::new(false)),
+            effective_graphics_policy: GraphicsPolicyMode::SafeSoftwareQa,
+            effective_uses_host_gpu: false,
+            effective_gpu_arg: "lavapipe".into(),
+            console_port: 5554,
+            grpc_port: 8554,
+            adb_serial: "emulator-5554".into(),
+            adb_bin: PathBuf::from("adb.exe"),
+            avd_name: "avd-qb-drop".into(),
+            avd_dir: avd.clone(),
+            shm_mapping_name: "Local\\test".into(),
+            shm_event_name: "Local\\test_evt".into(),
+            runtime_root: tmp.clone(),
+            qemu_img: None,
+            log_path: log_path.clone(),
+            quickboot_enabled: true,
+            quickboot_fingerprint: Some("v2:expected_fp".into()),
+            pre_launch_snapshot_pb_sha256: Some("older-digest".into()),
+            last_stop_outcome: QuickbootStopOutcome::ColdShutdown,
+            exited_status: None,
+            device_loss_reported: false,
+            quickboot_finalized: false,
+            exit_finalized: false,
+        };
+
+        let status = rt.child.wait().unwrap();
+        rt.exited_status = Some(status);
+        rt.finalize_confirmed_exit(Some(status), true, false)
+            .unwrap();
+        assert_eq!(rt.last_stop_outcome, QuickbootStopOutcome::QuickbootSaved);
+        assert!(rt.exit_finalized);
+        assert!(avd.join(QUICKBOOT_FINGERPRINT_FILE).is_file());
+        assert!(!avd.join(QUICKBOOT_SENTINEL_FILE).exists());
+
+        // Drop runtime handle -> MUST remain idempotent and preserve snapshot.pb & fingerprint!
+        drop(rt);
+        assert!(
+            snap.join("snapshot.pb").is_file(),
+            "Drop must NOT delete a successfully saved Quickboot snapshot (R8-P1-01)"
+        );
+        assert!(
+            avd.join(QUICKBOOT_FINGERPRINT_FILE).is_file(),
+            "Drop must NOT remove Quickboot fingerprint after completed graceful stop"
+        );
+        assert!(
+            !avd.join(QUICKBOOT_SENTINEL_FILE).exists(),
+            "Drop must NOT rearm crash sentinel after completed graceful stop"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }
