@@ -33,7 +33,9 @@ function Invoke-AetherLabDaemonHandshake {
         [ValidateSet("safe_software_qa", "single_instance_hardware_test", "approved_multi_instance_hardware_test")]
         [string]$PolicyMode,
         [int]$DaemonPort = 47290,
-        [string]$TokenPath = ""
+        [string]$TokenPath = "",
+        [string]$RepoRoot = (Split-Path $PSScriptRoot -Parent),
+        [string]$ExpectedDaemonExe = ""
     )
     $conns = @(Get-NetTCPConnection -LocalPort $DaemonPort -State Listen -ErrorAction Stop)
     if ($conns.Count -eq 0) {
@@ -45,7 +47,26 @@ function Invoke-AetherLabDaemonHandshake {
         throw "[AetherLab FAIL-CLOSED] Listening daemon PID $listeningPid executable path cannot be inspected."
     }
     $daemonExe = $liveProc.Path
+    # P0-1: Positively verify listening executable filename AND SHA-256 against trusted local
+    # `aetherdroidd.exe` BEFORE reading or transmitting the HostAdmin bearer token!
+    if ([System.IO.Path]::GetFileName($daemonExe) -ine "aetherdroidd.exe") {
+        throw "[AetherLab FAIL-CLOSED] Port $DaemonPort is occupied by unexpected process '$([System.IO.Path]::GetFileName($daemonExe))' (PID $listeningPid); refusing to transmit HostAdmin bearer token."
+    }
+    if ([string]::IsNullOrWhiteSpace($ExpectedDaemonExe)) {
+        $candBins = @(
+            (Join-Path $RepoRoot "target\release\aetherdroidd.exe"),
+            (Join-Path $RepoRoot "target\debug\aetherdroidd.exe")
+        )
+        $ExpectedDaemonExe = $candBins | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    }
+    if ([string]::IsNullOrWhiteSpace($ExpectedDaemonExe) -or -not (Test-Path -LiteralPath $ExpectedDaemonExe)) {
+        throw "[AetherLab FAIL-CLOSED] Trusted local aetherdroidd.exe binary not found under $RepoRoot; refusing to transmit HostAdmin token to unverified listener PID $listeningPid."
+    }
+    $expectedSha = (Get-FileHash -LiteralPath $ExpectedDaemonExe -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
     $diskSha = (Get-FileHash -LiteralPath $daemonExe -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+    if ($diskSha -ne $expectedSha) {
+        throw "[AetherLab FAIL-CLOSED] Listening daemon PID $listeningPid ($daemonExe) SHA-256 ($diskSha) != trusted local daemon SHA-256 ($expectedSha); refusing to transmit HostAdmin bearer token."
+    }
 
     if ([string]::IsNullOrWhiteSpace($TokenPath)) {
         $TokenPath = Join-Path $env:LOCALAPPDATA "aetherdroid\AetherDroid\data\api.token"

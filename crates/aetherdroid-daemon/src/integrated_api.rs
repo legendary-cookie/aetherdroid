@@ -688,9 +688,11 @@ pub async fn link_register_relay_handler(
 
 pub async fn instance_gamepad_handler(
     State(state): State<Arc<DaemonState>>,
+    axum::Extension(principal): axum::Extension<crate::AuthPrincipal>,
     AxumPath(id): AxumPath<Uuid>,
     Json(pkt): Json<BinaryGamepadPacket>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    crate::verify_principal_instances(&principal, &[id])?;
     let (w, h) = state
         .instances
         .read()

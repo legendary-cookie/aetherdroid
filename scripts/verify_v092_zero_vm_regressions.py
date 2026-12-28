@@ -36,6 +36,19 @@ OUT_JSON = Path(
 )
 
 
+def scrub_user_paths(text: str) -> str:
+    user_home = str(Path.home())
+    if not user_home:
+        return text
+    for variant in (
+        user_home,
+        user_home.replace("\\", "\\\\"),
+        user_home.replace("\\", "/"),
+    ):
+        text = text.replace(variant, "<USER_HOME>")
+    return text
+
+
 def sha256_file(p: Path) -> str:
     h = hashlib.sha256()
     with p.open("rb") as f:
@@ -175,6 +188,29 @@ def run_installer_tests() -> dict:
             ),
         }
 
+        # 1b. P1-11: Native install WITHOUT --checksums MUST fail closed
+        dest_nocheck = tmp / "dest-nocheck"
+        p_nocheck = subprocess.run(
+            [
+                str(SETUP_EXE),
+                "install",
+                "--payload",
+                str(sideload_zip),
+                "--dir",
+                str(dest_nocheck),
+                "--no-shortcuts",
+                "--no-registry",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        res["p1_11_missing_checksums_fails_closed"] = {
+            "exit_code": p_nocheck.returncode,
+            "dest_created": dest_nocheck.exists(),
+            "pass": (p_nocheck.returncode != 0 and not dest_nocheck.exists()),
+        }
+
         # 2. DEF-PKG-003: Clean install + uninstall leaves ZERO leftovers in dest_dir
         clean_zip = tmp / "clean.zip"
         with zipfile.ZipFile(clean_zip, "w", zipfile.ZIP_DEFLATED) as zf:
@@ -243,6 +279,7 @@ def main() -> int:
     be_src = (REPO_ROOT / "crates" / "aetherdroid-backend" / "src" / "lib.rs").read_text(encoding="utf-8")
     s22_doc = (REPO_ROOT / "docs" / "AETHERLINK_S22ULTRA_E2E.md").read_text(encoding="utf-8")
     s22_json = (REPO_ROOT / "benchmarks" / "v09x_s22ultra_e2e.json").read_text(encoding="utf-8")
+    sec_doc = (REPO_ROOT / "docs" / "SECURITY_REMEDIATION.md").read_text(encoding="utf-8")
     hardcoded_hits = []
     for rs in (REPO_ROOT / "crates").rglob("*.rs"):
         txt = rs.read_text(encoding="utf-8", errors="ignore")
@@ -256,7 +293,12 @@ def main() -> int:
             "pass": ('"-grpc-use-token"' in rt_src and '"-grpc-use-token"' in be_src),
         },
         "def_sec_011_serial_redacted": {
-            "pass": ("R5CT43RHBYV" not in s22_doc and "R5CT43RHBYV" not in s22_json),
+            "pass": (
+                "R5CT43RHBYV" not in s22_doc
+                and "R5CT43RHBYV" not in s22_json
+                and "R5CT43RHBYV" not in sec_doc
+                and "100.85.14.94" not in sec_doc
+            ),
         },
         "def_sec_010_no_hardcoded_user_paths_in_crates": {
             "hits": hardcoded_hits,
@@ -311,12 +353,29 @@ def main() -> int:
         seed_bytes = b"AETHER_ORIGINAL_USERDATA_V092_" + os.urandom(1024 * 1024)
         (inst_dir / "userdata-qemu.img.qcow2").write_bytes(seed_bytes)
 
-        # DEF-SEC-002: shared folder / file push bypass probes
+        # P0-4: Second daemon targeting the SAME data_dir on a different port MUST fail closed
+        d_dup, rc_dup, _ = start_daemon(data_dir, PORT + 1, expect_fail=True)
+        stop_daemon(d_dup)
+        rep["security_checks"]["p0_4_exclusive_data_dir_lock"] = {
+            "second_daemon_failed_closed": (d_dup is None and rc_dup not in (None, 0)),
+            "exit_code": rc_dup,
+            "pass": (d_dup is None and rc_dup not in (None, 0)),
+        }
+
+        # P2-3: Unauthenticated /agent/v1/status MUST return 401
+        st_agent_unauth, _ = api(base, "GET", "/agent/v1/status", None)
+        rep["security_checks"]["p2_3_agent_status_requires_auth"] = {
+            "http": st_agent_unauth,
+            "pass": (st_agent_unauth == 401),
+        }
+
+        # DEF-SEC-002 & P0-2: shared folder / file push bypass probes (including directory push)
         probes = {}
         for label, lp in [
             ("forward_slash_windows", "C:/Windows/win.ini"),
             ("nt_device_prefix", r"\\?\C:\Windows\win.ini"),
             ("daemon_api_token", str(tok_path)),
+            ("directory_recursive_push", str(data_dir.parent)),
         ]:
             code, body = api(
                 base,
@@ -325,7 +384,7 @@ def main() -> int:
                 tok,
                 {"local_path": lp, "remote_path": "/sdcard/x"},
             )
-            probes[label] = {"http": code, "pass": code == 403, "body": body[:120]}
+            probes[label] = {"http": code, "pass": code == 403, "body": scrub_user_paths(body[:120])}
         rep["security_checks"]["def_sec_002_path_validation"] = {
             "probes": probes,
             "pass": all(v["pass"] for v in probes.values()),
@@ -407,6 +466,54 @@ def main() -> int:
             ),
         }
 
+        # P1-1 & P1-2 & P0-3: Percent-encoded UUID, scoped Admin batch outside grant, paired Admin restore
+        _, p_sadmin = api(
+            base,
+            "POST",
+            "/api/v1/link/pair",
+            tok,
+            {"role": "admin", "allowed_instances": [inst_id], "desktop_authorized": False},
+        )
+        _, b_sadmin = api(
+            base,
+            "POST",
+            "/api/v1/link/complete",
+            None,
+            {"code": json.loads(p_sadmin)["code"], "device_name": "ScopedAdmin", "platform": "android"},
+        )
+        sadmin_tok = json.loads(b_sadmin)["session_token"]
+        other_uuid = "00000000-0000-0000-0000-000000000099"
+        st_enc_uuid, _ = api(
+            base,
+            "GET",
+            f"/api/v1/instances/%30%30%30%30%30%30%30%30-0000-0000-0000-000000000099/screen.png",
+            ctrl_tok,
+        )
+        st_batch_out_of_scope, _ = api(
+            base,
+            "POST",
+            "/api/v1/instances/batch/stop",
+            sadmin_tok,
+            {"ids": [other_uuid]},
+        )
+        st_admin_restore_denied, _ = api(
+            base,
+            "POST",
+            f"/api/v1/instances/{inst_id}/restore",
+            sadmin_tok,
+            {"backup_path": "nonexistent.zip"},
+        )
+        rep["security_checks"]["codex_r1_rbac_hardening"] = {
+            "encoded_uuid_http": st_enc_uuid,
+            "scoped_admin_batch_out_of_scope_http": st_batch_out_of_scope,
+            "paired_admin_restore_http": st_admin_restore_denied,
+            "pass": (
+                st_enc_uuid == 403
+                and st_batch_out_of_scope == 403
+                and st_admin_restore_denied == 403
+            ),
+        }
+
         # DEF-SEC-009 & DEF-SEC-010: immutable settings + macro webhook SSRF
         st_set, cur_set = api(base, "GET", "/api/v1/settings", tok)
         mut_cfg = json.loads(cur_set)
@@ -479,11 +586,15 @@ def main() -> int:
             "pass": (ok_200 >= 1 and ok_200 == len(zips) and valid_zips == len(zips)),
         }
 
-        # 4B (DEF-DATA-003): Corrupt backup restore rejected + valid backup restore works
+        # 4B (DEF-DATA-003 / P0-3): Corrupt & unrelated ZIP restore rejected + valid backup restore works
         corrupt_zip = b_dir / "corrupt_interrupted_backup.zip"
         corrupt_zip.write_bytes(b"PK\x03\x04TRUNCATED_CORRUPT_ARCHIVE")
+        unrelated_zip = b_dir / "unrelated_valid.zip"
+        with zipfile.ZipFile(unrelated_zip, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("notes.txt", b"not an android instance backup")
         st_cr1, _ = api(base, "POST", f"/api/v1/instances/{inst_id}/restore", tok, {"backup_path": str(corrupt_zip)})
         st_cr2, _ = api(base, "POST", f"/api/v1/instances/{inst_id}/backup/restore", tok, {"path": str(corrupt_zip)})
+        st_unrel, _ = api(base, "POST", f"/api/v1/instances/{inst_id}/restore", tok, {"backup_path": str(unrelated_zip)})
         orig_intact = (inst_dir / "userdata-qemu.img.qcow2").read_bytes() == seed_bytes
         # Test valid restore recovers overwritten file
         (inst_dir / "userdata-qemu.img.qcow2").write_bytes(b"MUTATED_BEFORE_RESTORE")
@@ -494,11 +605,19 @@ def main() -> int:
         rep["data_integrity_checks"]["test_4b_backup_restore_safety"] = {
             "corrupt_restore_http": st_cr1,
             "corrupt_restore_alias_http": st_cr2,
+            "unrelated_zip_restore_http": st_unrel,
             "original_preserved_after_corrupt": orig_intact,
             "valid_restore_http": st_good_r,
-            "valid_restore_body": b_good_r[:120],
+            "valid_restore_body": scrub_user_paths(b_good_r[:120]),
             "valid_restore_byte_exact": restored_exact,
-            "pass": (st_cr1 == 400 and st_cr2 == 400 and orig_intact and st_good_r == 200 and restored_exact),
+            "pass": (
+                st_cr1 == 400
+                and st_cr2 == 400
+                and st_unrel == 400
+                and orig_intact
+                and st_good_r == 200
+                and restored_exact
+            ),
         }
 
         # 4D: 16-way concurrent instance creation + daemon restart persistence

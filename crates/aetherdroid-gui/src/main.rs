@@ -538,7 +538,8 @@ impl AetherApp {
         }
 
         // Background daemon poller (event-driven: ONLY repaints UI when state actually changes!)
-        if !qa_fixture_mode {
+        // Disabled completely when startup daemon trust verification failed (P0-1: never poll an untrusted listener).
+        if !qa_fixture_mode && client.autostart_block_reason.is_none() {
             let mut c = client.clone();
             let s = shared.clone();
             let ctx = cc.egui_ctx.clone();

@@ -155,6 +155,8 @@ async fn main() -> anyhow::Result<()> {
         Commands::WhpxTest { iterations } => {
             #[cfg(windows)]
             {
+                let coord = aetherdroid_lab::LabCoordinator::open_default()?;
+                let _whpx_guard = coord.acquire_whpx_execution_guard()?;
                 let mut times_ms = Vec::with_capacity(iterations);
                 let mut last_serial = String::new();
                 let mut last_exits = 0u64;
@@ -198,13 +200,17 @@ async fn main() -> anyhow::Result<()> {
         Commands::Bench { runs } => {
             let mut whpx_ms = Vec::new();
             #[cfg(windows)]
-            for _ in 0..runs {
-                let t0 = Instant::now();
-                let mut vm = aetherdroid_whpx::WhpxVm::create(1, 4)?;
-                vm.memory_mut().write_slice(0x1000, &[0xF4])?;
-                vm.setup_real_mode_vcpu0(0x1000)?;
-                let _ = vm.run_vcpu0(16)?;
-                whpx_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            {
+                let coord = aetherdroid_lab::LabCoordinator::open_default()?;
+                let _whpx_guard = coord.acquire_whpx_execution_guard()?;
+                for _ in 0..runs {
+                    let t0 = Instant::now();
+                    let mut vm = aetherdroid_whpx::WhpxVm::create(1, 4)?;
+                    vm.memory_mut().write_slice(0x1000, &[0xF4])?;
+                    vm.setup_real_mode_vcpu0(0x1000)?;
+                    let _ = vm.run_vcpu0(16)?;
+                    whpx_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+                }
             }
 
             // CoW overlay creation & clone benchmark

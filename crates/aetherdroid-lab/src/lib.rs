@@ -21,7 +21,8 @@ pub use coordinator::{
     AdoptedVmIdentity, BackendRuntimeKind, CoordinatorState, CoordinatorStatusReport,
     DriverHealthHold, EmergencyStopState, HardwareReservation, HwApprovalWindow, LabCoordinator,
     SnapshotLeaseGuard, SnapshotOperationLease, SnapshotPreflightRequest, VmLease, VmLeaseGuard,
-    VmLeasePhase, VmLeaseRequest, AUTHORITATIVE_DRIVER_SCAN_HOURS, PRIMARY_GPU_RESOURCE,
+    VmLeasePhase, VmLeaseRequest, WhpxExecutionGuard, AUTHORITATIVE_DRIVER_SCAN_HOURS,
+    PRIMARY_GPU_RESOURCE,
 };
 pub use graphics_policy::{
     resolve_graphics_launch_plan, validate_extra_feature_tokens, validate_feature_tokens,

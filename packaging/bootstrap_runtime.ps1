@@ -77,17 +77,27 @@ if ($Action -eq "repair" -or -not (Test-Path $cmdZip)) {
 }
 Assert-PinnedSha256 -FilePath $cmdZip -ExpectedSha256 $CmdlineToolsSha256 -Label "CmdlineTools"
 
+# Always restage cmdline-tools\latest from the freshly SHA-256-verified archive instead of executing
+# a potentially unverified pre-existing sdkmanager.bat (P2-8).
 $latestDir = Join-Path $InstallDir "cmdline-tools\latest"
-if ($Action -eq "repair" -or -not (Test-Path "$latestDir\bin\sdkmanager.bat")) {
-    $tmp = Join-Path $dlDir "cmd-tmp"
-    if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp }
-    Expand-Archive -Path $cmdZip -DestinationPath $tmp -Force
-    New-Item -ItemType Directory -Force -Path (Split-Path $latestDir) | Out-Null
-    if (Test-Path $latestDir) { Remove-Item -Recurse -Force $latestDir }
-    Move-Item "$tmp\cmdline-tools" $latestDir -Force
-}
+$tmp = Join-Path $dlDir "cmd-tmp"
+if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp }
+Expand-Archive -Path $cmdZip -DestinationPath $tmp -Force
+New-Item -ItemType Directory -Force -Path (Split-Path $latestDir) | Out-Null
+if (Test-Path $latestDir) { Remove-Item -Recurse -Force $latestDir }
+Move-Item "$tmp\cmdline-tools" $latestDir -Force
+if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp }
 
 $sdkmgr = Join-Path $latestDir "bin\sdkmanager.bat"
+if (-not (Test-Path -LiteralPath $sdkmgr)) {
+    throw "FAIL-CLOSED: Verified cmdline-tools archive did not contain expected bin\sdkmanager.bat"
+}
 ("y`n" * 20) | & $sdkmgr --sdk_root="$InstallDir" --licenses | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    throw "sdkmanager --licenses failed with exit code $LASTEXITCODE"
+}
 & $sdkmgr --sdk_root="$InstallDir" "emulator" "system-images;android-34;default;x86_64" "platforms;android-34"
+if ($LASTEXITCODE -ne 0) {
+    throw "sdkmanager package installation failed with exit code $LASTEXITCODE"
+}
 Write-Host "Optional SDK compatibility bootstrap complete! Run with -Action status to verify."

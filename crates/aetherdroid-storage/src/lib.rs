@@ -10,12 +10,119 @@ use chrono::Utc;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use thiserror::Error;
 use uuid::Uuid;
+
+pub const BACKUP_MANIFEST_FILENAME: &str = ".aether-backup-manifest.json";
+pub const BACKUP_MANIFEST_SCHEMA_VERSION: u32 = 1;
+/// Shared export/restore limits sized for realistic Android userdata & Quickboot overlays (P1-8).
+pub const DEFAULT_MAX_BACKUP_ENTRY_BYTES: u64 = 16 * 1024 * 1024 * 1024; // 16 GiB per file
+pub const DEFAULT_MAX_BACKUP_TOTAL_BYTES: u64 = 32 * 1024 * 1024 * 1024; // 32 GiB cumulative
+pub const DEFAULT_MAX_BACKUP_ENTRIES: usize = 10_000;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BackupFileEntry {
+    pub size_bytes: u64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupManifest {
+    pub schema_version: u32,
+    pub instance_id: Uuid,
+    pub created_utc: String,
+    pub total_bytes: u64,
+    pub files: BTreeMap<String, BackupFileEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RestoreTxnJournal {
+    instance_id: Uuid,
+    live_dir: PathBuf,
+    staging_dir: PathBuf,
+    backup_prev: PathBuf,
+    had_live: bool,
+    created_utc: String,
+}
+
+fn has_recognized_instance_artifact(files: &BTreeMap<String, BackupFileEntry>) -> bool {
+    files.keys().any(|rel| {
+        let norm = rel.replace('\\', "/").to_ascii_lowercase();
+        let file_name = norm.rsplit('/').next().unwrap_or("");
+        norm.starts_with("avd/")
+            || norm.starts_with("snapshots/")
+            || file_name.starts_with("userdata")
+            || matches!(
+                file_name,
+                "overlay.qcow2"
+                    | "overlay.json"
+                    | "config.ini"
+                    | "metadata.json"
+                    | "hardware-qemu.ini"
+            )
+    })
+}
+
+fn recover_interrupted_restores(instances_dir: &Path) -> Result<()> {
+    let Ok(entries) = fs::read_dir(instances_dir) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with(".restore-txn-") || !name.ends_with(".json") {
+            continue;
+        }
+        let raw = fs::read_to_string(&path)?;
+        let txn: RestoreTxnJournal = serde_json::from_str(&raw).map_err(|e| {
+            StorageError::OverlayError(format!(
+                "corrupted restore transaction journal {}: {e}",
+                path.display()
+            ))
+        })?;
+        // Ensure journal paths stay confined to `instances_dir`.
+        if txn.live_dir.parent() != Some(instances_dir)
+            || txn.backup_prev.parent() != Some(instances_dir)
+            || txn.staging_dir.parent() != Some(instances_dir)
+        {
+            return Err(StorageError::OverlayError(format!(
+                "restore transaction journal {} references paths outside instances_dir",
+                path.display()
+            )));
+        }
+        if !txn.live_dir.exists() && txn.had_live && txn.backup_prev.exists() {
+            // Interrupted after moving live_dir -> backup_prev and before staging_dir -> live_dir.
+            fs::rename(&txn.backup_prev, &txn.live_dir)?;
+            if txn.staging_dir.exists() {
+                let _ = fs::remove_dir_all(&txn.staging_dir);
+            }
+            let _ = fs::remove_file(&path);
+        } else if txn.live_dir.exists() {
+            // Swap already committed; finish cleaning up previous generation and staging artifacts.
+            if txn.backup_prev.exists() {
+                let _ = fs::remove_dir_all(&txn.backup_prev);
+            }
+            if txn.staging_dir.exists() {
+                let _ = fs::remove_dir_all(&txn.staging_dir);
+            }
+            let _ = fs::remove_file(&path);
+        } else {
+            // No live_dir and no backup_prev (e.g. fresh instance failed before commit).
+            if txn.staging_dir.exists() {
+                let _ = fs::remove_dir_all(&txn.staging_dir);
+            }
+            let _ = fs::remove_file(&path);
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -57,6 +164,7 @@ impl StorageManager {
     pub fn new(images_dir: PathBuf, instances_dir: PathBuf) -> Result<Self> {
         fs::create_dir_all(&images_dir)?;
         fs::create_dir_all(&instances_dir)?;
+        recover_interrupted_restores(&instances_dir)?;
         Ok(Self {
             images_dir,
             instances_dir,
@@ -220,9 +328,32 @@ impl StorageManager {
     }
 
     /// Recursively export an instance directory (config, CoW overlay, nested `avd/` userdata,
-    /// and `snapshots/`) to a portable `.zip` archive atomically via sibling temp file + `sync_all` + rename (DEF-DATA-001 / DEF-DATA-003).
+    /// and `snapshots/`) together with a versioned SHA-256 `BackupManifest` to a portable `.zip`
+    /// archive atomically via sibling temp file + `sync_all` + rename (DEF-DATA-001 / P0-3 / P1-8).
     pub fn export_instance_backup(&self, instance_id: Uuid, dest_zip: &Path) -> Result<u64> {
+        self.export_instance_backup_with_limits(
+            instance_id,
+            dest_zip,
+            DEFAULT_MAX_BACKUP_ENTRY_BYTES,
+            DEFAULT_MAX_BACKUP_TOTAL_BYTES,
+            DEFAULT_MAX_BACKUP_ENTRIES,
+        )
+    }
+
+    pub fn export_instance_backup_with_limits(
+        &self,
+        instance_id: Uuid,
+        dest_zip: &Path,
+        max_entry_bytes: u64,
+        max_total_bytes: u64,
+        max_entries: usize,
+    ) -> Result<u64> {
         let dir = self.instance_dir(instance_id);
+        if !dir.is_dir() {
+            return Err(StorageError::OverlayError(format!(
+                "instance directory does not exist for {instance_id}"
+            )));
+        }
         if let Some(parent) = dest_zip.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -232,38 +363,122 @@ impl StorageManager {
             let file = File::create(&tmp_zip)?;
             let mut zip = zip::ZipWriter::new(file);
             let options = zip::write::SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Deflated);
+                .compression_method(zip::CompressionMethod::Deflated)
+                .large_file(true);
+
+            struct ExportCtx {
+                max_entry_bytes: u64,
+                max_total_bytes: u64,
+                max_data_entries: usize,
+                total_bytes: u64,
+                files: BTreeMap<String, BackupFileEntry>,
+            }
 
             fn add_dir_recursive(
                 root: &Path,
                 cur: &Path,
                 zip: &mut zip::ZipWriter<File>,
                 options: zip::write::SimpleFileOptions,
+                ctx: &mut ExportCtx,
             ) -> Result<()> {
-                for entry in fs::read_dir(cur)? {
-                    let entry = entry?;
-                    let meta = fs::symlink_metadata(entry.path())?;
+                let mut entries: Vec<_> =
+                    fs::read_dir(cur)?.collect::<std::io::Result<Vec<_>>>()?;
+                entries.sort_by_key(|e| e.file_name());
+                for entry in entries {
+                    let path = entry.path();
+                    let meta = fs::symlink_metadata(&path)?;
                     if meta.file_type().is_symlink() {
                         continue;
                     }
-                    let path = entry.path();
                     if meta.is_dir() {
-                        add_dir_recursive(root, &path, zip, options)?;
+                        add_dir_recursive(root, &path, zip, options, ctx)?;
                     } else if meta.is_file() {
                         let rel = path
                             .strip_prefix(root)
                             .unwrap_or(&path)
                             .to_string_lossy()
                             .replace('\\', "/");
-                        zip.start_file(rel, options)?;
+                        if rel == BACKUP_MANIFEST_FILENAME {
+                            continue;
+                        }
+                        if ctx.files.len() >= ctx.max_data_entries {
+                            return Err(StorageError::OverlayError(format!(
+                                "backup export exceeds maximum supported entry count ({})",
+                                ctx.max_data_entries + 1
+                            )));
+                        }
+                        let file_len = meta.len();
+                        if file_len > ctx.max_entry_bytes {
+                            return Err(StorageError::OverlayError(format!(
+                                "instance file `{rel}` ({file_len} bytes) exceeds maximum backup entry limit ({} bytes)",
+                                ctx.max_entry_bytes
+                            )));
+                        }
+                        if ctx.total_bytes.saturating_add(file_len) > ctx.max_total_bytes {
+                            return Err(StorageError::OverlayError(format!(
+                                "instance backup exceeds maximum total backup size limit ({} bytes)",
+                                ctx.max_total_bytes
+                            )));
+                        }
+                        zip.start_file(&rel, options)?;
                         let mut f = File::open(&path)?;
-                        std::io::copy(&mut f, zip)?;
+                        let mut hasher = Sha256::new();
+                        let mut buf = [0u8; 65536];
+                        let mut written = 0u64;
+                        loop {
+                            let n = f.read(&mut buf)?;
+                            if n == 0 {
+                                break;
+                            }
+                            written = written.saturating_add(n as u64);
+                            if written > ctx.max_entry_bytes
+                                || ctx.total_bytes.saturating_add(written) > ctx.max_total_bytes
+                            {
+                                return Err(StorageError::OverlayError(
+                                    "instance file grew past backup size limit during export"
+                                        .into(),
+                                ));
+                            }
+                            hasher.update(&buf[..n]);
+                            zip.write_all(&buf[..n])?;
+                        }
+                        ctx.total_bytes = ctx.total_bytes.saturating_add(written);
+                        ctx.files.insert(
+                            rel,
+                            BackupFileEntry {
+                                size_bytes: written,
+                                sha256: hex::encode(hasher.finalize()),
+                            },
+                        );
                     }
                 }
                 Ok(())
             }
 
-            add_dir_recursive(&dir, &dir, &mut zip, options)?;
+            let mut ctx = ExportCtx {
+                max_entry_bytes,
+                max_total_bytes,
+                max_data_entries: max_entries.saturating_sub(1),
+                total_bytes: 0,
+                files: BTreeMap::new(),
+            };
+            add_dir_recursive(&dir, &dir, &mut zip, options, &mut ctx)?;
+            if ctx.files.is_empty() || !has_recognized_instance_artifact(&ctx.files) {
+                return Err(StorageError::OverlayError(
+                    "instance directory contains no recognized restorable instance artifacts to back up"
+                        .into(),
+                ));
+            }
+            let manifest = BackupManifest {
+                schema_version: BACKUP_MANIFEST_SCHEMA_VERSION,
+                instance_id,
+                created_utc: Utc::now().to_rfc3339(),
+                total_bytes: ctx.total_bytes,
+                files: ctx.files,
+            };
+            let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
+            zip.start_file(BACKUP_MANIFEST_FILENAME, options)?;
+            zip.write_all(&manifest_bytes)?;
             let mut finished_file = zip.finish()?;
             finished_file.flush()?;
             finished_file.sync_all()?;
@@ -283,17 +498,16 @@ impl StorageManager {
 
     /// Restore an instance directory from a previously exported `.zip` backup atomically:
     /// extracts into a sibling staging directory with strict decompression byte & entry caps
-    /// (zip-bomb protection) and swaps into place with automatic rollback on failure (DEF-DATA-003 / DEF-SEC-006).
+    /// (zip-bomb protection), verifies `.aether-backup-manifest.json` instance ownership,
+    /// recognized disk/config inventory, and exact per-file SHA-256 checksums, then commits
+    /// through a persisted crash-recovery transaction journal (P0-3 / P1-8 / P1-9).
     pub fn restore_instance_backup(&self, instance_id: Uuid, src_zip: &Path) -> Result<usize> {
-        const DEFAULT_MAX_ENTRY_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB per file
-        const DEFAULT_MAX_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB total
-        const DEFAULT_MAX_ENTRIES: usize = 10_000;
         self.restore_instance_backup_with_limits(
             instance_id,
             src_zip,
-            DEFAULT_MAX_ENTRY_BYTES,
-            DEFAULT_MAX_TOTAL_BYTES,
-            DEFAULT_MAX_ENTRIES,
+            DEFAULT_MAX_BACKUP_ENTRY_BYTES,
+            DEFAULT_MAX_BACKUP_TOTAL_BYTES,
+            DEFAULT_MAX_BACKUP_ENTRIES,
         )
     }
 
@@ -305,11 +519,13 @@ impl StorageManager {
         max_total_bytes: u64,
         max_entries: usize,
     ) -> Result<usize> {
+        recover_interrupted_restores(&self.instances_dir)?;
+
         let live_dir = self.instance_dir(instance_id);
-        let staging_dir = self.instances_dir.join(format!(
-            ".restore-staging-{instance_id}-{}",
-            Uuid::new_v4().simple()
-        ));
+        let txn_nonce = Uuid::new_v4().simple().to_string();
+        let staging_dir = self
+            .instances_dir
+            .join(format!(".restore-staging-{instance_id}-{txn_nonce}"));
         fs::create_dir_all(&staging_dir)?;
 
         let extract_res: Result<usize> = (|| {
@@ -321,10 +537,11 @@ impl StorageManager {
                     archive.len()
                 )));
             }
-            let mut restored = 0usize;
+            let mut extracted: BTreeMap<String, BackupFileEntry> = BTreeMap::new();
+            let mut manifest_raw: Option<Vec<u8>> = None;
             let mut total_written = 0u64;
             for i in 0..archive.len() {
-                let entry = archive.by_index(i)?;
+                let mut entry = archive.by_index(i)?;
                 let Some(rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
                     return Err(StorageError::OverlayError(format!(
                         "unsafe archive entry path rejected: {:?}",
@@ -337,9 +554,21 @@ impl StorageManager {
                         entry.name()
                     )));
                 }
+                let rel_key = rel.to_string_lossy().replace('\\', "/");
                 let out = staging_dir.join(&rel);
                 if entry.is_dir() {
                     fs::create_dir_all(&out)?;
+                } else if rel_key == BACKUP_MANIFEST_FILENAME {
+                    const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+                    let mut buf = Vec::new();
+                    let mut limited = entry.take(MAX_MANIFEST_BYTES + 1);
+                    limited.read_to_end(&mut buf)?;
+                    if (buf.len() as u64) > MAX_MANIFEST_BYTES {
+                        return Err(StorageError::OverlayError(
+                            "backup manifest exceeds size limit".into(),
+                        ));
+                    }
+                    manifest_raw = Some(buf);
                 } else {
                     if let Some(parent) = out.parent() {
                         fs::create_dir_all(parent)?;
@@ -348,8 +577,23 @@ impl StorageManager {
                     let limit = max_entry_bytes
                         .min(max_total_bytes.saturating_sub(total_written))
                         .saturating_add(1);
-                    let mut limited = entry.take(limit);
-                    let copied = std::io::copy(&mut limited, &mut of)?;
+                    let mut hasher = Sha256::new();
+                    let mut buf = [0u8; 65536];
+                    let mut copied = 0u64;
+                    loop {
+                        let remaining = limit.saturating_sub(copied);
+                        if remaining == 0 {
+                            break;
+                        }
+                        let to_read = (buf.len() as u64).min(remaining) as usize;
+                        let n = entry.read(&mut buf[..to_read])?;
+                        if n == 0 {
+                            break;
+                        }
+                        hasher.update(&buf[..n]);
+                        of.write_all(&buf[..n])?;
+                        copied = copied.saturating_add(n as u64);
+                    }
                     if copied > max_entry_bytes
                         || total_written.saturating_add(copied) > max_total_bytes
                     {
@@ -360,15 +604,70 @@ impl StorageManager {
                     }
                     of.flush()?;
                     total_written = total_written.saturating_add(copied);
-                    restored += 1;
+                    if extracted
+                        .insert(
+                            rel_key.clone(),
+                            BackupFileEntry {
+                                size_bytes: copied,
+                                sha256: hex::encode(hasher.finalize()),
+                            },
+                        )
+                        .is_some()
+                    {
+                        return Err(StorageError::OverlayError(format!(
+                            "duplicate archive entry rejected: `{rel_key}`"
+                        )));
+                    }
                 }
             }
-            if restored == 0 {
+
+            let Some(m_bytes) = manifest_raw else {
                 return Err(StorageError::OverlayError(
-                    "backup archive contains zero restorable files".into(),
+                    "backup archive missing required `.aether-backup-manifest.json` (unrelated or legacy unverified archive rejected)"
+                        .into(),
+                ));
+            };
+            let manifest: BackupManifest = serde_json::from_slice(&m_bytes).map_err(|e| {
+                StorageError::OverlayError(format!("invalid backup manifest JSON: {e}"))
+            })?;
+            if manifest.schema_version != BACKUP_MANIFEST_SCHEMA_VERSION {
+                return Err(StorageError::OverlayError(format!(
+                    "unsupported backup manifest schema_version {} (expected {BACKUP_MANIFEST_SCHEMA_VERSION})",
+                    manifest.schema_version
+                )));
+            }
+            if manifest.instance_id != instance_id {
+                return Err(StorageError::OverlayError(format!(
+                    "backup manifest instance_id {} does not match target instance {instance_id}",
+                    manifest.instance_id
+                )));
+            }
+            if manifest.files.is_empty() || !has_recognized_instance_artifact(&manifest.files) {
+                return Err(StorageError::OverlayError(
+                    "backup manifest contains zero recognized instance artifacts".into(),
                 ));
             }
-            Ok(restored)
+            if extracted.len() != manifest.files.len() {
+                return Err(StorageError::OverlayError(format!(
+                    "backup file inventory mismatch: extracted {} files vs {} declared in manifest",
+                    extracted.len(),
+                    manifest.files.len()
+                )));
+            }
+            for (rel, expected) in &manifest.files {
+                let Some(actual) = extracted.get(rel) else {
+                    return Err(StorageError::OverlayError(format!(
+                        "backup missing declared file `{rel}`"
+                    )));
+                };
+                if actual.size_bytes != expected.size_bytes || actual.sha256 != expected.sha256 {
+                    return Err(StorageError::OverlayError(format!(
+                        "backup integrity mismatch for `{rel}` (expected {} bytes sha256={}, got {} bytes sha256={})",
+                        expected.size_bytes, expected.sha256, actual.size_bytes, actual.sha256
+                    )));
+                }
+            }
+            Ok(extracted.len())
         })();
 
         let restored = match extract_res {
@@ -379,28 +678,57 @@ impl StorageManager {
             }
         };
 
-        // Atomic swap with rollback preserving live instance directory on error (DEF-DATA-003).
-        let backup_prev = self.instances_dir.join(format!(
-            ".restore-prev-{instance_id}-{}",
-            Uuid::new_v4().simple()
-        ));
+        // Crash-atomic swap via persisted restore transaction journal (P1-9).
+        let backup_prev = self
+            .instances_dir
+            .join(format!(".restore-prev-{instance_id}-{txn_nonce}"));
+        let txn_path = self
+            .instances_dir
+            .join(format!(".restore-txn-{instance_id}-{txn_nonce}.json"));
         let had_live = live_dir.exists();
+        let txn = RestoreTxnJournal {
+            instance_id,
+            live_dir: live_dir.clone(),
+            staging_dir: staging_dir.clone(),
+            backup_prev: backup_prev.clone(),
+            had_live,
+            created_utc: Utc::now().to_rfc3339(),
+        };
+        let txn_bytes = serde_json::to_vec_pretty(&txn)?;
+        {
+            let mut jf = File::create(&txn_path)?;
+            jf.write_all(&txn_bytes)?;
+            jf.flush()?;
+            jf.sync_all()?;
+        }
+
         if had_live {
             if let Err(e) = fs::rename(&live_dir, &backup_prev) {
+                let _ = fs::remove_file(&txn_path);
                 let _ = fs::remove_dir_all(&staging_dir);
                 return Err(StorageError::Io(e));
             }
         }
         if let Err(e) = fs::rename(&staging_dir, &live_dir) {
             if had_live {
-                let _ = fs::rename(&backup_prev, &live_dir);
+                if let Err(rb_err) = fs::rename(&backup_prev, &live_dir) {
+                    // Retain BOTH `backup_prev` AND `txn_path` so next startup can recover!
+                    return Err(StorageError::OverlayError(format!(
+                        "restore commit rename failed ({e}) AND rollback rename from {} failed ({rb_err}); previous generation and journal {} retained for recovery",
+                        backup_prev.display(),
+                        txn_path.display()
+                    )));
+                }
             }
             let _ = fs::remove_dir_all(&staging_dir);
+            let _ = fs::remove_file(&txn_path);
             return Err(StorageError::Io(e));
         }
-        if had_live {
-            let _ = fs::remove_dir_all(&backup_prev);
+        if had_live && fs::remove_dir_all(&backup_prev).is_err() {
+            // Live directory is committed; keep txn journal so startup finishes removing backup_prev.
+            return Ok(restored);
         }
+        let _ = fs::remove_file(&txn_path);
         Ok(restored)
     }
 
@@ -551,11 +879,22 @@ mod tests {
         let zip_bytes = mgr.export_instance_backup(id1, &backup).unwrap();
         assert!(zip_bytes > 0);
 
+        // P0-3: Restoring id1's backup onto a different instance id3 MUST fail closed!
         let id3 = Uuid::new_v4();
-        let restored_files = mgr.restore_instance_backup(id3, &backup).unwrap();
+        fs::create_dir_all(mgr.instance_dir(id3)).unwrap();
+        fs::write(mgr.instance_dir(id3).join("userdata-qemu.img"), b"ID3-DATA").unwrap();
+        assert!(mgr.restore_instance_backup(id3, &backup).is_err());
+        assert_eq!(
+            fs::read(mgr.instance_dir(id3).join("userdata-qemu.img")).unwrap(),
+            b"ID3-DATA"
+        );
+
+        // Restoring id1's backup back onto id1 succeeds and recovers mutated userdata
+        fs::write(avd_dir.join("userdata-qemu.img"), b"MUTATED").unwrap();
+        let restored_files = mgr.restore_instance_backup(id1, &backup).unwrap();
         assert!(restored_files >= 3);
         let restored_userdata =
-            fs::read(mgr.instance_dir(id3).join("avd").join("userdata-qemu.img")).unwrap();
+            fs::read(mgr.instance_dir(id1).join("avd").join("userdata-qemu.img")).unwrap();
         assert_eq!(restored_userdata, b"android-userdata-payload");
     }
 
@@ -572,7 +911,7 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_and_oversized_restore_preserve_existing_instance_userdata() {
+    fn corrupt_unrelated_and_oversized_restore_preserve_existing_instance_userdata() {
         let tmp = tempdir().unwrap();
         let mgr =
             StorageManager::new(tmp.path().join("images"), tmp.path().join("instances")).unwrap();
@@ -588,7 +927,20 @@ mod tests {
         assert!(mgr.restore_instance_backup(id, &bad_zip).is_err());
         assert_eq!(fs::read(&sentinel).unwrap(), b"ORIGINAL-INTACT-DATA");
 
-        // 2. Archive exceeding decompression byte cap must fail and preserve original userdata (DEF-SEC-006)
+        // 2. Unrelated structurally valid ZIP without backup manifest MUST be rejected (P0-3)
+        let unrelated_zip = tmp.path().join("unrelated.zip");
+        {
+            let f = File::create(&unrelated_zip).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            z.start_file("random_notes.txt", opts).unwrap();
+            z.write_all(b"not an android instance backup").unwrap();
+            z.finish().unwrap();
+        }
+        assert!(mgr.restore_instance_backup(id, &unrelated_zip).is_err());
+        assert_eq!(fs::read(&sentinel).unwrap(), b"ORIGINAL-INTACT-DATA");
+
+        // 3. Archive exceeding decompression byte cap must fail and preserve original userdata (DEF-SEC-006)
         let big_zip = tmp.path().join("bomb.zip");
         {
             let f = File::create(&big_zip).unwrap();
@@ -603,5 +955,47 @@ mod tests {
             .restore_instance_backup_with_limits(id, &big_zip, 4096, 8192, 100)
             .is_err());
         assert_eq!(fs::read(&sentinel).unwrap(), b"ORIGINAL-INTACT-DATA");
+
+        // 4. P1-8: Export enforces matching size policy (never succeeds on backups restore cannot consume)
+        assert!(mgr
+            .export_instance_backup_with_limits(id, &tmp.path().join("tiny.zip"), 8, 16, 100)
+            .is_err());
+    }
+
+    #[test]
+    fn interrupted_restore_journal_recovers_previous_generation_on_startup() {
+        let tmp = tempdir().unwrap();
+        let images_dir = tmp.path().join("images");
+        let instances_dir = tmp.path().join("instances");
+        fs::create_dir_all(&instances_dir).unwrap();
+        let id = Uuid::new_v4();
+        let live_dir = instances_dir.join(id.to_string());
+        let backup_prev = instances_dir.join(format!(".restore-prev-{id}-crash"));
+        let staging_dir = instances_dir.join(format!(".restore-staging-{id}-crash"));
+        fs::create_dir_all(&backup_prev).unwrap();
+        fs::create_dir_all(&staging_dir).unwrap();
+        fs::write(backup_prev.join("userdata-qemu.img"), b"SAVED-BEFORE-CRASH").unwrap();
+        fs::write(staging_dir.join("userdata-qemu.img"), b"HALF-STAGED").unwrap();
+
+        let txn = RestoreTxnJournal {
+            instance_id: id,
+            live_dir: live_dir.clone(),
+            staging_dir: staging_dir.clone(),
+            backup_prev: backup_prev.clone(),
+            had_live: true,
+            created_utc: Utc::now().to_rfc3339(),
+        };
+        let txn_path = instances_dir.join(format!(".restore-txn-{id}-crash.json"));
+        fs::write(&txn_path, serde_json::to_vec_pretty(&txn).unwrap()).unwrap();
+
+        // StorageManager::new MUST detect the interrupted swap and restore backup_prev -> live_dir!
+        let _mgr = StorageManager::new(images_dir, instances_dir).unwrap();
+        assert_eq!(
+            fs::read(live_dir.join("userdata-qemu.img")).unwrap(),
+            b"SAVED-BEFORE-CRASH"
+        );
+        assert!(!backup_prev.exists());
+        assert!(!staging_dir.exists());
+        assert!(!txn_path.exists());
     }
 }

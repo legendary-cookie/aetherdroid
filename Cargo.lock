@@ -146,6 +146,7 @@ dependencies = [
  "aetherdroid-catalog",
  "aetherdroid-core",
  "aetherdroid-governor",
+ "aetherdroid-lab",
  "aetherdroid-storage",
  "aetherdroid-whpx",
  "anyhow",

@@ -118,12 +118,23 @@ pub fn build_agent_router<B: AgentBackend + 'static>(
 
 async fn handle_status<B: AgentBackend + 'static>(
     State(st): State<AgentHttpState<B>>,
-) -> impl IntoResponse {
+    headers: HeaderMap,
+) -> Response {
+    let grant = match auth_from_headers(&st, &headers) {
+        Ok(g) => g,
+        Err(e) => return map_err(e),
+    };
+    if !grant.has_scope(crate::policy::AgentScope::Observe) {
+        return map_err(AgentError::PermissionDenied(
+            crate::policy::AgentScope::Observe,
+        ));
+    }
     Json(json!({
         "enabled": st.coordinator.is_enabled(),
         "emergency_stop_active": st.coordinator.emergency_stop_active(),
         "version": env!("CARGO_PKG_VERSION"),
     }))
+    .into_response()
 }
 
 async fn handle_instances<B: AgentBackend + 'static>(

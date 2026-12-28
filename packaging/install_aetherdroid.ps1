@@ -32,7 +32,7 @@ if ($Action -eq "uninstall") {
 }
 
 if ([string]::IsNullOrWhiteSpace($PayloadZip)) {
-    $PayloadZip = Get-ChildItem -Path (Join-Path $root "dist") -Filter "AetherDroid-*-windows-x64-portable.zip" -ErrorAction SilentlyContinue |
+    $PayloadZip = Get-ChildItem -Path (Join-Path $root "dist") -Filter "AetherDroid-*-windows-*-portable.zip" -ErrorAction SilentlyContinue |
         Sort-Object LastWriteTime -Descending |
         Select-Object -First 1 -ExpandProperty FullName
 }

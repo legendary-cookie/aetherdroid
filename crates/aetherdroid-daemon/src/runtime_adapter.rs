@@ -116,8 +116,12 @@ impl RuntimeBackend for DaemonRuntimeAdapter {
             .block_on(self.state.drop_grpc_client(instance_id));
         let rt = self.state.runtimes.write().remove(&instance_id);
         if let Some(mut rt) = rt {
-            rt.stop()
-                .map_err(|e| ContractError::Internal(e.to_string()))?;
+            if let Err(e) = rt.stop() {
+                if rt.is_alive() {
+                    self.state.runtimes.write().insert(instance_id, rt);
+                }
+                return Err(ContractError::Internal(e.to_string()));
+            }
         }
         Ok(())
     }

@@ -251,6 +251,27 @@ impl Default for CoordinatorState {
 }
 
 impl CoordinatorState {
+    /// Canonical coordinator concurrency ceilings `(max_total_vms, max_hw_vms)` for `mode` (P2-2).
+    pub fn effective_max_concurrent_vms(&self, mode: GraphicsPolicyMode) -> (usize, usize) {
+        match mode {
+            GraphicsPolicyMode::SafeSoftwareQa => (self.max_concurrent_software_vms.max(1), 0),
+            GraphicsPolicyMode::SingleInstanceHardwareTest => (1, 1),
+            GraphicsPolicyMode::ApprovedMultiInstanceHardwareTest => {
+                let max_approved = self
+                    .hw_approval_window
+                    .as_ref()
+                    .filter(|w| w.is_valid_now())
+                    .map(|w| w.max_vms.max(1))
+                    .unwrap_or(1);
+                (max_approved, max_approved)
+            }
+            GraphicsPolicyMode::NormalConsumerGaming => {
+                let max_hw = self.max_concurrent_hw_vms_default.max(1);
+                (max_hw, max_hw)
+            }
+        }
+    }
+
     fn validate_invariants(&self) -> Result<()> {
         if self.schema_version != STATE_SCHEMA_VERSION {
             return Err(LabError::InvalidState(format!(
@@ -466,6 +487,11 @@ pub struct SnapshotLeaseGuard {
     pub op_id: Uuid,
     owner_token: Uuid,
     released: bool,
+}
+
+/// Lifetime-held exclusive coordinator guard for native WHPX hypervisor partition execution (P1-4).
+pub struct WhpxExecutionGuard {
+    _lock: ExclusiveFileLock,
 }
 
 impl SnapshotLeaseGuard {
@@ -894,12 +920,35 @@ impl LabCoordinator {
         }
         let sentinels = self.active_sentinel_files()?;
         let active_games = detect_active_gaming_processes();
-        let (running_aether, running_third_party) = detect_running_emulator_vms();
-        let tracked_pids: Vec<u32> = state.vm_leases.values().filter_map(|l| l.vm_pid).collect();
-        let untracked_aether: Vec<ObservedProcess> = running_aether
+        let (running_aether_strict, running_third_party) = detect_running_emulator_vms_strict()?;
+        let running_aether: Vec<ObservedProcess> = running_aether_strict
             .iter()
-            .filter(|p| !tracked_pids.contains(&p.pid))
-            .cloned()
+            .map(|p| ObservedProcess {
+                pid: p.pid,
+                name: p.executable_name.clone(),
+                memory_mb: 0,
+                start_time_unix: p.creation_filetime,
+            })
+            .collect();
+        // Match tracked leases strictly by exact (pid, creation_filetime, image_path) so a recycled PID
+        // running an unrelated VM can never be masked as tracked in status() (P2-1).
+        let untracked_aether: Vec<ObservedProcess> = running_aether_strict
+            .iter()
+            .filter(|proc_| {
+                !state.vm_leases.values().any(|l| {
+                    l.vm_pid == Some(proc_.pid)
+                        && l.vm_creation_filetime == Some(proc_.creation_filetime)
+                        && l.vm_image_path
+                            .as_deref()
+                            .is_some_and(|p| p.eq_ignore_ascii_case(&proc_.image_path))
+                })
+            })
+            .map(|p| ObservedProcess {
+                pid: p.pid,
+                name: p.executable_name.clone(),
+                memory_mb: 0,
+                start_time_unix: p.creation_filetime,
+            })
             .collect();
         let (host_cpu_pct, host_avail_mb, host_total_mb) = sample_host_compute_headroom();
         let reserved_vcpus: u32 = state.vm_leases.values().map(|l| l.vcpus).sum();
@@ -1640,11 +1689,12 @@ impl LabCoordinator {
         Ok(state.vm_leases.contains_key(&lease_id))
     }
 
-    /// Fail-closed gate for native WHPX hypervisor partition creation/execution (NEW-P1-03 / R4-P1-05):
-    /// blocks execution under EMERGENCY_STOP OR while `primary-rx9070xt` is exclusively reserved.
-    pub fn check_emergency_stop_and_whpx_gate(&self) -> Result<()> {
+    /// Lifetime-held exclusive coordinator guard for native WHPX hypervisor partition execution (P1-4).
+    /// Holds the exclusive coordinator lock across `WhpxVm::create` and `run_vcpu0` so neither
+    /// EMERGENCY_STOP nor a `primary-rx9070xt` reservation can race partition execution.
+    pub fn acquire_whpx_execution_guard(&self) -> Result<WhpxExecutionGuard> {
         fs::create_dir_all(&self.root_dir)?;
-        let _lock = ExclusiveFileLock::acquire(&self.lock_path(), LOCK_TIMEOUT)?;
+        let lock = ExclusiveFileLock::acquire(&self.lock_path(), LOCK_TIMEOUT)?;
         let mut state = self.load_state_locked()?;
         self.reconcile_dead_leases_locked(&mut state);
         self.check_emergency_stop_locked(&state)?;
@@ -1654,7 +1704,21 @@ impl LabCoordinator {
                 res.agent_id, res.expires_utc
             )));
         }
+        Ok(WhpxExecutionGuard { _lock: lock })
+    }
+
+    /// Fail-closed gate for native WHPX hypervisor partition creation/execution (NEW-P1-03 / R4-P1-05).
+    pub fn check_emergency_stop_and_whpx_gate(&self) -> Result<()> {
+        let _guard = self.acquire_whpx_execution_guard()?;
         Ok(())
+    }
+
+    /// Fail-closed EMERGENCY_STOP check for destructive daemon lifecycle operations (restore/delete, P1-14).
+    pub fn check_emergency_stop_only(&self) -> Result<()> {
+        fs::create_dir_all(&self.root_dir)?;
+        let _lock = ExclusiveFileLock::acquire(&self.lock_path(), LOCK_TIMEOUT)?;
+        let state = self.load_state_locked()?;
+        self.check_emergency_stop_locked(&state)
     }
 
     fn check_emergency_stop_locked(&self, state: &CoordinatorState) -> Result<()> {
@@ -2103,7 +2167,9 @@ impl LabCoordinator {
     ) -> Result<()> {
         self.check_emergency_stop_locked(state)?;
 
-        if mode.is_qa_mode() || uses_snapshots {
+        // Enforce active-gaming exclusion across ALL QA modes, snapshot ops, AND host-GPU launches
+        // including NormalConsumerGaming (P1-3).
+        if mode.is_qa_mode() || uses_snapshots || uses_host_gpu {
             #[cfg(test)]
             let games = synthetic_probe
                 .map(|p| p.active_games.clone())
@@ -3994,5 +4060,47 @@ mod tests {
             terminate_verified_process_handle(std::process::id(), 123, "aether-vm-x86_64.exe")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn consumer_hardware_launch_is_blocked_while_active_game_runs_and_whpx_guard_enforces_exclusivity(
+    ) {
+        let tmp = TempDir::new().unwrap();
+        let rt = tmp.path().join("rt");
+        make_fake_runtime(&rt);
+        let coord = LabCoordinator::open_isolated(tmp.path().join("coord"));
+
+        // P1-3: NormalConsumerGaming cold boot with host GPU MUST be blocked when active games are running
+        let mut gaming_probe = SyntheticHostProbe::default();
+        gaming_probe.active_games.push(ObservedProcess {
+            pid: 9991,
+            name: "RobloxPlayerBeta.exe".into(),
+            memory_mb: 1024,
+            start_time_unix: 100,
+        });
+        let mut consumer_req =
+            base_req(&rt, GraphicsPolicyMode::NormalConsumerGaming, gaming_probe);
+        consumer_req.requested_backend = GraphicsBackend::Vulkan;
+        consumer_req.quickboot_enabled = false;
+        consumer_req.uses_snapshots = false;
+        assert!(matches!(
+            coord.preflight_and_acquire_vm(&consumer_req).err().unwrap(),
+            LabError::SafetyBlocked(_)
+        ));
+
+        // P1-4: acquire_whpx_execution_guard blocks when EMERGENCY_STOP is active
+        let whpx_guard = coord.acquire_whpx_execution_guard().unwrap();
+        drop(whpx_guard);
+        coord.trigger_emergency_stop("test-estop", "test").unwrap();
+        assert!(matches!(
+            coord.acquire_whpx_execution_guard().err().unwrap(),
+            LabError::EmergencyStop(_)
+        ));
+        assert!(matches!(
+            coord.check_emergency_stop_only().err().unwrap(),
+            LabError::EmergencyStop(_)
+        ));
+        coord.clear_emergency_stop("test").unwrap();
+        assert!(coord.check_emergency_stop_only().is_ok());
     }
 }

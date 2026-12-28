@@ -129,9 +129,9 @@ impl LabSafetySnapshot {
         let daemon_binary_path = daemon_bin.map(|p| p.display().to_string());
         let daemon_sha256 = daemon_bin.and_then(|p| sha256_file_hex(p).ok());
 
-        let resolved_mode = GraphicsPolicyMode::resolve_from_env(None)
-            .map(GraphicsExecutionMode::from)
-            .unwrap_or(GraphicsExecutionMode::SafeSoftwareQa);
+        let resolved_policy_mode = GraphicsPolicyMode::resolve_from_env(None)
+            .unwrap_or(GraphicsPolicyMode::SafeSoftwareQa);
+        let resolved_mode = GraphicsExecutionMode::from(resolved_policy_mode);
 
         let coord = match LabCoordinator::open_default() {
             Ok(c) => c,
@@ -207,18 +207,17 @@ impl LabSafetySnapshot {
             .get(PRIMARY_GPU_RESOURCE)
             .map(|r| r.agent_id.clone());
 
+        // Read canonical concurrency ceilings directly from `aetherdroid-lab::CoordinatorState` (P2-2).
+        let (canonical_max_total, canonical_max_hw) = report
+            .state
+            .effective_max_concurrent_vms(resolved_policy_mode);
         let policy = LabPolicySummary {
             emergency_stop,
             driver_fault_detected,
             user_gaming_active,
             allow_hw_vulkan: Some(!driver_fault_detected && !user_gaming_active),
-            max_concurrent_vms: Some(report.state.max_concurrent_software_vms.max(1)),
-            max_concurrent_hw_vms: Some(
-                report
-                    .state
-                    .max_concurrent_hw_vms_default
-                    .min(resolved_mode.max_hw_vms_default()),
-            ),
+            max_concurrent_vms: Some(canonical_max_total),
+            max_concurrent_hw_vms: Some(canonical_max_hw),
             gpu_reservation_owner,
             emergency_reason: report.state.emergency_stop.reason.clone(),
         };

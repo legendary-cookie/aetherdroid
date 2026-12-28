@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 aetherdroid-core = { path = "../aetherdroid-core" }
 aetherdroid-catalog = { path = "../aetherdroid-catalog" }
+aetherdroid-lab = { path = "../aetherdroid-lab" }
 aetherdroid-whpx = { path = "../aetherdroid-whpx" }
 aetherdroid-storage = { path = "../aetherdroid-storage" }
 aetherdroid-governor = { path = "../aetherdroid-governor" }

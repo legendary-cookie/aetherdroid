@@ -32,22 +32,79 @@ pub struct ApiAuthToken {
 
 impl ApiAuthToken {
     /// Load existing token from disk or generate a fresh cryptographically random 256-bit token.
-    /// Enforces explicit owner-only ACLs (`D:P(A;;FA;;;OW)` on Windows, `0600` on Unix — DEF-SEC-007).
+    /// Creates new token files with restrictive owner-only permissions BEFORE writing secret bytes
+    /// and fails closed if ACL hardening fails on new or existing files (DEF-SEC-007 / P1-10).
     pub fn load_or_create(path: &Path) -> Result<Self> {
-        if path.exists() {
-            let t = fs::read_to_string(path)?.trim().to_string();
-            if t.len() >= 64 {
-                let _ = harden_secret_file_permissions(path);
-                return Ok(Self { token: t });
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                #[cfg(windows)]
+                let is_reparse = {
+                    use std::os::windows::fs::MetadataExt;
+                    (meta.file_attributes() & 0x0400) != 0
+                };
+                #[cfg(not(windows))]
+                let is_reparse = false;
+                if meta.file_type().is_symlink() || is_reparse || !meta.is_file() {
+                    return Err(SecurityError::Io(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "refusing to load API token from symlink or non-regular file {}",
+                            path.display()
+                        ),
+                    )));
+                }
+                // Fail closed if existing token permissions cannot be hardened.
+                harden_secret_file_permissions(path)?;
+                let t = fs::read_to_string(path)?.trim().to_string();
+                if t.len() >= 64 {
+                    return Ok(Self { token: t });
+                }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(SecurityError::Io(e)),
         }
+
         let mut bytes = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut bytes);
         let token = hex::encode(bytes);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(path, &token)?;
+        // Create empty sibling temp file, apply owner-only ACL BEFORE writing secret bytes, then atomically replace.
+        let nonce: [u8; 8] = rand::random();
+        let tmp = path.with_extension(format!("token.{}.tmp", hex::encode(nonce)));
+        {
+            #[cfg(unix)]
+            let mut f = {
+                use std::os::unix::fs::OpenOptionsExt;
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&tmp)?
+            };
+            #[cfg(not(unix))]
+            let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+
+            if let Err(e) = harden_secret_file_permissions(&tmp) {
+                drop(f);
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
+            if let Err(e) = f
+                .write_all(token.as_bytes())
+                .and_then(|_| f.flush())
+                .and_then(|_| f.sync_all())
+            {
+                drop(f);
+                let _ = fs::remove_file(&tmp);
+                return Err(SecurityError::Io(e));
+            }
+        }
+        if let Err(e) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(SecurityError::Io(e));
+        }
         harden_secret_file_permissions(path)?;
         Ok(Self { token })
     }
@@ -295,6 +352,158 @@ fn check_normalized_host_path(
         }
     }
     Ok(())
+}
+
+/// Validate a single host file for ADB push (P0-2): strictly requires a regular non-symlink file
+/// (rejecting directories so recursive `adb push` cannot sweep up blocked descendants like `.ssh`
+/// or `api.token`), and enforces full `validate_shared_folder_with_blocked_roots` containment.
+pub fn validate_file_push_source(
+    host_path: &Path,
+    guest_mount: &str,
+    extra_blocked_roots: &[PathBuf],
+) -> Result<PathBuf> {
+    validate_shared_folder_with_blocked_roots(
+        &SharedFolderGrant {
+            name: "api-push".into(),
+            host_path: host_path.to_path_buf(),
+            guest_mount: guest_mount.to_string(),
+            writable: false,
+        },
+        extra_blocked_roots,
+    )?;
+    let meta = fs::symlink_metadata(host_path).map_err(|e| {
+        SecurityError::UnsafeSharedFolder(format!(
+            "cannot inspect host file `{}`: {e}",
+            host_path.display()
+        ))
+    })?;
+    #[cfg(windows)]
+    let is_reparse = {
+        use std::os::windows::fs::MetadataExt;
+        (meta.file_attributes() & 0x0400) != 0
+    };
+    #[cfg(not(windows))]
+    let is_reparse = false;
+    if meta.file_type().is_symlink() || is_reparse || !meta.is_file() {
+        return Err(SecurityError::UnsafeSharedFolder(format!(
+            "file push strictly requires a regular non-symlink file (directories rejected to prevent recursive secret exfiltration): `{}`",
+            host_path.display()
+        )));
+    }
+    let canon = fs::canonicalize(host_path).map_err(|e| {
+        SecurityError::UnsafeSharedFolder(format!(
+            "cannot canonicalize host file `{}`: {e}",
+            host_path.display()
+        ))
+    })?;
+    let canon_meta = fs::metadata(&canon)?;
+    if !canon_meta.is_file() {
+        return Err(SecurityError::UnsafeSharedFolder(format!(
+            "canonical push target `{}` is not a regular file",
+            canon.display()
+        )));
+    }
+    let canon_norm = normalize_host_path_for_policy(&canon.to_string_lossy());
+    check_normalized_host_path(
+        &canon_norm,
+        &host_path.to_string_lossy(),
+        extra_blocked_roots,
+    )?;
+    Ok(canon)
+}
+
+/// Lifetime-held exclusive OS file lock on a daemon's canonical data directory (P0-4).
+/// Prevents two `aetherdroidd` processes from opening the same `data_dir` on different ports.
+pub struct DataDirLock {
+    _file: fs::File,
+    pub lock_path: PathBuf,
+}
+
+pub fn acquire_exclusive_data_dir_lock(data_dir: &Path) -> Result<DataDirLock> {
+    fs::create_dir_all(data_dir)?;
+    let canon_dir = fs::canonicalize(data_dir)?;
+    let lock_path = canon_dir.join(".aetherdroidd.lock");
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        #[repr(C)]
+        struct Overlapped {
+            internal: usize,
+            internal_high: usize,
+            offset: u32,
+            offset_high: u32,
+            h_event: *mut core::ffi::c_void,
+        }
+        extern "system" {
+            fn LockFileEx(
+                h_file: *mut core::ffi::c_void,
+                dw_flags: u32,
+                dw_reserved: u32,
+                n_number_of_bytes_to_lock_low: u32,
+                n_number_of_bytes_to_lock_high: u32,
+                lp_overlapped: *mut Overlapped,
+            ) -> i32;
+        }
+        const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0000_0001;
+        const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+        let mut ov = Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: 0,
+            offset_high: 0,
+            h_event: core::ptr::null_mut(),
+        };
+        let ok = unsafe {
+            LockFileEx(
+                file.as_raw_handle(),
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                0,
+                1,
+                0,
+                &mut ov,
+            )
+        };
+        if ok == 0 {
+            return Err(SecurityError::Io(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                format!(
+                    "another aetherdroidd process already holds the exclusive lock on data directory {}",
+                    canon_dir.display()
+                ),
+            )));
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        extern "C" {
+            fn flock(fd: i32, operation: i32) -> i32;
+        }
+        const LOCK_EX: i32 = 2;
+        const LOCK_NB: i32 = 4;
+        if unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } != 0 {
+            return Err(SecurityError::Io(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                format!(
+                    "another aetherdroidd process already holds the exclusive lock on data directory {}",
+                    canon_dir.display()
+                ),
+            )));
+        }
+    }
+
+    Ok(DataDirLock {
+        _file: file,
+        lock_path,
+    })
 }
 
 /// Validate a shared folder / file-push grant against system roots, device prefixes (`\\?\`),

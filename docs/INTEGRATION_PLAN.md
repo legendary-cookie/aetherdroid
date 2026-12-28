@@ -41,11 +41,11 @@
 
 1. **Duplicate Lab Coordinators Eliminated:**
    - Omitted PR #3's `crates/aetherdroid-backend/src/lab_safety.rs`.
-   - Replaced PR #2's 967-line `crates/aetherdroid-gui/src/lab_safety.rs` with a thin 290-line adapter delegating 100% of manifest verification, quarantine checks, driver-health hold detection, active-gaming detection, and policy resolution to `crates/aetherdroid-lab`.
+   - Replaced PR #2's 967-line `crates/aetherdroid-gui/src/lab_safety.rs` with a thin presentation-layer adapter querying canonical concurrency ceilings (`CoordinatorState::effective_max_concurrent_vms`), manifest verification, quarantine checks, driver-health holds, and active-gaming detection directly from `crates/aetherdroid-lab` (with canonical admission always enforced by the daemon and `aetherdroid-lab`).
 2. **Daemon `write_owner_only_token` Hardened:**
    - Replaced Agent 2's `icacls.exe` subprocess call with Agent 1's native Win32 `aetherdroid_security::harden_secret_file_permissions` (`ConvertStringSecurityDescriptorToSecurityDescriptorW` + `SetNamedSecurityInfoW` with `PROTECTED_DACL_SECURITY_INFORMATION`, zero shell subprocesses, immune to localized group names or missing `%USERNAME%`).
-3. **GUI Lifecycle Protection Preserved on Fluent v1.0 Shell:**
-   - Restored `is_guarded_lifecycle_endpoint` + `client::verify_listening_daemon_identity(port)` in `spawn_post` and `spawn_delete`, plus `CREATE_SUSPENDED` pre-resume SHA-256 verification in `DaemonClient::connect_or_autostart`, while keeping Agent 3's `AETHERDROID_DAEMON_PORT`/`AETHERDROID_DATA_DIR`/`AETHERDROID_NO_AUTOSTART` isolation overrides and `agent4_defect_contract_tests`.
+3. **GUI Listener Trust & Lifecycle Protection Preserved on Fluent v1.0 Shell:**
+   - Enforced positive `aetherdroidd.exe` executable-name + SHA-256 digest verification and `(pid, creation_filetime, image_path)` listener binding inside `DaemonClient::ensure_verified_listener()` BEFORE transmitting the HostAdmin bearer token on any HTTP request (plus `CREATE_SUSPENDED` pre-resume verification on autostart and disabling background polling on verification failure), while keeping Agent 3's `AETHERDROID_DAEMON_PORT`/`AETHERDROID_DATA_DIR`/`AETHERDROID_NO_AUTOSTART` isolation overrides and `agent4_defect_contract_tests`.
 4. **Setup Uninstall Cleanup Reconciled with Rollback:**
    - Integrated Agent 2's symlink-hardened `snapshot_for_rollback`, `rollback_installation`, and `run_preflight` alongside Agent 1's `DEF-SEC-006` unlisted-ZIP fail-closed check and `DEF-PKG-003`/`004` manifest-tracked `AetherDroid-Setup.exe` & `.rollback/` cleanup (verified 0 leftovers on uninstall).
 5. **Transitive `quick-xml 0.30` CVEs Eliminated:**

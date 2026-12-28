@@ -2,7 +2,8 @@
 
 **Status:** **PUBLIC BINARY REDISTRIBUTION OF `aether-runtime` AND `kernel-ranchu` REMAINS BLOCKED (SOURCE-BUILD ONLY)**  
 **Guest Kernel GPLv2 §3 Gate:** **BLOCKED FOR PUBLIC BINARY REDISTRIBUTION (GATE UNRESOLVED)** *(local source compilation + live boot of Linux `6.12.38-android16-aetheros+` + 140 unique `.ko` modules / 146 staged placements verified; public binary distribution remains strictly prohibited until a fresh clean-checkout end-to-end reproduction and complete GPLv2 §3 corresponding-source archive are published alongside release binaries)*.  
-**Host Rust Binaries (`AetherDroid.exe`, `aetherdroidd.exe`, `aetherdroid.exe`, `AetherLink` APK, `AetherHome` APK):** **PERMISSIVE WORKSPACE (NO GPL LINKAGE)** *(Apache-2.0 / MIT / BSD / ISC / Unicode-3.0 / MPL-2.0 crates audited via `Cargo.lock` and `osv-scanner`; isolated across OS process boundaries; full per-artifact release SBOM required before external binary publication)*.
+**Host Rust Binaries (`AetherDroid.exe`, `aetherdroidd.exe`, `aetherdroid-cli.exe`, `aether-lab.exe`, `AetherDroid-Setup.exe`):** **PERMISSIVE RUST WORKSPACE (NO GPL LINKAGE)** *(Apache-2.0 / MIT / BSD / ISC / Unicode-3.0 / MPL-2.0 crates audited via `Cargo.lock` and `osv-scanner`; isolated across OS process boundaries; full per-artifact release SBOM required before external binary publication)*.  
+**Android Companion & Guest APKs (`AetherLink` APK, `AetherHome` APK):** **SEPARATE GRADLE/MAVEN DEPENDENCY AUDIT REQUIRED** *(not covered by Rust `Cargo.lock`; dedicated Gradle dependency/license report and SBOM must be generated per APK before any external binary distribution)*.
 
 ---
 

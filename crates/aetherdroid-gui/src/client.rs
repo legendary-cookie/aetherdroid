@@ -33,29 +33,74 @@ pub struct LocalApk {
 
 pub type ApiClient = DaemonClient;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedDaemonIdentity {
+    pub pid: u32,
+    pub creation_filetime: u64,
+    pub image_path: String,
+    pub sha256: String,
+}
+
 #[derive(Clone)]
 pub struct DaemonClient {
     pub base_url: String,
+    pub port: u16,
     pub token: String,
     pub data_dir: PathBuf,
     pub autostart_block_reason: Option<String>,
+    verified_daemon: std::sync::Arc<parking_lot::Mutex<Option<VerifiedDaemonIdentity>>>,
     http: reqwest::blocking::Client,
 }
 
-pub fn verify_listening_daemon_identity(port: u16) -> Result<(u32, String), String> {
+/// Positively verify that the loopback listener on `port` is our exact trusted `aetherdroidd.exe`
+/// executable (matching both executable filename and SHA-256 digest of the local trusted daemon
+/// binary, not merely absent from the quarantine denylist, P0-1).
+pub fn verify_listening_daemon_identity(port: u16) -> Result<VerifiedDaemonIdentity, String> {
     let coord = aetherdroid_lab::LabCoordinator::open_default().map_err(|e| e.to_string())?;
     let manifest = coord.load_manifest().map_err(|e| e.to_string())?;
+    let expected_bin = find_daemon_binary().ok_or_else(|| {
+        "trusted local aetherdroidd.exe binary not found; refusing unverified loopback listener"
+            .to_string()
+    })?;
+    let expected_sha = aetherdroid_lab::verify_binary_not_quarantined(&expected_bin, &manifest)
+        .map_err(|e| {
+            format!(
+                "trusted local daemon {} blocked: {e}",
+                expected_bin.display()
+            )
+        })?;
+
     let pid = aetherdroid_lab::query_listening_pid_for_port(port)
         .map_err(|e| format!("failed inspecting listening daemon on port {port}: {e}"))?
         .ok_or_else(|| format!("no listening daemon PID found on port {port}"))?;
     let ident = aetherdroid_lab::query_exact_process_identity(pid)
         .map_err(|e| format!("failed verifying listening daemon PID {pid}: {e}"))?;
-    let sha = aetherdroid_lab::verify_binary_not_quarantined(
+    if !ident
+        .executable_name
+        .eq_ignore_ascii_case("aetherdroidd.exe")
+    {
+        return Err(format!(
+            "port {port} is occupied by unexpected process `{}` (PID {pid}); refusing to transmit HostAdmin credentials",
+            ident.executable_name
+        ));
+    }
+    let live_sha = aetherdroid_lab::verify_binary_not_quarantined(
         std::path::Path::new(&ident.image_path),
         &manifest,
     )
     .map_err(|e| format!("running daemon PID {pid} blocked: {e}"))?;
-    Ok((pid, sha))
+    if live_sha != expected_sha {
+        return Err(format!(
+            "listening daemon PID {pid} ({}) SHA-256 mismatch ({live_sha} != expected {expected_sha}); refusing to transmit HostAdmin credentials",
+            ident.image_path
+        ));
+    }
+    Ok(VerifiedDaemonIdentity {
+        pid,
+        creation_filetime: ident.creation_filetime,
+        image_path: ident.image_path,
+        sha256: live_sha,
+    })
 }
 
 impl DaemonClient {
@@ -70,6 +115,7 @@ impl DaemonClient {
         let addr = format!("127.0.0.1:{port}");
         let data_dir = default_data_dir();
         let mut startup_trust_error = None;
+        let mut verified_identity: Option<VerifiedDaemonIdentity> = None;
 
         if !no_autostart
             && TcpStream::connect_timeout(&addr.parse().unwrap(), Duration::from_millis(200))
@@ -153,16 +199,17 @@ impl DaemonClient {
                                             std::thread::sleep(Duration::from_millis(150));
                                         }
                                         match verify_listening_daemon_identity(port) {
-                                            Ok((live_pid, live_sha))
-                                                if live_pid != child_pid
-                                                    || live_sha != expected_sha =>
+                                            Ok(live)
+                                                if live.pid != child_pid
+                                                    || live.sha256 != expected_sha =>
                                             {
                                                 startup_trust_error = Some(format!(
-                                                    "Listening daemon identity mismatch (pid={live_pid} expected={child_pid}, sha={live_sha})"
+                                                    "Listening daemon identity mismatch (pid={} expected={child_pid}, sha={})",
+                                                    live.pid, live.sha256
                                                 ));
                                             }
+                                            Ok(live) => verified_identity = Some(live),
                                             Err(e) => startup_trust_error = Some(e),
-                                            Ok(_) => {}
                                         }
                                     }
                                 }
@@ -179,15 +226,32 @@ impl DaemonClient {
             } else {
                 startup_trust_error = Some("aetherdroidd.exe binary not found".into());
             }
-        } else if !no_autostart {
-            if let Err(e) = verify_listening_daemon_identity(port) {
-                startup_trust_error = Some(e);
+        } else {
+            // Always positively verify an existing listener BEFORE loading or transmitting credentials (P0-1).
+            match verify_listening_daemon_identity(port) {
+                Ok(live) => verified_identity = Some(live),
+                Err(e) => {
+                    if TcpStream::connect_timeout(
+                        &addr.parse().unwrap(),
+                        Duration::from_millis(200),
+                    )
+                    .is_ok()
+                        || !no_autostart
+                    {
+                        startup_trust_error = Some(e);
+                    }
+                }
             }
         }
 
-        let token = fs::read_to_string(data_dir.join("api.token"))
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default();
+        // Never load HostAdmin token into memory if listener trust verification failed (P0-1).
+        let token = if startup_trust_error.is_none() && verified_identity.is_some() {
+            fs::read_to_string(data_dir.join("api.token"))
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
 
         let http = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(120))
@@ -196,10 +260,51 @@ impl DaemonClient {
 
         Self {
             base_url: format!("http://{addr}"),
+            port,
             token,
             data_dir,
             autostart_block_reason: startup_trust_error,
+            verified_daemon: std::sync::Arc::new(parking_lot::Mutex::new(verified_identity)),
             http,
+        }
+    }
+
+    /// Re-verify that the current TCP listener on `self.port` matches our positively verified
+    /// `aetherdroidd.exe` `(pid, creation_filetime, image_path, sha256)` BEFORE transmitting
+    /// the HostAdmin bearer token on any HTTP request (P0-1).
+    fn ensure_verified_listener(&self) -> Result<(), String> {
+        if let Some(ref reason) = self.autostart_block_reason {
+            return Err(format!("Blocked unverified daemon request: {reason}"));
+        }
+        if self.token.is_empty() {
+            return Err("Daemon HostAdmin token unavailable (daemon unverified)".into());
+        }
+        let pid = aetherdroid_lab::query_listening_pid_for_port(self.port)
+            .map_err(|e| format!("failed inspecting listener on port {}: {e}", self.port))?
+            .ok_or_else(|| format!("no verified daemon listening on port {}", self.port))?;
+        let live_ident = aetherdroid_lab::query_exact_process_identity(pid)
+            .map_err(|e| format!("failed inspecting listener PID {pid}: {e}"))?;
+        {
+            let pinned = self.verified_daemon.lock();
+            if let Some(ref v) = *pinned {
+                if v.pid == live_ident.pid
+                    && v.creation_filetime == live_ident.creation_filetime
+                    && v.image_path == live_ident.image_path
+                {
+                    return Ok(());
+                }
+            }
+        }
+        // Listener changed or not yet pinned -> require full positive executable digest verification!
+        match verify_listening_daemon_identity(self.port) {
+            Ok(new_verified) => {
+                *self.verified_daemon.lock() = Some(new_verified);
+                Ok(())
+            }
+            Err(e) => {
+                *self.verified_daemon.lock() = None;
+                Err(e)
+            }
         }
     }
 
@@ -212,6 +317,7 @@ impl DaemonClient {
     }
 
     pub fn fetch_image(&self, path: &str) -> Result<egui::ColorImage, String> {
+        self.ensure_verified_listener()?;
         let res = self
             .http
             .get(format!("{}{path}", self.base_url))
@@ -232,15 +338,29 @@ impl DaemonClient {
     }
 
     pub fn reload_token(&mut self) {
-        if let Ok(tok) = fs::read_to_string(self.data_dir.join("api.token")) {
-            let trimmed = tok.trim().to_string();
-            if !trimmed.is_empty() {
-                self.token = trimmed;
+        if self.autostart_block_reason.is_some() {
+            self.token.clear();
+            return;
+        }
+        match verify_listening_daemon_identity(self.port) {
+            Ok(v) => {
+                *self.verified_daemon.lock() = Some(v);
+                if let Ok(tok) = fs::read_to_string(self.data_dir.join("api.token")) {
+                    let trimmed = tok.trim().to_string();
+                    if !trimmed.is_empty() {
+                        self.token = trimmed;
+                    }
+                }
+            }
+            Err(_) => {
+                *self.verified_daemon.lock() = None;
+                self.token.clear();
             }
         }
     }
 
     pub fn get_json(&self, path: &str) -> Result<Value, String> {
+        self.ensure_verified_listener()?;
         let res = self
             .http
             .get(format!("{}{path}", self.base_url))
@@ -258,6 +378,7 @@ impl DaemonClient {
     }
 
     pub fn get_instances(&self) -> Result<Vec<InstanceView>, String> {
+        self.ensure_verified_listener()?;
         let res = self
             .http
             .get(format!("{}/api/v1/instances", self.base_url))
@@ -271,6 +392,7 @@ impl DaemonClient {
     }
 
     pub fn post_json(&self, path: &str, body: Option<Value>) -> Result<Value, String> {
+        self.ensure_verified_listener()?;
         let mut req = self
             .http
             .post(format!("{}{path}", self.base_url))
@@ -291,6 +413,7 @@ impl DaemonClient {
     }
 
     pub fn delete(&self, path: &str) -> Result<(), String> {
+        self.ensure_verified_listener()?;
         let res = self
             .http
             .delete(format!("{}{path}", self.base_url))
@@ -305,6 +428,7 @@ impl DaemonClient {
 
     #[allow(dead_code)]
     pub fn fetch_png(&self, path: &str) -> Result<egui::ColorImage, String> {
+        self.ensure_verified_listener()?;
         let res = self
             .http
             .get(format!("{}{path}", self.base_url))

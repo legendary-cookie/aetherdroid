@@ -116,8 +116,8 @@ enum Cmd {
         pid: u32,
         #[arg(long)]
         hw_reservation_token: Option<Uuid>,
-        /// Resume suspended child threads inside the same coordinator-locked critical section (P1-4).
-        #[arg(long, default_value_t = false)]
+        /// Resume suspended child threads inside the same coordinator-locked critical section (mandatory for new VM leases, P1-4 / P1-6).
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         resume: bool,
         /// Run process-tree SW DLL audit after commit (mandatory automatically for safe_software_qa leases, R3-P1-04).
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
@@ -530,27 +530,65 @@ fn run(cli: Cli) -> aetherdroid_lab::Result<ExitCode> {
             verify_software_dlls,
             allow_uninitialized,
         } => {
+            if !resume {
+                return Err(aetherdroid_lab::LabError::SafetyBlocked(
+                    "attach-vm-pid requires --resume=true for coordinator-controlled suspended VM admission; use daemon /api/v1/lab/instances/{id}/adopt for existing live VMs (P1-6)"
+                        .into(),
+                ));
+            }
             if allow_uninitialized {
                 return Err(aetherdroid_lab::LabError::SafetyBlocked(
                     "detached CLI attach-vm-pid refuses --allow-uninitialized without a persistent deadline-enforced supervisor; omit --allow-uninitialized so the CLI enforces the bounded 45s positive SW ICD deadline directly (R4-P1-04)"
                         .into(),
                 ));
             }
-            let committed = coord.commit_attach_and_resume_vm_pid(
+            let committed = match coord.commit_attach_and_resume_vm_pid(
                 lease_id,
                 owner_token,
                 pid,
                 hw_reservation_token,
-                resume,
-            )?;
-            // Mandatory bounded-deadline process-tree SW DLL audit + fail-closed cleanup for SafeSoftwareQa (R4-P1-04).
+                true,
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    // Clean up verified owned child if resume failed after commit (P1-6).
+                    let _ = coord.cleanup_owned_lease(lease_id, owner_token);
+                    return Err(e);
+                }
+            };
+            // Mandatory bounded-deadline process-tree SW DLL audit with independent pure-timer
+            // deadline supervisor + atomic EMERGENCY_STOP BEFORE cleanup (R4-P1-04 / P1-5).
             let must_audit_sw =
                 verify_software_dlls || committed.mode == GraphicsPolicyMode::SafeSoftwareQa;
             if must_audit_sw && committed.mode == GraphicsPolicyMode::SafeSoftwareQa {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
                 let vm_ft = committed.vm_creation_filetime.unwrap_or(0);
+                let verified_ok = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let verified_bg = std::sync::Arc::clone(&verified_ok);
+                let coord_bg = coord.clone();
+                // Independent hard-deadline thread that fires even if synchronous Toolhelp32/manifest I/O stalls (P1-5).
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(45));
+                    if !verified_bg.load(std::sync::atomic::Ordering::Acquire) {
+                        let msg = format!(
+                            "CLI SW audit hard 45s timer expired without positive SW ICD confirmation for PID {pid}"
+                        );
+                        // Arm EMERGENCY_STOP against the still-Committed lease FIRST, THEN terminate & clean up (P1-5)!
+                        let _ = coord_bg.trigger_emergency_stop_if_committed_lease(
+                            lease_id,
+                            pid,
+                            vm_ft,
+                            &msg,
+                            "aether-lab-cli-deadline",
+                        );
+                        let _ = coord_bg.cleanup_owned_lease(lease_id, owner_token);
+                        eprintln!("ERROR: {msg}");
+                        std::process::exit(92);
+                    }
+                });
+
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
                 let fail_and_cleanup = |reason: &str| {
-                    let _ = coord.cleanup_owned_lease(lease_id, owner_token);
+                    // Arm EMERGENCY_STOP against verified Committed lease BEFORE cleanup removes/mutates the lease (P1-5)!
                     let _ = coord.trigger_emergency_stop_if_committed_lease(
                         lease_id,
                         pid,
@@ -558,6 +596,7 @@ fn run(cli: Cli) -> aetherdroid_lab::Result<ExitCode> {
                         reason,
                         "aether-lab-cli-attach",
                     );
+                    let _ = coord.cleanup_owned_lease(lease_id, owner_token);
                 };
                 loop {
                     let manifest = match coord.load_manifest() {
@@ -591,6 +630,7 @@ fn run(cli: Cli) -> aetherdroid_lab::Result<ExitCode> {
                         return Ok(ExitCode::from(92));
                     }
                     if audit.passed {
+                        verified_ok.store(true, std::sync::atomic::Ordering::Release);
                         print_out(
                             cli.json,
                             &audit,

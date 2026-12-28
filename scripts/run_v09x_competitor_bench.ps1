@@ -306,8 +306,9 @@ $report.aetherdroid = [ordered]@{
     idle_3gb_profile = $aetherIdle3g
 }
 
-# 2. MuMuPlayer live benchmark (full GPU reservation + policy revalidation + strict owned-PID proof, P1-15 / NEW-P1-01)
+# 2. MuMuPlayer live benchmark (full GPU reservation + immediate pre-launch revalidation + strict owned-PID proof, P1-13 / P1-15)
 Write-Host "`n=== 2. Benchmarking installed MuMuPlayer ==="
+$mumuLaunchAttempted = $false
 if (Test-Path $mumuMgr) {
     $null = Assert-AetherLabHwReservationReady -Resource "primary-rx9070xt" -Token $gpuToken -PolicyMode $PolicyMode -ErrorAction Stop
     $mumuInfoRaw = (& $mumuMgr info -v 0 2>&1 | Out-String).Trim()
@@ -318,10 +319,14 @@ if (Test-Path $mumuMgr) {
     if ($mumuObj.is_process_started -ne $false) {
         throw "[AetherLab FAIL-CLOSED] MuMuPlayer index 0 is not positively confirmed stopped (is_process_started=$($mumuObj.is_process_started)); refusing to touch user instance."
     }
+    # P1-13: Revalidate coordinator readiness, gaming exclusion & GPU reservation IMMEDIATELY before launch!
+    $null = Assert-AetherLabHwReservationReady -Resource "primary-rx9070xt" -Token $gpuToken -PolicyMode $PolicyMode -ErrorAction Stop
+    $mumuLaunchAttempted = $true
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     & $mumuMgr control -v 0 launch 2>&1 | Out-Null
     if ($LASTEXITCODE -ne 0) {
-        throw "[AetherLab FAIL-CLOSED] MuMuManager launch failed (exit=$LASTEXITCODE)."
+        Invoke-AetherLabEmergencyStop -Reason "MuMuManager launch returned non-zero exit=$LASTEXITCODE after launch attempt" -By "competitor-bench"
+        throw "[AetherLab FAIL-CLOSED] MuMuManager launch failed (exit=$LASTEXITCODE); armed EMERGENCY_STOP."
     }
     # Require ALL manager-reported instance-0 PIDs to resolve with exact identities (never partial subset, R4-P1-07)
     $ownedMumuIdent = @()
@@ -371,6 +376,7 @@ if (Test-Path $mumuMgr) {
             throw "[AetherLab FAIL-CLOSED] Owned MuMuPlayer index 0 processes did not exit within 15s after shutdown."
         }
         $ownedMumuIdent = @()
+        $mumuLaunchAttempted = $false
         & $adb disconnect "127.0.0.1:$mumuPort" 2>&1 | Out-Null
     } else {
         Invoke-AetherLabEmergencyStop -Reason "MuMuPlayer index 0 membership changed or became unverified before shutdown" -By "competitor-bench"
@@ -380,8 +386,9 @@ if (Test-Path $mumuMgr) {
     $report.mumuplayer = [ordered]@{ installed = $false }
 }
 
-# 3. LDPlayer 14 live benchmark (full GPU reservation + policy revalidation + strict owned-PID proof, P1-15 / NEW-P1-01)
+# 3. LDPlayer 14 live benchmark (full GPU reservation + immediate pre-launch revalidation + strict owned-PID proof, P1-13 / P1-15)
 Write-Host "`n=== 3. Benchmarking installed LDPlayer 14 ==="
+$ldLaunchAttempted = $false
 if (Test-Path $ldCon) {
     $null = Assert-AetherLabHwReservationReady -Resource "primary-rx9070xt" -Token $gpuToken -PolicyMode $PolicyMode -ErrorAction Stop
     $ldList = (& $ldCon list2 2>&1 | Out-String).Trim()
@@ -400,10 +407,14 @@ if (Test-Path $ldCon) {
     $preLdSerials = if ($preAdbOk) {
         @($preAdbLines | ForEach-Object { if ($_ -match '^(\S+)\s+(device|offline|unauthorized)\b') { $Matches[1] } })
     } else { @() }
+    # P1-13: Revalidate coordinator readiness, gaming exclusion & GPU reservation IMMEDIATELY before launch!
+    $null = Assert-AetherLabHwReservationReady -Resource "primary-rx9070xt" -Token $gpuToken -PolicyMode $PolicyMode -ErrorAction Stop
+    $ldLaunchAttempted = $true
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     & $ldCon launch --index 0 2>&1 | Out-Null
     if ($LASTEXITCODE -ne 0) {
-        throw "[AetherLab FAIL-CLOSED] ldconsole launch failed (exit=$LASTEXITCODE)."
+        Invoke-AetherLabEmergencyStop -Reason "ldconsole launch returned non-zero exit=$LASTEXITCODE after launch attempt" -By "competitor-bench"
+        throw "[AetherLab FAIL-CLOSED] ldconsole launch failed (exit=$LASTEXITCODE); armed EMERGENCY_STOP."
     }
     # Require ALL ldconsole list2 index-0 PIDs to resolve with exact identities (never partial subset, R4-P1-07)
     $ownedLdIdent = @()
@@ -463,6 +474,7 @@ if (Test-Path $ldCon) {
             throw "[AetherLab FAIL-CLOSED] Owned LDPlayer index 0 processes did not exit within 15s after quit."
         }
         $ownedLdIdent = @()
+        $ldLaunchAttempted = $false
     } else {
         Invoke-AetherLabEmergencyStop -Reason "LDPlayer index 0 membership changed or became unverified before quit" -By "competitor-bench"
         throw "[AetherLab FAIL-CLOSED] Refusing LDPlayer quit because current manager membership did not match owned identities; armed EMERGENCY_STOP."
@@ -483,16 +495,23 @@ Write-Host "`nSaved fair competitor benchmark to $OutJson"
                 if ($LASTEXITCODE -ne 0 -or -not (Wait-OwnedIdentitiesExit $ownedMumuIdent 10)) {
                     $cleanupUnresolved = $true
                     Write-Warning "[AetherLab WARNING] MuMuPlayer cleanup shutdown returned exit=$LASTEXITCODE or timed out."
+                } else {
+                    $mumuLaunchAttempted = $false
                 }
                 & $adb disconnect "127.0.0.1:$mumuPort" 2>&1 | Out-Null
             } elseif (-not (Wait-OwnedIdentitiesExit $ownedMumuIdent 1)) {
                 $cleanupUnresolved = $true
                 Write-Warning "[AetherLab WARNING] Owned MuMuPlayer processes still running with mismatched manager membership; refusing blind shutdown."
+            } else {
+                $mumuLaunchAttempted = $false
             }
         } catch {
             $cleanupUnresolved = $true
             Write-Warning "[AetherLab WARNING] Exception during MuMuPlayer cleanup: $($_.Exception.Message)"
         }
+    } elseif ($mumuLaunchAttempted) {
+        $cleanupUnresolved = $true
+        Write-Warning "[AetherLab WARNING] MuMuPlayer launch was attempted without resolved post-launch ownership/cleanup (P1-13)."
     }
     if ($ownedLdIdent.Count -gt 0 -and (Test-Path $ldCon)) {
         try {
@@ -502,15 +521,22 @@ Write-Host "`nSaved fair competitor benchmark to $OutJson"
                 if ($LASTEXITCODE -ne 0 -or -not (Wait-OwnedIdentitiesExit $ownedLdIdent 10)) {
                     $cleanupUnresolved = $true
                     Write-Warning "[AetherLab WARNING] LDPlayer cleanup quit returned exit=$LASTEXITCODE or timed out."
+                } else {
+                    $ldLaunchAttempted = $false
                 }
             } elseif (-not (Wait-OwnedIdentitiesExit $ownedLdIdent 1)) {
                 $cleanupUnresolved = $true
                 Write-Warning "[AetherLab WARNING] Owned LDPlayer processes still running with mismatched manager membership; refusing blind quit."
+            } else {
+                $ldLaunchAttempted = $false
             }
         } catch {
             $cleanupUnresolved = $true
             Write-Warning "[AetherLab WARNING] Exception during LDPlayer cleanup: $($_.Exception.Message)"
         }
+    } elseif ($ldLaunchAttempted) {
+        $cleanupUnresolved = $true
+        Write-Warning "[AetherLab WARNING] LDPlayer launch was attempted without resolved post-launch ownership/cleanup (P1-13)."
     }
     if ($cleanupUnresolved) {
         Invoke-AetherLabEmergencyStop -Reason "Unresolved competitor emulator cleanup in run_v09x_competitor_bench.ps1" -By "competitor-bench-finally"
