@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_utc": "2026-12-28T09:45:00Z",
+  "updated_utc": "2026-12-28T10:00:00Z",
   "aether_runtime_git_rev": "8164c2113b635f74e9cfda81ab61ddf56f418ca2",
   "aether_runtime_emulator_revision": "37.2.10",
   "aether_os_git_rev": "bd3c5728a424ad842a19d590e16cf5e4b5fe2ce6",
@@ -18,6 +18,10 @@
     "aether-qemu-img.exe": {
       "sha256": "3f013a42769817e248e79d4dfa0a653ac568592e9ed13a7e0f07093aa83240ae",
       "description": "Source-built QCOW2 storage utility"
+    },
+    "lib64/vulkan/vulkan-1.dll": {
+      "sha256": "bd930cb6aeba6eadb4417413c2760b4d45697400b68fef182510389976d7baad",
+      "description": "Bundled Aether Runtime Vulkan loader DLL"
     },
     "lib64/vulkan/libvulkan_lvp.dll": {
       "sha256": "dc2377b3cdc44c06e697329bbba71ce2df014828940e7c8419d7555f98193221",

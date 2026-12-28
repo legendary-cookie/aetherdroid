@@ -3,9 +3,9 @@
 use aetherdroid_core::GraphicsBackend;
 use aetherdroid_lab::{
     resolve_graphics_launch_plan, scan_workspaces_for_binaries, verify_binary_not_quarantined,
-    verify_process_no_hw_vulkan, verify_runtime_directory, BinaryClassification,
-    GraphicsPolicyMode, GraphicsPolicyRequest, LabCoordinator, SnapshotPreflightRequest,
-    VmLeaseRequest,
+    verify_process_tree_no_hw_vulkan, verify_runtime_directory, BackendRuntimeKind,
+    BinaryClassification, GraphicsPolicyMode, GraphicsPolicyRequest, LabCoordinator,
+    SnapshotPreflightRequest, VmLeaseRequest,
 };
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -58,7 +58,7 @@ enum Cmd {
         #[arg(long, default_value_t = false)]
         quickboot: bool,
     },
-    /// Acquire a fail-closed machine-wide VM lease (prints lease_id; call release-vm in finally!).
+    /// Acquire a fail-closed machine-wide Pending VM lease (requires persistent --owner-pid).
     AcquireVm {
         #[arg(long)]
         agent: String,
@@ -80,11 +80,11 @@ enum Cmd {
         quickboot: bool,
         #[arg(long, default_value_t = false)]
         uses_snapshots: bool,
-        /// Optional live owner PID (pass caller script PID such as PowerShell `$PID`).
+        /// Persistent calling script PID (required for detached CLI leases, P1-13).
         #[arg(long)]
-        owner_pid: Option<u32>,
+        owner_pid: u32,
     },
-    /// Non-acquiring fail-closed preflight check for daemon-driven QA scripts.
+    /// Non-acquiring fail-closed preflight check for daemon-driven QA scripts (checks full batch size & RAM).
     PreflightQa {
         #[arg(long)]
         agent: String,
@@ -96,29 +96,39 @@ enum Cmd {
         daemon_exe: Option<PathBuf>,
         #[arg(long, default_value_t = 1)]
         max_vms: usize,
+        #[arg(long, default_value_t = 2048)]
+        ram_mb_per_vm: u32,
         #[arg(long, default_value_t = false)]
         uses_snapshots: bool,
     },
-    /// Attach a spawned child VM PID to an existing lease (optionally verify software DLL isolation).
+    /// Immutably attach & commit a spawned child VM PID (requires owner_token from acquire-vm).
     AttachVmPid {
         #[arg(long)]
         lease_id: Uuid,
         #[arg(long)]
+        owner_token: Uuid,
+        #[arg(long)]
         pid: u32,
         #[arg(long, default_value_t = false)]
         verify_software_dlls: bool,
+        #[arg(long, default_value_t = false)]
+        require_sw_icd_loaded: bool,
     },
-    /// Release a VM lease by UUID.
+    /// Release a VM lease by UUID + owner_token (refuses if attached VM is still alive!).
     ReleaseVm {
         #[arg(long)]
         lease_id: Uuid,
+        #[arg(long)]
+        owner_token: Uuid,
     },
-    /// Check a live VM PID's loaded modules to prove zero hardware GPU Vulkan/GL ICDs are loaded.
+    /// Inspect a live VM process tree's loaded DLLs to verify zero hardware GPU Vulkan/GL ICDs.
     VerifyNoHwVulkan {
         #[arg(long)]
         pid: u32,
+        #[arg(long, default_value_t = false)]
+        require_sw_icd_loaded: bool,
     },
-    /// Preflight check for snapshot create/restore operations (fails closed while gaming).
+    /// Preflight check for snapshot create/restore operations (fails closed while gaming or unapproved).
     PreflightSnapshot {
         #[arg(long)]
         agent: String,
@@ -126,8 +136,12 @@ enum Cmd {
         instance: String,
         #[arg(long, default_value = "safe_software_qa")]
         mode: String,
+        #[arg(long)]
+        qemu_img: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        quickboot: bool,
     },
-    /// Reserve a named shared hardware target (e.g. primary-rx9070xt, s22-ultra, asus-tp3407s).
+    /// Reserve a named shared hardware target with an authenticated token (requires persistent --owner-pid).
     ReserveHw {
         #[arg(long)]
         resource: String,
@@ -138,19 +152,21 @@ enum Cmd {
         #[arg(long, default_value_t = 30)]
         ttl_mins: u32,
         #[arg(long)]
-        owner_pid: Option<u32>,
+        owner_pid: u32,
     },
-    /// Release a named hardware reservation.
+    /// Release a named hardware reservation using its unique reservation_token.
     ReleaseHw {
         #[arg(long)]
         resource: String,
         #[arg(long)]
-        agent: String,
+        token: Uuid,
     },
-    /// Terminate ONLY the verified owned VM process for a lease and release the lease.
+    /// Same-handle verified termination of ONLY the owned VM process for a lease and release.
     CleanupOwned {
         #[arg(long)]
         lease_id: Uuid,
+        #[arg(long)]
+        owner_token: Uuid,
     },
     /// Arm machine-wide EMERGENCY_STOP immediately across all workspaces.
     EmergencyStop {
@@ -188,7 +204,7 @@ enum Cmd {
         #[arg(long, default_value_t = 12)]
         ttl_hours: u32,
     },
-    /// Sync canonical runtime/runtime-manifest.json into machine-wide coordinator storage.
+    /// Sync canonical crates/aetherdroid-lab/runtime-manifest.json into machine-wide coordinator storage.
     SyncManifest {
         #[arg(long)]
         source: PathBuf,
@@ -218,20 +234,23 @@ fn print_out<T: serde::Serialize>(json_mode: bool, val: &T, human: &str) {
 }
 
 fn run(cli: Cli) -> aetherdroid_lab::Result<ExitCode> {
-    let coord = LabCoordinator::open_default();
+    let coord = LabCoordinator::open_default()?;
     match cli.cmd {
         Cmd::Status => {
             let st = coord.status()?;
             let human = format!(
-                "Coordinator Dir : {}\nEmergency Stop  : {}\nDriver Hold     : {}\nActive Games    : {}\nActive Leases   : {} (reserved {} vCPU, {} MB RAM)\nUntracked VMs   : {}\nHost Headroom   : CPU {:.1}%, Free RAM {} MB / {} MB",
+                "Coordinator Dir : {}\nEmergency Stop  : {}\nDriver Hold     : {} ({:?})\nActive Games    : {}\nActive Leases   : {} (reserved {} vCPU, {} MB RAM, {} MB pending)\nUntracked VMs   : {}\n3rd-Party Emus  : {}\nHost Headroom   : CPU {:.1}%, Free RAM {} MB / {} MB",
                 st.coordinator_dir.display(),
                 st.emergency_stop_active,
-                st.state.driver_health_hold.active,
+                st.driver_hold_blocks_hw_qa,
+                st.driver_hold_block_reason,
                 st.active_gaming_processes.len(),
                 st.state.vm_leases.len(),
                 st.reserved_vcpus,
                 st.reserved_ram_mb,
+                st.pending_reserved_ram_mb,
                 st.untracked_aether_vms.len(),
+                st.running_third_party_emulators.len(),
                 st.host_cpu_pct,
                 st.host_available_ram_mb,
                 st.host_total_ram_mb,
@@ -366,8 +385,15 @@ fn run(cli: Cli) -> aetherdroid_lab::Result<ExitCode> {
             uses_snapshots,
             owner_pid,
         } => {
+            if owner_pid == std::process::id() || owner_pid == 0 {
+                return Err(aetherdroid_lab::LabError::InvalidState(
+                    "--owner-pid must be the persistent calling process PID (not 0 or aether-lab self PID)"
+                        .into(),
+                ));
+            }
             let parsed = GraphicsPolicyMode::parse_str(&mode)?;
             let guard = coord.preflight_and_acquire_vm(&VmLeaseRequest {
+                backend: BackendRuntimeKind::AetherRuntime,
                 agent_id: agent,
                 workspace_path: workspace,
                 instance_id: instance,
@@ -377,27 +403,30 @@ fn run(cli: Cli) -> aetherdroid_lab::Result<ExitCode> {
                 ram_mb,
                 quickboot_enabled: quickboot,
                 encrypt_userdata: false,
-                uses_snapshots,
+                uses_snapshots: uses_snapshots || quickboot,
                 extra_features: vec![],
                 runtime_root,
+                executable_override: None,
                 daemon_exe,
-                verify_aether_runtime_checksums: true,
-                owner_pid_override: owner_pid,
-                synthetic_test_bypass_host_probes: false,
+                owner_pid_override: Some(owner_pid),
                 vulkan_loader_version_override: None,
             })?;
-            // Keep the lease persisted after CLI process exits (caller MUST call `release-vm` in finally!).
             let lease = guard.lease.clone();
+            let owner_token = guard.owner_token;
             let plan = guard.graphics_plan.clone();
             std::mem::forget(guard);
             let payload = serde_json::json!({
                 "lease": lease,
+                "owner_token": owner_token,
                 "graphics_plan": plan,
             });
             print_out(
                 cli.json,
                 &payload,
-                &format!("Granted VM lease {}", lease.lease_id),
+                &format!(
+                    "Granted Pending VM lease {} (owner_token={owner_token})",
+                    lease.lease_id
+                ),
             );
             Ok(ExitCode::SUCCESS)
         }
@@ -407,6 +436,7 @@ fn run(cli: Cli) -> aetherdroid_lab::Result<ExitCode> {
             runtime_root,
             daemon_exe,
             max_vms,
+            ram_mb_per_vm,
             uses_snapshots,
         } => {
             let parsed = GraphicsPolicyMode::parse_str(&mode)?;
@@ -416,43 +446,45 @@ fn run(cli: Cli) -> aetherdroid_lab::Result<ExitCode> {
                     parsed.as_str()
                 )));
             }
-            // Acquire and immediately release a transient lease to execute EVERY fail-closed
-            // coordinator check (emergency stop, binaries, gaming guard, driver hold, approval window,
-            // untracked VMs, CPU/RAM budgets, graphics policy) without double-booking the daemon!
-            let guard = coord.preflight_and_acquire_vm(&VmLeaseRequest {
-                agent_id: agent,
-                workspace_path: std::env::current_dir()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_default(),
-                instance_id: "preflight-check".into(),
-                mode: parsed,
-                requested_backend: GraphicsBackend::Auto,
-                vcpus: 2,
-                ram_mb: 2048,
-                quickboot_enabled: false,
-                encrypt_userdata: false,
-                uses_snapshots,
-                extra_features: vec![],
-                runtime_root,
-                daemon_exe,
-                verify_aether_runtime_checksums: true,
-                owner_pid_override: None,
-                synthetic_test_bypass_host_probes: false,
-                vulkan_loader_version_override: None,
-            })?;
+            let guard = coord.preflight_and_acquire_vm_batch(
+                &VmLeaseRequest {
+                    backend: BackendRuntimeKind::AetherRuntime,
+                    agent_id: agent,
+                    workspace_path: std::env::current_dir()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default(),
+                    instance_id: "preflight-check".into(),
+                    mode: parsed,
+                    requested_backend: GraphicsBackend::Auto,
+                    vcpus: 2,
+                    ram_mb: ram_mb_per_vm.clamp(1024, 16384),
+                    quickboot_enabled: false,
+                    encrypt_userdata: false,
+                    uses_snapshots,
+                    extra_features: vec![],
+                    runtime_root,
+                    executable_override: None,
+                    daemon_exe,
+                    owner_pid_override: None,
+                    vulkan_loader_version_override: None,
+                },
+                max_vms.max(1),
+            )?;
             let plan = guard.graphics_plan.clone();
             guard.release()?;
             let payload = serde_json::json!({
                 "allowed": true,
                 "mode": parsed.as_str(),
+                "max_vms_validated": max_vms.max(1),
                 "graphics_plan": plan,
             });
             print_out(
                 cli.json,
                 &payload,
                 &format!(
-                    "Preflight QA passed for mode={} (-gpu {})",
+                    "Preflight QA passed for mode={} max_vms={} (-gpu {})",
                     parsed.as_str(),
+                    max_vms.max(1),
                     plan.gpu_arg
                 ),
             );
@@ -460,24 +492,24 @@ fn run(cli: Cli) -> aetherdroid_lab::Result<ExitCode> {
         }
         Cmd::AttachVmPid {
             lease_id,
+            owner_token,
             pid,
             verify_software_dlls,
+            require_sw_icd_loaded,
         } => {
-            let start = aetherdroid_lab::win_probe::query_process_identity(pid)
-                .map(|p| p.start_time_unix)
-                .unwrap_or(0);
-            coord.attach_vm_pid(lease_id, pid, start)?;
+            let committed = coord.commit_and_attach_vm_pid(lease_id, owner_token, pid)?;
             if verify_software_dlls {
                 let manifest = coord.load_manifest()?;
-                let audit = verify_process_no_hw_vulkan(
+                let audit = verify_process_tree_no_hw_vulkan(
                     pid,
                     &manifest.blocked_hw_vulkan_dlls_in_software_mode,
+                    require_sw_icd_loaded,
                 );
                 print_out(
                     cli.json,
                     &audit,
                     &format!(
-                        "Attached PID {pid} to {lease_id} | SW DLL audit passed={}",
+                        "Committed PID {pid} to {lease_id} | SW DLL tree audit passed={}",
                         audit.passed
                     ),
                 );
@@ -485,17 +517,19 @@ fn run(cli: Cli) -> aetherdroid_lab::Result<ExitCode> {
                     return Ok(ExitCode::from(92));
                 }
             } else {
-                let payload = serde_json::json!({ "lease_id": lease_id, "vm_pid": pid, "vm_start_time_unix": start });
                 print_out(
                     cli.json,
-                    &payload,
-                    &format!("Attached PID {pid} to lease {lease_id}"),
+                    &committed,
+                    &format!("Committed PID {pid} to lease {lease_id}"),
                 );
             }
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::ReleaseVm { lease_id } => {
-            let removed = coord.release_vm_lease(lease_id)?;
+        Cmd::ReleaseVm {
+            lease_id,
+            owner_token,
+        } => {
+            let removed = coord.release_vm_lease(lease_id, owner_token)?;
             let payload = serde_json::json!({ "lease_id": lease_id, "released": removed });
             print_out(
                 cli.json,
@@ -504,18 +538,26 @@ fn run(cli: Cli) -> aetherdroid_lab::Result<ExitCode> {
             );
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::VerifyNoHwVulkan { pid } => {
+        Cmd::VerifyNoHwVulkan {
+            pid,
+            require_sw_icd_loaded,
+        } => {
             let manifest = coord.load_manifest()?;
-            let audit =
-                verify_process_no_hw_vulkan(pid, &manifest.blocked_hw_vulkan_dlls_in_software_mode);
+            let audit = verify_process_tree_no_hw_vulkan(
+                pid,
+                &manifest.blocked_hw_vulkan_dlls_in_software_mode,
+                require_sw_icd_loaded,
+            );
             print_out(
                 cli.json,
                 &audit,
                 &format!(
-                    "PID {pid} alive={} modules={} blocked_hw={:?} passed={}",
-                    audit.alive,
+                    "PID {pid} tree={:?} modules={} sw={:?} blocked_hw={:?} errors={:?} passed={}",
+                    audit.inspected_pids,
                     audit.total_modules_inspected,
+                    audit.software_vulkan_dlls_loaded,
                     audit.blocked_hw_vulkan_dlls_loaded,
+                    audit.errors,
                     audit.passed
                 ),
             );
@@ -529,13 +571,19 @@ fn run(cli: Cli) -> aetherdroid_lab::Result<ExitCode> {
             agent,
             instance,
             mode,
+            qemu_img,
+            quickboot,
         } => {
             let parsed = GraphicsPolicyMode::parse_str(&mode)?;
-            coord.preflight_snapshot_op(&SnapshotPreflightRequest {
+            let guard = coord.acquire_snapshot_lease(&SnapshotPreflightRequest {
                 agent_id: agent,
                 instance_id: instance,
                 policy_mode: parsed,
+                operation: "cli_preflight".into(),
+                qemu_img_path: qemu_img,
+                is_quickboot_save: quickboot,
             })?;
+            guard.release()?;
             let payload = serde_json::json!({ "allowed": true });
             print_out(cli.json, &payload, "Snapshot preflight allowed");
             Ok(ExitCode::SUCCESS)
@@ -547,25 +595,38 @@ fn run(cli: Cli) -> aetherdroid_lab::Result<ExitCode> {
             ttl_mins,
             owner_pid,
         } => {
-            let res = coord.reserve_hardware(&resource, &agent, &reason, ttl_mins, owner_pid)?;
+            if owner_pid == std::process::id() || owner_pid == 0 {
+                return Err(aetherdroid_lab::LabError::InvalidState(
+                    "--owner-pid must be the persistent calling process PID".into(),
+                ));
+            }
+            let (res, token) =
+                coord.reserve_hardware(&resource, &agent, &reason, ttl_mins, Some(owner_pid))?;
+            let payload = serde_json::json!({
+                "reservation": res,
+                "reservation_token": token,
+            });
             print_out(
                 cli.json,
-                &res,
+                &payload,
                 &format!(
-                    "Reserved {} for {} until {}",
+                    "Reserved {} for {} until {} (token={token})",
                     res.resource, res.agent_id, res.expires_utc
                 ),
             );
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::ReleaseHw { resource, agent } => {
-            let ok = coord.release_hardware(&resource, &agent)?;
+        Cmd::ReleaseHw { resource, token } => {
+            let ok = coord.release_hardware(&resource, token)?;
             let payload = serde_json::json!({ "resource": resource, "released": ok });
             print_out(cli.json, &payload, &format!("Released {resource}: {ok}"));
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::CleanupOwned { lease_id } => {
-            let killed = coord.cleanup_owned_lease(lease_id)?;
+        Cmd::CleanupOwned {
+            lease_id,
+            owner_token,
+        } => {
+            let killed = coord.cleanup_owned_lease(lease_id, owner_token)?;
             let payload = serde_json::json!({ "lease_id": lease_id, "terminated": killed });
             print_out(
                 cli.json,

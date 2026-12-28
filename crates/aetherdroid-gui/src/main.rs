@@ -145,6 +145,7 @@ struct SharedState {
     instances: Vec<InstanceView>,
     host: Option<Value>,
     lab_status: Option<Value>,
+    daemon_trust_error: Option<String>,
     link_cfg: Option<Value>,
     link_devices: Vec<Value>,
     audit_logs: Vec<Value>,
@@ -166,6 +167,7 @@ impl Default for SharedState {
             instances: Vec::new(),
             host: None,
             lab_status: None,
+            daemon_trust_error: None,
             link_cfg: None,
             link_devices: Vec::new(),
             audit_logs: Vec::new(),
@@ -231,7 +233,10 @@ impl AetherApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         install_native_fonts(&cc.egui_ctx);
         let client = DaemonClient::connect_or_autostart();
-        let shared = Arc::new(Mutex::new(SharedState::default()));
+        let shared = Arc::new(Mutex::new(SharedState {
+            daemon_trust_error: client.startup_trust_error.clone(),
+            ..Default::default()
+        }));
 
         // Parse optional launch flags (--theme light | --modal create|settings|arrange | --tab tools | --open-emulator <name>)
         let saved_ui = load_ui_state();
@@ -328,8 +333,55 @@ impl AetherApp {
                                 if let Ok(h) = c.get_json("/api/v1/host") {
                                     s.lock().host = Some(h);
                                 }
-                                if let Ok(ls) = c.get_json("/api/v1/lab/status") {
-                                    s.lock().lab_status = Some(ls);
+                                match c.get_json("/api/v1/lab/status") {
+                                    Ok(ls) => {
+                                        let proto = ls
+                                            .get("protocol_version")
+                                            .and_then(|v| v.as_u64())
+                                            .unwrap_or(0);
+                                        let reported_pid = ls
+                                            .get("daemon_pid")
+                                            .and_then(|v| v.as_u64())
+                                            .unwrap_or(0)
+                                            as u32;
+                                        let reported_sha = ls
+                                            .get("daemon_sha256")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("");
+                                        let os_verified =
+                                            client::verify_listening_daemon_identity(47290);
+                                        let mut g = s.lock();
+                                        match os_verified {
+                                            Ok((live_pid, live_sha))
+                                                if proto >= 2
+                                                    && live_pid == reported_pid
+                                                    && live_sha == reported_sha =>
+                                            {
+                                                g.lab_status = Some(ls);
+                                                g.daemon_trust_error =
+                                                    c.startup_trust_error.clone();
+                                            }
+                                            Ok((live_pid, _)) => {
+                                                g.lab_status = None;
+                                                g.daemon_trust_error = Some(format!(
+                                                    "Connected daemon failed coordinator capability/identity verification (proto={proto}, os_pid={live_pid}, api_pid={reported_pid}); lifecycle operations blocked."
+                                                ));
+                                            }
+                                            Err(err) => {
+                                                g.lab_status = None;
+                                                g.daemon_trust_error = Some(format!(
+                                                    "Connected daemon OS verification failed: {err}"
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let mut g = s.lock();
+                                        g.lab_status = None;
+                                        g.daemon_trust_error = Some(format!(
+                                            "Coordinator status unavailable (legacy or unverified daemon): {e}"
+                                        ));
+                                    }
                                 }
                                 if let Ok(p) = c.get_json("/api/v1/ping") {
                                     if let Some(enc) = p.get("hw_encoder").and_then(|v| v.as_str())
@@ -497,6 +549,35 @@ impl AetherApp {
     }
 
     fn spawn_post(&self, path: String, body: Option<Value>, ok_msg: String) {
+        let is_guarded_lifecycle = path.ends_with("/start")
+            || path.ends_with("/restart")
+            || path.ends_with("/snapshot")
+            || path.ends_with("/snapshot/restore")
+            || path.ends_with("/batch/start");
+        if is_guarded_lifecycle {
+            let block_reason = {
+                let g = self.shared.lock();
+                if let Some(ref trust_err) = g.daemon_trust_error {
+                    Some(format!("Blocked (unverified daemon): {trust_err}"))
+                } else if g
+                    .lab_status
+                    .as_ref()
+                    .and_then(|ls| ls.pointer("/coordinator/emergency_stop_active"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    Some("Blocked: Machine-wide EMERGENCY_STOP is active".into())
+                } else {
+                    None
+                }
+            };
+            if let Some(msg) = block_reason {
+                let mut g = self.shared.lock();
+                g.notifications.push(msg.clone());
+                g.toast = Some((msg, Instant::now()));
+                return;
+            }
+        }
         let c = self.client.clone();
         let s = self.shared.clone();
         std::thread::spawn(move || {
@@ -597,6 +678,7 @@ impl eframe::App for AetherApp {
             instances,
             host,
             lab_status,
+            daemon_trust_error,
             link_cfg,
             link_devices,
             audit_logs,
@@ -646,6 +728,7 @@ impl eframe::App for AetherApp {
                 g.instances.clone(),
                 g.host.clone(),
                 g.lab_status.clone(),
+                g.daemon_trust_error.clone(),
                 g.link_cfg.clone(),
                 g.link_devices.clone(),
                 g.audit_logs.clone(),
@@ -820,16 +903,25 @@ impl eframe::App for AetherApp {
                             .font(semibold_font(14.0))
                             .color(p.text),
                     );
-                    if !daemon_online {
+                    if let Some(ref trust_err) = daemon_trust_error {
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new("Unverified Daemon (Blocked)")
+                                .size(11.5)
+                                .color(p.danger),
+                        )
+                        .on_hover_text(trust_err);
+                    } else if !daemon_online {
                         ui.add_space(6.0);
                         ui.label(RichText::new("Connecting…").size(12.0).color(p.warn));
-                    } else if let Some(ref ls) = lab_status {
+                    }
+                    if let Some(ref ls) = lab_status {
                         let estop = ls
                             .pointer("/coordinator/emergency_stop_active")
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false);
                         let dhold = ls
-                            .pointer("/coordinator/state/driver_health_hold/active")
+                            .pointer("/coordinator/driver_hold_blocks_hw_qa")
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false);
                         let pol = ls
@@ -838,21 +930,15 @@ impl eframe::App for AetherApp {
                             .unwrap_or("");
                         if estop {
                             ui.add_space(8.0);
-                            ui.label(
-                                RichText::new("Emergency Stop Active")
-                                    .size(11.5)
-                                    .color(p.danger),
-                            );
-                        } else if pol == "safe_software_qa" {
+                            ui.label(RichText::new("Emergency Stop").size(11.5).color(p.danger));
+                        }
+                        if dhold {
                             ui.add_space(8.0);
-                            ui.label(
-                                RichText::new("Safe Software QA Mode")
-                                    .size(11.5)
-                                    .color(p.warn),
-                            );
-                        } else if dhold {
+                            ui.label(RichText::new("Driver Hold").size(11.5).color(p.warn));
+                        }
+                        if pol == "safe_software_qa" {
                             ui.add_space(8.0);
-                            ui.label(RichText::new("GPU Driver Hold").size(11.5).color(p.warn));
+                            ui.label(RichText::new("Software QA").size(11.5).color(p.warn));
                         }
                     }
 

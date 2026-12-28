@@ -10,8 +10,8 @@ param(
 
 $ErrorActionPreference = "Stop"
 Import-Module (Join-Path $PSScriptRoot "AetherLabCoordinator.psm1") -Force
-$null = Assert-AetherLabQaPreflight -AgentId "agent-1" -PolicyMode $PolicyMode -MaxVms 1
-$s22Reserved = $false
+$null = Assert-AetherLabQaPreflight -AgentId "agent-1" -PolicyMode $PolicyMode -MaxVms 1 -RamMbPerVm 2048
+$s22Token = ""
 $adb = "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\runtime\platform-tools\adb.exe"
 $tok = (Get-Content "$env:LOCALAPPDATA\aetherdroid\AetherDroid\data\api.token" -Raw).Trim()
 $hdr = @{ Authorization = "Bearer $tok" }
@@ -84,13 +84,14 @@ $client = $null; $respMsg = $null; $netStream = $null
 $revocationError = $null
 
 try {
-$null = Enter-AetherLabHwReservation -Resource "s22-ultra" -AgentId "agent-1" -Reason "S22 Ultra stream E2E" -TtlMins 25
-$s22Reserved = $true
-Write-Host "=== 1. Boot dedicated AetherOS 16 test instance on daemon PID $myDaemonPid ==="
+$s22Res = Enter-AetherLabHwReservation -Resource "s22-ultra" -AgentId "agent-1" -Reason "S22 Ultra stream E2E" -TtlMins 25
+$s22Token = [string]$s22Res.reservation_token
+Write-Host "=== 1. Boot dedicated AetherOS 16 test instance on daemon PID $myDaemonPid ($PolicyMode) ==="
 try { Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/stop" -Method Post -Headers $hdr -TimeoutSec 15 | Out-Null } catch {}
 Start-Sleep -Seconds 1
+$null = Assert-AetherLabStillSafe
 $null = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/config" -Method Post -Headers $hdr -ContentType "application/json" -Body '{"graphics":"auto","ram_mb":2048,"vcpus":4,"quickboot_enabled":false}'
-$st = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/start" -Method Post -Headers $hdr
+$st = Invoke-AetherLabStartInstance -InstanceId $InstanceId -Headers $hdr -PolicyMode $PolicyMode
 $vmStarted = $true
 $vmPid = [int]$st.pid
 $booted = $false
@@ -408,7 +409,7 @@ if ($revocationError) {
     if ($vmStarted) {
         try { Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/stop" -Method Post -Headers $hdr -TimeoutSec 15 | Out-Null } catch {}
     }
-    if ($s22Reserved) {
-        Exit-AetherLabHwReservation -Resource "s22-ultra" -AgentId "agent-1"
+    if ($s22Token) {
+        Exit-AetherLabHwReservation -Resource "s22-ultra" -Token $s22Token
     }
 }

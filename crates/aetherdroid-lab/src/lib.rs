@@ -1,19 +1,16 @@
 //! Machine-wide **Aether Lab Coordinator** and centralized **Runtime Graphics Compatibility Policy**.
 //!
-//! Designed to protect the shared physical workstation across multiple Git worktrees,
-//! background daemons, desktop GUI sessions, and parallel QA agents (Agents 1–4):
-//! - OS-level exclusive cross-process locking (`LockFileEx` on Windows) over a single
-//!   machine-wide directory (`%LOCALAPPDATA%\aetherdroid\lab-coordinator`).
-//! - Runtime build/revision and full 64-char SHA-256 checksum validation against a pinned
-//!   manifest plus quarantined stale-binary denylist.
-//! - Centralized `GraphicsPolicyMode` (`SafeSoftwareQa`, `SingleInstanceHardwareTest`,
-//!   `ApprovedMultiInstanceHardwareTest`, `NormalConsumerGaming`) with verified `-gpu` options,
-//!   verified `-feature` flags (`-GuestAngle`), `VK_LOADER_LAYERS_DISABLE=~implicit~` loader
-//!   version verification, explicit software Vulkan ICD pinning (`lvp_icd.json` / `vk_swiftshader_icd.json`),
-//!   and post-spawn Win32 loaded-module verification (`verify_process_no_hw_vulkan`).
-//! - Active user gaming detection, Windows Event Log GPU/freeze health scanning, CPU/RAM budgets,
-//!   named shared hardware reservations, PID+start-time-verified owned-process cleanup,
-//!   persistent JSONL session history, and instant machine-wide `EMERGENCY_STOP`.
+//! Enforces a single machine-wide safety boundary (`C:\ProgramData\aetherdroid\lab-coordinator`)
+//! across all workspaces, Git worktrees, daemons, desktop GUI launches, and QA agents (Agents 1–4):
+//! - Exclusive cross-process OS locking (`LockFileEx` on Windows; fail-closed on unsupported OSes).
+//! - Two-phase `Pending -> Committed` VM lease admission with final pre-resume revalidation.
+//! - Authenticated, immutable VM process attachment with exact Win32 64-bit `FILETIME` creation
+//!   timestamps, canonical image paths, and same-handle verified process termination.
+//! - Immutable manifest integrity floor + runtime SHA-256 verification + quarantined stale binary denylist.
+//! - Symmetric multi-mode GPU exclusion matrix + persistent snapshot operation leases.
+//! - Freshness-enforced Windows Event Log driver/freeze holds & incident-bound acknowledgements.
+//! - Centralized `GraphicsPolicyMode` with reserved policy features, Vulkan loader verification,
+//!   software ICD pinning, and fail-closed Win32 Toolhelp32 process-tree DLL auditing.
 
 pub mod coordinator;
 pub mod graphics_policy;
@@ -21,23 +18,28 @@ pub mod manifest;
 pub mod win_probe;
 
 pub use coordinator::{
-    CoordinatorState, CoordinatorStatusReport, DriverHealthHold, EmergencyStopState,
-    HardwareReservation, HwApprovalWindow, LabCoordinator, SnapshotPreflightRequest, VmLease,
-    VmLeaseGuard, VmLeaseRequest,
+    BackendRuntimeKind, CoordinatorState, CoordinatorStatusReport, DriverHealthHold,
+    EmergencyStopState, HardwareReservation, HwApprovalWindow, LabCoordinator, SnapshotLeaseGuard,
+    SnapshotOperationLease, SnapshotPreflightRequest, VmLease, VmLeaseGuard, VmLeasePhase,
+    VmLeaseRequest, PRIMARY_GPU_RESOURCE,
 };
 pub use graphics_policy::{
-    resolve_graphics_launch_plan, validate_feature_tokens, GraphicsLaunchPlan, GraphicsPolicyMode,
-    GraphicsPolicyRequest,
+    resolve_graphics_launch_plan, validate_extra_feature_tokens, validate_feature_tokens,
+    GraphicsLaunchPlan, GraphicsPolicyMode, GraphicsPolicyRequest,
 };
 pub use manifest::{
-    default_embedded_manifest, scan_workspaces_for_binaries, sha256_file_hex,
-    verify_binary_not_quarantined, verify_runtime_directory, ApprovedFileEntry, BinaryAuditRecord,
-    BinaryClassification, RuntimeManifest, RuntimeVerificationReport,
+    default_embedded_manifest, load_manifest_with_floor, scan_workspaces_for_binaries,
+    sha256_bytes_hex, sha256_file_hex, verify_binary_not_quarantined, verify_qemu_img_binary,
+    verify_runtime_directory, ApprovedFileEntry, BinaryAuditRecord, BinaryClassification,
+    RuntimeManifest, RuntimeVerificationReport,
 };
 pub use win_probe::{
-    detect_active_gaming_processes, detect_running_emulator_vms, list_process_loaded_modules,
-    parse_version_tuple, query_host_vulkan_loader_version, scan_recent_driver_events,
-    verify_process_no_hw_vulkan, DriverEventRecord, ObservedProcess, ProcessDllAudit,
+    detect_active_gaming_processes, detect_running_emulator_vms, is_approved_vm_executable_name,
+    list_process_loaded_modules, list_process_tree_pids, parse_version_tuple,
+    query_exact_process_identity, query_host_vulkan_loader_version, query_listening_pid_for_port,
+    query_process_liveness, query_vulkan_loader_version, resume_suspended_process,
+    scan_recent_driver_events, terminate_verified_process_handle, verify_process_tree_no_hw_vulkan,
+    DriverEventRecord, ObservedProcess, ProcessDllAudit, ProcessLiveness, WinProcessIdentity,
 };
 
 use thiserror::Error;

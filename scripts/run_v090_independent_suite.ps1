@@ -15,9 +15,10 @@ param(
     [ValidateSet("safe_software_qa", "single_instance_hardware_test")]
     [string]$PolicyMode = "safe_software_qa"
 )
-$ErrorActionPreference = 'Continue'
+$ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot "AetherLabCoordinator.psm1") -Force
 $null = Assert-AetherLabQaPreflight -AgentId "agent-1" -PolicyMode $PolicyMode -MaxVms 1
+$ErrorActionPreference = 'Continue'
 New-Item -ItemType Directory -Force -Path (Split-Path $OutJson -Parent), $ShotDir | Out-Null
 
 $tok = (Get-Content "$env:LOCALAPPDATA\aetherdroid\AetherDroid\data\api.token" -Raw).Trim()
@@ -50,10 +51,11 @@ function Ensure-VmReady {
         if ($bc -eq "1") { $online = $true }
     }
     if (-not $online) {
-        Write-Host "[recovery] Restarting AetherOS-16-Live via hardened daemon API..."
+        $null = Assert-AetherLabStillSafe -ErrorAction Stop
+        Write-Host "[recovery] Restarting AetherOS-16-Live via hardened daemon API ($PolicyMode)..."
         $null = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/stop" -Headers $hdr -ErrorAction SilentlyContinue
         Start-Sleep -Seconds 2
-        $st = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/start" -Headers $hdr
+        $st = Invoke-AetherLabStartInstance -InstanceId $InstanceId -Headers $hdr -PolicyMode $PolicyMode -ErrorAction Stop
         for ($i = 0; $i -lt 90; $i++) {
             $bc = Run-Adb @("shell","getprop","sys.boot_completed") 4000
             if ($bc -eq "1") { Start-Sleep -Seconds 2; return $true }

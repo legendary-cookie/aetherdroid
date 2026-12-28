@@ -2,7 +2,8 @@
 
 **Status:** Mandatory across all AetherDroid workspaces, Git worktrees, daemons, GUI launches, and automated QA scripts on the shared Windows workstation.  
 **Canonical Implementation:** `crates/aetherdroid-lab` (`aether-lab.exe`) in `legendary-cookie/aetherdroid`  
-**Canonical Shared State Directory:** `%LOCALAPPDATA%\aetherdroid\lab-coordinator\`  
+**Canonical Shared State Directory:** `C:\ProgramData\aetherdroid\lab-coordinator\` (`%PROGRAMDATA%\aetherdroid\lab-coordinator\`, single machine-wide directory across all accounts and worktrees; no production override)  
+**State Schema / Daemon Lab API Protocol:** `schema_version = 2` / `protocol_version = 2`  
 **Related Incident Report:** [HOST_FREEZE_INCIDENT_2026_12_28.md](HOST_FREEZE_INCIDENT_2026_12_28.md)
 
 ---
@@ -19,11 +20,11 @@ Every agent (Agents 1, 2, 3, and 4), daemon (`aetherdroidd.exe`), desktop app (`
 
 | Path | Purpose | Locking / Atomicity |
 |---|---|---|
-| `%LOCALAPPDATA%\aetherdroid\lab-coordinator\coordinator.lock` | Cross-process OS mutex | Win32 `LockFileEx` (`LOCKFILE_EXCLUSIVE_LOCK`), 10 s timeout, fail-closed |
-| `%LOCALAPPDATA%\aetherdroid\lab-coordinator\state.json` | Active VM leases, HW reservations, emergency stop, driver hold, HW approval window, CPU/RAM budgets | Atomic temp-write + `ReplaceFileW`; corrupted JSON fails closed (never wiped) |
-| `%LOCALAPPDATA%\aetherdroid\lab-coordinator\sessions.jsonl` | Persistent append-only audit log of every grant, denial, release, DLL audit, and emergency stop | Appended under `coordinator.lock` |
-| `%LOCALAPPDATA%\aetherdroid\lab-coordinator\approved_runtimes.json` | Synced canonical runtime SHA-256 manifest + quarantined stale binary denylist | Always unioned with compile-time floor so quarantined hashes cannot be stripped |
-| `%LOCALAPPDATA%\aetherdroid\EMERGENCY_STOP`<br>`%PROGRAMDATA%\aetherdroid\EMERGENCY_STOP`<br>`%LOCALAPPDATA%\aetherdroid\lab-coordinator\EMERGENCY_STOP` | Instant machine-wide kill-switch sentinels (compatible with Agent 4's `qa_safety_guard.py`) | Any sentinel file present **or** `state.json` flag blocks all VM & snapshot launches |
+| `%PROGRAMDATA%\aetherdroid\lab-coordinator\coordinator.lock` | Cross-process OS mutex | Win32 `LockFileEx` (`LOCKFILE_EXCLUSIVE_LOCK`), 10 s timeout, fail-closed (unsupported non-Windows OSes fail closed) |
+| `%PROGRAMDATA%\aetherdroid\lab-coordinator\state.json` | Active VM leases (`Pending`/`Committed`/`CleanupRequired`), active snapshot leases, tokenized HW reservations, emergency stop, driver hold, HW approval window, CPU/RAM budgets | `schema_version = 2`, strict invariant validation, atomic temp-write + `ReplaceFileW` (no silent rename fallback); corrupted JSON fails closed |
+| `%PROGRAMDATA%\aetherdroid\lab-coordinator\sessions.jsonl` | Persistent append-only audit log of every grant, commit, denial, release, DLL audit, snapshot lease, and emergency stop | Appended under `coordinator.lock` |
+| `%PROGRAMDATA%\aetherdroid\lab-coordinator\approved_runtimes.json` | Synced canonical runtime SHA-256 manifest + quarantined stale binary denylist (`crates/aetherdroid-lab/runtime-manifest.json`) | Always validated against compile-time floor (mandatory files, monotonic min loader version, unioned quarantine & blocked DLLs) |
+| `%PROGRAMDATA%\aetherdroid\EMERGENCY_STOP`<br>`%LOCALAPPDATA%\aetherdroid\EMERGENCY_STOP`<br>`%PROGRAMDATA%\aetherdroid\lab-coordinator\EMERGENCY_STOP` | Instant machine-wide kill-switch sentinels (compatible with Agent 4's `qa_safety_guard.py`) | Fallible `symlink_metadata` check; any sentinel present, inspection error, **or** `state.json` flag blocks all VM & snapshot launches |
 
 ---
 
@@ -47,19 +48,21 @@ Use `C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\target\release\aet
 
 ### 4.2 PowerShell Integration (Recommended for QA Scripts)
 ```powershell
+$ErrorActionPreference = "Stop"
 Import-Module "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\scripts\AetherLabCoordinator.psm1" -Force
 
-# 1. Fail-closed preflight (defaults to safe_software_qa; blocks stale binaries & active user games!)
-$null = Assert-AetherLabQaPreflight -AgentId "agent-2" -PolicyMode "safe_software_qa" -MaxVms 1
+# 1. Fail-closed preflight + authenticated daemon /api/v1/lab/status policy/PID/SHA handshake
+$null = Assert-AetherLabQaPreflight -AgentId "agent-2" -PolicyMode "safe_software_qa" -MaxVms 1 -RamMbPerVm 2048
 
-# 2. Optional shared hardware reservation (e.g. physical Samsung S22 Ultra or laptop)
-$null = Enter-AetherLabHwReservation -Resource "s22-ultra" -AgentId "agent-2" -Reason "S22U H264 E2E" -TtlMins 20
+# 2. Optional tokenized shared hardware reservation (concurrent scripts cannot clobber each other)
+$res = Enter-AetherLabHwReservation -Resource "s22-ultra" -AgentId "agent-2" -Reason "S22U H264 E2E" -TtlMins 20
 try {
-    # ... run daemon-controlled safe_software_qa test ...
-    # 3. Verify spawned VM loaded ZERO hardware GPU Vulkan ICDs
-    Assert-AetherVmNoHwVulkan -VmPid $vmPid
+    # 3. Start VM with server-side policy binding (refuses escalation to consumer HW Vulkan)
+    $st = Invoke-AetherLabStartInstance -InstanceId $instanceId -Headers $hdr -PolicyMode "safe_software_qa"
+    # 4. Verify spawned VM process tree loaded software ICD and ZERO hardware GPU Vulkan ICDs
+    Assert-AetherVmNoHwVulkan -VmPid ([int]$st.pid) -RequireSwIcdLoaded
 } finally {
-    Exit-AetherLabHwReservation -Resource "s22-ultra" -AgentId "agent-2"
+    Exit-AetherLabHwReservation -Resource "s22-ultra" -Token $res.reservation_token
 }
 ```
 
@@ -68,7 +71,7 @@ try {
 import json, os, subprocess
 AETHER_LAB = r"C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\target\release\aether-lab.exe"
 
-# Direct VM launch lease (pass os.getpid() so lease lives while script lives and auto-reaps if script crashes)
+# Direct VM launch lease (`--owner-pid` is REQUIRED so lease binds to the live caller and returns `owner_token`)
 proc = subprocess.run(
     [AETHER_LAB, "acquire-vm", "--agent", "agent-4", "--workspace", os.getcwd(),
      "--instance", instance_id, "--mode", "safe_software_qa",
@@ -78,12 +81,21 @@ proc = subprocess.run(
 )
 if proc.returncode != 0:
     raise RuntimeError(f"Aether Lab Coordinator FAIL-CLOSED: {proc.stderr}")
-lease_id = json.loads(proc.stdout)["lease"]["lease_id"]
+granted = json.loads(proc.stdout)
+lease_id = granted["lease"]["lease_id"]
+owner_token = granted["owner_token"]
 try:
-    # Attach spawned VM PID + verify zero hardware GPU Vulkan DLLs loaded
-    subprocess.run([AETHER_LAB, "attach-vm-pid", "--lease-id", lease_id, "--pid", str(vm_pid), "--verify-software-dlls"], check=True)
+    # Spawn VM suspended, commit & attach immutable verified PID under OS lock BEFORE resuming!
+    subprocess.run(
+        [AETHER_LAB, "attach-vm-pid", "--lease-id", lease_id, "--owner-token", owner_token,
+         "--pid", str(vm_pid), "--verify-software-dlls"],
+        check=True,
+    )
 finally:
-    subprocess.run([AETHER_LAB, "cleanup-owned", "--lease-id", lease_id], check=False)
+    subprocess.run(
+        [AETHER_LAB, "cleanup-owned", "--lease-id", lease_id, "--owner-token", owner_token],
+        check=False,
+    )
 ```
 
 ### 4.4 Operator & Incident Response Commands
@@ -113,6 +125,12 @@ aether-lab grant-hw-window --mode single_instance_hardware_test --max-vms 1 --tt
 
 ---
 
-## 5. Owned-Process Cleanup Guarantee
+## 5. Owned-Process Cleanup & Process Identity Verification
 
-`aether-lab cleanup-owned --lease-id <uuid>` checks **both** `vm_pid` and the recorded process creation timestamp (`vm_start_time_unix`, within ±2 s) and explicitly rejects `PID 0`, its own PID, and any detected gaming process. It will **never** terminate unrelated applications, user games, browser sessions, or other agents' processes.
+`aether-lab cleanup-owned --lease-id <uuid> --owner-token <hex>` requires the lease's unguessable `owner_token` (matched against `owner_token_sha256` in `state.json`), opens a single Win32 process handle (`OpenProcess`), and verifies on **that exact same handle** before `TerminateProcess` + `WaitForSingleObject(5000)`:
+1. Exact 64-bit Win32 `FILETIME` creation timestamp matches `vm_creation_filetime`.
+2. Canonical full executable path (`QueryFullProcessImageNameW`) matches `vm_image_path`.
+3. Executable basename is an approved VM binary (`aether-vm-x86_64.exe`, `qemu-system-x86_64.exe`, `emulator.exe`, etc.) and NOT in the user gaming denylist.
+4. `PID != 0` and `PID != current_pid`.
+
+Uncertain, recycled, or mismatched identities fail closed without terminating any process, and the lease remains in `CleanupRequired` state until the target process is confirmed dead. All in-process daemon/backend launches additionally bind each spawned VM to a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Windows Job Object.

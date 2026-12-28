@@ -1,38 +1,28 @@
 //! Centralized Runtime Graphics Compatibility Policy.
 //!
 //! Enforces verified `-gpu` options, verified `FeatureControlDef` feature names (`-GuestAngle`),
-//! Vulkan loader version validation for `VK_LOADER_LAYERS_DISABLE=~implicit~`, strict software
-//! ICD pinning in `SafeSoftwareQa` (`lib64/vulkan/lvp_icd.json` / `vk_swiftshader_icd.json`), and
-//! clean separation between automated QA and normal consumer gaming.
+//! reserved policy-only feature exclusivity (P2-17), Vulkan loader version validation for
+//! `VK_LOADER_LAYERS_DISABLE=~implicit~`, strict software ICD pinning in `SafeSoftwareQa`
+//! (`lib64/vulkan/lvp_icd.json` / `vk_swiftshader_icd.json`), and clean separation between
+//! automated QA and normal consumer gaming.
 
 use crate::manifest::RuntimeManifest;
-use crate::win_probe::{parse_version_tuple, query_host_vulkan_loader_version};
+use crate::win_probe::{
+    parse_version_tuple, query_host_vulkan_loader_version, query_vulkan_loader_version,
+};
 use crate::{LabError, Result};
 use aetherdroid_core::GraphicsBackend;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// Explicit operational graphics safety modes mandated by the 2026-12-28 stability directive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GraphicsPolicyMode {
-    /// Default for automated QA, CI, headless testing, and compatibility sweeps.
-    /// Forces CPU software Vulkan (Mesa Lavapipe 1.4.318 / SwiftShader fallback) with
-    /// explicit `VK_DRIVER_FILES` + `VK_ICD_FILENAMES` + `ANDROID_EMU_VK_ICD` pinning and
-    /// mandatory post-spawn DLL audit proving `amdvlk64.dll` (and other HW ICDs) are not loaded.
     SafeSoftwareQa,
-    /// Controlled single-instance hardware Vulkan validation on the physical GPU.
-    /// Requires an active, non-expired user-approved coordinator window, zero active user games,
-    /// and zero unacknowledged driver/freeze events.
     SingleInstanceHardwareTest,
-    /// Controlled multi-instance hardware Vulkan stress/benchmark mode.
-    /// Strictly blocked unless a multi-instance coordinator approval window is active, zero games
-    /// are running, and driver health is clear.
     ApprovedMultiInstanceHardwareTest,
-    /// Normal interactive consumer gaming mode (launched by the user via desktop app).
-    /// Preserves hardware Vulkan acceleration with `-GuestAngle` + `VK_LOADER_LAYERS_DISABLE=~implicit~`
-    /// while still enforcing `EMERGENCY_STOP`, runtime SHA-256 verification, and coordinator locking.
     NormalConsumerGaming,
 }
 
@@ -71,7 +61,7 @@ impl GraphicsPolicyMode {
     }
 
     /// Resolve effective policy from optional explicit flag -> `AETHER_GRAPHICS_POLICY` env var ->
-    /// fail-safe default (`SafeSoftwareQa` for headless/automated runs!).
+    /// fail-safe default (`SafeSoftwareQa` for headless/automated runs).
     pub fn resolve_from_env(explicit: Option<Self>) -> Result<Self> {
         if let Some(m) = explicit {
             return Ok(m);
@@ -106,12 +96,57 @@ const SUPPORTED_RUNTIME_FEATURES: &[&str] = &[
     "-ForceSwiftshader",
 ];
 
-/// Validate feature tokens against verified `aether-runtime 37.2.10` feature control definitions.
+/// Policy-controlled feature stems that external callers (`AETHER_EMU_EXTRA_FEATURES`) are NEVER
+/// permitted to set or contradict (P2-17).
+const RESERVED_POLICY_FEATURE_STEMS: &[&str] = &[
+    "GuestAngle",
+    "VulkanBatchedDescriptorSetUpdate",
+    "VulkanSnapshots",
+    "EncryptUserData",
+    "ForceLavapipe",
+    "ForceSwiftshader",
+];
+
+fn feature_stem(token: &str) -> &str {
+    token.strip_prefix('-').unwrap_or(token)
+}
+
+/// Validate complete resolved feature token list for supported names & zero opposing contradictions.
 pub fn validate_feature_tokens(tokens: &[String]) -> Result<()> {
+    let mut seen_stems: BTreeMap<&str, &str> = BTreeMap::new();
     for tok in tokens {
         if !SUPPORTED_RUNTIME_FEATURES.contains(&tok.as_str()) {
             return Err(LabError::GraphicsPolicy(format!(
                 "unsupported or unverified runtime feature flag `{tok}` rejected fail-closed"
+            )));
+        }
+        let stem = feature_stem(tok);
+        if let Some(prev) = seen_stems.insert(stem, tok.as_str()) {
+            if prev != tok.as_str() {
+                return Err(LabError::GraphicsPolicy(format!(
+                    "contradictory runtime feature tokens `{prev}` and `{tok}` rejected fail-closed"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate optional developer extra feature tokens, strictly rejecting any token attempting to
+/// override or contradict safety-controlled policy features (P2-17).
+pub fn validate_extra_feature_tokens(tokens: &[String]) -> Result<()> {
+    validate_feature_tokens(tokens)?;
+    let mut seen_stems = BTreeSet::new();
+    for tok in tokens {
+        let stem = feature_stem(tok);
+        if RESERVED_POLICY_FEATURE_STEMS.contains(&stem) {
+            return Err(LabError::GraphicsPolicy(format!(
+                "feature `{tok}` is reserved exclusively for centralized GraphicsPolicy and cannot be overridden via extra features"
+            )));
+        }
+        if !seen_stems.insert(stem.to_string()) {
+            return Err(LabError::GraphicsPolicy(format!(
+                "duplicate or conflicting extra feature stem `{stem}` rejected"
             )));
         }
     }
@@ -126,7 +161,6 @@ pub struct GraphicsPolicyRequest {
     pub quickboot_enabled: bool,
     pub encrypt_userdata: bool,
     pub extra_features: Vec<String>,
-    /// Override host Vulkan loader version (primarily for unit tests).
     pub vulkan_loader_version_override: Option<String>,
 }
 
@@ -145,6 +179,9 @@ pub struct GraphicsLaunchPlan {
     pub uses_host_gpu: bool,
     pub requires_post_spawn_dll_audit: bool,
     pub software_icd_path: Option<PathBuf>,
+    pub bundled_vulkan_loader_present: bool,
+    pub bundled_vulkan_loader_version: Option<String>,
+    pub effective_vulkan_loader_path: Option<PathBuf>,
     pub host_vulkan_loader_version: Option<String>,
     pub implicit_layer_shield_supported: bool,
     pub notes: Vec<String>,
@@ -156,30 +193,50 @@ impl GraphicsLaunchPlan {
     }
 }
 
-/// Resolve and strictly validate a `GraphicsLaunchPlan`.
-///
-/// Key guarantees:
-/// - NEVER emits invalid `-gpu angle_indirect` (which `main-emugl.cpp` silently falls back to `auto` -> `host`).
-/// - Always applies process-local `VK_LOADER_LAYERS_DISABLE=~implicit~` plus per-layer disable flags
-///   and verifies the host Vulkan loader supports `~implicit~` (`>= 1.3.234`) before permitting hardware Vulkan.
-/// - In `SafeSoftwareQa` (or when `GraphicsBackend::SwiftShader` is explicitly requested), pins
-///   `ANDROID_EMU_VK_ICD`, `VK_DRIVER_FILES`, and `VK_ICD_FILENAMES` directly to the bundled software
-///   ICD manifest (`lvp_icd.json`, fallback `vk_swiftshader_icd.json`) and fails closed if missing.
 pub fn resolve_graphics_launch_plan(
     req: &GraphicsPolicyRequest,
     manifest: &RuntimeManifest,
 ) -> Result<GraphicsLaunchPlan> {
-    validate_feature_tokens(&req.extra_features)?;
+    validate_extra_feature_tokens(&req.extra_features)?;
 
     let loader_ver = req
         .vulkan_loader_version_override
         .clone()
         .or_else(query_host_vulkan_loader_version);
     let min_ver = manifest.min_vulkan_loader_version;
-    let implicit_supported = loader_ver
+    let host_implicit_supported = loader_ver
         .as_deref()
         .and_then(parse_version_tuple)
         .is_some_and(|v| v >= min_ver);
+    let bundled_loader_path = req
+        .runtime_root
+        .join("lib64")
+        .join("vulkan")
+        .join("vulkan-1.dll");
+    let bundled_loader = bundled_loader_path.is_file();
+    let bundled_loader_ver = if bundled_loader {
+        req.vulkan_loader_version_override
+            .clone()
+            .or_else(|| query_vulkan_loader_version(&bundled_loader_path))
+    } else {
+        None
+    };
+    let bundled_implicit_supported = if bundled_loader {
+        bundled_loader_ver
+            .as_deref()
+            .and_then(parse_version_tuple)
+            .is_some_and(|v| v >= min_ver)
+    } else {
+        true
+    };
+    let effective_vulkan_loader_path = if bundled_loader {
+        Some(bundled_loader_path.clone())
+    } else if cfg!(windows) {
+        Some(PathBuf::from(r"C:\Windows\System32\vulkan-1.dll"))
+    } else {
+        None
+    };
+    let implicit_supported = host_implicit_supported && bundled_implicit_supported;
 
     let mut env_set = BTreeMap::new();
     let mut env_remove = Vec::new();
@@ -226,9 +283,7 @@ pub fn resolve_graphics_launch_plan(
             features.push("ForceSwiftshader".to_string());
         }
         for extra in &req.extra_features {
-            if !extra.eq_ignore_ascii_case("VulkanSnapshots")
-                && !features.iter().any(|f| f == extra)
-            {
+            if !features.iter().any(|f| f == extra) {
                 features.push(extra.clone());
             }
         }
@@ -236,7 +291,7 @@ pub fn resolve_graphics_launch_plan(
 
         if !implicit_supported {
             notes.push(format!(
-                "Host vulkan-1.dll version {:?} is below {:?}; relying on pinned software ICD + per-layer disable vars.",
+                "Host System32 vulkan-1.dll version {:?} is below {:?}; relying on pinned software ICD + bundled loader (present={bundled_loader}) + per-layer disable vars.",
                 loader_ver, min_ver
             ));
         }
@@ -254,18 +309,21 @@ pub fn resolve_graphics_launch_plan(
             uses_host_gpu: false,
             requires_post_spawn_dll_audit: true,
             software_icd_path: Some(icd_path),
+            bundled_vulkan_loader_present: bundled_loader,
+            bundled_vulkan_loader_version: bundled_loader_ver,
+            effective_vulkan_loader_path,
             host_vulkan_loader_version: loader_ver,
             implicit_layer_shield_supported: implicit_supported,
             notes,
         });
     }
 
-    // Hardware-accelerated path (SingleInstanceHardwareTest, ApprovedMultiInstanceHardwareTest, or NormalConsumerGaming).
-    // Fail closed if host Vulkan loader does not support VK_LOADER_LAYERS_DISABLE=~implicit~.
+    // Hardware-accelerated path: fail closed if either System32 or pinned bundled Vulkan loader
+    // cannot enforce VK_LOADER_LAYERS_DISABLE=~implicit~ (P2-18).
     if !implicit_supported {
         return Err(LabError::GraphicsPolicy(format!(
-            "host Vulkan loader version {:?} does not meet minimum {}.{}.{} required for VK_LOADER_LAYERS_DISABLE=~implicit~ shielding; refusing hardware Vulkan launch",
-            loader_ver, min_ver[0], min_ver[1], min_ver[2]
+            "Vulkan loader version check failed (System32={:?}, bundled={:?} present={bundled_loader}) against minimum {}.{}.{} required for VK_LOADER_LAYERS_DISABLE=~implicit~ shielding; refusing hardware Vulkan launch",
+            loader_ver, bundled_loader_ver, min_ver[0], min_ver[1], min_ver[2]
         )));
     }
 
@@ -274,8 +332,6 @@ pub fn resolve_graphics_launch_plan(
     env_remove.push("VK_ICD_FILENAMES".into());
     env_remove.push("ANDROID_EMU_VK_ICD".into());
 
-    // `main-emugl.cpp` only permits: auto, host, lavapipe, swiftshader, swangle, software.
-    // `GraphicsBackend::Angle` previously emitted invalid `angle_indirect` (which fell back to `auto`).
     let gpu_arg = match req.requested_backend {
         GraphicsBackend::Angle => {
             notes.push(
@@ -298,6 +354,8 @@ pub fn resolve_graphics_launch_plan(
     ];
     if req.quickboot_enabled {
         features.push("VulkanSnapshots".to_string());
+    } else {
+        features.push("-VulkanSnapshots".to_string());
     }
     for extra in &req.extra_features {
         if !features.iter().any(|f| f == extra) {
@@ -307,9 +365,10 @@ pub fn resolve_graphics_launch_plan(
     validate_feature_tokens(&features)?;
 
     notes.push(format!(
-        "Hardware Vulkan enabled under {} with verified -GuestAngle and VK_LOADER_LAYERS_DISABLE=~implicit~ (loader {:?}).",
+        "Hardware Vulkan enabled under {} with verified -GuestAngle and VK_LOADER_LAYERS_DISABLE=~implicit~ (System32={:?}, bundled={:?} present={bundled_loader}).",
         req.policy_mode.as_str(),
-        loader_ver
+        loader_ver,
+        bundled_loader_ver
     ));
 
     Ok(GraphicsLaunchPlan {
@@ -321,6 +380,9 @@ pub fn resolve_graphics_launch_plan(
         uses_host_gpu: true,
         requires_post_spawn_dll_audit: false,
         software_icd_path: None,
+        bundled_vulkan_loader_present: bundled_loader,
+        bundled_vulkan_loader_version: bundled_loader_ver,
+        effective_vulkan_loader_path,
         host_vulkan_loader_version: loader_ver,
         implicit_layer_shield_supported: true,
         notes,
@@ -343,4 +405,24 @@ fn resolve_software_icd(runtime_root: &Path) -> Result<(&'static str, &'static s
         "no verified bundled software Vulkan ICD found in {} (expected lvp_icd.json+libvulkan_lvp.dll or vk_swiftshader_icd.json+vk_swiftshader.dll)",
         vk_dir.display()
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extra_features_cannot_contradict_or_override_policy_features() {
+        assert!(validate_extra_feature_tokens(&["GuestAngle".into()]).is_err());
+        assert!(validate_extra_feature_tokens(&["-GuestAngle".into()]).is_err());
+        assert!(validate_extra_feature_tokens(&["VulkanSnapshots".into()]).is_err());
+        assert!(validate_extra_feature_tokens(&["ForceLavapipe".into()]).is_err());
+        assert!(validate_extra_feature_tokens(&["EncryptUserData".into()]).is_err());
+        assert!(validate_extra_feature_tokens(&[
+            "VulkanNullOptionalStrings".into(),
+            "-VulkanNullOptionalStrings".into()
+        ])
+        .is_err());
+        assert!(validate_extra_feature_tokens(&["VulkanNullOptionalStrings".into()]).is_ok());
+    }
 }

@@ -14,6 +14,8 @@ use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const CREATE_SUSPENDED: u32 = 0x0000_0004;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstanceView {
@@ -36,7 +38,24 @@ pub struct DaemonClient {
     pub base_url: String,
     pub token: String,
     pub data_dir: PathBuf,
+    pub startup_trust_error: Option<String>,
     http: reqwest::blocking::Client,
+}
+
+pub fn verify_listening_daemon_identity(port: u16) -> Result<(u32, String), String> {
+    let coord = aetherdroid_lab::LabCoordinator::open_default().map_err(|e| e.to_string())?;
+    let manifest = coord.load_manifest().map_err(|e| e.to_string())?;
+    let pid = aetherdroid_lab::query_listening_pid_for_port(port)
+        .map_err(|e| format!("failed inspecting listening daemon on port {port}: {e}"))?
+        .ok_or_else(|| format!("no listening daemon PID found on port {port}"))?;
+    let ident = aetherdroid_lab::query_exact_process_identity(pid)
+        .map_err(|e| format!("failed verifying listening daemon PID {pid}: {e}"))?;
+    let sha = aetherdroid_lab::verify_binary_not_quarantined(
+        std::path::Path::new(&ident.image_path),
+        &manifest,
+    )
+    .map_err(|e| format!("running daemon PID {pid} blocked: {e}"))?;
+    Ok((pid, sha))
 }
 
 impl DaemonClient {
@@ -44,48 +63,105 @@ impl DaemonClient {
         let port: u16 = 47290;
         let addr = format!("127.0.0.1:{port}");
         let data_dir = default_data_dir();
+        let mut startup_trust_error = None;
 
         if TcpStream::connect_timeout(&addr.parse().unwrap(), Duration::from_millis(200)).is_err() {
             if let Some(bin) = find_daemon_binary() {
-                let not_quarantined = aetherdroid_lab::LabCoordinator::open_default()
-                    .load_manifest()
+                match aetherdroid_lab::LabCoordinator::open_default()
+                    .and_then(|c| c.load_manifest())
                     .and_then(|m| aetherdroid_lab::verify_binary_not_quarantined(&bin, &m))
-                    .is_ok();
-                if not_quarantined {
-                    let policy_arg = std::env::var("AETHER_GRAPHICS_POLICY")
-                        .ok()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| "normal_consumer_gaming".into());
-                    let mut cmd = Command::new(bin);
-                    cmd.args([
-                        "--data-dir",
-                        &data_dir.to_string_lossy(),
-                        "--bind",
-                        "127.0.0.1",
-                        "--port",
-                        &port.to_string(),
-                        "--graphics-policy",
-                        &policy_arg,
-                    ])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null());
-                    #[cfg(windows)]
-                    cmd.creation_flags(CREATE_NO_WINDOW);
-                    let _ = cmd.spawn();
-                    for _ in 0..25 {
-                        if TcpStream::connect_timeout(
-                            &addr.parse().unwrap(),
-                            Duration::from_millis(150),
-                        )
-                        .is_ok()
-                        {
-                            break;
+                {
+                    Ok(expected_sha) => {
+                        let policy_arg = std::env::var("AETHER_GRAPHICS_POLICY")
+                            .ok()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| "normal_consumer_gaming".into());
+                        let mut cmd = Command::new(&bin);
+                        cmd.args([
+                            "--data-dir",
+                            &data_dir.to_string_lossy(),
+                            "--bind",
+                            "127.0.0.1",
+                            "--port",
+                            &port.to_string(),
+                            "--graphics-policy",
+                            &policy_arg,
+                        ])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null());
+                        #[cfg(windows)]
+                        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+                        match cmd.spawn() {
+                            Err(e) => {
+                                startup_trust_error =
+                                    Some(format!("Failed to start daemon {}: {e}", bin.display()));
+                            }
+                            Ok(mut child) => {
+                                let child_pid = child.id();
+                                // Verify the exact suspended spawned binary identity BEFORE resuming (P1-16).
+                                let pre_resume_check = aetherdroid_lab::query_exact_process_identity(child_pid)
+                                    .and_then(|ident| {
+                                        let coord = aetherdroid_lab::LabCoordinator::open_default()?;
+                                        let manifest = coord.load_manifest()?;
+                                        let spawned_sha = aetherdroid_lab::verify_binary_not_quarantined(
+                                            std::path::Path::new(&ident.image_path),
+                                            &manifest,
+                                        )?;
+                                        if spawned_sha != expected_sha {
+                                            return Err(aetherdroid_lab::LabError::BinaryVerification(format!(
+                                                "spawned daemon binary changed before resume ({spawned_sha} != {expected_sha})"
+                                            )));
+                                        }
+                                        aetherdroid_lab::resume_suspended_process(child_pid)?;
+                                        Ok(())
+                                    });
+                                if let Err(e) = pre_resume_check {
+                                    let _ = child.kill();
+                                    let _ = child.wait();
+                                    startup_trust_error = Some(format!(
+                                        "Aborted unverified spawned daemon PID {child_pid}: {e}"
+                                    ));
+                                } else {
+                                    for _ in 0..25 {
+                                        if TcpStream::connect_timeout(
+                                            &addr.parse().unwrap(),
+                                            Duration::from_millis(150),
+                                        )
+                                        .is_ok()
+                                        {
+                                            break;
+                                        }
+                                        std::thread::sleep(Duration::from_millis(150));
+                                    }
+                                    match verify_listening_daemon_identity(port) {
+                                        Ok((live_pid, live_sha))
+                                            if live_pid != child_pid
+                                                || live_sha != expected_sha =>
+                                        {
+                                            startup_trust_error = Some(format!(
+                                                "Listening daemon identity mismatch (pid={live_pid} expected={child_pid}, sha={live_sha})"
+                                            ));
+                                        }
+                                        Err(e) => startup_trust_error = Some(e),
+                                        Ok(_) => {}
+                                    }
+                                }
+                            }
                         }
-                        std::thread::sleep(Duration::from_millis(150));
+                    }
+                    Err(e) => {
+                        startup_trust_error = Some(format!(
+                            "Refused to start unverified/quarantined daemon {}: {e}",
+                            bin.display()
+                        ));
                     }
                 }
+            } else {
+                startup_trust_error = Some("aetherdroidd.exe binary not found".into());
             }
+        } else if let Err(e) = verify_listening_daemon_identity(port) {
+            startup_trust_error = Some(e);
         }
 
         let token = fs::read_to_string(data_dir.join("api.token"))
@@ -101,6 +177,7 @@ impl DaemonClient {
             base_url: format!("http://{addr}"),
             token,
             data_dir,
+            startup_trust_error,
             http,
         }
     }
