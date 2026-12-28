@@ -269,6 +269,24 @@ impl DaemonClient {
         }
     }
 
+    /// Sealed offline client used exclusively in `--qa-fixture` mode: never reads `api.token`,
+    /// never autospawns `aetherdroidd.exe`, and fails closed on every HTTP/stream call.
+    pub fn offline_stub() -> Self {
+        let http = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("reqwest client");
+        Self {
+            base_url: "http://127.0.0.1:0".into(),
+            port: 0,
+            token: String::new(),
+            data_dir: default_data_dir(),
+            autostart_block_reason: Some("Offline QA fixture mode — live daemon disabled".into()),
+            verified_daemon: std::sync::Arc::new(parking_lot::Mutex::new(None)),
+            http,
+        }
+    }
+
     /// Re-verify that the current IPv4 loopback TCP listener on `self.port` matches our positively
     /// verified `aetherdroidd.exe` `(pid, creation_filetime, image_path, sha256)` BEFORE transmitting
     /// the HostAdmin bearer token on any HTTP or streaming request (P0-1).
