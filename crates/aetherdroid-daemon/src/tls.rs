@@ -101,16 +101,28 @@ impl TlsIdentity {
     }
 }
 
-/// Serve an Axum router over TLS (`tokio-rustls` + `hyper-util`).
+/// Serve an Axum router over TLS (`tokio-rustls` + `hyper-util`) with bounded concurrency
+/// and strict TLS handshake deadlines to prevent unauthenticated connection exhaustion (P1-10).
 pub async fn serve_https(listener: TcpListener, acceptor: TlsAcceptor, app: Router) {
+    const MAX_CONCURRENT_TLS_CONNS: usize = 64;
+    const TLS_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+    let conn_limit = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TLS_CONNS));
+
     loop {
+        let Ok(permit) = conn_limit.clone().acquire_owned().await else {
+            break;
+        };
         let Ok((stream, _peer)) = listener.accept().await else {
+            drop(permit);
             continue;
         };
         let acceptor = acceptor.clone();
         let router = app.clone();
         tokio::spawn(async move {
-            let Ok(tls_stream) = acceptor.accept(stream).await else {
+            let _permit = permit;
+            let Ok(Ok(tls_stream)) =
+                tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await
+            else {
                 return;
             };
             let io = TokioIo::new(tls_stream);

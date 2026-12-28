@@ -33,7 +33,7 @@ use aetherdroid_link::{
     AetherLinkService, LinkConfig, LinkError, LinkRole, PairedDevice, StreamQualityProfile,
 };
 use aetherdroid_security::{
-    validate_loopback_bind, validate_shared_folder_with_blocked_roots, ApiAuthToken, AuditLogger,
+    validate_loopback_bind, validate_push_file_with_blocked_roots, ApiAuthToken, AuditLogger,
 };
 use aetherdroid_storage::StorageManager;
 use axum::{
@@ -683,9 +683,23 @@ fn check_link_device_http_auth(
             ));
         }
 
-        // Enforce `allowed_instances` isolation on every `/api/v1/instances/{uuid}...` route
+        // Enforce `allowed_instances` isolation on every `/api/v1/instances/{uuid}...` route.
+        // P0-02: Fail closed on percent-encoded or non-canonical segments so Axum's Path<Uuid>
+        // percent-decoding can NEVER bypass instance isolation!
         if let Some(seg) = rest.strip_prefix('/').and_then(|s| s.split('/').next()) {
-            if let Ok(target_id) = Uuid::parse_str(seg) {
+            if !seg.is_empty() && seg != "batch" && seg != "sync" {
+                if seg.contains('%') {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        "percent-encoded instance identifiers are prohibited",
+                    ));
+                }
+                let Ok(target_id) = Uuid::parse_str(seg) else {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        "malformed or non-canonical instance identifier",
+                    ));
+                };
                 let is_unscoped_admin =
                     dev.role == LinkRole::Admin && dev.allowed_instances.is_empty();
                 if !is_unscoped_admin && !dev.allowed_instances.contains(&target_id) {
@@ -926,7 +940,14 @@ async fn list_instances(
             metrics.recovery_count = rt.recovery_count;
             metrics.last_boot_ms = rt.boot_ms;
             if let Some(pid) = rt.pid() {
-                metrics.pid = Some(pid);
+                // P2-04: Redact host PID from Viewer responses to avoid process disclosure.
+                let is_viewer = matches!(
+                    principal,
+                    AuthPrincipal::LinkDevice(ref d) if d.role == LinkRole::Viewer
+                );
+                if !is_viewer {
+                    metrics.pid = Some(pid);
+                }
                 let (cpu, ram_mb) = measure_process_tree(&sys, pid, cfg.network.adb_host_port);
                 metrics.cpu_percent = cpu;
                 metrics.ram_rss_mb = ram_mb;
@@ -2568,7 +2589,7 @@ async fn push_file_handler(
     Json(req): Json<FilePushReq>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let data_dir = state.config.read().data_dir.clone();
-    validate_shared_folder_with_blocked_roots(
+    validate_push_file_with_blocked_roots(
         &aetherdroid_core::SharedFolderGrant {
             name: "api-push".into(),
             host_path: req.local_path.clone(),
@@ -3483,17 +3504,22 @@ async fn stream_instance_h264(
         .await
         {
             Ok(Some(res)) => {
+                let clock = audio::stream_clock_us().to_string();
                 return (
                     [
-                        (header::CONTENT_TYPE, "video/h264"),
-                        (header::CACHE_CONTROL, "no-store"),
+                        (header::CONTENT_TYPE, "video/h264".to_string()),
+                        (header::CACHE_CONTROL, "no-store".to_string()),
                         (
                             header::HeaderName::from_static("x-aether-stream-transport"),
-                            res.transport,
+                            res.transport.to_string(),
                         ),
                         (
                             header::HeaderName::from_static("x-aether-stream-encoder"),
-                            res.encoder,
+                            res.encoder.to_string(),
+                        ),
+                        (
+                            header::HeaderName::from_static("x-aether-stream-clock-us"),
+                            clock,
                         ),
                     ],
                     res.body,
@@ -3542,17 +3568,22 @@ async fn stream_instance_h264(
                 .into_response();
         }
     };
+    let clock = audio::stream_clock_us().to_string();
     (
         [
-            (header::CONTENT_TYPE, "video/h264"),
-            (header::CACHE_CONTROL, "no-store"),
+            (header::CONTENT_TYPE, "video/h264".to_string()),
+            (header::CACHE_CONTROL, "no-store".to_string()),
             (
                 header::HeaderName::from_static("x-aether-stream-transport"),
-                "adb_screenrecord",
+                "adb_screenrecord".to_string(),
             ),
             (
                 header::HeaderName::from_static("x-aether-stream-encoder"),
-                "guest_screenrecord",
+                "guest_screenrecord".to_string(),
+            ),
+            (
+                header::HeaderName::from_static("x-aether-stream-clock-us"),
+                clock,
             ),
         ],
         body,
@@ -3792,7 +3823,9 @@ async fn stream_instance_audio(
         format!("audio-inst:{id}"),
         audio::AudioCaptureTarget::GuestProcess(vm_pid),
         is_still_authorized,
-    ) {
+    )
+    .await
+    {
         Ok(res) => (
             [
                 (
@@ -3879,7 +3912,9 @@ async fn desktop_stream_audio(
         "audio-desktop".to_string(),
         audio::AudioCaptureTarget::Desktop,
         is_still_authorized,
-    ) {
+    )
+    .await
+    {
         Ok(res) => (
             [
                 (
@@ -4089,8 +4124,9 @@ async fn backup_instance_handler(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let backups_dir = state.config.read().data_dir.join("backups");
     let _ = fs::create_dir_all(&backups_dir);
-    let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
-    let out_zip = backups_dir.join(format!("instance_{id}_{ts}.zip"));
+    let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S%.3f");
+    let nonce = &Uuid::new_v4().simple().to_string()[..8];
+    let out_zip = backups_dir.join(format!("instance_{id}_{ts}_{nonce}.zip"));
     let st = state.clone();
     let out_clone = out_zip.clone();
     // Run recursive archive off Tokio async worker (P1-05)
@@ -4863,6 +4899,14 @@ mod tests {
         assert!(check_link_device_http_auth(&viewer, &axum::http::Method::GET, &dt_path).is_err());
         assert!(
             check_link_device_http_auth(&controller, &axum::http::Method::GET, &dt_path).is_ok()
+        );
+        // P0-02: Percent-encoded UUID must be rejected fail-closed before Axum Path decoding
+        let other_id = Uuid::new_v4().to_string();
+        let encoded_prefix = format!("%{:02x}{}", other_id.as_bytes()[0], &other_id[1..]);
+        let bypass_path = format!("/api/v1/instances/{encoded_prefix}/touch");
+        assert!(
+            check_link_device_http_auth(&controller, &axum::http::Method::POST, &bypass_path)
+                .is_err()
         );
     }
 }

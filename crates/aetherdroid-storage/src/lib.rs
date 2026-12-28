@@ -262,10 +262,8 @@ impl StorageManager {
             add_dir_recursive(&dir, &dir, &mut zip, options)?;
             let finished = zip.finish()?;
             finished.sync_all()?;
-            if dest_zip.exists() {
-                let _ = fs::remove_file(dest_zip);
-            }
-            fs::rename(&tmp_zip, dest_zip)?;
+            drop(finished);
+            replace_file_atomic(&tmp_zip, dest_zip)?;
             Ok(fs::metadata(dest_zip)?.len())
         })();
         if res.is_err() {
@@ -311,7 +309,10 @@ impl StorageManager {
                         fs::create_dir_all(parent)?;
                     }
                     let mut of = File::create(&out)?;
-                    let mut limited = entry.take(MAX_SINGLE_FILE_BYTES + 1);
+                    // P2-10: bound each entry by min(single_file_limit, remaining_total) BEFORE copy.
+                    let remaining = MAX_TOTAL_BYTES.saturating_sub(total_bytes);
+                    let entry_cap = MAX_SINGLE_FILE_BYTES.min(remaining);
+                    let mut limited = entry.take(entry_cap.saturating_add(1));
                     let written = std::io::copy(&mut limited, &mut of)?;
                     if written > MAX_SINGLE_FILE_BYTES {
                         return Err(StorageError::Io(std::io::Error::new(
@@ -328,6 +329,13 @@ impl StorageManager {
                     }
                     restored += 1;
                 }
+            }
+            // P1-06: Reject empty or unrelated archives before swapping out live instance userdata.
+            if restored == 0 || !has_valid_instance_artifact(&stage) {
+                return Err(StorageError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "backup archive is empty or missing recognized AetherDroid instance artifacts",
+                )));
             }
             Ok(restored)
         })();
@@ -369,6 +377,68 @@ impl StorageManager {
             return Ok(0);
         }
         dir_size(&dir)
+    }
+}
+
+fn has_valid_instance_artifact(stage_dir: &Path) -> bool {
+    let direct_markers = [
+        "overlay.qcow2",
+        "instance.json",
+        "config.ini",
+        "userdata-qemu.img",
+        "userdata-qemu.img.qcow2",
+        "userdata.img",
+    ];
+    if direct_markers.iter().any(|m| stage_dir.join(m).is_file()) {
+        return true;
+    }
+    let avd = stage_dir.join("avd");
+    if avd.is_dir() {
+        if let Ok(rd) = fs::read_dir(&avd) {
+            if rd.flatten().next().is_some() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Atomically replace `dst` with `src` without pre-deleting `dst` (P1-07).
+fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32;
+        }
+        let s: Vec<u16> = src
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let d: Vec<u16> = dst
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let ok = unsafe {
+            MoveFileExW(
+                s.as_ptr(),
+                d.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(src, dst)
     }
 }
 
@@ -515,6 +585,19 @@ mod tests {
         let restored_userdata =
             fs::read(mgr.instance_dir(id3).join("avd").join("userdata-qemu.img")).unwrap();
         assert_eq!(restored_userdata, b"android-userdata-payload");
+
+        // P1-06: Empty or unrelated ZIP must fail closed without destroying live instance data
+        let empty_zip = tmp.path().join("empty.zip");
+        {
+            let f = File::create(&empty_zip).unwrap();
+            let z = zip::ZipWriter::new(f);
+            z.finish().unwrap();
+        }
+        assert!(mgr.restore_instance_backup(id3, &empty_zip).is_err());
+        assert_eq!(
+            fs::read(mgr.instance_dir(id3).join("avd").join("userdata-qemu.img")).unwrap(),
+            b"android-userdata-payload"
+        );
     }
 
     #[test]

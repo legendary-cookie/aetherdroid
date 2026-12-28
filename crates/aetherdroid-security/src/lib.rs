@@ -34,9 +34,10 @@ impl ApiAuthToken {
     /// Load existing token from disk or generate a fresh cryptographically random 256-bit token.
     pub fn load_or_create(path: &Path) -> Result<Self> {
         if path.exists() {
+            // DEF-SEC-007 / P1-02: fail closed if ACL hardening fails on an existing token.
+            harden_token_acl(path)?;
             let t = fs::read_to_string(path)?.trim().to_string();
             if t.len() >= 64 {
-                let _ = harden_token_acl(path);
                 return Ok(Self { token: t });
             }
         }
@@ -137,9 +138,21 @@ fn harden_token_acl(path: &Path) -> Result<()> {
                 "USERNAME env var missing; refusing to write unprotected token",
             ))
         })?;
+        let path_s = path.to_string_lossy();
+        // P1-02: First `/reset` clears any pre-existing explicit grants for other principals,
+        // then `/inheritance:r /grant:r` establishes an exclusively owner-only protected DACL.
+        let reset = std::process::Command::new("icacls")
+            .args([path_s.as_ref(), "/reset"])
+            .output()?;
+        if !reset.status.success() {
+            return Err(SecurityError::Io(std::io::Error::other(format!(
+                "icacls /reset failed on token ACL: {}",
+                String::from_utf8_lossy(&reset.stderr).trim()
+            ))));
+        }
         let out = std::process::Command::new("icacls")
             .args([
-                path.to_string_lossy().as_ref(),
+                path_s.as_ref(),
                 "/inheritance:r",
                 "/grant:r",
                 &format!("{user}:(R,W)"),
@@ -169,7 +182,21 @@ fn normalize_host_path_str(raw: &str) -> String {
     } else if let Some(rest) = s.strip_prefix(r"\\.\") {
         s = rest.to_string();
     }
+    while s.len() > 3 && s.ends_with('\\') {
+        s.pop();
+    }
     s.to_ascii_lowercase()
+}
+
+/// UTF-8 safe helper returning the substring starting at `:` for an ASCII drive-letter prefix
+/// (`"c:\..."` -> `Some(":\...")`), never panicking on multibyte Unicode paths (P1-11).
+fn ascii_drive_tail(norm: &str) -> Option<&str> {
+    let b = norm.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        norm.get(1..)
+    } else {
+        None
+    }
 }
 
 /// Validate a shared folder grant: rejects traversal, symlinks, UNC/ADS paths, system roots,
@@ -178,8 +205,32 @@ pub fn validate_shared_folder(grant: &SharedFolderGrant) -> Result<()> {
     validate_shared_folder_with_blocked_roots(grant, &[])
 }
 
+/// Validate a host file-push request (DEF-SEC-002 / P1-01): enforces all blocked-root rules AND
+/// requires the source to be a regular file (never a directory or symlink that `adb push` would
+/// copy recursively).
+pub fn validate_push_file_with_blocked_roots(
+    grant: &SharedFolderGrant,
+    extra_blocked_roots: &[&Path],
+) -> Result<()> {
+    validate_shared_folder_with_blocked_roots(grant, extra_blocked_roots)?;
+    let raw = grant.host_path.to_string_lossy();
+    if raw.ends_with('\\') || raw.ends_with('/') {
+        return Err(SecurityError::UnsafeSharedFolder(
+            "file push target must be a regular file, not a directory".into(),
+        ));
+    }
+    if let Ok(meta) = fs::symlink_metadata(&grant.host_path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(SecurityError::UnsafeSharedFolder(
+                "file push target must be a regular non-symlink file".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Validate a shared folder or file-push path, additionally blocking caller-supplied sensitive
-/// roots such as the daemon `data_dir` (DEF-SEC-002).
+/// roots such as the daemon `data_dir` and their ancestors (DEF-SEC-002 / P1-01 / P1-11).
 pub fn validate_shared_folder_with_blocked_roots(
     grant: &SharedFolderGrant,
     extra_blocked_roots: &[&Path],
@@ -232,6 +283,8 @@ pub fn validate_shared_folder_with_blocked_roots(
     let blocked_filenames = [
         "api.token",
         "agent.token",
+        "server.key.hex",
+        "server.key.pem",
         "ntuser.dat",
         "sam",
         "security",
@@ -246,18 +299,40 @@ pub fn validate_shared_folder_with_blocked_roots(
                 "UNC network/device paths are prohibited".into(),
             ));
         }
-        // Reject NTFS Alternate Data Streams (colon beyond drive prefix `x:`).
-        if norm.len() > 2 && norm[2..].contains(':') {
+        // Reject bare drive roots (`c:` or `c:\`) and Unix root `/` (P1-01).
+        if norm == "/" || (ascii_drive_tail(norm).is_some() && norm.len() <= 3) {
+            return Err(SecurityError::UnsafeSharedFolder(
+                "sharing or pushing a filesystem root is prohibited".into(),
+            ));
+        }
+        // Reject NTFS Alternate Data Streams (colon beyond ASCII drive prefix `x:`, UTF-8 safe P1-11).
+        let after_drive = if ascii_drive_tail(norm).is_some() {
+            norm.get(2..).unwrap_or("")
+        } else {
+            norm.as_str()
+        };
+        if after_drive.contains(':') {
             return Err(SecurityError::UnsafeSharedFolder(
                 "alternate data streams are prohibited".into(),
             ));
         }
-        for suf in blocked_windows_suffixes {
-            if norm.len() > suf.len() && norm[1..].starts_with(suf) {
-                let tail = &norm[1 + suf.len()..];
-                if tail.is_empty() || tail.starts_with('\\') {
+        if let Some(drive_tail) = ascii_drive_tail(norm) {
+            for suf in blocked_windows_suffixes {
+                if let Some(rest) = drive_tail.strip_prefix(suf) {
+                    if rest.is_empty() || rest.starts_with('\\') {
+                        return Err(SecurityError::UnsafeSharedFolder(format!(
+                            "system directory `{raw}` cannot be shared with guest"
+                        )));
+                    }
+                }
+            }
+            // Block `:\users` itself and `:\users\*` except explicitly `:\users\public`
+            if drive_tail == r":\users" || drive_tail.starts_with(r":\users\") {
+                let under_public =
+                    drive_tail == r":\users\public" || drive_tail.starts_with(r":\users\public\");
+                if !under_public {
                     return Err(SecurityError::UnsafeSharedFolder(format!(
-                        "system directory `{raw}` cannot be shared with guest"
+                        "user profile path `{raw}` cannot be shared with guest"
                     )));
                 }
             }
@@ -270,15 +345,6 @@ pub fn validate_shared_folder_with_blocked_roots(
                 )));
             }
         }
-        // Block Windows user profile directories (`:\users\*`) except explicitly public shared dir
-        if norm.len() >= 8 && norm[1..].starts_with(r":\users\") {
-            let under_public = norm[1..].starts_with(r":\users\public\");
-            if !under_public {
-                return Err(SecurityError::UnsafeSharedFolder(format!(
-                    "user profile path `{raw}` cannot be shared with guest"
-                )));
-            }
-        }
         if let Some(fname) = norm.rsplit('\\').next() {
             if blocked_filenames.contains(&fname) {
                 return Err(SecurityError::UnsafeSharedFolder(format!(
@@ -287,10 +353,15 @@ pub fn validate_shared_folder_with_blocked_roots(
             }
         }
         for extra in &blocked_extras {
-            if !extra.is_empty() && (norm == extra || norm.starts_with(&format!("{extra}\\"))) {
-                return Err(SecurityError::UnsafeSharedFolder(format!(
-                    "daemon data directory path `{raw}` cannot be shared with guest"
-                )));
+            if !extra.is_empty() {
+                // Reject both descendants AND ancestors of protected daemon data directories (P1-01).
+                let is_descendant = norm == extra || norm.starts_with(&format!("{extra}\\"));
+                let is_ancestor = extra.starts_with(&format!("{norm}\\"));
+                if is_descendant || is_ancestor {
+                    return Err(SecurityError::UnsafeSharedFolder(format!(
+                        "daemon data directory path `{raw}` cannot be shared with guest"
+                    )));
+                }
             }
         }
     }
@@ -400,6 +471,29 @@ mod tests {
             writable: true,
         };
         assert!(validate_shared_folder(&ok).is_ok());
+
+        // P1-11: Multibyte Unicode path must never panic
+        let unicode_ok = SharedFolderGrant {
+            name: "uni".into(),
+            host_path: PathBuf::from("测试\\文档.txt"),
+            guest_mount: "/sdcard/doc.txt".into(),
+            writable: false,
+        };
+        assert!(validate_shared_folder(&unicode_ok).is_ok());
+
+        // P1-01: Drive root & ancestor of blocked data_dir & directory push must be rejected
+        for ancestor in [r"C:\", r"D:\", r"D:\AetherData", r"D:\"] {
+            let g = SharedFolderGrant {
+                name: "anc".into(),
+                host_path: PathBuf::from(ancestor),
+                guest_mount: "/sdcard/x".into(),
+                writable: false,
+            };
+            assert!(
+                validate_push_file_with_blocked_roots(&g, &[blocked_data.as_path()]).is_err(),
+                "expected ancestor/root `{ancestor}` blocked"
+            );
+        }
     }
 
     #[test]

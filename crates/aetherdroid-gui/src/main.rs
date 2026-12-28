@@ -2144,9 +2144,23 @@ impl AetherApp {
             if accent_btn(ui, p, Some(Icon::Remote), "Generate pairing code").clicked() {
                 let c = self.client.clone();
                 let s = self.shared.clone();
+                let allowed_instances: Vec<String> = self
+                    .shared
+                    .lock()
+                    .instances
+                    .iter()
+                    .map(|i| i.config.id.to_string())
+                    .collect();
                 std::thread::spawn(move || {
                     let _ = c.post_json("/api/v1/link/config", Some(json!({ "enabled": true, "full_desktop_mode_authorized": desktop_auth })));
-                    match c.post_json("/api/v1/link/pair", Some(json!({ "role": "controller", "desktop_authorized": desktop_auth }))) {
+                    match c.post_json(
+                        "/api/v1/link/pair",
+                        Some(json!({
+                            "role": "controller",
+                            "allowed_instances": allowed_instances,
+                            "desktop_authorized": desktop_auth,
+                        })),
+                    ) {
                         Ok(v) => {
                             let code = v.get("code").and_then(|x| x.as_str()).unwrap_or("").to_string();
                             let mut g = s.lock();

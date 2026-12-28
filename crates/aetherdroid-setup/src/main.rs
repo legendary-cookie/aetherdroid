@@ -193,98 +193,141 @@ pub fn install_from_payload_checked(
     // Snapshot any existing verified installation into `.rollback/` atomically before mutating
     // files; propagate errors fail-closed instead of silently dropping rollback safety.
     snapshot_for_rollback(dest_dir)?;
-    let mut files = BTreeMap::new();
 
-    if payload.is_file()
-        && payload
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
-    {
-        const MAX_SINGLE_FILE_BYTES: u64 = 512 * 1024 * 1024;
-        const MAX_TOTAL_EXTRACT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-        let f = File::open(payload)?;
-        let mut archive = zip::ZipArchive::new(f)?;
-        let mut total_extracted: u64 = 0;
-        for i in 0..archive.len() {
-            let entry = archive.by_index(i)?;
-            let Some(rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
-                bail!("Unsafe archive entry path rejected");
-            };
-            let key = rel.to_string_lossy().replace('\\', "/");
-            if !is_safe_relative_path(&key) {
-                bail!("Unsafe archive entry rejected: {key}");
-            }
-            let out = dest_dir.join(&rel);
-            if entry.is_dir() {
-                fs::create_dir_all(&out)?;
-            } else {
-                // Fail closed on unlisted archive entries when a checksum manifest is supplied (DEF-SEC-006).
-                let expected_hash = if let Some(ref sums) = expected_sums {
-                    let Some(exp) = sums.get(&key) else {
-                        bail!("Unlisted archive entry blocked by checksum manifest: {key}");
-                    };
-                    Some(exp.as_str())
-                } else {
-                    None
+    // P1-09: Extract/copy and SHA-256 verify ALL payload files inside an isolated staging
+    // directory BEFORE modifying any live binary in `dest_dir`.
+    let stage_dir = dest_dir.join(format!(".stage-{}", std::process::id()));
+    if stage_dir.exists() {
+        let _ = fs::remove_dir_all(&stage_dir);
+    }
+    fs::create_dir_all(&stage_dir)?;
+
+    let stage_res = (|| -> Result<BTreeMap<String, String>> {
+        let mut files = BTreeMap::new();
+        if payload.is_file()
+            && payload
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+        {
+            const MAX_SINGLE_FILE_BYTES: u64 = 512 * 1024 * 1024;
+            const MAX_TOTAL_EXTRACT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+            let f = File::open(payload)?;
+            let mut archive = zip::ZipArchive::new(f)?;
+            let mut total_extracted: u64 = 0;
+            for i in 0..archive.len() {
+                let entry = archive.by_index(i)?;
+                let Some(rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+                    bail!("Unsafe archive entry path rejected");
                 };
-                if let Some(parent) = out.parent() {
-                    fs::create_dir_all(parent)?;
+                let key = rel.to_string_lossy().replace('\\', "/");
+                if !is_safe_relative_path(&key) {
+                    bail!("Unsafe archive entry rejected: {key}");
                 }
-                let mut of = File::create(&out)?;
-                let mut limited = entry.take(MAX_SINGLE_FILE_BYTES + 1);
-                let written = std::io::copy(&mut limited, &mut of)?;
-                if written > MAX_SINGLE_FILE_BYTES {
-                    let _ = fs::remove_file(&out);
-                    bail!("Archive entry `{key}` exceeds maximum single-file extraction limit");
-                }
-                total_extracted = total_extracted.saturating_add(written);
-                if total_extracted > MAX_TOTAL_EXTRACT_BYTES {
-                    let _ = fs::remove_file(&out);
-                    bail!("Archive exceeds maximum total decompression size limit");
-                }
-                let actual = sha256_file(&out)?;
-                if let Some(exp) = expected_hash {
-                    if exp != actual {
-                        let _ = fs::remove_file(&out);
-                        bail!("Payload checksum mismatch for {key}: expected {exp}, got {actual}");
+                let out = stage_dir.join(&rel);
+                if entry.is_dir() {
+                    fs::create_dir_all(&out)?;
+                } else {
+                    // Fail closed on unlisted archive entries when a checksum manifest is supplied (DEF-SEC-006).
+                    let expected_hash = if let Some(ref sums) = expected_sums {
+                        let Some(exp) = sums.get(&key) else {
+                            bail!("Unlisted archive entry blocked by checksum manifest: {key}");
+                        };
+                        Some(exp.as_str())
+                    } else {
+                        None
+                    };
+                    if let Some(parent) = out.parent() {
+                        fs::create_dir_all(parent)?;
                     }
-                }
-                files.insert(key, actual);
-            }
-        }
-    } else if payload.is_dir() {
-        for &fname in PAYLOAD_FILES {
-            let src = payload.join(fname);
-            if src.is_file() {
-                let actual_src = sha256_file(&src)?;
-                if let Some(ref sums) = expected_sums {
-                    if let Some(exp) = sums.get(fname) {
-                        if *exp != actual_src {
-                            bail!("Payload checksum mismatch for {fname}: expected {exp}, got {actual_src}");
+                    let mut of = File::create(&out)?;
+                    // P2-10: Cap each entry by min(single_file_limit, remaining_total) before copy.
+                    let remaining = MAX_TOTAL_EXTRACT_BYTES.saturating_sub(total_extracted);
+                    let entry_cap = MAX_SINGLE_FILE_BYTES.min(remaining);
+                    let mut limited = entry.take(entry_cap.saturating_add(1));
+                    let written = std::io::copy(&mut limited, &mut of)?;
+                    if written > MAX_SINGLE_FILE_BYTES {
+                        bail!("Archive entry `{key}` exceeds maximum single-file extraction limit");
+                    }
+                    total_extracted = total_extracted.saturating_add(written);
+                    if total_extracted > MAX_TOTAL_EXTRACT_BYTES {
+                        bail!("Archive exceeds maximum total decompression size limit");
+                    }
+                    let actual = sha256_file(&out)?;
+                    if let Some(exp) = expected_hash {
+                        if exp != actual {
+                            bail!(
+                                "Payload checksum mismatch for {key}: expected {exp}, got {actual}"
+                            );
                         }
                     }
+                    files.insert(key, actual);
                 }
-                let dst = dest_dir.join(fname);
-                fs::copy(&src, &dst)
-                    .with_context(|| format!("copy {} -> {}", src.display(), dst.display()))?;
-                files.insert(fname.to_string(), actual_src);
             }
+        } else if payload.is_dir() {
+            for &fname in PAYLOAD_FILES {
+                let src = payload.join(fname);
+                if src.is_file() {
+                    // P1-08: Fail closed on unlisted directory payload binaries when checksums exist.
+                    let expected_hash = if let Some(ref sums) = expected_sums {
+                        let Some(exp) = sums.get(fname) else {
+                            bail!("Unlisted payload file blocked by checksum manifest: {fname}");
+                        };
+                        Some(exp.as_str())
+                    } else {
+                        None
+                    };
+                    let dst = stage_dir.join(fname);
+                    fs::copy(&src, &dst)
+                        .with_context(|| format!("copy {} -> {}", src.display(), dst.display()))?;
+                    let actual_staged = sha256_file(&dst)?;
+                    if let Some(exp) = expected_hash {
+                        if exp != actual_staged {
+                            bail!("Payload checksum mismatch for {fname}: expected {exp}, got {actual_staged}");
+                        }
+                    }
+                    files.insert(fname.to_string(), actual_staged);
+                }
+            }
+            if files.is_empty() {
+                bail!(
+                    "No AetherDroid binaries found in payload directory {}",
+                    payload.display()
+                );
+            }
+        } else {
+            bail!("Payload path does not exist: {}", payload.display());
         }
-        if files.is_empty() {
-            bail!(
-                "No AetherDroid binaries found in payload directory {}",
-                payload.display()
-            );
-        }
-    } else {
-        bail!("Payload path does not exist: {}", payload.display());
-    }
 
-    if !allow_partial
-        && (!files.contains_key("AetherDroid.exe") || !files.contains_key("aetherdroidd.exe"))
-    {
-        bail!("Incomplete payload: both AetherDroid.exe and aetherdroidd.exe are required");
+        if !allow_partial
+            && (!files.contains_key("AetherDroid.exe") || !files.contains_key("aetherdroidd.exe"))
+        {
+            bail!("Incomplete payload: both AetherDroid.exe and aetherdroidd.exe are required");
+        }
+        Ok(files)
+    })();
+
+    let files = match stage_res {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(e);
+        }
+    };
+
+    // Commit verified staged files into `dest_dir` and clean up staging directory.
+    for rel in files.keys() {
+        let src = stage_dir.join(rel);
+        let dst = dest_dir.join(rel);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if let Err(e) = fs::copy(&src, &dst) {
+            let _ = fs::remove_dir_all(&stage_dir);
+            let _ = rollback_installation(dest_dir);
+            return Err(e).with_context(|| format!("commit staged payload {rel}"));
+        }
     }
+    let _ = fs::remove_dir_all(&stage_dir);
 
     if portable {
         let mut marker = File::create(dest_dir.join(".portable"))?;
@@ -635,29 +678,40 @@ pub fn uninstall_files(install_dir: &Path) -> Result<usize> {
     let canon_root = fs::canonicalize(install_dir)
         .with_context(|| format!("canonicalize {}", install_dir.display()))?;
     let mut removed = 0usize;
-    if let Ok(raw) = fs::read_to_string(&manifest_path) {
-        if let Ok(manifest) = serde_json::from_str::<InstallManifest>(&raw) {
-            for rel in manifest.files.keys() {
-                if !is_safe_relative_path(rel) {
-                    bail!("Unsafe manifest path blocked during uninstall: {rel}");
-                }
-                let p = install_dir.join(rel);
-                if p.exists() {
-                    let canon_target = fs::canonicalize(&p)?;
-                    if !canon_target.starts_with(&canon_root) {
-                        bail!("Manifest path escapes install directory: {rel}");
-                    }
-                    if canon_target.is_file() && fs::remove_file(&canon_target).is_ok() {
-                        removed += 1;
-                    }
-                }
+    let raw = fs::read_to_string(&manifest_path).with_context(|| {
+        format!(
+            "Refusing to uninstall without valid install_manifest.json in {}",
+            install_dir.display()
+        )
+    })?;
+    let manifest: InstallManifest = serde_json::from_str(&raw)
+        .context("Refusing to uninstall: install_manifest.json is malformed")?;
+    if manifest.app != APP_NAME {
+        bail!(
+            "Refusing to uninstall: manifest belongs to `{}` rather than `{APP_NAME}`",
+            manifest.app
+        );
+    }
+    for rel in manifest.files.keys() {
+        if !is_safe_relative_path(rel) {
+            bail!("Unsafe manifest path blocked during uninstall: {rel}");
+        }
+        let p = install_dir.join(rel);
+        if p.exists() {
+            let canon_target = fs::canonicalize(&p)?;
+            if !canon_target.starts_with(&canon_root) {
+                bail!("Manifest path escapes install directory: {rel}");
+            }
+            if canon_target.is_file() && fs::remove_file(&canon_target).is_ok() {
+                removed += 1;
             }
         }
     }
     let _ = fs::remove_file(&manifest_path);
     let _ = fs::remove_file(install_dir.join(".portable"));
     let rb_dir = install_dir.join(".rollback");
-    if rb_dir.is_dir() {
+    // P2-11: Only remove `.rollback` if it contains an AetherDroid manifest.
+    if rb_dir.is_dir() && rb_dir.join("install_manifest.json").is_file() {
         let _ = fs::remove_dir_all(&rb_dir);
     }
     let _ = fs::remove_dir(install_dir);
@@ -854,10 +908,24 @@ fn main() -> Result<()> {
         }
         Cmd::Preflight { dir, data_dir } => {
             let dest = dir.unwrap_or_else(default_install_dir);
+            // P2-12: Match daemon canonical ProjectDirs store (`%LOCALAPPDATA%\aetherdroid\AetherDroid\data`)
+            // while falling back to legacy `%LOCALAPPDATA%\AetherDroid` if present.
             let data = data_dir.unwrap_or_else(|| {
-                std::env::var("LOCALAPPDATA")
-                    .map(|p| PathBuf::from(p).join(APP_NAME))
-                    .unwrap_or_else(|_| PathBuf::from(".").join("data"))
+                let local = std::env::var("LOCALAPPDATA")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|_| PathBuf::from("."));
+                let canonical = local.join("aetherdroid").join(APP_NAME).join("data");
+                let canonical_alt = local.join("aetherdroid").join(APP_NAME);
+                let legacy = local.join(APP_NAME);
+                if canonical.join("instances.json").is_file() {
+                    canonical
+                } else if canonical_alt.join("instances.json").is_file() {
+                    canonical_alt
+                } else if legacy.join("instances.json").is_file() {
+                    legacy
+                } else {
+                    canonical
+                }
             });
             let report = run_preflight(&dest, &data);
             println!("{}", serde_json::to_string_pretty(&report)?);
@@ -1083,5 +1151,33 @@ mod tests {
             "unexpected error: {err}"
         );
         assert!(!dest.path().join("evil_unlisted.dll").exists());
+
+        // P1-08 & P1-09: Directory payload with unlisted binary fails closed AND preserves live install
+        let live_src = tempdir().unwrap();
+        fs::write(live_src.path().join("AetherDroid.exe"), b"good-v1").unwrap();
+        fs::write(live_src.path().join("aetherdroidd.exe"), b"good-d-v1").unwrap();
+        install_from_payload(live_src.path(), dest.path(), true).unwrap();
+
+        let bad_dir = tempdir().unwrap();
+        fs::write(bad_dir.path().join("AetherDroid.exe"), b"v2-listed").unwrap();
+        fs::write(
+            bad_dir.path().join("aetherdroidd.exe"),
+            b"v2-unlisted-tamper",
+        )
+        .unwrap();
+        let listed_hash = hex::encode(Sha256::digest(b"v2-listed"));
+        fs::write(
+            bad_dir.path().join("SHA256SUMS.txt"),
+            format!("{listed_hash}  AetherDroid.exe\n"),
+        )
+        .unwrap();
+        assert!(
+            install_from_payload_checked(bad_dir.path(), dest.path(), true, None, true).is_err()
+        );
+        // Existing live v1 binary MUST still be intact because verification ran in staging dir!
+        assert_eq!(
+            fs::read(dest.path().join("AetherDroid.exe")).unwrap(),
+            b"good-v1"
+        );
     }
 }

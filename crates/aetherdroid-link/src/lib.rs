@@ -161,6 +161,8 @@ pub struct PendingPairing {
     pub expires_at: DateTime<Utc>,
     #[serde(skip)]
     pub failed_attempts: u32,
+    #[serde(skip)]
+    pub fail_timestamps: VecDeque<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -181,9 +183,8 @@ pub struct AetherLinkService {
     devices: RwLock<BTreeMap<Uuid, PairedDevice>>,
     /// Bounded TTL replay-nonce registry (post-auth only, max 4096 entries, 300s TTL; DEF-SEC-003).
     seen_nonces: RwLock<NonceRegistry>,
-    /// Bounded pairing failure rate-limit window (max 10 failures / 60s; DEF-SEC-003).
-    pair_fail_window: RwLock<VecDeque<DateTime<Utc>>>,
     rate_windows: RwLock<HashMap<Uuid, VecDeque<DateTime<Utc>>>>,
+    input_rate_windows: RwLock<HashMap<Uuid, VecDeque<DateTime<Utc>>>>,
     logs: RwLock<Vec<LinkAccessLog>>,
     relay_allowlist: RwLock<RelayAllowlist>,
     congestion_controllers: RwLock<HashMap<Uuid, AdaptiveBitrateController>>,
@@ -196,8 +197,8 @@ impl AetherLinkService {
             pending: RwLock::new(None),
             devices: RwLock::new(BTreeMap::new()),
             seen_nonces: RwLock::new((VecDeque::new(), HashSet::new())),
-            pair_fail_window: RwLock::new(VecDeque::new()),
             rate_windows: RwLock::new(HashMap::new()),
+            input_rate_windows: RwLock::new(HashMap::new()),
             logs: RwLock::new(Vec::new()),
             relay_allowlist: RwLock::new(RelayAllowlist::new(32, StdDuration::from_secs(600))),
             congestion_controllers: RwLock::new(HashMap::new()),
@@ -306,6 +307,7 @@ impl AetherLinkService {
             desktop_authorized,
             expires_at: Utc::now() + Duration::minutes(5),
             failed_attempts: 0,
+            fail_timestamps: VecDeque::new(),
         };
         *self.pending.write() = Some(p.clone());
         Ok(p)
@@ -320,40 +322,41 @@ impl AetherLinkService {
         device_name: impl Into<String>,
         platform: impl Into<String>,
     ) -> Result<(PairedDevice, String)> {
-        const MAX_PAIR_ATTEMPTS_PER_CODE: u32 = 5;
-        const MAX_PAIR_FAILS_PER_MIN: usize = 10;
+        const MAX_PAIR_ATTEMPTS_PER_CODE: u32 = 10;
+        const MAX_PAIR_BURST_PER_10S: usize = 5;
 
         let cfg = self.config.read().clone();
         if !cfg.enabled {
             return Err(LinkError::Disabled);
         }
         let now = Utc::now();
-        {
-            let cutoff = now - Duration::seconds(60);
-            let mut fw = self.pair_fail_window.write();
-            while fw.front().is_some_and(|t| *t < cutoff) {
-                fw.pop_front();
-            }
-            if fw.len() >= MAX_PAIR_FAILS_PER_MIN {
-                self.log(None, "pair_rate_limit", false, "pairing rate limited");
-                return Err(LinkError::RateLimited);
-            }
-        }
 
+        // P1-03: Check & account pairing failures atomically per active pairing generation so
+        // pre-pairing noise cannot lock out subsequent host-generated pairing codes.
         let pending = {
             let mut slot = self.pending.write();
             let Some(cur) = slot.as_mut() else {
-                self.pair_fail_window.write().push_back(now);
                 return Err(LinkError::InvalidPairingCode);
             };
             if now > cur.expires_at {
                 *slot = None;
-                self.pair_fail_window.write().push_back(now);
                 return Err(LinkError::InvalidPairingCode);
+            }
+            let burst_cutoff = now - Duration::seconds(10);
+            while cur
+                .fail_timestamps
+                .front()
+                .is_some_and(|t| *t < burst_cutoff)
+            {
+                cur.fail_timestamps.pop_front();
+            }
+            if cur.fail_timestamps.len() >= MAX_PAIR_BURST_PER_10S {
+                self.log(None, "pair_rate_limit", false, "pairing burst rate limited");
+                return Err(LinkError::RateLimited);
             }
             if !constant_time_eq(cur.code.as_bytes(), code.as_bytes()) {
                 cur.failed_attempts = cur.failed_attempts.saturating_add(1);
-                self.pair_fail_window.write().push_back(now);
+                cur.fail_timestamps.push_back(now);
                 if cur.failed_attempts >= MAX_PAIR_ATTEMPTS_PER_CODE {
                     *slot = None;
                 }
@@ -383,27 +386,52 @@ impl AetherLinkService {
     }
 
     /// Enforce post-auth sliding-window HTTP rate limiting and optional bounded TTL replay-nonce
-    /// protection for an already-authenticated paired device (DEF-SEC-003).
+    /// protection for an already-authenticated paired device (DEF-SEC-003 / P1-05).
+    /// Interactive input paths get a dedicated 6000 req/min budget and release endpoints are never
+    /// rate-limited so stuck keys/touches can always be released cleanly.
     pub fn check_http_rate_and_nonce(
         &self,
         device_id: Uuid,
         action: &str,
         nonce: Option<&str>,
     ) -> Result<()> {
-        let max_rpm = self.config.read().max_requests_per_min as usize;
         let now = Utc::now();
-        {
+        let is_release = action.ends_with("/release-inputs") || action.ends_with("/release-all");
+        let is_interactive_input = action.ends_with("/touch")
+            || action.ends_with("/swipe")
+            || action.ends_with("/key")
+            || action.ends_with("/mouse")
+            || action.ends_with("/gamepad")
+            || action.ends_with("/desktop/click")
+            || action.ends_with("/desktop/input");
+
+        if !is_release {
             let cutoff = now - Duration::seconds(60);
-            let mut windows = self.rate_windows.write();
-            let q = windows.entry(device_id).or_default();
-            while q.front().is_some_and(|t| *t < cutoff) {
-                q.pop_front();
+            if is_interactive_input {
+                const MAX_INPUT_RPM: usize = 6_000;
+                let mut windows = self.input_rate_windows.write();
+                let q = windows.entry(device_id).or_default();
+                while q.front().is_some_and(|t| *t < cutoff) {
+                    q.pop_front();
+                }
+                if q.len() >= MAX_INPUT_RPM {
+                    self.log(Some(device_id), action, false, "input rate limit exceeded");
+                    return Err(LinkError::RateLimited);
+                }
+                q.push_back(now);
+            } else {
+                let max_rpm = self.config.read().max_requests_per_min as usize;
+                let mut windows = self.rate_windows.write();
+                let q = windows.entry(device_id).or_default();
+                while q.front().is_some_and(|t| *t < cutoff) {
+                    q.pop_front();
+                }
+                if q.len() >= max_rpm {
+                    self.log(Some(device_id), action, false, "rate limit exceeded");
+                    return Err(LinkError::RateLimited);
+                }
+                q.push_back(now);
             }
-            if q.len() >= max_rpm {
-                self.log(Some(device_id), action, false, "rate limit exceeded");
-                return Err(LinkError::RateLimited);
-            }
-            q.push_back(now);
         }
 
         if let Some(n) = nonce {
@@ -841,5 +869,28 @@ mod tests {
             svc.check_http_rate_and_nonce(dev.device_id, "/api/v1/instances", Some("nonce-abc")),
             Err(LinkError::ReplayDetected(_))
         ));
+
+        // P1-03: Pre-pairing garbage attempts must NOT lock out a fresh host-generated pairing code
+        let svc2 = AetherLinkService::new(LinkConfig::default());
+        svc2.set_enabled(true, false);
+        for _ in 0..20 {
+            let _ = svc2.complete_pairing("000000", "Noise", "android");
+        }
+        let fresh = svc2
+            .start_pairing(LinkRole::Viewer, vec![inst_id], false)
+            .unwrap();
+        assert!(svc2
+            .complete_pairing(&fresh.code, "RealPhone", "android")
+            .is_ok());
+
+        // P1-05: Release endpoints are never rate-limited even under heavy input bursts
+        for _ in 0..1000 {
+            assert!(svc
+                .check_http_rate_and_nonce(dev.device_id, "/api/v1/instances/x/touch", None)
+                .is_ok());
+        }
+        assert!(svc
+            .check_http_rate_and_nonce(dev.device_id, "/api/v1/instances/x/release-inputs", None)
+            .is_ok());
     }
 }

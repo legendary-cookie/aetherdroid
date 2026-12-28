@@ -214,8 +214,8 @@ pub fn convert_to_stereo_48k_s16le(
     out
 }
 
-/// Start a bounded, auth-revocation-aware, synchronized remote audio stream.
-pub fn start_audio_stream(
+/// Start a bounded, auth-revocation-aware, synchronized remote audio stream (async startup, P2-08).
+pub async fn start_audio_stream(
     session_key: String,
     target: AudioCaptureTarget,
     is_still_authorized: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -226,7 +226,7 @@ pub fn start_audio_stream(
     let cancel = Arc::new(AtomicBool::new(false));
     let clock_us = stream_clock_us();
 
-    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<&'static str>(1);
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<&'static str>();
     let cancel_worker = Arc::clone(&cancel);
     std::thread::Builder::new()
         .name(format!("aether-audio-{session_key}"))
@@ -236,8 +236,10 @@ pub fn start_audio_stream(
         })
         .ok();
 
-    let source_label = ready_rx
-        .recv_timeout(Duration::from_millis(800))
+    let source_label = tokio::time::timeout(Duration::from_millis(800), ready_rx)
+        .await
+        .ok()
+        .and_then(|r| r.ok())
         .unwrap_or("wasapi_initializing");
 
     let body = Body::from_stream(ReceiverStream::new(rx));
@@ -306,7 +308,7 @@ fn run_capture_loop(
     tx: mpsc::Sender<Result<Bytes, std::io::Error>>,
     cancel: Arc<AtomicBool>,
     is_still_authorized: Arc<dyn Fn() -> bool + Send + Sync>,
-    ready_tx: std::sync::mpsc::SyncSender<&'static str>,
+    ready_tx: tokio::sync::oneshot::Sender<&'static str>,
 ) {
     let _ = ready_tx.send("silence_fallback");
     let flag = match target {
@@ -322,19 +324,23 @@ fn run_capture_loop(
     tx: mpsc::Sender<Result<Bytes, std::io::Error>>,
     cancel: Arc<AtomicBool>,
     is_still_authorized: Arc<dyn Fn() -> bool + Send + Sync>,
-    ready_tx: std::sync::mpsc::SyncSender<&'static str>,
+    ready_tx: tokio::sync::oneshot::Sender<&'static str>,
 ) {
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
     let com_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     let need_uninit = com_hr.is_ok();
+    let mut ready_opt = Some(ready_tx);
 
     let result = match target {
         AudioCaptureTarget::GuestProcess(pid) => {
-            // Try per-process WASAPI loopback first so guest audio never mixes with user desktop apps.
+            // P0-01: NEVER fall back to default host desktop loopback for instance-only audio;
+            // if per-process WASAPI loopback fails, emit isolated silence instead of leaking host audio.
             match activate_process_loopback_client(pid) {
                 Ok((client, channels, sample_rate, is_float)) => {
-                    let _ = ready_tx.send("wasapi_process_loopback");
+                    if let Some(rtx) = ready_opt.take() {
+                        let _ = rtx.send("wasapi_process_loopback");
+                    }
                     pump_wasapi_client(
                         &client,
                         channels,
@@ -346,30 +352,14 @@ fn run_capture_loop(
                         is_still_authorized.as_ref(),
                     )
                 }
-                Err(_) => {
-                    // Fallback to default WASAPI loopback if process loopback is unavailable.
-                    match activate_default_loopback_client() {
-                        Ok((client, channels, sample_rate, is_float)) => {
-                            let _ = ready_tx.send("wasapi_desktop_fallback");
-                            pump_wasapi_client(
-                                &client,
-                                channels,
-                                sample_rate,
-                                is_float,
-                                AUDIO_FLAG_DESKTOP_LOOPBACK,
-                                &tx,
-                                &cancel,
-                                is_still_authorized.as_ref(),
-                            )
-                        }
-                        Err(e) => Err(e),
-                    }
-                }
+                Err(e) => Err(e),
             }
         }
         AudioCaptureTarget::Desktop => match activate_default_loopback_client() {
             Ok((client, channels, sample_rate, is_float)) => {
-                let _ = ready_tx.send("wasapi_desktop_loopback");
+                if let Some(rtx) = ready_opt.take() {
+                    let _ = rtx.send("wasapi_desktop_loopback");
+                }
                 pump_wasapi_client(
                     &client,
                     channels,
@@ -386,7 +376,9 @@ fn run_capture_loop(
     };
 
     if result.is_err() {
-        let _ = ready_tx.send("silence_fallback");
+        if let Some(rtx) = ready_opt.take() {
+            let _ = rtx.send("silence_fallback");
+        }
         let base_flag = match target {
             AudioCaptureTarget::Desktop => AUDIO_FLAG_DESKTOP_LOOPBACK,
             AudioCaptureTarget::GuestProcess(_) => AUDIO_FLAG_PROCESS_LOOPBACK,
@@ -485,9 +477,24 @@ fn activate_process_loopback_client(
         p_blob_data: *mut u8,
     }
 
+    /// RAII Win32 event shared via `Arc` between the caller and COM completion callback so the
+    /// handle is NEVER leaked on early `?` and NEVER closed while `ActivateCompleted` can still fire (P2-09).
+    struct OwnedEvent(windows::Win32::Foundation::HANDLE);
+    unsafe impl Send for OwnedEvent {}
+    unsafe impl Sync for OwnedEvent {}
+    impl Drop for OwnedEvent {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
     #[implement(IActivateAudioInterfaceCompletionHandler, IAgileObject)]
     struct ActivationHandler {
-        event: windows::Win32::Foundation::HANDLE,
+        event: Arc<OwnedEvent>,
     }
 
     impl windows::Win32::System::Com::IAgileObject_Impl for ActivationHandler_Impl {}
@@ -498,7 +505,7 @@ fn activate_process_loopback_client(
             _op: Option<&IActivateAudioInterfaceAsyncOperation>,
         ) -> windows::core::Result<()> {
             unsafe {
-                let _ = SetEvent(self.event);
+                let _ = SetEvent(self.event.0);
             }
             Ok(())
         }
@@ -525,14 +532,16 @@ fn activate_process_loopback_client(
             p_blob_data: (&mut params as *mut AUDIOCLIENT_ACTIVATION_PARAMS).cast::<u8>(),
         };
 
-        let event = CreateEventW(None, true, false, None)?;
-        let handler: IActivateAudioInterfaceCompletionHandler = ActivationHandler { event }.into();
+        let event = Arc::new(OwnedEvent(CreateEventW(None, true, false, None)?));
+        let handler: IActivateAudioInterfaceCompletionHandler = ActivationHandler {
+            event: Arc::clone(&event),
+        }
+        .into();
         let dev_id = HSTRING::from(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK.to_string()?);
         let prop_ptr = (&prop as *const RawBlobPropVariant).cast::<windows_core::PROPVARIANT>();
         let op =
             ActivateAudioInterfaceAsync(&dev_id, &IAudioClient::IID, Some(prop_ptr), &handler)?;
-        let wait = WaitForSingleObject(event, 1500);
-        let _ = CloseHandle(event);
+        let wait = WaitForSingleObject(event.0, 1500);
         if wait != WAIT_OBJECT_0 {
             anyhow::bail!("process loopback activation timed out");
         }
@@ -586,7 +595,8 @@ fn pump_wasapi_client(
         let mut pending_pcm: Vec<u8> = Vec::with_capacity(AUDIO_FRAME_BYTES * 4);
         let silence_frame = vec![0u8; AUDIO_FRAME_BYTES];
         let mut seq = 1u32;
-        let mut last_emit = Instant::now();
+        let frame_period = Duration::from_millis(AUDIO_FRAME_MS as u64);
+        let mut next_silence_deadline = Instant::now() + frame_period;
         let bytes_per_sample = if is_float { 4 } else { 2 };
 
         loop {
@@ -629,16 +639,17 @@ fn pump_wasapi_client(
                 let chunk: Vec<u8> = pending_pcm.drain(..AUDIO_FRAME_BYTES).collect();
                 let pkt = encode_audio_frame(seq, stream_clock_us(), source_flag, &chunk);
                 seq = seq.wrapping_add(1).max(1);
-                last_emit = Instant::now();
+                next_silence_deadline = Instant::now() + frame_period;
                 if !send_frame_or_stop(tx, pkt, cancel, is_still_authorized) {
                     let _ = client.Stop();
                     return Ok(());
                 }
             }
 
-            // Windows WASAPI loopback produces 0 packets when system audio is completely silent.
-            // Emit synchronized silence keepalive frames every 20 ms so remote AudioTrack stays locked.
-            if last_emit.elapsed() >= Duration::from_millis(AUDIO_FRAME_MS as u64 * 2) {
+            // P2-07: Emit synchronized 20 ms silence keepalive frames at exact 50 Hz cadence
+            // whenever WASAPI loopback is silent so remote AudioTrack never underruns.
+            let now = Instant::now();
+            if now >= next_silence_deadline {
                 let pkt = encode_audio_frame(
                     seq,
                     stream_clock_us(),
@@ -646,7 +657,7 @@ fn pump_wasapi_client(
                     &silence_frame,
                 );
                 seq = seq.wrapping_add(1).max(1);
-                last_emit = Instant::now();
+                next_silence_deadline = (next_silence_deadline + frame_period).max(now);
                 if !send_frame_or_stop(tx, pkt, cancel, is_still_authorized) {
                     let _ = client.Stop();
                     return Ok(());
