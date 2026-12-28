@@ -10,8 +10,8 @@ use chrono::Utc;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -24,6 +24,7 @@ pub const BACKUP_MANIFEST_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_MAX_BACKUP_ENTRY_BYTES: u64 = 16 * 1024 * 1024 * 1024; // 16 GiB per file
 pub const DEFAULT_MAX_BACKUP_TOTAL_BYTES: u64 = 32 * 1024 * 1024 * 1024; // 32 GiB cumulative
 pub const DEFAULT_MAX_BACKUP_ENTRIES: usize = 10_000;
+pub const DEFAULT_MAX_BACKUP_MANIFEST_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB manifest ceiling
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BackupFileEntry {
@@ -40,14 +41,47 @@ pub struct BackupManifest {
     pub files: BTreeMap<String, BackupFileEntry>,
 }
 
+/// Strictly self-bound restore transaction journal (P1-9): stores ONLY validated identity fields
+/// (`instance_id` + 32-hex `txn_nonce`) so all recovery paths are deterministically derived from
+/// `instances_dir` and can never be redirected by crafted journal paths.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct RestoreTxnJournal {
     instance_id: Uuid,
-    live_dir: PathBuf,
-    staging_dir: PathBuf,
-    backup_prev: PathBuf,
+    txn_nonce: String,
     had_live: bool,
     created_utc: String,
+}
+
+fn is_valid_txn_nonce(nonce: &str) -> bool {
+    nonce.len() == 32 && nonce.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn derive_restore_txn_paths(
+    instances_dir: &Path,
+    instance_id: Uuid,
+    txn_nonce: &str,
+) -> (PathBuf, PathBuf, PathBuf) {
+    (
+        instances_dir.join(instance_id.to_string()),
+        instances_dir.join(format!(".restore-staging-{instance_id}-{txn_nonce}")),
+        instances_dir.join(format!(".restore-prev-{instance_id}-{txn_nonce}")),
+    )
+}
+
+fn ensure_non_symlink_if_exists(p: &Path, label: &str) -> Result<bool> {
+    match fs::symlink_metadata(p) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(StorageError::OverlayError(format!(
+                    "symlink rejected during restore recovery for {label}: {}",
+                    p.display()
+                )));
+            }
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(StorageError::Io(e)),
+    }
 }
 
 fn has_recognized_instance_artifact(files: &BTreeMap<String, BackupFileEntry>) -> bool {
@@ -68,18 +102,93 @@ fn has_recognized_instance_artifact(files: &BTreeMap<String, BackupFileEntry>) -
     })
 }
 
-fn recover_interrupted_restores(instances_dir: &Path) -> Result<()> {
-    let Ok(entries) = fs::read_dir(instances_dir) else {
-        return Ok(());
-    };
-    for entry in entries.flatten() {
+fn walk_staged_disk_inventory(
+    root: &Path,
+    cur: &Path,
+    out: &mut BTreeMap<String, BackupFileEntry>,
+) -> Result<()> {
+    let mut entries: Vec<_> = fs::read_dir(cur)?.collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            return Err(StorageError::OverlayError(format!(
+                "symlink found in staged restore directory: {}",
+                path.display()
+            )));
+        }
+        if meta.is_dir() {
+            walk_staged_disk_inventory(root, &path, out)?;
+        } else if meta.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|e| StorageError::OverlayError(format!("strip_prefix failed: {e}")))?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let (sha256, size_bytes) = hash_file(&path)?;
+            if out
+                .insert(rel.clone(), BackupFileEntry { size_bytes, sha256 })
+                .is_some()
+            {
+                return Err(StorageError::OverlayError(format!(
+                    "duplicate staged file entry detected: `{rel}`"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Recover interrupted restore swaps strictly scoped by `only_instance` (P0-NEW / P1-9):
+/// - `only_instance = None` is ONLY called during `StorageManager::new` startup (while daemon holds
+///   exclusive `data_dir` lock and zero restores are in flight).
+/// - `only_instance = Some(id)` recovers ONLY journals belonging to `id` (never interfering with
+///   concurrent restores for other instances).
+fn recover_interrupted_restores_scoped(
+    instances_dir: &Path,
+    only_instance: Option<Uuid>,
+) -> Result<()> {
+    let mut entries: Vec<_> = fs::read_dir(instances_dir)?.collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
+        if name.starts_with(".restore-txn-") && name.ends_with(".tmp") {
+            if only_instance.is_none()
+                || only_instance.is_some_and(|id| name.starts_with(&format!(".restore-txn-{id}-")))
+            {
+                ensure_non_symlink_if_exists(&path, "restore-txn tmp")?;
+                fs::remove_file(&path)?;
+            }
+            continue;
+        }
         if !name.starts_with(".restore-txn-") || !name.ends_with(".json") {
             continue;
         }
+        let stem = &name[".restore-txn-".len()..name.len() - ".json".len()];
+        let Some((uuid_str, nonce_str)) = stem.rsplit_once('-') else {
+            return Err(StorageError::OverlayError(format!(
+                "malformed restore transaction journal filename: {name}"
+            )));
+        };
+        let file_uuid = Uuid::parse_str(uuid_str).map_err(|e| {
+            StorageError::OverlayError(format!(
+                "invalid UUID in restore transaction journal filename {name}: {e}"
+            ))
+        })?;
+        if !is_valid_txn_nonce(nonce_str) {
+            return Err(StorageError::OverlayError(format!(
+                "invalid nonce in restore transaction journal filename: {name}"
+            )));
+        }
+        if only_instance.is_some_and(|want| want != file_uuid) {
+            continue;
+        }
+
+        ensure_non_symlink_if_exists(&path, "restore-txn journal")?;
         let raw = fs::read_to_string(&path)?;
         let txn: RestoreTxnJournal = serde_json::from_str(&raw).map_err(|e| {
             StorageError::OverlayError(format!(
@@ -87,38 +196,38 @@ fn recover_interrupted_restores(instances_dir: &Path) -> Result<()> {
                 path.display()
             ))
         })?;
-        // Ensure journal paths stay confined to `instances_dir`.
-        if txn.live_dir.parent() != Some(instances_dir)
-            || txn.backup_prev.parent() != Some(instances_dir)
-            || txn.staging_dir.parent() != Some(instances_dir)
-        {
+        if txn.instance_id != file_uuid || txn.txn_nonce != nonce_str {
             return Err(StorageError::OverlayError(format!(
-                "restore transaction journal {} references paths outside instances_dir",
+                "restore transaction journal {} metadata mismatch (expected id={file_uuid} nonce={nonce_str})",
                 path.display()
             )));
         }
-        if !txn.live_dir.exists() && txn.had_live && txn.backup_prev.exists() {
-            // Interrupted after moving live_dir -> backup_prev and before staging_dir -> live_dir.
-            fs::rename(&txn.backup_prev, &txn.live_dir)?;
-            if txn.staging_dir.exists() {
-                let _ = fs::remove_dir_all(&txn.staging_dir);
+
+        let (live_dir, staging_dir, backup_prev) =
+            derive_restore_txn_paths(instances_dir, txn.instance_id, &txn.txn_nonce);
+        let live_exists = ensure_non_symlink_if_exists(&live_dir, "live_dir")?;
+        let prev_exists = ensure_non_symlink_if_exists(&backup_prev, "backup_prev")?;
+        let stage_exists = ensure_non_symlink_if_exists(&staging_dir, "staging_dir")?;
+
+        if !live_exists && txn.had_live && prev_exists {
+            fs::rename(&backup_prev, &live_dir)?;
+            if stage_exists {
+                fs::remove_dir_all(&staging_dir)?;
             }
-            let _ = fs::remove_file(&path);
-        } else if txn.live_dir.exists() {
-            // Swap already committed; finish cleaning up previous generation and staging artifacts.
-            if txn.backup_prev.exists() {
-                let _ = fs::remove_dir_all(&txn.backup_prev);
+            fs::remove_file(&path)?;
+        } else if live_exists {
+            if prev_exists {
+                fs::remove_dir_all(&backup_prev)?;
             }
-            if txn.staging_dir.exists() {
-                let _ = fs::remove_dir_all(&txn.staging_dir);
+            if stage_exists {
+                fs::remove_dir_all(&staging_dir)?;
             }
-            let _ = fs::remove_file(&path);
+            fs::remove_file(&path)?;
         } else {
-            // No live_dir and no backup_prev (e.g. fresh instance failed before commit).
-            if txn.staging_dir.exists() {
-                let _ = fs::remove_dir_all(&txn.staging_dir);
+            if stage_exists {
+                fs::remove_dir_all(&staging_dir)?;
             }
-            let _ = fs::remove_file(&path);
+            fs::remove_file(&path)?;
         }
     }
     Ok(())
@@ -164,7 +273,7 @@ impl StorageManager {
     pub fn new(images_dir: PathBuf, instances_dir: PathBuf) -> Result<Self> {
         fs::create_dir_all(&images_dir)?;
         fs::create_dir_all(&instances_dir)?;
-        recover_interrupted_restores(&instances_dir)?;
+        recover_interrupted_restores_scoped(&instances_dir, None)?;
         Ok(Self {
             images_dir,
             instances_dir,
@@ -477,6 +586,12 @@ impl StorageManager {
                 files: ctx.files,
             };
             let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
+            if (manifest_bytes.len() as u64) > DEFAULT_MAX_BACKUP_MANIFEST_BYTES {
+                return Err(StorageError::OverlayError(format!(
+                    "backup manifest ({} bytes) exceeds maximum supported manifest ceiling ({DEFAULT_MAX_BACKUP_MANIFEST_BYTES} bytes)",
+                    manifest_bytes.len()
+                )));
+            }
             zip.start_file(BACKUP_MANIFEST_FILENAME, options)?;
             zip.write_all(&manifest_bytes)?;
             let mut finished_file = zip.finish()?;
@@ -519,13 +634,13 @@ impl StorageManager {
         max_total_bytes: u64,
         max_entries: usize,
     ) -> Result<usize> {
-        recover_interrupted_restores(&self.instances_dir)?;
+        // Recover ONLY interrupted journals belonging to THIS locked `instance_id` (P0-NEW:
+        // never interfere with concurrent restore transactions belonging to other instances).
+        recover_interrupted_restores_scoped(&self.instances_dir, Some(instance_id))?;
 
-        let live_dir = self.instance_dir(instance_id);
         let txn_nonce = Uuid::new_v4().simple().to_string();
-        let staging_dir = self
-            .instances_dir
-            .join(format!(".restore-staging-{instance_id}-{txn_nonce}"));
+        let (live_dir, staging_dir, backup_prev) =
+            derive_restore_txn_paths(&self.instances_dir, instance_id, &txn_nonce);
         fs::create_dir_all(&staging_dir)?;
 
         let extract_res: Result<usize> = (|| {
@@ -537,7 +652,7 @@ impl StorageManager {
                     archive.len()
                 )));
             }
-            let mut extracted: BTreeMap<String, BackupFileEntry> = BTreeMap::new();
+            let mut seen_lower: HashSet<String> = HashSet::new();
             let mut manifest_raw: Option<Vec<u8>> = None;
             let mut total_written = 0u64;
             for i in 0..archive.len() {
@@ -558,26 +673,37 @@ impl StorageManager {
                 let out = staging_dir.join(&rel);
                 if entry.is_dir() {
                     fs::create_dir_all(&out)?;
-                } else if rel_key == BACKUP_MANIFEST_FILENAME {
-                    const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+                } else if rel_key.eq_ignore_ascii_case(BACKUP_MANIFEST_FILENAME) {
+                    if manifest_raw.is_some() {
+                        return Err(StorageError::OverlayError(
+                            "duplicate backup manifest entry rejected".into(),
+                        ));
+                    }
                     let mut buf = Vec::new();
-                    let mut limited = entry.take(MAX_MANIFEST_BYTES + 1);
+                    let mut limited = entry.take(DEFAULT_MAX_BACKUP_MANIFEST_BYTES + 1);
                     limited.read_to_end(&mut buf)?;
-                    if (buf.len() as u64) > MAX_MANIFEST_BYTES {
+                    if (buf.len() as u64) > DEFAULT_MAX_BACKUP_MANIFEST_BYTES {
                         return Err(StorageError::OverlayError(
                             "backup manifest exceeds size limit".into(),
                         ));
                     }
                     manifest_raw = Some(buf);
                 } else {
+                    // P0-3: Reject case-insensitive Windows filesystem path collisions BEFORE creating files!
+                    let lower_key = rel_key.to_ascii_lowercase();
+                    if !seen_lower.insert(lower_key) {
+                        return Err(StorageError::OverlayError(format!(
+                            "duplicate or case-colliding archive entry rejected: `{rel_key}`"
+                        )));
+                    }
                     if let Some(parent) = out.parent() {
                         fs::create_dir_all(parent)?;
                     }
-                    let mut of = File::create(&out)?;
+                    // Use `create_new(true)` so no later entry can ever overwrite an existing staged file (P0-3).
+                    let mut of = OpenOptions::new().write(true).create_new(true).open(&out)?;
                     let limit = max_entry_bytes
                         .min(max_total_bytes.saturating_sub(total_written))
                         .saturating_add(1);
-                    let mut hasher = Sha256::new();
                     let mut buf = [0u8; 65536];
                     let mut copied = 0u64;
                     loop {
@@ -590,7 +716,6 @@ impl StorageManager {
                         if n == 0 {
                             break;
                         }
-                        hasher.update(&buf[..n]);
                         of.write_all(&buf[..n])?;
                         copied = copied.saturating_add(n as u64);
                     }
@@ -604,20 +729,6 @@ impl StorageManager {
                     }
                     of.flush()?;
                     total_written = total_written.saturating_add(copied);
-                    if extracted
-                        .insert(
-                            rel_key.clone(),
-                            BackupFileEntry {
-                                size_bytes: copied,
-                                sha256: hex::encode(hasher.finalize()),
-                            },
-                        )
-                        .is_some()
-                    {
-                        return Err(StorageError::OverlayError(format!(
-                            "duplicate archive entry rejected: `{rel_key}`"
-                        )));
-                    }
                 }
             }
 
@@ -647,27 +758,32 @@ impl StorageManager {
                     "backup manifest contains zero recognized instance artifacts".into(),
                 ));
             }
-            if extracted.len() != manifest.files.len() {
+
+            // P0-3: Verify the FINAL staged filesystem on disk 1:1 against `manifest.files`
+            // (defeating any filesystem normalization/aliasing overwrites).
+            let mut disk_files: BTreeMap<String, BackupFileEntry> = BTreeMap::new();
+            walk_staged_disk_inventory(&staging_dir, &staging_dir, &mut disk_files)?;
+            if disk_files.len() != manifest.files.len() {
                 return Err(StorageError::OverlayError(format!(
-                    "backup file inventory mismatch: extracted {} files vs {} declared in manifest",
-                    extracted.len(),
+                    "staged filesystem inventory mismatch: {} files on disk vs {} declared in manifest",
+                    disk_files.len(),
                     manifest.files.len()
                 )));
             }
             for (rel, expected) in &manifest.files {
-                let Some(actual) = extracted.get(rel) else {
+                let Some(actual) = disk_files.get(rel) else {
                     return Err(StorageError::OverlayError(format!(
-                        "backup missing declared file `{rel}`"
+                        "staged filesystem missing declared file `{rel}`"
                     )));
                 };
                 if actual.size_bytes != expected.size_bytes || actual.sha256 != expected.sha256 {
                     return Err(StorageError::OverlayError(format!(
-                        "backup integrity mismatch for `{rel}` (expected {} bytes sha256={}, got {} bytes sha256={})",
+                        "staged filesystem integrity mismatch for `{rel}` (expected {} bytes sha256={}, got {} bytes sha256={})",
                         expected.size_bytes, expected.sha256, actual.size_bytes, actual.sha256
                     )));
                 }
             }
-            Ok(extracted.len())
+            Ok(disk_files.len())
         })();
 
         let restored = match extract_res {
@@ -678,28 +794,34 @@ impl StorageManager {
             }
         };
 
-        // Crash-atomic swap via persisted restore transaction journal (P1-9).
-        let backup_prev = self
-            .instances_dir
-            .join(format!(".restore-prev-{instance_id}-{txn_nonce}"));
+        // Crash-atomic swap via atomically published, identity-bound restore transaction journal (P1-9).
         let txn_path = self
             .instances_dir
             .join(format!(".restore-txn-{instance_id}-{txn_nonce}.json"));
+        let txn_tmp = self
+            .instances_dir
+            .join(format!(".restore-txn-{instance_id}-{txn_nonce}.tmp"));
         let had_live = live_dir.exists();
         let txn = RestoreTxnJournal {
             instance_id,
-            live_dir: live_dir.clone(),
-            staging_dir: staging_dir.clone(),
-            backup_prev: backup_prev.clone(),
+            txn_nonce,
             had_live,
             created_utc: Utc::now().to_rfc3339(),
         };
         let txn_bytes = serde_json::to_vec_pretty(&txn)?;
         {
-            let mut jf = File::create(&txn_path)?;
+            let mut jf = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&txn_tmp)?;
             jf.write_all(&txn_bytes)?;
             jf.flush()?;
             jf.sync_all()?;
+        }
+        if let Err(e) = fs::rename(&txn_tmp, &txn_path) {
+            let _ = fs::remove_file(&txn_tmp);
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(StorageError::Io(e));
         }
 
         if had_live {
@@ -712,7 +834,6 @@ impl StorageManager {
         if let Err(e) = fs::rename(&staging_dir, &live_dir) {
             if had_live {
                 if let Err(rb_err) = fs::rename(&backup_prev, &live_dir) {
-                    // Retain BOTH `backup_prev` AND `txn_path` so next startup can recover!
                     return Err(StorageError::OverlayError(format!(
                         "restore commit rename failed ({e}) AND rollback rename from {} failed ({rb_err}); previous generation and journal {} retained for recovery",
                         backup_prev.display(),
@@ -725,7 +846,6 @@ impl StorageManager {
             return Err(StorageError::Io(e));
         }
         if had_live && fs::remove_dir_all(&backup_prev).is_err() {
-            // Live directory is committed; keep txn journal so startup finishes removing backup_prev.
             return Ok(restored);
         }
         let _ = fs::remove_file(&txn_path);
@@ -963,15 +1083,16 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_restore_journal_recovers_previous_generation_on_startup() {
+    fn interrupted_restore_journal_recovers_previous_generation_and_isolates_concurrent_instances()
+    {
         let tmp = tempdir().unwrap();
         let images_dir = tmp.path().join("images");
         let instances_dir = tmp.path().join("instances");
         fs::create_dir_all(&instances_dir).unwrap();
         let id = Uuid::new_v4();
-        let live_dir = instances_dir.join(id.to_string());
-        let backup_prev = instances_dir.join(format!(".restore-prev-{id}-crash"));
-        let staging_dir = instances_dir.join(format!(".restore-staging-{id}-crash"));
+        let nonce = Uuid::new_v4().simple().to_string();
+        let (live_dir, staging_dir, backup_prev) =
+            derive_restore_txn_paths(&instances_dir, id, &nonce);
         fs::create_dir_all(&backup_prev).unwrap();
         fs::create_dir_all(&staging_dir).unwrap();
         fs::write(backup_prev.join("userdata-qemu.img"), b"SAVED-BEFORE-CRASH").unwrap();
@@ -979,17 +1100,22 @@ mod tests {
 
         let txn = RestoreTxnJournal {
             instance_id: id,
-            live_dir: live_dir.clone(),
-            staging_dir: staging_dir.clone(),
-            backup_prev: backup_prev.clone(),
+            txn_nonce: nonce.clone(),
             had_live: true,
             created_utc: Utc::now().to_rfc3339(),
         };
-        let txn_path = instances_dir.join(format!(".restore-txn-{id}-crash.json"));
+        let txn_path = instances_dir.join(format!(".restore-txn-{id}-{nonce}.json"));
         fs::write(&txn_path, serde_json::to_vec_pretty(&txn).unwrap()).unwrap();
 
-        // StorageManager::new MUST detect the interrupted swap and restore backup_prev -> live_dir!
-        let _mgr = StorageManager::new(images_dir, instances_dir).unwrap();
+        // P0-NEW: Scoped recovery for a DIFFERENT instance MUST NOT disturb `id`'s active transaction!
+        let other_id = Uuid::new_v4();
+        recover_interrupted_restores_scoped(&instances_dir, Some(other_id)).unwrap();
+        assert!(txn_path.exists());
+        assert!(backup_prev.exists());
+        assert!(staging_dir.exists());
+
+        // StorageManager::new startup recovery MUST detect the interrupted swap and restore backup_prev -> live_dir!
+        let mgr = StorageManager::new(images_dir, instances_dir).unwrap();
         assert_eq!(
             fs::read(live_dir.join("userdata-qemu.img")).unwrap(),
             b"SAVED-BEFORE-CRASH"
@@ -997,5 +1123,51 @@ mod tests {
         assert!(!backup_prev.exists());
         assert!(!staging_dir.exists());
         assert!(!txn_path.exists());
+
+        // P0-3: Case-colliding ZIP entries targeting same Windows file MUST fail closed!
+        let collide_zip = tmp.path().join("collide.zip");
+        {
+            let f = File::create(&collide_zip).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            let a = b"GOOD_USERDATA";
+            let b = b"EVIL_OVERWRITE";
+            let ha = hex::encode(Sha256::digest(a));
+            let hb = hex::encode(Sha256::digest(b));
+            z.start_file("userdata-qemu.img", opts).unwrap();
+            z.write_all(a).unwrap();
+            z.start_file("Userdata-Qemu.img", opts).unwrap();
+            z.write_all(b).unwrap();
+            let m = BackupManifest {
+                schema_version: BACKUP_MANIFEST_SCHEMA_VERSION,
+                instance_id: id,
+                created_utc: Utc::now().to_rfc3339(),
+                total_bytes: (a.len() + b.len()) as u64,
+                files: BTreeMap::from([
+                    (
+                        "userdata-qemu.img".into(),
+                        BackupFileEntry {
+                            size_bytes: a.len() as u64,
+                            sha256: ha,
+                        },
+                    ),
+                    (
+                        "Userdata-Qemu.img".into(),
+                        BackupFileEntry {
+                            size_bytes: b.len() as u64,
+                            sha256: hb,
+                        },
+                    ),
+                ]),
+            };
+            z.start_file(BACKUP_MANIFEST_FILENAME, opts).unwrap();
+            z.write_all(&serde_json::to_vec(&m).unwrap()).unwrap();
+            z.finish().unwrap();
+        }
+        assert!(mgr.restore_instance_backup(id, &collide_zip).is_err());
+        assert_eq!(
+            fs::read(live_dir.join("userdata-qemu.img")).unwrap(),
+            b"SAVED-BEFORE-CRASH"
+        );
     }
 }

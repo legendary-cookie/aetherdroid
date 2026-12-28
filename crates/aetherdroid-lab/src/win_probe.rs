@@ -591,7 +591,10 @@ pub fn terminate_verified_process_handle(
     )))
 }
 
-/// Find the listening PID on a local TCP port (e.g., 47290) for GUI daemon identity verification (P1-16).
+/// Find the unique IPv4 loopback-routable listening PID on a local TCP port (e.g., 47290)
+/// for GUI/script daemon identity verification (P0-1 / P1-16).
+/// Ignores unrelated IPv6-only listeners (clients connect strictly to IPv4 `127.0.0.1`) and
+/// FAILS CLOSED if multiple distinct PIDs listen on IPv4 `127.0.0.1:{port}` / `0.0.0.0:{port}`.
 #[cfg(windows)]
 pub fn query_listening_pid_for_port(port: u16) -> Result<Option<u32>> {
     use std::os::windows::process::CommandExt;
@@ -603,25 +606,34 @@ pub fn query_listening_pid_for_port(port: u16) -> Result<Option<u32>> {
     if !out.status.success() {
         return Err(LabError::InvalidState("netstat -ano failed".into()));
     }
-    let valid_addrs = [
-        format!("127.0.0.1:{port}"),
-        format!("0.0.0.0:{port}"),
-        format!("[::1]:{port}"),
-        format!("[::]:{port}"),
-    ];
+    let loopback_v4 = format!("127.0.0.1:{port}");
+    let wildcard_v4 = format!("0.0.0.0:{port}");
+    let mut loopback_pids: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+    let mut wildcard_pids: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let cols: Vec<&str> = line.split_whitespace().collect();
         if cols.len() >= 5
             && cols[0].eq_ignore_ascii_case("TCP")
-            && valid_addrs.iter().any(|a| cols[1].eq_ignore_ascii_case(a))
             && cols[3].eq_ignore_ascii_case("LISTENING")
         {
             if let Ok(pid) = cols[4].parse::<u32>() {
-                return Ok(Some(pid));
+                if cols[1].eq_ignore_ascii_case(&loopback_v4) {
+                    loopback_pids.insert(pid);
+                } else if cols[1].eq_ignore_ascii_case(&wildcard_v4) {
+                    wildcard_pids.insert(pid);
+                }
             }
         }
     }
-    Ok(None)
+    let mut all_v4_pids = loopback_pids.clone();
+    all_v4_pids.extend(wildcard_pids.iter().copied());
+    if all_v4_pids.len() > 1 {
+        return Err(LabError::SafetyBlocked(format!(
+            "ambiguous multiple IPv4 listeners on port {port} (PIDs: {:?}); refusing unverified credential transmission",
+            all_v4_pids
+        )));
+    }
+    Ok(all_v4_pids.into_iter().next())
 }
 
 #[cfg(not(windows))]

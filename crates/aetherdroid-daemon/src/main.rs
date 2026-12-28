@@ -390,11 +390,12 @@ impl DaemonState {
         let _persist = self.persist_lock.lock();
         let map = self.instances.read();
         let list: Vec<&InstanceConfig> = map.values().collect();
-        save_instances_list(&self.instances_file(), &list)
+        save_instances_list(&self.instances_file(), &list).map(|_| ())
     }
 
     /// Return a persistent pooled authenticated gRPC client bound strictly to the current
-    /// runtime generation (DEF-SEC-001 / P2-6).
+    /// runtime generation (DEF-SEC-001 / P2-6). Revalidates generation INSIDE the `grpc_clients`
+    /// write lock so concurrent stop/reap invalidation can never race with publication.
     pub(crate) async fn get_or_connect_grpc(&self, id: Uuid) -> Option<EmulatorGrpcClient> {
         let (current_gen, port, pid) = {
             let rt = self.runtimes.read();
@@ -410,19 +411,18 @@ impl DaemonState {
             Some(p) => EmulatorGrpcClient::connect_for_pid(port, p).await.ok()?,
             None => EmulatorGrpcClient::connect(port).await.ok()?,
         };
-        // Re-verify runtime generation BEFORE publishing so concurrent stop/relaunch never caches a stale channel (P2-6).
+        let mut cache = self.grpc_clients.write().await;
+        // Lock order: `grpc_clients` -> `runtimes` (never held across `.await`).
         let still_current = self
             .runtimes
             .read()
             .get(&id)
             .is_some_and(|r| r.generation == current_gen);
         if !still_current {
+            cache.remove(&id);
             return None;
         }
-        self.grpc_clients
-            .write()
-            .await
-            .insert(id, (current_gen, client.clone()));
+        cache.insert(id, (current_gen, client.clone()));
         Some(client)
     }
 
@@ -431,7 +431,12 @@ impl DaemonState {
     }
 }
 
-fn save_instances_list(path: &Path, list: &[&InstanceConfig]) -> anyhow::Result<()> {
+/// Atomically persist `instances.json` and update its verified recovery backup `instances.json.bak`.
+/// Returns `Ok(true)` when BOTH primary commit and `.bak` readback verification succeed;
+/// `Ok(false)` when primary commit succeeded but `.bak` verification degraded (logged loudly via `warn!`
+/// without rolling back or diverging committed disk vs. in-memory state, P1-NEW / P2-5);
+/// `Err(e)` ONLY when the primary `instances.json` commit itself failed (leaving disk & memory unchanged).
+fn save_instances_list(path: &Path, list: &[&InstanceConfig]) -> anyhow::Result<bool> {
     // Explicitly honor read-only file attribute/permissions on Windows & Unix (DEF-DATA-002).
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
@@ -477,7 +482,9 @@ fn save_instances_list(path: &Path, list: &[&InstanceConfig]) -> anyhow::Result<
         return Err(e.into());
     }
 
-    // Verified atomic recovery backup copy (`instances.json.bak`) with readback check (DEF-DATA-002 / P2-5).
+    // Verified atomic recovery backup copy (`instances.json.bak`) with readback check (DEF-DATA-002 / P1-NEW / P2-5).
+    // Because the primary commit above has already succeeded, surface backup degradation loudly via
+    // `Ok(false)` + warning rather than returning `Err` and causing callers to diverge in-memory state.
     let bak = path.with_extension("json.bak");
     let bak_tmp = path.with_extension(format!("json.bak.{}.tmp", Uuid::new_v4().simple()));
     let bak_res: anyhow::Result<()> = (|| {
@@ -495,12 +502,13 @@ fn save_instances_list(path: &Path, list: &[&InstanceConfig]) -> anyhow::Result<
     })();
     if let Err(e) = bak_res {
         let _ = fs::remove_file(&bak_tmp);
-        return Err(anyhow::anyhow!(
-            "instances registry saved but verified recovery backup {} failed: {e}",
+        warn!(
+            "DEGRADED RECOVERY BACKUP: instances.json committed cleanly, but verified recovery backup {} failed: {e}",
             bak.display()
-        ));
+        );
+        return Ok(false);
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Load `instances.json` strictly fail-closed (DEF-DATA-002 / P2-5):
@@ -1260,23 +1268,35 @@ async fn delete_instance(
         if !st.instances.read().contains_key(&id) {
             return Err(StatusCode::NOT_FOUND);
         }
+        // P0-NEW: Stage live instance directory into a reversible sibling tombstone BEFORE
+        // committing registry removal so a persistence failure NEVER destroys live instance data!
         let inst_dir = st.storage.instance_dir(id);
-        if inst_dir.exists() {
-            if let Err(e) = fs::remove_dir_all(&inst_dir) {
+        let tombstone = if inst_dir.exists() {
+            let Some(parent) = inst_dir.parent() else {
+                return Err(StatusCode::INTERNAL_SERVER_ERROR);
+            };
+            let tomb = parent.join(format!(".deleting-{id}-{}", Uuid::new_v4().simple()));
+            if let Err(e) = fs::rename(&inst_dir, &tomb) {
                 st.audit.record(
                     "api",
                     "instance_delete",
                     &id.to_string(),
                     false,
-                    &format!("disk cleanup failed for {}: {e}", inst_dir.display()),
+                    &format!("staging rename failed for {}: {e}", inst_dir.display()),
                 );
                 return Err(StatusCode::INTERNAL_SERVER_ERROR);
             }
-        }
-        {
+            Some(tomb)
+        } else {
+            None
+        };
+        let bak_ok = {
             let _persist = st.persist_lock.lock();
             let mut map = st.instances.write();
             if !map.contains_key(&id) {
+                if let Some(ref tomb) = tombstone {
+                    let _ = fs::rename(tomb, &inst_dir);
+                }
                 return Err(StatusCode::NOT_FOUND);
             }
             let candidate_list: Vec<&InstanceConfig> = map
@@ -1284,20 +1304,76 @@ async fn delete_instance(
                 .filter(|(k, _)| **k != id)
                 .map(|(_, v)| v)
                 .collect();
-            if let Err(e) = save_instances_list(&st.instances_file(), &candidate_list) {
+            match save_instances_list(&st.instances_file(), &candidate_list) {
+                Ok(bak_verified) => {
+                    map.remove(&id);
+                    bak_verified
+                }
+                Err(e) => {
+                    // Roll back staged tombstone back to live `inst_dir` so ZERO user data is lost!
+                    if let Some(ref tomb) = tombstone {
+                        if let Err(rb_err) = fs::rename(tomb, &inst_dir) {
+                            st.audit.record(
+                                "api",
+                                "instance_delete",
+                                &id.to_string(),
+                                false,
+                                &format!(
+                                    "persist failed ({e}) AND rollback rename from {} failed ({rb_err})",
+                                    tomb.display()
+                                ),
+                            );
+                            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+                        }
+                    }
+                    st.audit.record(
+                        "api",
+                        "instance_delete",
+                        &id.to_string(),
+                        false,
+                        &format!("persist failed (instance directory preserved intact): {e}"),
+                    );
+                    return Err(StatusCode::INTERNAL_SERVER_ERROR);
+                }
+            }
+        };
+        if let Some(tomb) = tombstone {
+            let mut cleanup_err = None;
+            for attempt in 0..3 {
+                match fs::remove_dir_all(&tomb) {
+                    Ok(()) => {
+                        cleanup_err = None;
+                        break;
+                    }
+                    Err(e) => {
+                        cleanup_err = Some(e);
+                        if attempt < 2 {
+                            std::thread::sleep(std::time::Duration::from_millis(75));
+                        }
+                    }
+                }
+            }
+            if let Some(e) = cleanup_err {
                 st.audit.record(
                     "api",
                     "instance_delete",
                     &id.to_string(),
                     false,
-                    &format!("persist failed: {e}"),
+                    &format!(
+                        "instance unregistered from registry, but tombstone disk cleanup failed at {}: {e}",
+                        tomb.display()
+                    ),
                 );
                 return Err(StatusCode::INTERNAL_SERVER_ERROR);
             }
-            map.remove(&id);
         }
+        let detail = if bak_ok {
+            "deleted"
+        } else {
+            "deleted (recovery backup degraded)"
+        };
         st.audit
-            .record("api", "instance_delete", &id.to_string(), true, "deleted");
+            .record("api", "instance_delete", &id.to_string(), true, detail);
         Ok(StatusCode::NO_CONTENT)
     })
     .await
@@ -3648,7 +3724,7 @@ async fn update_instance_config(
                     .map(|(k, v)| if *k == id { &merged } else { v })
                     .collect();
                 match save_instances_list(&state.instances_file(), &candidate_list) {
-                    Ok(()) => {
+                    Ok(_) => {
                         instances.insert(id, merged.clone());
                         Ok(merged)
                     }

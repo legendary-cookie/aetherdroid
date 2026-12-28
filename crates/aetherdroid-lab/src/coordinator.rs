@@ -1689,6 +1689,14 @@ impl LabCoordinator {
         Ok(state.vm_leases.contains_key(&lease_id))
     }
 
+    /// Return the current persisted phase of `lease_id`, if present (P1-6).
+    pub fn lease_phase(&self, lease_id: Uuid) -> Result<Option<VmLeasePhase>> {
+        fs::create_dir_all(&self.root_dir)?;
+        let _lock = ExclusiveFileLock::acquire(&self.lock_path(), LOCK_TIMEOUT)?;
+        let state = self.load_state_locked()?;
+        Ok(state.vm_leases.get(&lease_id).map(|l| l.phase))
+    }
+
     /// Lifetime-held exclusive coordinator guard for native WHPX hypervisor partition execution (P1-4).
     /// Holds the exclusive coordinator lock across `WhpxVm::create` and `run_vcpu0` so neither
     /// EMERGENCY_STOP nor a `primary-rx9070xt` reservation can race partition execution.

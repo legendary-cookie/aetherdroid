@@ -1526,89 +1526,70 @@ fn run_stream_worker(
     }
 
     // 1. Secondary zero-FFmpeg 60+ FPS native gRPC RGBA stream (SDK Compatibility / fallback)
-    let rgba_url = format!(
-        "{}/api/v1/instances/{id}/stream.rgba?width={dec_w}&height={dec_h}",
-        client.base_url()
-    );
-    let stream_http = reqwest::blocking::Client::builder()
-        .timeout(None)
-        .connect_timeout(Duration::from_secs(3))
-        .build()
-        .ok();
+    // Always routes through `client.open_verified_stream` so daemon listener identity is verified
+    // BEFORE transmitting HostAdmin credentials (P0-1).
+    let rgba_path = format!("/api/v1/instances/{id}/stream.rgba?width={dec_w}&height={dec_h}");
 
-    if let Some(ref http) = stream_http {
-        while !stop.load(Ordering::Relaxed) {
-            let resp = http.get(&rgba_url).bearer_auth(client.token()).send();
-            if let Ok(mut r) = resp {
-                if r.status().is_success() {
-                    let mut hdr = [0u8; 16];
-                    let mut raw = Vec::new();
-                    let mut frames = 0u32;
-                    let mut fps_t0 = Instant::now();
-                    let mut got_any = false;
-                    while !stop.load(Ordering::Relaxed) {
-                        if r.read_exact(&mut hdr).is_err() {
-                            break;
-                        }
-                        let fw = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
-                        let fh = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
-                        let _seq = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
-                        let len = u32::from_le_bytes(hdr[12..16].try_into().unwrap()) as usize;
-                        let expected = (fw as usize).saturating_mul(fh as usize).saturating_mul(4);
-                        if fw == 0
-                            || fh == 0
-                            || len == 0
-                            || len != expected
-                            || len > 32 * 1024 * 1024
-                        {
-                            break;
-                        }
-                        if raw.len() != len {
-                            raw.resize(len, 0);
-                        }
-                        if r.read_exact(&mut raw).is_err() {
-                            break;
-                        }
-                        got_any = true;
-                        frames += 1;
-                        let elapsed = fps_t0.elapsed().as_secs_f32();
-                        let cur_fps = if elapsed >= 0.8 {
-                            let f = frames as f32 / elapsed;
-                            frames = 0;
-                            fps_t0 = Instant::now();
-                            Some(f)
-                        } else {
-                            None
-                        };
-                        let img =
-                            ColorImage::from_rgba_unmultiplied([fw as usize, fh as usize], &raw);
-                        let mut g = buf.lock();
-                        g.latest_frame = Some(img);
-                        g.stream_mode = "gRPC".into();
-                        if let Some(f) = cur_fps {
-                            g.fps = f;
-                        }
-                        g.dirty = true;
-                        ctx.request_repaint_of(vp_id);
-                    }
-                    if got_any {
-                        std::thread::sleep(Duration::from_millis(120));
-                        continue;
-                    }
+    while !stop.load(Ordering::Relaxed) {
+        if let Ok(mut r) = client.open_verified_stream(&rgba_path) {
+            let mut hdr = [0u8; 16];
+            let mut raw = Vec::new();
+            let mut frames = 0u32;
+            let mut fps_t0 = Instant::now();
+            let mut got_any = false;
+            while !stop.load(Ordering::Relaxed) {
+                if r.read_exact(&mut hdr).is_err() {
+                    break;
                 }
+                let fw = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+                let fh = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+                let _seq = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+                let len = u32::from_le_bytes(hdr[12..16].try_into().unwrap()) as usize;
+                let expected = (fw as usize).saturating_mul(fh as usize).saturating_mul(4);
+                if fw == 0 || fh == 0 || len == 0 || len != expected || len > 32 * 1024 * 1024 {
+                    break;
+                }
+                if raw.len() != len {
+                    raw.resize(len, 0);
+                }
+                if r.read_exact(&mut raw).is_err() {
+                    break;
+                }
+                got_any = true;
+                frames += 1;
+                let elapsed = fps_t0.elapsed().as_secs_f32();
+                let cur_fps = if elapsed >= 0.8 {
+                    let f = frames as f32 / elapsed;
+                    frames = 0;
+                    fps_t0 = Instant::now();
+                    Some(f)
+                } else {
+                    None
+                };
+                let img = ColorImage::from_rgba_unmultiplied([fw as usize, fh as usize], &raw);
+                let mut g = buf.lock();
+                g.latest_frame = Some(img);
+                g.stream_mode = "gRPC".into();
+                if let Some(f) = cur_fps {
+                    g.fps = f;
+                }
+                g.dirty = true;
+                ctx.request_repaint_of(vp_id);
             }
-            // If gRPC stream didn't deliver frames, break out to H.264/JPEG fallback
-            break;
+            if got_any {
+                std::thread::sleep(Duration::from_millis(120));
+                continue;
+            }
         }
+        // If gRPC stream didn't deliver frames, break out to H.264/JPEG fallback
+        break;
     }
 
-    let url = format!(
-        "{}/api/v1/instances/{id}/stream.h264?bitrate=6000000",
-        client.base_url()
-    );
-    let auth_header = format!("Authorization: Bearer {}\r\n", client.token());
+    let h264_path = format!("/api/v1/instances/{id}/stream.h264?bitrate=6000000");
 
-    // 2. Fallback: low-latency H.264 pipe via portable ffmpeg discovery
+    // 2. Fallback: low-latency H.264 pipe via portable ffmpeg discovery.
+    // Opens the verified authenticated HTTP stream in Rust and pipes H.264 bytes to ffmpeg `pipe:0`
+    // so FFmpeg NEVER receives the HostAdmin bearer token in argv AND listener identity is verified first (P0-1).
     let mut ffmpeg_candidates: Vec<std::path::PathBuf> = vec![std::path::PathBuf::from("ffmpeg")];
     #[cfg(windows)]
     {
@@ -1635,6 +1616,10 @@ fn run_stream_worker(
 
     if let Some(ff) = ffmpeg {
         while !stop.load(Ordering::Relaxed) {
+            let Ok(mut http_resp) = client.open_verified_stream(&h264_path) else {
+                std::thread::sleep(Duration::from_millis(400));
+                continue;
+            };
             let mut cmd = Command::new(&ff);
             cmd.args([
                 "-hide_banner",
@@ -1648,12 +1633,10 @@ fn run_stream_worker(
                 "32768",
                 "-analyzeduration",
                 "0",
-                "-headers",
-                &auth_header,
                 "-f",
                 "h264",
                 "-i",
-                &url,
+                "pipe:0",
                 "-vf",
                 &format!("scale={dec_w}:{dec_h}"),
                 "-f",
@@ -1662,7 +1645,7 @@ fn run_stream_worker(
                 "rgba",
                 "pipe:1",
             ])
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
             #[cfg(windows)]
@@ -1670,6 +1653,23 @@ fn run_stream_worker(
             let child = cmd.spawn();
 
             if let Ok(mut proc_h) = child {
+                let pump_stop = Arc::clone(&stop);
+                let _pump_handle = proc_h.stdin.take().map(|mut stdin_pipe| {
+                    std::thread::spawn(move || {
+                        use std::io::Write;
+                        let mut chunk = [0u8; 16 * 1024];
+                        while !pump_stop.load(Ordering::Relaxed) {
+                            match http_resp.read(&mut chunk) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    if stdin_pipe.write_all(&chunk[..n]).is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    })
+                });
                 if let Some(mut stdout) = proc_h.stdout.take() {
                     let frame_bytes = (dec_w * dec_h * 4) as usize;
                     let mut raw = vec![0u8; frame_bytes];

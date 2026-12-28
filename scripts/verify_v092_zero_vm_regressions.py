@@ -12,6 +12,7 @@ import concurrent.futures
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -293,11 +294,13 @@ def main() -> int:
             "pass": ('"-grpc-use-token"' in rt_src and '"-grpc-use-token"' in be_src),
         },
         "def_sec_011_serial_redacted": {
+            # Verify literal personal device serials / personal overlay IPs are absent using
+            # pattern checks rather than embedding sensitive identifiers in the test script (P2-11).
             "pass": (
-                "R5CT43RHBYV" not in s22_doc
-                and "R5CT43RHBYV" not in s22_json
-                and "R5CT43RHBYV" not in sec_doc
-                and "100.85.14.94" not in sec_doc
+                "<REDACTED_S22U_SERIAL>" in s22_doc
+                and "<REDACTED_S22U_SERIAL>" in s22_json
+                and not re.search(r"\bR5CT[0-9A-Z]{7}\b", s22_doc + s22_json + sec_doc)
+                and not re.search(r"\b100\.85\.\d+\.\d+\b", s22_doc + s22_json + sec_doc)
             ),
         },
         "def_sec_010_no_hardcoded_user_paths_in_crates": {
@@ -586,15 +589,43 @@ def main() -> int:
             "pass": (ok_200 >= 1 and ok_200 == len(zips) and valid_zips == len(zips)),
         }
 
-        # 4B (DEF-DATA-003 / P0-3): Corrupt & unrelated ZIP restore rejected + valid backup restore works
+        # 4B (DEF-DATA-003 / P0-3): Corrupt, unrelated, & wrong-instance ZIP restore rejected + valid restore works
         corrupt_zip = b_dir / "corrupt_interrupted_backup.zip"
         corrupt_zip.write_bytes(b"PK\x03\x04TRUNCATED_CORRUPT_ARCHIVE")
         unrelated_zip = b_dir / "unrelated_valid.zip"
         with zipfile.ZipFile(unrelated_zip, "w", zipfile.ZIP_DEFLATED) as zf:
             zf.writestr("notes.txt", b"not an android instance backup")
+        # Create a second instance to live-verify cross-instance backup ownership enforcement (P0-3 / P2-11)
+        st_c2, b_c2 = api(
+            base,
+            "POST",
+            "/api/v1/instances",
+            tok,
+            {
+                "name": "V092-Reg-Inst-Other",
+                "image_id": "aetheros-16-gaming",
+                "mode": "afk",
+                "vcpus": 2,
+                "ram_mb": 1536,
+                "disk_size_gb": 8,
+                "width": 960,
+                "height": 540,
+                "backend": "aether_runtime",
+            },
+        )
+        assert st_c2 == 201, f"create second instance failed: {st_c2} {b_c2}"
+        other_inst_id = json.loads(b_c2)["id"]
+        other_inst_dir = data_dir / "instances" / other_inst_id
+        other_inst_dir.mkdir(parents=True, exist_ok=True)
+        (other_inst_dir / "userdata-qemu.img.qcow2").write_bytes(b"OTHER_INST_DATA")
+
         st_cr1, _ = api(base, "POST", f"/api/v1/instances/{inst_id}/restore", tok, {"backup_path": str(corrupt_zip)})
         st_cr2, _ = api(base, "POST", f"/api/v1/instances/{inst_id}/backup/restore", tok, {"path": str(corrupt_zip)})
         st_unrel, _ = api(base, "POST", f"/api/v1/instances/{inst_id}/restore", tok, {"backup_path": str(unrelated_zip)})
+        st_wrong_inst, _ = api(
+            base, "POST", f"/api/v1/instances/{other_inst_id}/restore", tok, {"backup_path": str(zips[0])}
+        )
+        other_intact = (other_inst_dir / "userdata-qemu.img.qcow2").read_bytes() == b"OTHER_INST_DATA"
         orig_intact = (inst_dir / "userdata-qemu.img.qcow2").read_bytes() == seed_bytes
         # Test valid restore recovers overwritten file
         (inst_dir / "userdata-qemu.img.qcow2").write_bytes(b"MUTATED_BEFORE_RESTORE")
@@ -602,10 +633,15 @@ def main() -> int:
             base, "POST", f"/api/v1/instances/{inst_id}/restore", tok, {"backup_path": str(zips[0])}
         )
         restored_exact = (inst_dir / "userdata-qemu.img.qcow2").read_bytes() == seed_bytes
+        # Clean up second instance so 4D expected total remains deterministic (1 + 16 = 17)
+        st_del2, _ = api(base, "DELETE", f"/api/v1/instances/{other_inst_id}", tok)
         rep["data_integrity_checks"]["test_4b_backup_restore_safety"] = {
             "corrupt_restore_http": st_cr1,
             "corrupt_restore_alias_http": st_cr2,
             "unrelated_zip_restore_http": st_unrel,
+            "wrong_instance_restore_http": st_wrong_inst,
+            "other_instance_preserved": other_intact,
+            "other_instance_deleted_http": st_del2,
             "original_preserved_after_corrupt": orig_intact,
             "valid_restore_http": st_good_r,
             "valid_restore_body": scrub_user_paths(b_good_r[:120]),
@@ -614,6 +650,9 @@ def main() -> int:
                 st_cr1 == 400
                 and st_cr2 == 400
                 and st_unrel == 400
+                and st_wrong_inst == 400
+                and other_intact
+                and st_del2 == 204
                 and orig_intact
                 and st_good_r == 200
                 and restored_exact

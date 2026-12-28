@@ -551,13 +551,24 @@ fn run(cli: Cli) -> aetherdroid_lab::Result<ExitCode> {
             ) {
                 Ok(c) => c,
                 Err(e) => {
-                    // Clean up verified owned child if resume failed after commit (P1-6).
-                    let _ = coord.cleanup_owned_lease(lease_id, owner_token);
+                    // P1-6: ONLY clean up if THIS call transitioned the lease to CleanupRequired
+                    // (e.g. ResumeThread failure). NEVER terminate an already-Committed healthy VM
+                    // on a duplicate attach-vm-pid invocation!
+                    if matches!(
+                        coord.lease_phase(lease_id),
+                        Ok(Some(aetherdroid_lab::VmLeasePhase::CleanupRequired))
+                    ) {
+                        if let Err(clean_err) = coord.cleanup_owned_lease(lease_id, owner_token) {
+                            eprintln!(
+                                "ERROR: failed cleaning up CleanupRequired lease {lease_id}: {clean_err}"
+                            );
+                        }
+                    }
                     return Err(e);
                 }
             };
             // Mandatory bounded-deadline process-tree SW DLL audit with independent pure-timer
-            // deadline supervisor + atomic EMERGENCY_STOP BEFORE cleanup (R4-P1-04 / P1-5).
+            // deadline supervisor + fail-closed EMERGENCY_STOP confirmation BEFORE cleanup (R4-P1-04 / P1-5).
             let must_audit_sw =
                 verify_software_dlls || committed.mode == GraphicsPolicyMode::SafeSoftwareQa;
             if must_audit_sw && committed.mode == GraphicsPolicyMode::SafeSoftwareQa {
@@ -565,6 +576,52 @@ fn run(cli: Cli) -> aetherdroid_lab::Result<ExitCode> {
                 let verified_ok = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let verified_bg = std::sync::Arc::clone(&verified_ok);
                 let coord_bg = coord.clone();
+
+                let arm_estop_then_cleanup =
+                    move |c: &LabCoordinator,
+                          reason: &str,
+                          actor: &str|
+                          -> std::result::Result<(), String> {
+                        // P1-5: Confirm EMERGENCY_STOP activation BEFORE removing/mutating the lease.
+                        // Never silently discard emergency-stop errors and delete the lease unprotected!
+                        let mut armed = match c.trigger_emergency_stop_if_committed_lease(
+                            lease_id, pid, vm_ft, reason, actor,
+                        ) {
+                            Ok(Some(_)) => true,
+                            Ok(None) => return Ok(()), // Lease already exited/released; no action needed.
+                            Err(e1) => {
+                                eprintln!(
+                                "WARN: conditional emergency-stop failed ({e1}); retrying direct fail-closed EMERGENCY_STOP"
+                            );
+                                false
+                            }
+                        };
+                        if !armed {
+                            match c.trigger_emergency_stop(reason, actor) {
+                                Ok(_) => armed = true,
+                                Err(e2) => {
+                                    // Last-resort direct sentinel file creation before refusing lease cleanup
+                                    let sentinel = c.root_dir().join("EMERGENCY_STOP");
+                                    if std::fs::write(&sentinel, format!("{actor}: {reason}\n"))
+                                        .is_ok()
+                                    {
+                                        armed = true;
+                                    } else {
+                                        return Err(format!(
+                                        "CRITICAL: failed to confirm EMERGENCY_STOP ({e2}); refusing to delete lease {lease_id}"
+                                    ));
+                                    }
+                                }
+                            }
+                        }
+                        if armed {
+                            c.cleanup_owned_lease(lease_id, owner_token).map_err(|ce| {
+                                format!("cleanup_owned_lease failed after EMERGENCY_STOP: {ce}")
+                            })?;
+                        }
+                        Ok(())
+                    };
+
                 // Independent hard-deadline thread that fires even if synchronous Toolhelp32/manifest I/O stalls (P1-5).
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_secs(45));
@@ -572,15 +629,11 @@ fn run(cli: Cli) -> aetherdroid_lab::Result<ExitCode> {
                         let msg = format!(
                             "CLI SW audit hard 45s timer expired without positive SW ICD confirmation for PID {pid}"
                         );
-                        // Arm EMERGENCY_STOP against the still-Committed lease FIRST, THEN terminate & clean up (P1-5)!
-                        let _ = coord_bg.trigger_emergency_stop_if_committed_lease(
-                            lease_id,
-                            pid,
-                            vm_ft,
-                            &msg,
-                            "aether-lab-cli-deadline",
-                        );
-                        let _ = coord_bg.cleanup_owned_lease(lease_id, owner_token);
+                        if let Err(err) =
+                            arm_estop_then_cleanup(&coord_bg, &msg, "aether-lab-cli-deadline")
+                        {
+                            eprintln!("ERROR: {err}");
+                        }
                         eprintln!("ERROR: {msg}");
                         std::process::exit(92);
                     }
@@ -588,15 +641,11 @@ fn run(cli: Cli) -> aetherdroid_lab::Result<ExitCode> {
 
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
                 let fail_and_cleanup = |reason: &str| {
-                    // Arm EMERGENCY_STOP against verified Committed lease BEFORE cleanup removes/mutates the lease (P1-5)!
-                    let _ = coord.trigger_emergency_stop_if_committed_lease(
-                        lease_id,
-                        pid,
-                        vm_ft,
-                        reason,
-                        "aether-lab-cli-attach",
-                    );
-                    let _ = coord.cleanup_owned_lease(lease_id, owner_token);
+                    if let Err(err) =
+                        arm_estop_then_cleanup(&coord, reason, "aether-lab-cli-attach")
+                    {
+                        eprintln!("ERROR: {err}");
+                    }
                 };
                 loop {
                     let manifest = match coord.load_manifest() {

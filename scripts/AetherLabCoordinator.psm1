@@ -37,15 +37,23 @@ function Invoke-AetherLabDaemonHandshake {
         [string]$RepoRoot = (Split-Path $PSScriptRoot -Parent),
         [string]$ExpectedDaemonExe = ""
     )
-    $conns = @(Get-NetTCPConnection -LocalPort $DaemonPort -State Listen -ErrorAction Stop)
+    # P0-1: Filter specifically to IPv4 loopback-routable bindings (127.0.0.1 / 0.0.0.0) matching
+    # our `http://127.0.0.1:$DaemonPort` target and fail closed on ambiguous multiple listeners.
+    $conns = @(Get-NetTCPConnection -LocalPort $DaemonPort -State Listen -ErrorAction Stop |
+        Where-Object { $_.LocalAddress -eq "127.0.0.1" -or $_.LocalAddress -eq "0.0.0.0" })
     if ($conns.Count -eq 0) {
-        throw "[AetherLab FAIL-CLOSED] No verified AetherDroid daemon listening on port $DaemonPort (start with `aetherdroidd.exe --graphics-policy $PolicyMode` before running QA)."
+        throw "[AetherLab FAIL-CLOSED] No verified IPv4 AetherDroid daemon listening on 127.0.0.1:$DaemonPort (start with `aetherdroidd.exe --graphics-policy $PolicyMode` before running QA)."
     }
-    $listeningPid = [int]$conns[0].OwningProcess
+    $uniquePids = @($conns | Select-Object -ExpandProperty OwningProcess -Unique)
+    if ($uniquePids.Count -gt 1) {
+        throw "[AetherLab FAIL-CLOSED] Ambiguous multiple IPv4 listeners on port $DaemonPort (PIDs: $($uniquePids -join ', ')); refusing to transmit HostAdmin bearer token."
+    }
+    $listeningPid = [int]$uniquePids[0]
     $liveProc = Get-Process -Id $listeningPid -ErrorAction Stop
     if (-not $liveProc.Path) {
         throw "[AetherLab FAIL-CLOSED] Listening daemon PID $listeningPid executable path cannot be inspected."
     }
+    $creationFiletime = $liveProc.StartTime.ToFileTimeUtc()
     $daemonExe = $liveProc.Path
     # P0-1: Positively verify listening executable filename AND SHA-256 against trusted local
     # `aetherdroidd.exe` BEFORE reading or transmitting the HostAdmin bearer token!
@@ -74,6 +82,11 @@ function Invoke-AetherLabDaemonHandshake {
     if (-not (Test-Path -LiteralPath $TokenPath)) {
         throw "[AetherLab FAIL-CLOSED] Daemon listening on port $DaemonPort (PID $listeningPid) but API token missing at $TokenPath."
     }
+    # Re-confirm exact (pid, creation_filetime, path) immediately before sending Bearer token (P0-1)
+    $recheckProc = Get-Process -Id $listeningPid -ErrorAction Stop
+    if ($recheckProc.StartTime.ToFileTimeUtc() -ne $creationFiletime -or $recheckProc.Path -ine $daemonExe) {
+        throw "[AetherLab FAIL-CLOSED] Listening daemon PID $listeningPid identity changed prior to handshake; refusing credential transmission."
+    }
     $tok = (Get-Content -LiteralPath $TokenPath -Raw -ErrorAction Stop).Trim()
     try {
         $labSt = Invoke-RestMethod -Uri "http://127.0.0.1:$DaemonPort/api/v1/lab/status" -Headers @{ Authorization = "Bearer $tok" } -TimeoutSec 5 -ErrorAction Stop
@@ -94,12 +107,13 @@ function Invoke-AetherLabDaemonHandshake {
     }
 
     $session = [pscustomobject]@{
-        Port      = $DaemonPort
-        Pid       = $listeningPid
-        DaemonExe = $daemonExe
-        Sha256    = $diskSha
-        Policy    = $PolicyMode
-        Status    = $labSt
+        Port             = $DaemonPort
+        Pid              = $listeningPid
+        CreationFiletime = $creationFiletime
+        DaemonExe        = $daemonExe
+        Sha256           = $diskSha
+        Policy           = $PolicyMode
+        Status           = $labSt
     }
     $script:AetherLabVerifiedSession = $session
     return $session
@@ -379,7 +393,20 @@ function Invoke-AetherLabEmergencyStop {
         [string]$RepoRoot = (Split-Path $PSScriptRoot -Parent)
     )
     $cli = Resolve-AetherLabCli -RepoRoot $RepoRoot
-    & $cli emergency-stop --reason $Reason --by $By --json
+    $out = & $cli emergency-stop --reason $Reason --by $By --json 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        # P1-13: Fail-closed fallback sentinel creation before raising an error!
+        $progData = [Environment]::GetFolderPath('CommonApplicationData')
+        $sentinel = Join-Path $progData "aetherdroid\lab-coordinator\EMERGENCY_STOP"
+        try {
+            New-Item -ItemType Directory -Force -Path (Split-Path $sentinel) | Out-Null
+            Set-Content -LiteralPath $sentinel -Value "$By : $Reason" -Encoding UTF8 -ErrorAction Stop
+        } catch {
+            throw "[AetherLab FAIL-CLOSED] emergency-stop CLI failed (exit=$($LASTEXITCODE): $($out -join ' ')) AND fallback sentinel write failed: $($_.Exception.Message)"
+        }
+        throw "[AetherLab FAIL-CLOSED] emergency-stop CLI failed (exit=$($LASTEXITCODE): $($out -join ' ')); fallback sentinel written at $sentinel"
+    }
+    return $out
 }
 
 Export-ModuleMember -Function Resolve-AetherLabCli, Invoke-AetherLabDaemonHandshake, Assert-AetherLabQaPreflight, Invoke-AetherLabStartInstance, Assert-AetherLabExistingVmPolicy, Assert-AetherLabStillSafe, Enter-AetherLabHwReservation, Assert-AetherLabHwReservationReady, Exit-AetherLabHwReservation, Assert-AetherVmNoHwVulkan, Invoke-AetherLabEmergencyStop

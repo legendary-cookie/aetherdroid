@@ -269,10 +269,10 @@ impl DaemonClient {
         }
     }
 
-    /// Re-verify that the current TCP listener on `self.port` matches our positively verified
-    /// `aetherdroidd.exe` `(pid, creation_filetime, image_path, sha256)` BEFORE transmitting
-    /// the HostAdmin bearer token on any HTTP request (P0-1).
-    fn ensure_verified_listener(&self) -> Result<(), String> {
+    /// Re-verify that the current IPv4 loopback TCP listener on `self.port` matches our positively
+    /// verified `aetherdroidd.exe` `(pid, creation_filetime, image_path, sha256)` BEFORE transmitting
+    /// the HostAdmin bearer token on any HTTP or streaming request (P0-1).
+    pub fn ensure_verified_listener(&self) -> Result<(), String> {
         if let Some(ref reason) = self.autostart_block_reason {
             return Err(format!("Blocked unverified daemon request: {reason}"));
         }
@@ -308,12 +308,29 @@ impl DaemonClient {
         }
     }
 
-    pub fn base_url(&self) -> &str {
-        &self.base_url
+    /// Open a long-lived streaming GET response (e.g. `/stream.rgba` or `/stream.h264`) AFTER
+    /// verifying exact daemon listener identity (P0-1: no unverified streaming requests and no
+    /// bearer tokens passed through child-process command-line arguments).
+    pub fn open_verified_stream(&self, path: &str) -> Result<reqwest::blocking::Response, String> {
+        self.ensure_verified_listener()?;
+        let stream_http = reqwest::blocking::Client::builder()
+            .timeout(None)
+            .connect_timeout(Duration::from_secs(3))
+            .build()
+            .map_err(|e| e.to_string())?;
+        let res = stream_http
+            .get(format!("{}{path}", self.base_url))
+            .bearer_auth(&self.token)
+            .send()
+            .map_err(|e| e.to_string())?;
+        if !res.status().is_success() {
+            return Err(format!("HTTP {}", res.status()));
+        }
+        Ok(res)
     }
 
-    pub fn token(&self) -> &str {
-        &self.token
+    pub fn base_url(&self) -> &str {
+        &self.base_url
     }
 
     pub fn fetch_image(&self, path: &str) -> Result<egui::ColorImage, String> {

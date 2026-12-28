@@ -538,10 +538,21 @@ Write-Host "`nSaved fair competitor benchmark to $OutJson"
         $cleanupUnresolved = $true
         Write-Warning "[AetherLab WARNING] LDPlayer launch was attempted without resolved post-launch ownership/cleanup (P1-13)."
     }
+    $estopConfirmed = $true
     if ($cleanupUnresolved) {
-        Invoke-AetherLabEmergencyStop -Reason "Unresolved competitor emulator cleanup in run_v09x_competitor_bench.ps1" -By "competitor-bench-finally"
+        $estopConfirmed = $false
+        try {
+            $null = Invoke-AetherLabEmergencyStop -Reason "Unresolved competitor emulator cleanup in run_v09x_competitor_bench.ps1" -By "competitor-bench-finally"
+            $estopConfirmed = $true
+        } catch {
+            Write-Warning "[AetherLab CRITICAL] Failed confirming EMERGENCY_STOP after unresolved competitor cleanup; keeping GPU reservation held: $($_.Exception.Message)"
+        }
     }
-    if ($gpuToken) {
+    # P1-13: NEVER release primary-rx9070xt exclusivity if an unresolved launch failed to confirm EMERGENCY_STOP!
+    if ($gpuToken -and $estopConfirmed) {
         Exit-AetherLabHwReservation -Resource "primary-rx9070xt" -Token $gpuToken
+    }
+    if (-not $estopConfirmed) {
+        throw "[AetherLab FAIL-CLOSED] Unresolved competitor cleanup and unconfirmed EMERGENCY_STOP; GPU reservation intentionally retained."
     }
 }

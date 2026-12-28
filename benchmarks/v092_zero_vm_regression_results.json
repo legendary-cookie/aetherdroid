@@ -1,9 +1,9 @@
 {
-  "timestamp_utc": "2026-12-28T11:59:14.907472+00:00",
+  "timestamp_utc": "2026-12-28T12:15:00.049882+00:00",
   "vm_launched": false,
   "binaries": {
-    "aetherdroidd.exe": "0c30425a706949cf",
-    "AetherDroid-Setup.exe": "d35790f4ba49bc89"
+    "aetherdroidd.exe": "58b83bb021a9e2b8",
+    "AetherDroid-Setup.exe": "25ef285116d1bb65"
   },
   "static_checks": {
     "def_sec_001_grpc_token_enabled": {
@@ -119,8 +119,8 @@
   "data_integrity_checks": {
     "test_4a_concurrent_8x_backup": {
       "http_statuses": [
-        200,
         409,
+        200,
         409,
         409,
         409,
@@ -137,9 +137,12 @@
       "corrupt_restore_http": 400,
       "corrupt_restore_alias_http": 400,
       "unrelated_zip_restore_http": 400,
+      "wrong_instance_restore_http": 400,
+      "other_instance_preserved": true,
+      "other_instance_deleted_http": 204,
       "original_preserved_after_corrupt": true,
       "valid_restore_http": 200,
-      "valid_restore_body": "{\"ok\":true,\"path\":\"\\\\\\\\?\\\\<USER_HOME>\\\\AppData\\\\Local\\\\Temp\\\\aether-v092-daemon-_u6rs3dr\\\\backups\\\\instance_97d1c",
+      "valid_restore_body": "{\"ok\":true,\"path\":\"\\\\\\\\?\\\\<USER_HOME>\\\\AppData\\\\Local\\\\Temp\\\\aether-v092-daemon-yabu695q\\\\backups\\\\instance_830e3",
       "valid_restore_byte_exact": true,
       "pass": true
     },
@@ -156,13 +159,13 @@
       "truncated_startup_failed_closed": true,
       "truncated_original_preserved": true,
       "quarantine_files_after_trunc": [
-        "instances.json.corrupt.20261228-115917-f69dbad9"
+        "instances.json.corrupt.20261228-121503-969090c0"
       ],
       "garbage_startup_failed_closed": true,
       "garbage_original_preserved": true,
       "quarantine_files_after_garb": [
-        "instances.json.corrupt.20261228-115917-f69dbad9",
-        "instances.json.corrupt.20261228-115919-23206eee"
+        "instances.json.corrupt.20261228-121503-969090c0",
+        "instances.json.corrupt.20261228-121504-3531d726"
       ],
       "pass": true
     }

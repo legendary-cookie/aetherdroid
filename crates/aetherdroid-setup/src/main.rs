@@ -128,22 +128,81 @@ fn parse_checksum_manifest(path: &Path) -> Result<BTreeMap<String, String>> {
     let raw =
         fs::read_to_string(path).with_context(|| format!("read checksums {}", path.display()))?;
     let mut map = BTreeMap::new();
-    for line in raw.lines() {
+    let mut seen_lower = std::collections::HashSet::new();
+    for (idx, line) in raw.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let mut parts = trimmed.split_whitespace();
-        if let (Some(hash), Some(name)) = (parts.next(), parts.next()) {
-            if hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()) {
-                map.insert(
-                    name.trim_start_matches('*').to_string(),
-                    hash.to_ascii_lowercase(),
-                );
-            }
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        if parts.len() != 2 {
+            bail!(
+                "Malformed checksum manifest line {} in {}: expected `<sha256> <relative_path>`",
+                idx + 1,
+                path.display()
+            );
         }
+        let hash = parts[0];
+        let name = parts[1].trim_start_matches('*').replace('\\', "/");
+        if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            bail!(
+                "Invalid SHA-256 digest on line {} of {}",
+                idx + 1,
+                path.display()
+            );
+        }
+        if !is_safe_relative_path(&name) {
+            bail!(
+                "Unsafe relative path `{name}` on line {} of {}",
+                idx + 1,
+                path.display()
+            );
+        }
+        if !seen_lower.insert(name.to_ascii_lowercase()) {
+            bail!(
+                "Duplicate or case-colliding checksum manifest entry `{name}` on line {} of {}",
+                idx + 1,
+                path.display()
+            );
+        }
+        map.insert(name, hash.to_ascii_lowercase());
     }
     Ok(map)
+}
+
+fn collect_dir_files_strict(
+    root: &Path,
+    cur: &Path,
+    skip_exact: Option<&Path>,
+    out: &mut BTreeMap<String, PathBuf>,
+) -> Result<()> {
+    for entry in fs::read_dir(cur)? {
+        let entry = entry?;
+        let p = entry.path();
+        if let Some(skip) = skip_exact {
+            if fs::canonicalize(&p).ok() == fs::canonicalize(skip).ok() {
+                continue;
+            }
+        }
+        let meta = fs::symlink_metadata(&p)?;
+        if meta.file_type().is_symlink() {
+            bail!("Symlink rejected in payload directory: {}", p.display());
+        }
+        if meta.is_dir() {
+            collect_dir_files_strict(root, &p, skip_exact, out)?;
+        } else if meta.is_file() {
+            let rel = p
+                .strip_prefix(root)
+                .with_context(|| format!("strip prefix {}", p.display()))?
+                .to_string_lossy()
+                .replace('\\', "/");
+            if !is_safe_relative_path(&rel) {
+                bail!("Unsafe payload relative path rejected: {rel}");
+            }
+            out.insert(rel, p);
+        }
+    }
+    Ok(())
 }
 
 fn is_safe_relative_path(rel: &str) -> bool {
@@ -201,6 +260,37 @@ pub fn install_from_payload_with_policy(
     allow_partial: bool,
     require_checksums: bool,
 ) -> Result<InstallManifest> {
+    install_from_payload_transaction(
+        payload,
+        dest_dir,
+        portable,
+        checksums_path,
+        allow_partial,
+        require_checksums,
+        None,
+        false,
+    )
+}
+
+/// Verified transactional installer (P1-11 / P1-12):
+/// 1. When `require_checksums == true`, requires an EXPLICIT external `--checksums SHA256SUMS.txt`
+///    (never accepting a self-supplied manifest from inside an untrusted payload directory).
+/// 2. Stages and verifies 100% of the payload (ZIP or complete recursive directory walk) PLUS any
+///    bundled setup executable in an isolated sibling staging directory BEFORE touching `dest_dir`.
+/// 3. Enforces destination confinement (`ensure_confined_non_symlink`), snapshots any prior verified
+///    install into `.rollback/` (refusing unverified overwrite on non-repair installs), commits, and
+///    automatically rolls back (including removing newly added files) on any commit failure.
+#[allow(clippy::too_many_arguments)]
+pub fn install_from_payload_transaction(
+    payload: &Path,
+    dest_dir: &Path,
+    portable: bool,
+    checksums_path: Option<&Path>,
+    allow_partial: bool,
+    require_checksums: bool,
+    include_setup_exe: Option<&Path>,
+    is_repair: bool,
+) -> Result<InstallManifest> {
     // Reject self-repair / self-install where payload and destination are the same directory (P1-06)
     if payload.exists() && dest_dir.exists() {
         if let (Ok(cp), Ok(cd)) = (fs::canonicalize(payload), fs::canonicalize(dest_dir)) {
@@ -210,11 +300,39 @@ pub fn install_from_payload_with_policy(
         }
     }
 
-    let auto_sums = payload
-        .is_dir()
-        .then(|| payload.join("SHA256SUMS.txt"))
-        .filter(|p| p.is_file());
-    let expected_sums = match checksums_path.or(auto_sums.as_deref()) {
+    // P1-11: Strict external checksum manifest enforcement when `require_checksums == true`!
+    // Never auto-trust a `SHA256SUMS.txt` embedded inside an untrusted payload directory.
+    let (resolved_sums_path, used_auto_sums) = if require_checksums {
+        let Some(ext_sums) = checksums_path else {
+            bail!(
+                "FAIL-CLOSED: explicit external checksum manifest (--checksums SHA256SUMS.txt) is required for verified install/repair (pass --allow-unverified-dev only for local development)"
+            );
+        };
+        if payload.is_dir() {
+            let canon_payload = fs::canonicalize(payload)
+                .with_context(|| format!("canonicalize payload {}", payload.display()))?;
+            let canon_sums = fs::canonicalize(ext_sums)
+                .with_context(|| format!("canonicalize checksums {}", ext_sums.display()))?;
+            if canon_sums.starts_with(&canon_payload) {
+                bail!(
+                    "FAIL-CLOSED: checksum manifest {} cannot reside inside the untrusted payload directory {} (provide an external trusted --checksums path)",
+                    ext_sums.display(),
+                    payload.display()
+                );
+            }
+        }
+        (Some(ext_sums.to_path_buf()), false)
+    } else if let Some(p) = checksums_path {
+        (Some(p.to_path_buf()), false)
+    } else {
+        let auto = payload
+            .is_dir()
+            .then(|| payload.join("SHA256SUMS.txt"))
+            .filter(|p| p.is_file());
+        (auto, true)
+    };
+
+    let expected_sums = match resolved_sums_path.as_deref() {
         Some(p) => {
             let parsed = parse_checksum_manifest(p)?;
             if parsed.is_empty() {
@@ -225,14 +343,7 @@ pub fn install_from_payload_with_policy(
             }
             Some(parsed)
         }
-        None => {
-            if require_checksums {
-                bail!(
-                    "FAIL-CLOSED: trusted checksum manifest (--checksums SHA256SUMS.txt) is required for verified install/repair (pass --allow-unverified-dev only for local development)"
-                );
-            }
-            None
-        }
+        None => None,
     };
 
     // Create isolated sibling staging directory BEFORE touching `dest_dir` (P1-12).
@@ -263,6 +374,7 @@ pub fn install_from_payload_with_policy(
             const MAX_ZIP_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
             let f = File::open(payload)?;
             let mut archive = zip::ZipArchive::new(f)?;
+            let mut seen_lower = std::collections::HashSet::new();
             // Pre-validate every entry BEFORE extracting into staging (DEF-SEC-006 / P1-11)
             for i in 0..archive.len() {
                 let entry = archive.by_index(i)?;
@@ -277,6 +389,9 @@ pub fn install_from_payload_with_policy(
                     bail!("Symlink archive entry rejected: {key}");
                 }
                 if !entry.is_dir() {
+                    if !seen_lower.insert(key.to_ascii_lowercase()) {
+                        bail!("Duplicate or case-colliding archive entry rejected: `{key}`");
+                    }
                     if let Some(ref sums) = expected_sums {
                         if !sums.contains_key(&key) {
                             bail!(
@@ -301,7 +416,10 @@ pub fn install_from_payload_with_policy(
                     if let Some(parent) = out.parent() {
                         fs::create_dir_all(parent)?;
                     }
-                    let mut of = File::create(&out)?;
+                    let mut of = fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&out)?;
                     let limit = MAX_ZIP_ENTRY_BYTES
                         .min(MAX_ZIP_TOTAL_BYTES.saturating_sub(total_written))
                         .saturating_add(1);
@@ -331,7 +449,6 @@ pub fn install_from_payload_with_policy(
                     files.insert(key, actual);
                 }
             }
-            // Enforce complete manifest coverage (every entry in SHA256SUMS.txt must be present!)
             if let Some(ref sums) = expected_sums {
                 for expected_key in sums.keys() {
                     if !files.contains_key(expected_key) {
@@ -343,32 +460,31 @@ pub fn install_from_payload_with_policy(
             }
         } else if payload.is_dir() {
             if let Some(ref sums) = expected_sums {
-                // P1-11: Strict complete manifest membership for directory payloads too!
-                // Reject recognized payload files present in directory that are omitted from manifest.
-                for &fname in PAYLOAD_FILES {
-                    let src = payload.join(fname);
-                    if src.is_file() && !sums.contains_key(fname) {
+                // P1-11: Complete 1:1 recursive directory membership check — rejects ANY unlisted file
+                // anywhere inside `payload`, not merely `PAYLOAD_FILES`!
+                let skip_manifest = if used_auto_sums {
+                    resolved_sums_path.as_deref()
+                } else {
+                    None
+                };
+                let mut dir_files = BTreeMap::new();
+                collect_dir_files_strict(payload, payload, skip_manifest, &mut dir_files)?;
+                for rel in dir_files.keys() {
+                    if !sums.contains_key(rel) {
                         bail!(
-                            "Unlisted payload file `{fname}` rejected: not present in verified checksum manifest (P1-11)"
+                            "Unlisted payload file `{rel}` rejected: not present in verified checksum manifest (P1-11)"
                         );
                     }
                 }
                 for (rel, expected_sha) in sums {
-                    if !is_safe_relative_path(rel) {
-                        bail!("Unsafe checksum manifest path rejected: {rel}");
-                    }
-                    let src = payload.join(rel);
-                    let meta = fs::symlink_metadata(&src).with_context(|| {
-                        format!("manifest entry `{rel}` missing from payload directory")
-                    })?;
-                    if meta.file_type().is_symlink() || !meta.is_file() {
-                        bail!("Payload entry `{rel}` must be a regular non-symlink file");
-                    }
+                    let Some(src) = dir_files.get(rel) else {
+                        bail!("Incomplete payload: manifest entry `{rel}` missing from payload directory");
+                    };
                     let dst = staging_dir.join(rel);
                     if let Some(parent) = dst.parent() {
                         fs::create_dir_all(parent)?;
                     }
-                    fs::copy(&src, &dst)
+                    fs::copy(src, &dst)
                         .with_context(|| format!("stage {} -> {}", src.display(), dst.display()))?;
                     let actual = sha256_file(&dst)?;
                     if actual != *expected_sha {
@@ -407,6 +523,22 @@ pub fn install_from_payload_with_policy(
             && (!files.contains_key("AetherDroid.exe") || !files.contains_key("aetherdroidd.exe"))
         {
             bail!("Incomplete payload: both AetherDroid.exe and aetherdroidd.exe are required");
+        }
+
+        // P1-12: Stage `AetherDroid-Setup.exe` INSIDE the same transactional staging/commit boundary!
+        if let Some(setup_src) = include_setup_exe {
+            if setup_src.is_file() && !files.contains_key("AetherDroid-Setup.exe") {
+                let staged_setup = staging_dir.join("AetherDroid-Setup.exe");
+                fs::copy(setup_src, &staged_setup).with_context(|| {
+                    format!(
+                        "stage setup binary {} -> {}",
+                        setup_src.display(),
+                        staged_setup.display()
+                    )
+                })?;
+                let sha = sha256_file(&staged_setup)?;
+                files.insert("AetherDroid-Setup.exe".to_string(), sha);
+            }
         }
         Ok(files)
     })();
@@ -448,15 +580,35 @@ pub fn install_from_payload_with_policy(
         }
     }
 
-    // Snapshot any existing verified installation into `.rollback/` BEFORE mutating live files.
-    let had_rollback_snapshot = match snapshot_for_rollback(dest_dir) {
+    // Snapshot any existing verified installation into `.rollback/` BEFORE mutating live files (P1-12).
+    let had_existing_manifest = dest_dir.join("install_manifest.json").exists();
+    let prior_manifest_files: std::collections::BTreeSet<String> =
+        fs::read_to_string(dest_dir.join("install_manifest.json"))
+            .ok()
+            .and_then(|r| serde_json::from_str::<InstallManifest>(&r).ok())
+            .map(|m| m.files.into_keys().collect())
+            .unwrap_or_default();
+
+    let snapshot_taken = match snapshot_for_rollback(dest_dir) {
         Ok(b) => b,
         Err(e) => {
             let _ = fs::remove_dir_all(&staging_dir);
             return Err(e);
         }
     };
+    let has_valid_rollback_dir = dest_dir
+        .join(".rollback")
+        .join("install_manifest.json")
+        .is_file();
+    if had_existing_manifest && !snapshot_taken && !is_repair {
+        let _ = fs::remove_dir_all(&staging_dir);
+        bail!(
+            "Existing installation at {} failed integrity verification so a fresh rollback snapshot could not be taken; run `AetherDroid-Setup repair` or `rollback` explicitly (P1-12)",
+            dest_dir.display()
+        );
+    }
 
+    let mut written_new_files: Vec<String> = Vec::new();
     let commit_res: Result<InstallManifest> = (|| {
         for (rel, expected_sha) in &files {
             let staged_src = staging_dir.join(rel);
@@ -466,8 +618,19 @@ pub fn install_from_payload_with_policy(
                 fs::create_dir_all(parent)?;
             }
             ensure_confined_non_symlink(&canon_dest, &dst, rel)?;
-            fs::copy(&staged_src, &dst)
-                .with_context(|| format!("commit {} -> {}", staged_src.display(), dst.display()))?;
+            let was_new = !dst.exists() && !prior_manifest_files.contains(rel);
+            let same_file_running = include_setup_exe.is_some_and(|cur| {
+                rel == "AetherDroid-Setup.exe"
+                    && fs::canonicalize(cur).ok() == fs::canonicalize(&dst).ok()
+            });
+            if !same_file_running {
+                fs::copy(&staged_src, &dst).with_context(|| {
+                    format!("commit {} -> {}", staged_src.display(), dst.display())
+                })?;
+            }
+            if was_new {
+                written_new_files.push(rel.clone());
+            }
             let committed_sha = sha256_file(&dst)?;
             if committed_sha != *expected_sha {
                 bail!("Committed file checksum mismatch for {rel}");
@@ -496,7 +659,13 @@ pub fn install_from_payload_with_policy(
     match commit_res {
         Ok(m) => Ok(m),
         Err(commit_err) => {
-            if had_rollback_snapshot {
+            for rel in &written_new_files {
+                let p = dest_dir.join(rel);
+                if ensure_confined_non_symlink(&canon_dest, &p, rel).is_ok() && p.is_file() {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+            if snapshot_taken || has_valid_rollback_dir {
                 if let Err(rb_err) = rollback_installation(dest_dir) {
                     bail!(
                         "Installation commit failed ({commit_err}) AND automatic rollback failed ({rb_err})"
@@ -679,6 +848,17 @@ pub fn rollback_installation(install_dir: &Path) -> Result<usize> {
 
     let dst_manifest = install_dir.join("install_manifest.json");
     ensure_confined_non_symlink(&canon_root, &dst_manifest, "install_manifest.json")?;
+    // P1-12: Identify files introduced after the rollback snapshot so rollback removes them cleanly!
+    let extra_introduced: Vec<String> = fs::read_to_string(&dst_manifest)
+        .ok()
+        .and_then(|r| serde_json::from_str::<InstallManifest>(&r).ok())
+        .map(|cur| {
+            cur.files
+                .into_keys()
+                .filter(|k| !manifest.files.contains_key(k))
+                .collect()
+        })
+        .unwrap_or_default();
     let mut verified_pairs: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(manifest.files.len());
     for (rel, expected) in &manifest.files {
         if !is_safe_relative_path(rel) {
@@ -707,6 +887,16 @@ pub fn rollback_installation(install_dir: &Path) -> Result<usize> {
         ensure_confined_non_symlink(&canon_root, &dst, "rollback target")?;
         fs::copy(&src, &dst)?;
         restored += 1;
+    }
+    for rel in &extra_introduced {
+        if is_safe_relative_path(rel) {
+            let extra = install_dir.join(rel);
+            if ensure_confined_non_symlink(&canon_root, &extra, rel).is_ok() && extra.is_file() {
+                fs::remove_file(&extra).with_context(|| {
+                    format!("remove newly introduced file during rollback: {rel}")
+                })?;
+            }
+        }
     }
     ensure_confined_non_symlink(&canon_root, &dst_manifest, "install_manifest.json")?;
     fs::write(&dst_manifest, raw)?;
@@ -787,24 +977,29 @@ pub fn uninstall_files(install_dir: &Path) -> Result<usize> {
         .with_context(|| format!("canonicalize {}", install_dir.display()))?;
     let mut removed = 0usize;
     let mut undeleted: Vec<String> = Vec::new();
-    if let Ok(raw) = fs::read_to_string(&manifest_path) {
-        if let Ok(manifest) = serde_json::from_str::<InstallManifest>(&raw) {
-            for rel in manifest.files.keys() {
-                if !is_safe_relative_path(rel) {
-                    bail!("Unsafe manifest path blocked during uninstall: {rel}");
+    // P2-9: Fail closed if `install_manifest.json` exists but is unreadable or malformed
+    // (never silently skip it and report success while retaining installed artifacts).
+    if fs::symlink_metadata(&manifest_path).is_ok() {
+        ensure_confined_non_symlink(&canon_root, &manifest_path, "install_manifest.json")?;
+        let raw = fs::read_to_string(&manifest_path)
+            .with_context(|| format!("read {}", manifest_path.display()))?;
+        let manifest: InstallManifest = serde_json::from_str(&raw)
+            .with_context(|| format!("parse {}", manifest_path.display()))?;
+        for rel in manifest.files.keys() {
+            if !is_safe_relative_path(rel) {
+                bail!("Unsafe manifest path blocked during uninstall: {rel}");
+            }
+            let p = install_dir.join(rel);
+            if fs::symlink_metadata(&p).is_ok() {
+                ensure_confined_non_symlink(&canon_root, &p, rel)?;
+                let canon_target = fs::canonicalize(&p)?;
+                if !canon_target.starts_with(&canon_root) {
+                    bail!("Manifest path escapes install directory: {rel}");
                 }
-                let p = install_dir.join(rel);
-                if fs::symlink_metadata(&p).is_ok() {
-                    ensure_confined_non_symlink(&canon_root, &p, rel)?;
-                    let canon_target = fs::canonicalize(&p)?;
-                    if !canon_target.starts_with(&canon_root) {
-                        bail!("Manifest path escapes install directory: {rel}");
-                    }
-                    if canon_target.is_file() {
-                        match fs::remove_file(&canon_target) {
-                            Ok(()) => removed += 1,
-                            Err(e) => undeleted.push(format!("{rel} ({e})")),
-                        }
+                if canon_target.is_file() {
+                    match fs::remove_file(&canon_target) {
+                        Ok(()) => removed += 1,
+                        Err(e) => undeleted.push(format!("{rel} ({e})")),
                     }
                 }
             }
@@ -839,35 +1034,6 @@ pub fn uninstall_files(install_dir: &Path) -> Result<usize> {
     }
     let _ = fs::remove_dir(install_dir);
     Ok(removed)
-}
-
-fn register_setup_binary_in_manifest(dest: &Path, manifest: &mut InstallManifest) -> Result<()> {
-    let Ok(cur) = std::env::current_exe() else {
-        return Ok(());
-    };
-    let dst_setup = dest.join("AetherDroid-Setup.exe");
-    let canon_dest = fs::canonicalize(dest)?;
-    ensure_confined_non_symlink(&canon_dest, &dst_setup, "AetherDroid-Setup.exe")?;
-    if cur != dst_setup && fs::canonicalize(&cur).ok() != fs::canonicalize(&dst_setup).ok() {
-        fs::copy(&cur, &dst_setup).with_context(|| {
-            format!(
-                "copy setup binary {} -> {}",
-                cur.display(),
-                dst_setup.display()
-            )
-        })?;
-    }
-    if dst_setup.is_file() {
-        let sha = sha256_file(&dst_setup)?;
-        manifest
-            .files
-            .insert("AetherDroid-Setup.exe".to_string(), sha);
-        fs::write(
-            dest.join("install_manifest.json"),
-            serde_json::to_string_pretty(manifest)?,
-        )?;
-    }
-    Ok(())
 }
 
 #[cfg(windows)]
@@ -971,15 +1137,17 @@ fn main() -> Result<()> {
         } => {
             let dest = dir.unwrap_or_else(default_install_dir);
             let src = payload.unwrap_or_else(resolve_default_payload);
-            let mut manifest = install_from_payload_with_policy(
+            let cur_exe = std::env::current_exe().ok();
+            let manifest = install_from_payload_transaction(
                 &src,
                 &dest,
                 portable,
                 checksums.as_deref(),
                 allow_partial,
                 !allow_unverified_dev,
+                cur_exe.as_deref(),
+                false,
             )?;
-            register_setup_binary_in_manifest(&dest, &mut manifest)?;
             #[cfg(windows)]
             if !portable {
                 if !no_registry {
@@ -1005,16 +1173,17 @@ fn main() -> Result<()> {
         } => {
             let dest = dir.unwrap_or_else(default_install_dir);
             let portable = dest.join(".portable").exists();
-            let mut manifest = install_from_payload_with_policy(
+            let cur_exe = std::env::current_exe().ok();
+            let manifest = install_from_payload_transaction(
                 &payload,
                 &dest,
                 portable,
                 checksums.as_deref(),
                 false,
                 !allow_unverified_dev,
+                cur_exe.as_deref(),
+                true,
             )?;
-            // Preserve AetherDroid-Setup.exe ownership in install_manifest.json across Repair (P2-9).
-            register_setup_binary_in_manifest(&dest, &mut manifest)?;
             println!(
                 "Repaired {} v{} ({} files verified) in {}",
                 manifest.app,
@@ -1063,14 +1232,21 @@ fn main() -> Result<()> {
             }
             if purge_data {
                 if let Ok(local) = std::env::var("LOCALAPPDATA") {
-                    // Match `directories::ProjectDirs::from("dev", "aetherdroid", "AetherDroid")` (DEF-PKG-004)
+                    // Match `directories::ProjectDirs::from("dev", "aetherdroid", "AetherDroid")` (DEF-PKG-004 / P2-9)
                     let proj_root = PathBuf::from(&local).join("aetherdroid").join(APP_NAME);
                     if proj_root.exists() {
-                        let _ = fs::remove_dir_all(&proj_root);
+                        fs::remove_dir_all(&proj_root).with_context(|| {
+                            format!("failed to purge data directory {}", proj_root.display())
+                        })?;
                     }
                     let legacy_root = PathBuf::from(&local).join(APP_NAME);
                     if legacy_root.exists() {
-                        let _ = fs::remove_dir_all(&legacy_root);
+                        fs::remove_dir_all(&legacy_root).with_context(|| {
+                            format!(
+                                "failed to purge legacy data directory {}",
+                                legacy_root.display()
+                            )
+                        })?;
                     }
                 }
             }
@@ -1107,8 +1283,18 @@ mod tests {
         fs::write(dest_dir.path().join("AetherDroid.exe"), b"corrupted").unwrap();
         assert!(verify_installation(dest_dir.path()).is_err());
 
-        // Repair restores clean checksum
-        install_from_payload(payload_dir.path(), dest_dir.path(), true).unwrap();
+        // Repair restores clean checksum (explicit `is_repair = true` after corruption, P1-12)
+        install_from_payload_transaction(
+            payload_dir.path(),
+            dest_dir.path(),
+            true,
+            None,
+            true,
+            false,
+            None,
+            true,
+        )
+        .unwrap();
         assert_eq!(verify_installation(dest_dir.path()).unwrap(), 3);
 
         // Uninstall cleanly removes all manifest files and portable marker
@@ -1278,10 +1464,14 @@ mod tests {
     fn strict_install_requires_checksums_enforces_dir_membership_and_preserves_live_files_on_failure(
     ) {
         let payload_dir = tempdir().unwrap();
+        let meta_dir = tempdir().unwrap();
         let dest_dir = tempdir().unwrap();
 
         fs::write(payload_dir.path().join("AetherDroid.exe"), b"gui-v1").unwrap();
         fs::write(payload_dir.path().join("aetherdroidd.exe"), b"daemon-v1").unwrap();
+
+        let gui_sha = sha256_file(&payload_dir.path().join("AetherDroid.exe")).unwrap();
+        let daemon_sha = sha256_file(&payload_dir.path().join("aetherdroidd.exe")).unwrap();
 
         // P1-11: Strict policy MUST reject missing checksum manifest
         assert!(install_from_payload_with_policy(
@@ -1294,28 +1484,56 @@ mod tests {
         )
         .is_err());
 
-        // P1-11: Directory payload with partial manifest MUST reject unlisted recognized files
-        let gui_sha = sha256_file(&payload_dir.path().join("AetherDroid.exe")).unwrap();
-        let partial_sums = payload_dir.path().join("partial.sums");
-        fs::write(&partial_sums, format!("{gui_sha}  AetherDroid.exe\n")).unwrap();
+        // P1-11: Strict policy MUST reject self-supplied manifest inside payload_dir!
+        let self_sums = payload_dir.path().join("SHA256SUMS.txt");
+        fs::write(
+            &self_sums,
+            format!("{gui_sha}  AetherDroid.exe\n{daemon_sha}  aetherdroidd.exe\n"),
+        )
+        .unwrap();
         assert!(install_from_payload_with_policy(
             payload_dir.path(),
             dest_dir.path(),
             true,
-            Some(&partial_sums),
+            Some(&self_sums),
             false,
             true
         )
         .is_err());
+        fs::remove_file(&self_sums).unwrap();
 
-        // Full valid install succeeds
-        let daemon_sha = sha256_file(&payload_dir.path().join("aetherdroidd.exe")).unwrap();
-        let full_sums = payload_dir.path().join("SHA256SUMS.txt");
+        // P1-11: External manifest parser rejects malformed lines and duplicate entries
+        let dup_sums = meta_dir.path().join("dup.sums");
+        fs::write(
+            &dup_sums,
+            format!("{gui_sha}  AetherDroid.exe\n{gui_sha}  aetherdroid.exe\n"),
+        )
+        .unwrap();
+        assert!(parse_checksum_manifest(&dup_sums).is_err());
+        let bad_line = meta_dir.path().join("bad.sums");
+        fs::write(&bad_line, "not-a-valid-line\n").unwrap();
+        assert!(parse_checksum_manifest(&bad_line).is_err());
+
+        // P1-11: Directory payload containing ANY unlisted arbitrary file (even non-PAYLOAD_FILES) MUST fail closed
+        let full_sums = meta_dir.path().join("SHA256SUMS.txt");
         fs::write(
             &full_sums,
             format!("{gui_sha}  AetherDroid.exe\n{daemon_sha}  aetherdroidd.exe\n"),
         )
         .unwrap();
+        fs::write(payload_dir.path().join("sneaky_extra.dll"), b"evil").unwrap();
+        assert!(install_from_payload_with_policy(
+            payload_dir.path(),
+            dest_dir.path(),
+            true,
+            Some(&full_sums),
+            false,
+            true
+        )
+        .is_err());
+        fs::remove_file(payload_dir.path().join("sneaky_extra.dll")).unwrap();
+
+        // Full valid install succeeds with external manifest
         install_from_payload_with_policy(
             payload_dir.path(),
             dest_dir.path(),
@@ -1327,7 +1545,7 @@ mod tests {
         .unwrap();
 
         // P1-12: Corrupt ZIP upgrade fails in isolated staging WITHOUT truncating live AetherDroid.exe!
-        let bad_zip = payload_dir.path().join("bad-upgrade.zip");
+        let bad_zip = meta_dir.path().join("bad-upgrade.zip");
         {
             let f = File::create(&bad_zip).unwrap();
             let mut z = zip::ZipWriter::new(f);
@@ -1351,5 +1569,42 @@ mod tests {
             fs::read(dest_dir.path().join("AetherDroid.exe")).unwrap(),
             b"gui-v1"
         );
+
+        // P1-12: Upgrade introducing a new file (AetherLink.apk) + rollback removes that new file cleanly!
+        let v2_dir = tempdir().unwrap();
+        fs::write(v2_dir.path().join("AetherDroid.exe"), b"gui-v2").unwrap();
+        fs::write(v2_dir.path().join("aetherdroidd.exe"), b"daemon-v2").unwrap();
+        fs::write(v2_dir.path().join("AetherLink.apk"), b"apk-v2").unwrap();
+        let v2_sums = meta_dir.path().join("v2.sums");
+        fs::write(
+            &v2_sums,
+            format!(
+                "{}  AetherDroid.exe\n{}  aetherdroidd.exe\n{}  AetherLink.apk\n",
+                sha256_file(&v2_dir.path().join("AetherDroid.exe")).unwrap(),
+                sha256_file(&v2_dir.path().join("aetherdroidd.exe")).unwrap(),
+                sha256_file(&v2_dir.path().join("AetherLink.apk")).unwrap(),
+            ),
+        )
+        .unwrap();
+        install_from_payload_with_policy(
+            v2_dir.path(),
+            dest_dir.path(),
+            true,
+            Some(&v2_sums),
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(dest_dir.path().join("AetherLink.apk").exists());
+        rollback_installation(dest_dir.path()).unwrap();
+        assert!(!dest_dir.path().join("AetherLink.apk").exists());
+        assert_eq!(
+            fs::read(dest_dir.path().join("AetherDroid.exe")).unwrap(),
+            b"gui-v1"
+        );
+
+        // P2-9: Malformed install_manifest.json MUST cause uninstall_files to fail closed!
+        fs::write(dest_dir.path().join("install_manifest.json"), b"{corrupt").unwrap();
+        assert!(uninstall_files(dest_dir.path()).is_err());
     }
 }
