@@ -159,17 +159,37 @@ impl LiveRuntime {
             .or_else(|| self.qemu.as_ref().and_then(|q| q.lease_id()))
     }
 
+    /// Non-blocking liveness poll: treats uncertain `try_wait()` errors conservatively as ALIVE so
+    /// reconciliation NEVER cleans up or releases leases without confirmed exit (R7-P1-01).
     fn is_alive(&mut self) -> bool {
         if let Some(ref mut a) = self.aether {
             return a.is_alive();
         }
         if let Some(ref mut a) = self.aosp {
-            return matches!(a.child.try_wait(), Ok(None));
+            return !matches!(a.child.try_wait(), Ok(Some(_)));
         }
         if let Some(ref mut q) = self.qemu {
-            return matches!(q.child.try_wait(), Ok(None));
+            return !matches!(q.child.try_wait(), Ok(Some(_)));
         }
         true
+    }
+
+    fn handle_confirmed_unexpected_exit(&mut self, id: Uuid) {
+        if let Some(ref mut a) = self.aether {
+            match a.handle_unexpected_exit() {
+                Ok(Some(sig)) => warn!(
+                    instance_id = %id,
+                    signature = %sig,
+                    "persisted GPU device-loss / abnormal hardware VM exit interlock in LabCoordinator"
+                ),
+                Ok(None) => {}
+                Err(e) => warn!(
+                    instance_id = %id,
+                    error = %e,
+                    "CRITICAL: failed persisting GPU device-loss interlock on unexpected VM exit"
+                ),
+            }
+        }
     }
 
     pub(crate) fn backend_label(&self) -> &'static str {
@@ -358,35 +378,34 @@ impl DaemonState {
         })
     }
 
-    /// Reap any VM runtimes whose child process exited unexpectedly so daemon state stays accurate (P1-05 / P2-6).
+    /// Reap any VM runtimes whose child process is CONFIRMED exited, performing blocking log,
+    /// Quickboot, and LabCoordinator cleanup strictly OUTSIDE `runtimes.write()` (R7-P2-04 / R7-P1-01).
     pub(crate) fn reconcile_dead_runtimes(&self) {
-        let mut runtimes = self.runtimes.write();
-        let mut dead = Vec::new();
-        for (id, rt) in runtimes.iter_mut() {
-            if !rt.is_alive() {
-                if let Some(ref mut a) = rt.aether {
-                    if let Some(sig) = a.handle_unexpected_exit() {
-                        warn!(
-                            instance_id = %id,
-                            signature = %sig,
-                            "detected GPU device-loss / abnormal hardware VM exit during runtime reconciliation; driver_health_hold armed"
-                        );
-                    }
+        let mut dead_ids = Vec::new();
+        let mut removed_handles = Vec::new();
+        {
+            let mut runtimes = self.runtimes.write();
+            for (id, rt) in runtimes.iter_mut() {
+                if !rt.is_alive() {
+                    dead_ids.push(*id);
                 }
-                dead.push(*id);
+            }
+            for id in &dead_ids {
+                warn!("reaping confirmed-exited VM runtime for instance {id}");
+                if let Some(handle) = runtimes.remove(id) {
+                    removed_handles.push((*id, handle));
+                }
             }
         }
-        for id in &dead {
-            warn!("reaping exited VM runtime for instance {id}");
-            runtimes.remove(id);
-        }
-        drop(runtimes);
-        if !dead.is_empty() {
+        if !dead_ids.is_empty() {
             if let Ok(mut clients) = self.grpc_clients.try_write() {
-                for id in dead {
+                for id in dead_ids {
                     clients.remove(&id);
                 }
             }
+        }
+        for (id, mut handle) in removed_handles {
+            handle.handle_confirmed_unexpected_exit(id);
         }
     }
 
@@ -5010,7 +5029,8 @@ async fn lab_adopt_instance_handler(
     // Serialize adoption with the per-instance lifecycle guard so concurrent /stop cannot race (R4-P0-01).
     let _guard = state.try_lock_instance(id)?;
 
-    let (vm_pid, lease_id, effective_policy, adb_serial) = {
+    let mut exited_handle = None;
+    let adopt_res = {
         let mut runtimes = state.runtimes.write();
         let Some(rt) = runtimes.get_mut(&id) else {
             return Err((
@@ -5019,48 +5039,52 @@ async fn lab_adopt_instance_handler(
             ));
         };
         if !rt.is_alive() {
-            runtimes.remove(&id);
-            return Err((
+            exited_handle = runtimes.remove(&id);
+            Err((
                 StatusCode::CONFLICT,
                 Json(
                     serde_json::json!({ "adopted": false, "error": "instance process has exited" }),
                 ),
-            ));
+            ))
+        } else {
+            Ok((rt.pid(), rt.lease_id(), rt.effective_policy, rt.adb_pair()))
         }
-        let Some(pid) = rt.pid() else {
-            return Err((
-                StatusCode::LOCKED,
-                Json(
-                    serde_json::json!({ "adopted": false, "error": "runtime has no tracked VM PID" }),
-                ),
-            ));
-        };
-        let Some(lid) = rt.lease_id() else {
-            return Err((
-                StatusCode::LOCKED,
-                Json(
-                    serde_json::json!({ "adopted": false, "error": "runtime has no active coordinator lease" }),
-                ),
-            ));
-        };
-        let Some((_, serial)) = rt.adb_pair() else {
-            return Err((
-                StatusCode::LOCKED,
-                Json(
-                    serde_json::json!({ "adopted": false, "error": "runtime has no authoritative ADB serial" }),
-                ),
-            ));
-        };
-        if serial.trim().is_empty() {
-            return Err((
-                StatusCode::LOCKED,
-                Json(
-                    serde_json::json!({ "adopted": false, "error": "runtime has empty ADB serial" }),
-                ),
-            ));
-        }
-        (pid, lid, rt.effective_policy, serial)
     };
+    if let Some(mut dead_rt) = exited_handle {
+        if let Ok(mut clients) = state.grpc_clients.try_write() {
+            clients.remove(&id);
+        }
+        dead_rt.handle_confirmed_unexpected_exit(id);
+    }
+    let (pid_opt, lid_opt, effective_policy, adb_opt) = adopt_res?;
+    let Some(vm_pid) = pid_opt else {
+        return Err((
+            StatusCode::LOCKED,
+            Json(serde_json::json!({ "adopted": false, "error": "runtime has no tracked VM PID" })),
+        ));
+    };
+    let Some(lease_id) = lid_opt else {
+        return Err((
+            StatusCode::LOCKED,
+            Json(
+                serde_json::json!({ "adopted": false, "error": "runtime has no active coordinator lease" }),
+            ),
+        ));
+    };
+    let Some((_, adb_serial)) = adb_opt else {
+        return Err((
+            StatusCode::LOCKED,
+            Json(
+                serde_json::json!({ "adopted": false, "error": "runtime has no authoritative ADB serial" }),
+            ),
+        ));
+    };
+    if adb_serial.trim().is_empty() {
+        return Err((
+            StatusCode::LOCKED,
+            Json(serde_json::json!({ "adopted": false, "error": "runtime has empty ADB serial" })),
+        ));
+    }
 
     if effective_policy != expected_policy {
         return Err((

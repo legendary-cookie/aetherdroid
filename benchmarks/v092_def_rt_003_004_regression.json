@@ -1,9 +1,9 @@
 {
-  "timestamp_utc": "2026-12-28T12:49:56.140962+00:00",
+  "timestamp_utc": "2026-12-28T13:11:08.588824+00:00",
   "policy_requested": "safe_software_qa",
   "binaries": {
-    "aether-lab.exe": "18052a0764dd412b",
-    "aetherdroidd.exe": "52dea7b1c82847d9"
+    "aether-lab.exe": "eacfc4763a438549",
+    "aetherdroidd.exe": "5eec99e52426950c"
   },
   "lab_gate": {
     "emergency_stop_active": false,
@@ -20,7 +20,9 @@
       "package": "com.artifex.mupdf.viewer.app",
       "present": true,
       "size_bytes": 17128961,
-      "sha256_prefix": "18c1f0b47d89870d"
+      "expected_sha256_prefix": "18c1f0b47d89870d",
+      "sha256_prefix": "18c1f0b47d89870d",
+      "sha256_verified": true
     },
     {
       "defect": "DEF-RT-003",
@@ -29,7 +31,9 @@
       "package": "net.minetest.minetest",
       "present": true,
       "size_bytes": 43564723,
-      "sha256_prefix": "6244e68e0d40caec"
+      "expected_sha256_prefix": "6244e68e0d40caec",
+      "sha256_prefix": "6244e68e0d40caec",
+      "sha256_verified": true
     },
     {
       "defect": "DEF-RT-003",
@@ -38,7 +42,9 @@
       "package": "org.xbmc.kodi",
       "present": true,
       "size_bytes": 181782325,
-      "sha256_prefix": "2ced80c56809f73a"
+      "expected_sha256_prefix": "2ced80c56809f73a",
+      "sha256_prefix": "2ced80c56809f73a",
+      "sha256_verified": true
     },
     {
       "defect": "DEF-RT-003",
@@ -47,7 +53,9 @@
       "package": "org.documentfoundation.libreoffice",
       "present": true,
       "size_bytes": 90852479,
-      "sha256_prefix": "17f989dca2296b72"
+      "expected_sha256_prefix": "17f989dca2296b72",
+      "sha256_prefix": "17f989dca2296b72",
+      "sha256_verified": true
     },
     {
       "defect": "DEF-RT-004",
@@ -56,7 +64,9 @@
       "package": "com.uberspot.a2048",
       "present": true,
       "size_bytes": 878975,
-      "sha256_prefix": "7c66ccdf3d1fb9fd"
+      "expected_sha256_prefix": "7c66ccdf3d1fb9fd",
+      "sha256_prefix": "7c66ccdf3d1fb9fd",
+      "sha256_verified": true
     },
     {
       "defect": "DEF-RT-004",
@@ -65,10 +75,23 @@
       "package": "com.gpl.rpg.AndorsTrail",
       "present": true,
       "size_bytes": 115260092,
-      "sha256_prefix": "a8c755d2851fb617"
+      "expected_sha256_prefix": "a8c755d2851fb617",
+      "sha256_prefix": "a8c755d2851fb617",
+      "sha256_verified": true
     }
   ],
   "all_apks_present": true,
+  "all_apks_sha256_verified": true,
+  "daemon_contract_self_test": {
+    "create_http": 201,
+    "create_swift_shader_ok": true,
+    "get_instance_http": 200,
+    "instance_view_metrics_state": "stopped",
+    "instance_view_shape_ok": true,
+    "lab_start_contract_checked": true,
+    "lab_start_http_under_gaming_gate": 423,
+    "passed": true
+  },
   "vm_launched": false,
   "status": "deferred_host_safety_gate",
   "results": [],

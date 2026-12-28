@@ -18,6 +18,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -31,8 +32,36 @@ DAEMON_EXE = RELEASE_DIR / "aetherdroidd.exe"
 SETUP_EXE = RELEASE_DIR / "AetherDroid-Setup.exe"
 RT_ROOT = ROOT / "runtime" / "aether-runtime"
 OS_ROOT = ROOT / "runtime" / "aether-os"
-TMP_ROOT = ROOT / "target" / "qa-agent4-tmp"
 OUT_JSON = ROOT / "benchmarks" / "v092_agent4_zero_vm_suite_results.json"
+
+
+def is_reparse_or_symlink(p: Path) -> bool:
+    if p.is_symlink():
+        return True
+    if os.name == "nt" and p.exists():
+        try:
+            st = os.lstat(p)
+            return bool(getattr(st, "st_file_attributes", 0) & 0x0400)
+        except OSError:
+            return True
+    return False
+
+
+def create_isolated_temp_dir(prefix: str) -> Path:
+    target_dir = ROOT / "target"
+    if not target_dir.is_dir() or is_reparse_or_symlink(target_dir):
+        raise RuntimeError(f"refusing unsafe target dir: {target_dir}")
+    created = Path(tempfile.mkdtemp(prefix=prefix, dir=str(target_dir)))
+    if not created.resolve(strict=True).is_relative_to(target_dir.resolve(strict=True)) or is_reparse_or_symlink(created):
+        raise RuntimeError(f"temp dir escaped target containment: {created}")
+    return created
+
+
+def safe_cleanup_temp_dir(created: Path):
+    target_dir = (ROOT / "target").resolve(strict=True)
+    if created.exists() and not is_reparse_or_symlink(created):
+        if created.resolve(strict=True).is_relative_to(target_dir):
+            shutil.rmtree(created)
 
 
 def sha256_file(p: Path) -> str:
@@ -430,6 +459,19 @@ def run_installer_suite(work_dir: Path) -> dict:
     dest12 = inst_tmp / "inst-selfsums"
     p12 = subprocess.run([str(SETUP_EXE), "install", "--dir", str(dest12), "--payload", str(payload_dir), "--portable", "--checksums", str(in_payload_sums), "--no-shortcuts", "--no-registry"], capture_output=True, text=True, timeout=30)
     rec("reject_self_supplied_in_payload_checksums", p12.returncode != 0 and not dest12.exists(), f"exit={p12.returncode}")
+    in_payload_sums.unlink(missing_ok=True)
+
+    # 13. Uninstall --purge-data removes %LOCALAPPDATA%\aetherdroid\AetherDroid (DEF-PKG-004 live verification)
+    fake_local = inst_tmp / "fake-localappdata"
+    purge_target = fake_local / "aetherdroid" / "AetherDroid"
+    purge_target.mkdir(parents=True, exist_ok=True)
+    (purge_target / "instances.json").write_text("[]", encoding="utf-8")
+    dest13 = inst_tmp / "inst-purge"
+    purge_env = os.environ.copy()
+    purge_env["LOCALAPPDATA"] = str(fake_local)
+    p13i = subprocess.run([str(SETUP_EXE), "install", "--dir", str(dest13), "--payload", str(payload_dir), "--checksums", str(ext_sums), "--no-shortcuts", "--no-registry"], env=purge_env, capture_output=True, text=True, timeout=30)
+    p13u = subprocess.run([str(SETUP_EXE), "uninstall", "--dir", str(dest13), "--purge-data", "--no-registry"], env=purge_env, capture_output=True, text=True, timeout=30)
+    rec("uninstall_purge_data_clears_aetherdroid_localappdata", p13i.returncode == 0 and p13u.returncode == 0 and not dest13.exists() and not purge_target.exists(), f"inst={p13i.returncode} uninst={p13u.returncode} target_exists={purge_target.exists()}")
 
     passed_n = sum(1 for c in cases if c["passed"])
     return {
@@ -445,13 +487,11 @@ def main() -> int:
     assert DAEMON_EXE.is_file(), f"missing {DAEMON_EXE}"
     assert SETUP_EXE.is_file(), f"missing {SETUP_EXE}"
 
-    if TMP_ROOT.exists():
-        shutil.rmtree(TMP_ROOT, ignore_errors=True)
-    TMP_ROOT.mkdir(parents=True, exist_ok=True)
+    work_dir = create_isolated_temp_dir("qa-agent4-")
     try:
-        fuzz = run_fuzzer_suite(TMP_ROOT)
-        sec = run_security_live_probe(TMP_ROOT)
-        inst = run_installer_suite(TMP_ROOT)
+        fuzz = run_fuzzer_suite(work_dir)
+        sec = run_security_live_probe(work_dir)
+        inst = run_installer_suite(work_dir)
 
         overall_pass = bool(fuzz["passed"] and sec["passed"] and inst["passed"])
         report = {
@@ -476,7 +516,7 @@ def main() -> int:
         print(f"OVERALL  : {'PASS' if overall_pass else 'FAIL'} -> {OUT_JSON.name}")
         return 0 if overall_pass else 1
     finally:
-        shutil.rmtree(TMP_ROOT, ignore_errors=True)
+        safe_cleanup_temp_dir(work_dir)
 
 
 if __name__ == "__main__":

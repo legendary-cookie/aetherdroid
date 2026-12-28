@@ -1,9 +1,9 @@
 {
-  "timestamp_utc": "2026-12-28T12:55:12.135337+00:00",
+  "timestamp_utc": "2026-12-28T13:10:59.894069+00:00",
   "suite": "agent4_zero_vm_combined_candidate_regression",
   "vm_launched": false,
   "binaries": {
-    "aetherdroidd.exe": "52dea7b1c82847d9",
+    "aetherdroidd.exe": "5eec99e52426950c",
     "AetherDroid-Setup.exe": "1f4f2397d28ae1df"
   },
   "overall_pass": true,
@@ -83,13 +83,13 @@
         "vector": "zero_dim_instance",
         "http": 201,
         "daemon_alive": true,
-        "snippet": "{\"id\":\"1aea184c-788d-45fc-bd33-5bfdbbe8101b\",\"name\":\"z\",\"group\":null,\"tags\":[],\"backend\":\"auto\",\"ima"
+        "snippet": "{\"id\":\"978c8b39-c7db-4282-b986-d5aba5dd7c05\",\"name\":\"z\",\"group\":null,\"tags\":[],\"backend\":\"auto\",\"ima"
       },
       {
         "vector": "huge_ram_overflow",
         "http": 201,
         "daemon_alive": true,
-        "snippet": "{\"id\":\"e707d8cf-2366-4ce4-b788-7226d424580e\",\"name\":\"big\",\"group\":null,\"tags\":[],\"backend\":\"auto\",\"i"
+        "snippet": "{\"id\":\"2bd8e36b-ea42-4399-ae29-4e363a629820\",\"name\":\"big\",\"group\":null,\"tags\":[],\"backend\":\"auto\",\"i"
       },
       {
         "vector": "snapshot_name_traversal",
@@ -312,8 +312,8 @@
     ]
   },
   "installer_validation": {
-    "total": 12,
-    "passed_count": 12,
+    "total": 13,
+    "passed_count": 13,
     "failed_count": 0,
     "passed": true,
     "cases": [
@@ -376,6 +376,11 @@
         "case": "reject_self_supplied_in_payload_checksums",
         "passed": true,
         "detail": "exit=1"
+      },
+      {
+        "case": "uninstall_purge_data_clears_aetherdroid_localappdata",
+        "passed": true,
+        "detail": "inst=0 uninst=0 target_exists=False"
       }
     ]
   }

@@ -1568,7 +1568,8 @@ pub fn finalize_quickboot_on_stop(
     let fp_path = avd_dir.join(QUICKBOOT_FINGERPRINT_FILE);
     let sentinel_path = avd_dir.join(QUICKBOOT_SENTINEL_FILE);
 
-    // Require readable UTF-8 current-session log; unreadable/corrupt logs fail closed (P1-01).
+    // Require readable UTF-8 current-session log with zero snapshot save errors AND zero GPU
+    // device-loss signatures (P1-01 / R7-P1-03).
     let log_readable_and_clean = fs::read(log_path)
         .ok()
         .and_then(|bytes| String::from_utf8(bytes).ok())
@@ -1576,6 +1577,7 @@ pub fn finalize_quickboot_on_stop(
             !log_txt.contains("unable to save default_boot")
                 && !log_txt.contains("Quickboot save failed")
                 && !log_txt.contains("Unable to save snapshot")
+                && aetherdroid_lab::detect_gpu_device_loss_signature(&log_txt).is_none()
         });
 
     // Require fresh, non-empty snapshot.pb whose digest differs from any preserved pre-launch copy (P1-01).
@@ -1648,6 +1650,78 @@ pub fn inspect_log_for_device_loss(log_path: &Path) -> Option<&'static str> {
     file.read_to_end(&mut buf).ok()?;
     let text = String::from_utf8_lossy(&buf);
     aetherdroid_lab::detect_gpu_device_loss_signature(&text)
+}
+
+/// Exact non-blocking liveness state distinguishing confirmed process exit from uncertain poll errors (R7-P1-01).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VmPollState {
+    Running,
+    ConfirmedExited(std::process::ExitStatus),
+    Uncertain,
+}
+
+impl VmPollState {
+    /// Returns `true` for both `Running` and `Uncertain` so callers NEVER run exit cleanup,
+    /// disarm watchdogs, or release leases without confirmed process exit (R7-P1-01).
+    pub fn should_treat_as_alive(self) -> bool {
+        !matches!(self, Self::ConfirmedExited(_))
+    }
+}
+
+/// Core GPU device-loss inspection & fail-closed recorder callback (R7-P0-02).
+/// Only returns `Ok(Some(signature))` after `record_fn` confirms durable persistence.
+#[allow(clippy::too_many_arguments)]
+pub fn record_device_loss_with_recorder<F>(
+    uses_host_gpu: bool,
+    log_path: &Path,
+    exit_status: Option<std::process::ExitStatus>,
+    unexpected_pre_stop_crash: bool,
+    record_fn: F,
+) -> std::result::Result<Option<&'static str>, String>
+where
+    F: FnOnce(&'static str, Option<i32>) -> std::result::Result<(), String>,
+{
+    if !uses_host_gpu {
+        return Ok(None);
+    }
+    let detected_sig = inspect_log_for_device_loss(log_path);
+    let signature = match detected_sig {
+        Some(sig) => sig,
+        None if unexpected_pre_stop_crash && exit_status.is_some_and(|st| !st.success()) => {
+            "unexpected_hw_gpu_vm_exit"
+        }
+        None => return Ok(None),
+    };
+    let exit_code = exit_status.and_then(|s| s.code());
+    record_fn(signature, exit_code)?;
+    Ok(Some(signature))
+}
+
+/// Persist a GPU device-loss event via `coord` and ONLY return `Ok(Some(signature))` after
+/// persistence is confirmed (R7-P0-02). Never marks protection armed when recording fails.
+#[allow(clippy::too_many_arguments)]
+pub fn record_device_loss_via_coordinator(
+    coord: &LabCoordinator,
+    instance_id: &str,
+    vm_pid: u32,
+    mode: GraphicsPolicyMode,
+    uses_host_gpu: bool,
+    log_path: &Path,
+    exit_status: Option<std::process::ExitStatus>,
+    unexpected_pre_stop_crash: bool,
+) -> std::result::Result<Option<&'static str>, String> {
+    record_device_loss_with_recorder(
+        uses_host_gpu,
+        log_path,
+        exit_status,
+        unexpected_pre_stop_crash,
+        |signature, exit_code| {
+            coord
+                .record_gpu_device_loss(instance_id, vm_pid, mode, signature, exit_code)
+                .map(|_| ())
+                .map_err(|e| format!("failed persisting GPU device-loss hold for {signature}: {e}"))
+        },
+    )
 }
 
 impl RunningAetherInstance {
@@ -2257,30 +2331,37 @@ impl RunningAetherInstance {
     }
 
     /// Non-blocking liveness poll so daemon reconciles exited VMs cleanly.
-    pub fn is_alive(&mut self) -> bool {
-        if self.exited_status.is_some() {
-            return false;
+    /// Non-blocking exact poll distinguishing confirmed exit from uncertain OS poll errors (R7-P1-01).
+    pub fn poll_liveness(&mut self) -> VmPollState {
+        if let Some(status) = self.exited_status {
+            return VmPollState::ConfirmedExited(status);
         }
         match self.child.try_wait() {
-            Ok(None) => true,
+            Ok(None) => VmPollState::Running,
             Ok(Some(status)) => {
                 self.exited_status = Some(status);
-                false
+                VmPollState::ConfirmedExited(status)
             }
-            Err(_) => false,
+            Err(_) => VmPollState::Uncertain,
         }
     }
 
+    /// Non-blocking liveness poll: treats `Uncertain` conservatively as STILL ALIVE so callers
+    /// NEVER disarm watchdogs, release leases, or invalidate Quickboot without confirmed exit (R7-P1-01).
+    pub fn is_alive(&mut self) -> bool {
+        self.poll_liveness().should_treat_as_alive()
+    }
+
     /// Inspect an exited hardware-GPU VM's log and exit status for Vulkan/DXGI device-loss signatures
-    /// or unexpected non-zero crashes, arming the machine-wide `driver_health_hold` once per VM exit
-    /// so subsequent hardware-GPU launches fail closed rather than crash-looping a wedged GPU.
+    /// or unexpected non-zero crashes, arming the machine-wide `driver_health_hold` fail-closed.
+    /// Marks `device_loss_reported = true` ONLY AFTER coordinator persistence succeeds (R7-P0-02).
     pub fn report_gpu_device_loss_if_needed(
         &mut self,
         exit_status: Option<std::process::ExitStatus>,
         unexpected_pre_stop_crash: bool,
-    ) -> Option<String> {
+    ) -> std::result::Result<Option<String>, String> {
         if self.device_loss_reported || !self.effective_uses_host_gpu {
-            return None;
+            return Ok(None);
         }
         let detected_sig = inspect_log_for_device_loss(&self.log_path);
         let signature = match detected_sig {
@@ -2288,80 +2369,108 @@ impl RunningAetherInstance {
             None if unexpected_pre_stop_crash && exit_status.is_some_and(|st| !st.success()) => {
                 "unexpected_hw_gpu_vm_exit"
             }
-            None => return None,
+            None => return Ok(None),
         };
-        self.device_loss_reported = true;
-        let exit_code = exit_status.and_then(|s| s.code());
-        tracing::error!(
-            instance_id = %self.instance_id,
-            vm_pid = self.pid(),
-            mode = %self.effective_graphics_policy.as_str(),
-            signature = signature,
-            exit_code = ?exit_code,
-            "GPU device-loss / abnormal hardware VM exit detected; arming machine-wide driver_health_hold (no automatic HW restart)"
-        );
-        if let Ok(coord) = LabCoordinator::open_default() {
-            if let Err(e) = coord.record_gpu_device_loss(
-                &self.instance_id,
-                self.pid(),
-                self.effective_graphics_policy,
-                signature,
-                exit_code,
-            ) {
-                tracing::warn!(error = %e, "failed recording GPU device-loss event in LabCoordinator");
-            }
+        let coord = LabCoordinator::open_default().map_err(|e| {
+            format!("failed opening LabCoordinator for GPU device-loss ({signature}): {e}")
+        })?;
+        let persisted = record_device_loss_via_coordinator(
+            &coord,
+            &self.instance_id,
+            self.pid(),
+            self.effective_graphics_policy,
+            self.effective_uses_host_gpu,
+            &self.log_path,
+            exit_status,
+            unexpected_pre_stop_crash,
+        )?;
+        if let Some(sig) = persisted {
+            self.device_loss_reported = true;
+            tracing::error!(
+                instance_id = %self.instance_id,
+                vm_pid = self.pid(),
+                mode = %self.effective_graphics_policy.as_str(),
+                signature = sig,
+                exit_code = ?exit_status.and_then(|s| s.code()),
+                "GPU device-loss / abnormal hardware VM exit persisted in LabCoordinator; runtime device-loss interlock armed"
+            );
+            return Ok(Some(sig.to_string()));
         }
-        Some(signature.to_string())
+        Ok(None)
     }
 
-    /// Reconcile an unexpected VM exit observed during daemon health polling: clean up gRPC discovery
-    /// state, disarm watchdog, invalidate Quickboot snapshot eligibility, and report GPU device loss.
-    pub fn handle_unexpected_exit(&mut self) -> Option<String> {
-        let status = self
-            .exited_status
-            .or_else(|| self.child.try_wait().ok().flatten());
+    /// Centralized confirmed-exit cleanup across ALL exit paths (`stop`, emergency Quickboot stop,
+    /// reconciliation, adoption-time cleanup, and `Drop`, R7-P1-02 / R7-P1-03 / R7-P0-02).
+    /// Invalidates Quickboot whenever device loss is detected or coordinator persistence fails,
+    /// and withholds lease release on coordinator persistence failure (failing closed).
+    fn finalize_confirmed_exit(
+        &mut self,
+        exit_status: Option<std::process::ExitStatus>,
+        graceful_requested: bool,
+        unexpected_pre_stop: bool,
+    ) -> Result<Option<String>> {
         crate::grpc::cleanup_emulator_discovery_file(self.pid());
         self.watchdog_stop.store(true, Ordering::SeqCst);
-        let sig = self.report_gpu_device_loss_if_needed(status, true);
-        if let Some(g) = self.lease_guard.take() {
-            let _ = g.release();
-        }
-        let _ = finalize_quickboot_on_stop(
+
+        let dl_res = self.report_gpu_device_loss_if_needed(exit_status, unexpected_pre_stop);
+        let effective_graceful = graceful_requested && matches!(&dl_res, Ok(None));
+
+        let qb_res = finalize_quickboot_on_stop(
             &self.avd_dir,
             &self.log_path,
             self.quickboot_fingerprint.as_deref(),
             self.pre_launch_snapshot_pb_sha256.as_deref(),
-            status,
-            false,
+            exit_status,
+            effective_graceful,
         );
-        sig
+        if let Ok(outcome) = qb_res {
+            self.last_stop_outcome = outcome;
+        }
+
+        match dl_res {
+            Ok(sig) => {
+                if let Some(g) = self.lease_guard.take() {
+                    g.release()?;
+                }
+                qb_res?;
+                Ok(sig)
+            }
+            Err(dl_err) => {
+                // Fail closed: do NOT release lease silently when device-loss hold could not be persisted (R7-P0-02).
+                tracing::error!(
+                    instance_id = %self.instance_id,
+                    vm_pid = self.pid(),
+                    error = %dl_err,
+                    "CRITICAL: failed persisting GPU device-loss interlock; retaining blocking safety state"
+                );
+                Err(BackendError::Unavailable(dl_err))
+            }
+        }
+    }
+
+    /// Reconcile a confirmed unexpected VM exit observed during daemon health polling or adoption.
+    /// Returns `Ok(Some(sig))` ONLY when a GPU device-loss interlock was actually persisted (R7-P0-02).
+    pub fn handle_unexpected_exit(&mut self) -> Result<Option<String>> {
+        let status = match self.poll_liveness() {
+            VmPollState::ConfirmedExited(st) => st,
+            VmPollState::Running | VmPollState::Uncertain => {
+                return Err(BackendError::Unavailable(format!(
+                    "refusing unexpected-exit cleanup for PID {}: process exit is not confirmed",
+                    self.pid()
+                )));
+            }
+        };
+        self.finalize_confirmed_exit(Some(status), false, true)
     }
 
     /// Bounded graceful shutdown (3s ADB emu kill -> wait up to 4s/14s -> hard Job Object / kill termination).
     /// Requires confirmed ADB shutdown success, `status.success()`, fresh `snapshot.pb`, and readable clean
-    /// VM log before committing Quickboot eligibility; abnormal/ambiguous stops fail closed (P1-01).
+    /// VM log (with zero GPU device-loss signatures) before committing Quickboot eligibility (P1-01 / R7-P1-03).
     /// Keeps the software-isolation watchdog active until process exit is positively confirmed (R3-P1-04).
     pub fn stop(&mut self) -> Result<()> {
         // Check whether VM already exited/crashed BEFORE graceful shutdown was even requested (P1-01).
-        if let Some(pre_status) = self
-            .exited_status
-            .or_else(|| self.child.try_wait().ok().flatten())
-        {
-            self.exited_status = Some(pre_status);
-            crate::grpc::cleanup_emulator_discovery_file(self.pid());
-            self.watchdog_stop.store(true, Ordering::SeqCst);
-            let _ = self.report_gpu_device_loss_if_needed(Some(pre_status), true);
-            if let Some(g) = self.lease_guard.take() {
-                g.release()?;
-            }
-            self.last_stop_outcome = finalize_quickboot_on_stop(
-                &self.avd_dir,
-                &self.log_path,
-                self.quickboot_fingerprint.as_deref(),
-                self.pre_launch_snapshot_pb_sha256.as_deref(),
-                Some(pre_status),
-                false,
-            )?;
+        if let VmPollState::ConfirmedExited(pre_status) = self.poll_liveness() {
+            let _ = self.finalize_confirmed_exit(Some(pre_status), false, true)?;
             return Ok(());
         }
 
@@ -2392,19 +2501,9 @@ impl RunningAetherInstance {
                     let _ = self.child.kill();
                     let term_deadline = Instant::now() + Duration::from_secs(5);
                     while Instant::now() < term_deadline {
-                        if let Ok(Some(_)) = self.child.try_wait() {
-                            self.watchdog_stop.store(true, Ordering::SeqCst);
-                            if let Some(g) = self.lease_guard.take() {
-                                g.release()?;
-                            }
-                            self.last_stop_outcome = finalize_quickboot_on_stop(
-                                &self.avd_dir,
-                                &self.log_path,
-                                self.quickboot_fingerprint.as_deref(),
-                                self.pre_launch_snapshot_pb_sha256.as_deref(),
-                                None,
-                                false,
-                            )?;
+                        if let Ok(Some(status)) = self.child.try_wait() {
+                            self.exited_status = Some(status);
+                            let _ = self.finalize_confirmed_exit(Some(status), false, false)?;
                             return Ok(());
                         }
                         std::thread::sleep(Duration::from_millis(50));
@@ -2447,19 +2546,7 @@ impl RunningAetherInstance {
         while Instant::now() < wait_deadline {
             if let Ok(Some(status)) = self.child.try_wait() {
                 self.exited_status = Some(status);
-                self.watchdog_stop.store(true, Ordering::SeqCst);
-                let _ = self.report_gpu_device_loss_if_needed(Some(status), false);
-                if let Some(g) = self.lease_guard.take() {
-                    g.release()?;
-                }
-                self.last_stop_outcome = finalize_quickboot_on_stop(
-                    &self.avd_dir,
-                    &self.log_path,
-                    self.quickboot_fingerprint.as_deref(),
-                    self.pre_launch_snapshot_pb_sha256.as_deref(),
-                    Some(status),
-                    adb_kill_ok,
-                )?;
+                let _ = self.finalize_confirmed_exit(Some(status), adb_kill_ok, false)?;
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -2474,19 +2561,7 @@ impl RunningAetherInstance {
         while Instant::now() < term_deadline {
             if let Ok(Some(status)) = self.child.try_wait() {
                 self.exited_status = Some(status);
-                self.watchdog_stop.store(true, Ordering::SeqCst);
-                let _ = self.report_gpu_device_loss_if_needed(Some(status), false);
-                if let Some(g) = self.lease_guard.take() {
-                    g.release()?;
-                }
-                self.last_stop_outcome = finalize_quickboot_on_stop(
-                    &self.avd_dir,
-                    &self.log_path,
-                    self.quickboot_fingerprint.as_deref(),
-                    self.pre_launch_snapshot_pb_sha256.as_deref(),
-                    None,
-                    false,
-                )?;
+                let _ = self.finalize_confirmed_exit(Some(status), false, false)?;
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -2495,19 +2570,7 @@ impl RunningAetherInstance {
         match self.child.try_wait() {
             Ok(Some(status)) => {
                 self.exited_status = Some(status);
-                self.watchdog_stop.store(true, Ordering::SeqCst);
-                let _ = self.report_gpu_device_loss_if_needed(Some(status), false);
-                if let Some(g) = self.lease_guard.take() {
-                    g.release()?;
-                }
-                self.last_stop_outcome = finalize_quickboot_on_stop(
-                    &self.avd_dir,
-                    &self.log_path,
-                    self.quickboot_fingerprint.as_deref(),
-                    self.pre_launch_snapshot_pb_sha256.as_deref(),
-                    None,
-                    false,
-                )?;
+                let _ = self.finalize_confirmed_exit(Some(status), false, false)?;
                 Ok(())
             }
             Ok(None) => {
@@ -2534,18 +2597,17 @@ impl RunningAetherInstance {
 impl Drop for RunningAetherInstance {
     fn drop(&mut self) {
         // Treat BOTH running (`Ok(None)`) AND uncertain (`Err(_)`) liveness as requiring owned-job
-        // termination, and disarm watchdog ONLY AFTER confirmed exit (R4-P1-03).
-        if matches!(self.child.try_wait(), Ok(Some(_))) {
-            crate::grpc::cleanup_emulator_discovery_file(self.pid());
-            self.watchdog_stop.store(true, Ordering::SeqCst);
+        // termination, and route ALL confirmed exits through centralized device-loss & cleanup handling (R7-P1-02).
+        if let VmPollState::ConfirmedExited(status) = self.poll_liveness() {
+            let _ = self.finalize_confirmed_exit(Some(status), false, true);
             return;
         }
         #[cfg(windows)]
         let _ = self.job.terminate();
         let _ = self.child.kill();
-        if self.child.wait().is_ok() {
-            crate::grpc::cleanup_emulator_discovery_file(self.pid());
-            self.watchdog_stop.store(true, Ordering::SeqCst);
+        if let Ok(status) = self.child.wait() {
+            self.exited_status = Some(status);
+            let _ = self.finalize_confirmed_exit(Some(status), false, false);
         }
     }
 }
@@ -3784,6 +3846,68 @@ mod tests {
         assert!(!snap.exists());
         assert!(!avd.join(QUICKBOOT_SENTINEL_FILE).exists());
         assert!(!avd.join(QUICKBOOT_FINGERPRINT_FILE).exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn device_loss_invalidates_quickboot_propagates_persistence_failure_and_uncertain_liveness_stays_alive(
+    ) {
+        // R7-P1-01: Uncertain liveness MUST be treated as alive (never triggering cleanup).
+        assert!(VmPollState::Running.should_treat_as_alive());
+        assert!(VmPollState::Uncertain.should_treat_as_alive());
+
+        let tmp = std::env::temp_dir().join(format!("aether-r7-dl-{}", uuid::Uuid::new_v4()));
+        let avd = tmp.join("avd");
+        let snap = avd.join("snapshots").join("default_boot");
+        fs::create_dir_all(&snap).unwrap();
+        fs::write(snap.join("snapshot.pb"), b"fresh-quickboot-bytes").unwrap();
+        let log_path = tmp.join("vm.log");
+        fs::write(&log_path, "E gfxstream: VK_ERROR_DEVICE_LOST on queue 0\n").unwrap();
+
+        // R7-P1-03: Even on clean exit status + graceful_requested=true + fresh snapshot.pb,
+        // a GPU device-loss signature in vm.log MUST invalidate Quickboot eligibility!
+        #[cfg(windows)]
+        let ok_status = std::process::Command::new("cmd")
+            .args(["/C", "exit 0"])
+            .status()
+            .unwrap();
+        #[cfg(not(windows))]
+        let ok_status = std::process::Command::new("true").status().unwrap();
+
+        let outcome = finalize_quickboot_on_stop(
+            &avd,
+            &log_path,
+            Some("v2:expected_fp"),
+            Some("old_digest"),
+            Some(ok_status),
+            true,
+        )
+        .unwrap();
+        assert_eq!(outcome, QuickbootStopOutcome::QuickbootInvalidated);
+        assert!(!avd.join(QUICKBOOT_FINGERPRINT_FILE).exists());
+        assert!(avd.join(QUICKBOOT_SENTINEL_FILE).is_file());
+
+        // R7-P0-02: Coordinator persistence failure MUST propagate Err, never Ok(Some)!
+        let mut reported = false;
+        let err =
+            record_device_loss_with_recorder(true, &log_path, Some(ok_status), false, |sig, _| {
+                Err(format!("simulated coordinator write failure for {sig}"))
+            })
+            .unwrap_err();
+        assert!(err.contains("simulated coordinator write failure"));
+        assert!(!reported);
+
+        // Successful persistence marks reported and returns Ok(Some("VK_ERROR_DEVICE_LOST")).
+        let sig =
+            record_device_loss_with_recorder(true, &log_path, Some(ok_status), false, |sig, _| {
+                assert_eq!(sig, "VK_ERROR_DEVICE_LOST");
+                reported = true;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(sig, Some("VK_ERROR_DEVICE_LOST"));
+        assert!(reported);
 
         let _ = fs::remove_dir_all(&tmp);
     }
