@@ -35,11 +35,28 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub struct DaemonRuntimeAdapter {
     state: Arc<DaemonState>,
     rt_handle: tokio::runtime::Handle,
+    cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl DaemonRuntimeAdapter {
     pub fn new(state: Arc<DaemonState>, rt_handle: tokio::runtime::Handle) -> Self {
-        Self { state, rt_handle }
+        Self {
+            state,
+            rt_handle,
+            cancel_flag: None,
+        }
+    }
+
+    pub fn with_cancel_flag(
+        state: Arc<DaemonState>,
+        rt_handle: tokio::runtime::Handle,
+        cancel_flag: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        Self {
+            state,
+            rt_handle,
+            cancel_flag: Some(cancel_flag),
+        }
     }
 
     fn adb_pair(&self, instance_id: Uuid) -> ContractResult<(PathBuf, String)> {
@@ -190,27 +207,38 @@ impl RuntimeBackend for DaemonRuntimeAdapter {
     }
 }
 
-impl InputProvider for DaemonRuntimeAdapter {
-    fn send_input(&self, instance_id: Uuid, cmd: InputCommand) -> ContractResult<()> {
+impl DaemonRuntimeAdapter {
+    /// Execute an input command assuming the caller ALREADY holds `self.state.input_lock(instance_id)`.
+    /// Holds serialization across BOTH gRPC and ADB fallback (P1-02), re-checks `cancel_flag`
+    /// inside the lock (closing post-release macro injection, P1-01), and never replays a partial
+    /// multi-touch failure as an ADB tap (P1-03).
+    pub(crate) async fn send_input_locked(
+        &self,
+        instance_id: Uuid,
+        cmd: InputCommand,
+    ) -> ContractResult<()> {
+        if !matches!(cmd, InputCommand::ReleaseAll)
+            && self
+                .cancel_flag
+                .as_ref()
+                .is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst))
+        {
+            return Err(ContractError::Internal("macro input cancelled".into()));
+        }
         self.state.reconcile_dead_runtimes();
         if !self.state.runtimes.read().contains_key(&instance_id) {
             return Err(ContractError::InstanceNotFound(instance_id));
         }
 
-        // Primary fast path: persistent loopback gRPC (<5 ms, true 10-slot multi-touch)
-        // Serialized per-instance via `input_lock` so manual touches, gamepad, sync, and macros never interleave.
-        let input_lock = self.state.input_lock(instance_id);
-        let grpc_res: Option<Result<(), String>> = self.rt_handle.block_on(async {
-            let _ig = input_lock.lock().await;
-            if matches!(cmd, InputCommand::ReleaseAll) {
-                self.state.stop_macros_for_instance(instance_id);
-                self.state.gamepad_slots.lock().remove(&instance_id);
-            }
-            let mut grpc = self.state.get_or_connect_grpc(instance_id).await?;
+        if matches!(cmd, InputCommand::ReleaseAll) {
+            self.state.stop_macros_for_instance(instance_id);
+            self.state.gamepad_slots.lock().remove(&instance_id);
+        }
+
+        if let Some(mut grpc) = self.state.get_or_connect_grpc(instance_id).await {
+            let mut partial_batch_sent = false;
             let r: Result<(), String> = match &cmd {
                 InputCommand::TouchBatch { points } => {
-                    // Preserve strict chronological ordering when any pointer_id repeats
-                    // (e.g. Down + Move + Up or Down + Up tap pairs) across ordered gRPC calls.
                     let mut batches: Vec<Vec<GrpcTouch>> = Vec::new();
                     let mut current: Vec<GrpcTouch> = Vec::new();
                     let mut seen: std::collections::HashSet<i32> = std::collections::HashSet::new();
@@ -245,6 +273,10 @@ impl InputProvider for DaemonRuntimeAdapter {
                             batch_res = Err(e.to_string());
                             break;
                         }
+                        partial_batch_sent = true;
+                    }
+                    if batch_res.is_err() && partial_batch_sent {
+                        let _ = grpc.release_all_touches().await;
                     }
                     batch_res
                 }
@@ -263,7 +295,6 @@ impl InputProvider for DaemonRuntimeAdapter {
                         let ev_type = if *down { 0 } else { 1 };
                         grpc.send_key(w3c, ev_type).await.map_err(|e| e.to_string())
                     } else if *down {
-                        // Fall through to ADB for uncommon Android keycodes on keydown
                         Err("fallback-adb".into())
                     } else {
                         Ok(())
@@ -303,22 +334,24 @@ impl InputProvider for DaemonRuntimeAdapter {
                     grpc.release_all_touches().await.map_err(|e| e.to_string())
                 }
             };
-            Some(r)
-        });
 
-        if let Some(res) = grpc_res {
-            if res.is_ok() {
-                return Ok(());
-            }
-            if res.as_ref().err().map(String::as_str) != Some("fallback-adb") {
-                self.rt_handle
-                    .block_on(self.state.drop_grpc_client(instance_id));
+            match r {
+                Ok(()) => return Ok(()),
+                Err(e) if e == "fallback-adb" => {}
+                Err(e) => {
+                    self.state.drop_grpc_client(instance_id).await;
+                    if partial_batch_sent {
+                        return Err(ContractError::Internal(format!(
+                            "partial multi-touch gRPC failure after Down batch (released, not replayed): {e}"
+                        )));
+                    }
+                }
             }
         }
 
-        // Secondary fallback: ADB input
+        // Secondary fallback: ADB input (still inside `input_lock` so releases never interleave, P1-02)
         let (adb_bin, serial) = self.adb_pair(instance_id)?;
-        match cmd {
+        tokio::task::spawn_blocking(move || match cmd {
             InputCommand::TouchBatch { points } => {
                 if let Some(p) = points.iter().find(|p| p.phase != TouchPhase::Up) {
                     let ev = TouchEvent::Down {
@@ -371,7 +404,19 @@ impl InputProvider for DaemonRuntimeAdapter {
             InputCommand::MouseMove { .. }
             | InputCommand::MouseScroll { .. }
             | InputCommand::Tilt(_) => Ok(()),
-        }
+        })
+        .await
+        .map_err(|e| ContractError::Internal(format!("adb input worker join failed: {e}")))?
+    }
+}
+
+impl InputProvider for DaemonRuntimeAdapter {
+    fn send_input(&self, instance_id: Uuid, cmd: InputCommand) -> ContractResult<()> {
+        let input_lock = self.state.input_lock(instance_id);
+        self.rt_handle.block_on(async {
+            let _ig = input_lock.lock().await;
+            self.send_input_locked(instance_id, cmd).await
+        })
     }
 }
 

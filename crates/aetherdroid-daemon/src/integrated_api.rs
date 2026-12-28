@@ -12,9 +12,7 @@ use crate::{verify_principal_instances, write_owner_only_token, AuthPrincipal, D
 use aetherdroid_agent::{AgentScope, AgentTokenGrant};
 use aetherdroid_backend::{aether_os_image_catalog, official_sdk_image_catalog, BackendProbe};
 use aetherdroid_catalog::{inspect_apk_file, ImageCatalogManager};
-use aetherdroid_contracts::{
-    InputCommand, InputProvider, MultiTouchPoint, RuntimeCapabilities, TouchPhase,
-};
+use aetherdroid_contracts::{InputCommand, MultiTouchPoint, RuntimeCapabilities, TouchPhase};
 use aetherdroid_gaming::{
     FollowerTarget, GenreTemplate, KeymapLayout, MacroPlayer, MacroRunConfig, SyncInputBroadcaster,
     VisualMacro,
@@ -493,7 +491,8 @@ pub async fn run_visual_macro_handler(
         skip_sleeps: false,
     };
     let rt_handle = tokio::runtime::Handle::current();
-    let adapter = DaemonRuntimeAdapter::new(state.clone(), rt_handle);
+    let adapter =
+        DaemonRuntimeAdapter::with_cancel_flag(state.clone(), rt_handle, stop_flag.clone());
     let st_cleanup = state.clone();
     let name_cleanup = macro_name.clone();
     let flag_cleanup = stop_flag.clone();
@@ -704,6 +703,11 @@ pub async fn instance_gamepad_handler(
             )
         })?;
 
+    // Acquire per-instance input_lock BEFORE computing/mutating gamepad_slots AND hold across
+    // delivery so releases and concurrent manual touches never interleave or leave stale slots (P1-02).
+    let input_lock = state.input_lock(id);
+    let _input_guard = input_lock.lock().await;
+
     let points = {
         let mut all_slots = state.gamepad_slots.lock();
         let active = all_slots.entry(id).or_default();
@@ -720,22 +724,15 @@ pub async fn instance_gamepad_handler(
 
     let rt_handle = tokio::runtime::Handle::current();
     let adapter = DaemonRuntimeAdapter::new(state.clone(), rt_handle);
-    tokio::task::spawn_blocking(move || {
-        adapter.send_input(id, InputCommand::TouchBatch { points })
-    })
-    .await
-    .map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-    })?
-    .map_err(|e| {
-        (
-            StatusCode::BAD_GATEWAY,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-    })?;
+    adapter
+        .send_input_locked(id, InputCommand::TouchBatch { points })
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
 
     Ok(Json(serde_json::json!({
         "ok": true,

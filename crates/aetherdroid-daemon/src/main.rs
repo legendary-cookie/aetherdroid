@@ -216,9 +216,9 @@ pub(crate) struct DaemonState {
     pub(crate) sys: parking_lot::Mutex<System>,
 }
 
-/// Atomically select an unused even console port strictly inside `5554..=5682` (65 slots max).
-/// Respects optional `AETHERDROID_CONSOLE_PORT_MIN` for isolated parallel daemons and skips
-/// console/ADB/gRPC ports currently bound by other host emulators.
+/// Atomically select an unused even console port inside `5554..=5682` (or the configured
+/// disjoint `AETHERDROID_CONSOLE_PORT_MIN..=AETHERDROID_CONSOLE_PORT_MAX` window for isolated
+/// parallel daemons), checking host TCP availability (P1-04).
 fn allocate_console_port_locked(
     instances: &BTreeMap<Uuid, InstanceConfig>,
 ) -> Result<u16, (StatusCode, Json<serde_json::Value>)> {
@@ -227,30 +227,38 @@ fn allocate_console_port_locked(
         .and_then(|s| s.parse::<u16>().ok())
         .map(|p| {
             let clamped = p.clamp(CONSOLE_PORT_MIN, CONSOLE_PORT_MAX);
-            if clamped % 2 == 0 {
+            if clamped.is_multiple_of(2) {
                 clamped
             } else {
                 clamped.saturating_add(1).min(CONSOLE_PORT_MAX)
             }
         })
         .unwrap_or(CONSOLE_PORT_MIN);
-    allocate_console_port_from(instances, base, true)
+    let max_port = std::env::var("AETHERDROID_CONSOLE_PORT_MAX")
+        .ok()
+        .and_then(|s| s.parse::<u16>().ok())
+        .map(|p| p.clamp(base, CONSOLE_PORT_MAX))
+        .unwrap_or(CONSOLE_PORT_MAX);
+    allocate_console_port_range(instances, base, max_port, true)
 }
 
-fn allocate_console_port_from(
+fn host_console_slot_free(port: u16) -> bool {
+    let grpc_port = 8554 + (port - CONSOLE_PORT_MIN);
+    std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+        && std::net::TcpListener::bind(("127.0.0.1", port + 1)).is_ok()
+        && std::net::TcpListener::bind(("127.0.0.1", grpc_port)).is_ok()
+}
+
+fn allocate_console_port_range(
     instances: &BTreeMap<Uuid, InstanceConfig>,
     start_port: u16,
+    max_port: u16,
     check_host_ports: bool,
 ) -> Result<u16, (StatusCode, Json<serde_json::Value>)> {
     let mut port = start_port;
-    while port <= CONSOLE_PORT_MAX {
+    while port <= max_port {
         let in_registry = instances.values().any(|i| i.network.adb_host_port == port);
-        let host_free = !check_host_ports || {
-            let grpc_port = 8554 + (port - CONSOLE_PORT_MIN);
-            std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
-                && std::net::TcpListener::bind(("127.0.0.1", port + 1)).is_ok()
-                && std::net::TcpListener::bind(("127.0.0.1", grpc_port)).is_ok()
-        };
+        let host_free = !check_host_ports || host_console_slot_free(port);
         if !in_registry && host_free {
             return Ok(port);
         }
@@ -260,7 +268,7 @@ fn allocate_console_port_from(
         StatusCode::CONFLICT,
         Json(serde_json::json!({
             "error": format!(
-                "console port pool exhausted ({start_port}..={CONSOLE_PORT_MAX}); delete an unused instance first"
+                "console port pool exhausted ({start_port}..={max_port}); delete an unused instance first"
             )
         })),
     ))
@@ -1145,6 +1153,18 @@ async fn start_instance(
             ));
         }
     }
+    // Fail closed if another independent host daemon/emulator already bound this console/ADB/gRPC slot (P1-04).
+    if !host_console_slot_free(cfg.network.adb_host_port) {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": format!(
+                    "console/ADB/gRPC port slot {} is already bound on 127.0.0.1 by another process; configure a disjoint AETHERDROID_CONSOLE_PORT_MIN..MAX range",
+                    cfg.network.adb_host_port
+                )
+            })),
+        ));
+    }
 
     let start = Instant::now();
     let probe = BackendProbe::detect();
@@ -1597,6 +1617,7 @@ async fn send_touch(
 
     // 1. Primary path: persistent loopback gRPC `EmulatorController::sendTouch` (<5 ms, true multi-touch!)
     if let Some(mut grpc) = state.get_or_connect_grpc(id).await {
+        let mut partial_batch_sent = false;
         let grpc_res = match &payload {
             TouchInputPayload::Multi { touches } => {
                 let batches = split_grpc_touch_batches(touches);
@@ -1609,6 +1630,10 @@ async fn send_touch(
                         res = Err(e);
                         break;
                     }
+                    partial_batch_sent = true;
+                }
+                if res.is_err() && partial_batch_sent {
+                    let _ = grpc.release_all_touches().await;
                 }
                 res
             }
@@ -1677,10 +1702,20 @@ async fn send_touch(
                 } => grpc.send_swipe(x1, y1, x2, y2, duration_ms).await,
             },
         };
-        if grpc_res.is_ok() {
-            return Ok(Json(serde_json::json!({ "ok": true, "transport": "grpc" })));
+        match grpc_res {
+            Ok(()) => return Ok(Json(serde_json::json!({ "ok": true, "transport": "grpc" }))),
+            Err(e) => {
+                state.drop_grpc_client(id).await;
+                if partial_batch_sent {
+                    return Err((
+                        StatusCode::BAD_GATEWAY,
+                        Json(serde_json::json!({
+                            "error": format!("partial multi-touch gRPC failure after Down batch (released, not replayed): {e}")
+                        })),
+                    ));
+                }
+            }
         }
-        state.drop_grpc_client(id).await;
     }
 
     // 2. Fallback: ADB subprocess when gRPC is unavailable
@@ -2968,6 +3003,8 @@ async fn swipe_instance(
     AxumPath(id): AxumPath<Uuid>,
     Json(req): Json<SwipeReq>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let input_lock = state.input_lock(id);
+    let _input_guard = input_lock.lock().await;
     let dur = req.duration_ms.unwrap_or(180);
     if let Some(mut grpc) = state.get_or_connect_grpc(id).await {
         if grpc
@@ -4123,13 +4160,13 @@ mod tests {
     fn console_port_pool_rejects_exhaustion_after_65_slots() {
         let mut map = BTreeMap::new();
         for idx in 0..65usize {
-            let port =
-                allocate_console_port_from(&map, CONSOLE_PORT_MIN, false).expect("slot available");
+            let port = allocate_console_port_range(&map, CONSOLE_PORT_MIN, CONSOLE_PORT_MAX, false)
+                .expect("slot available");
             assert_eq!(port, CONSOLE_PORT_MIN + (idx as u16) * 2);
             let cfg = InstanceConfig::new(format!("inst-{idx}"), "aetheros-16-gaming", port);
             map.insert(cfg.id, cfg);
         }
-        let err = allocate_console_port_from(&map, CONSOLE_PORT_MIN, false)
+        let err = allocate_console_port_range(&map, CONSOLE_PORT_MIN, CONSOLE_PORT_MAX, false)
             .expect_err("66th slot must be rejected");
         assert_eq!(err.0, StatusCode::CONFLICT);
     }

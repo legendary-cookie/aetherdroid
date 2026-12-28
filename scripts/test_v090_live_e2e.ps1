@@ -48,6 +48,7 @@ $env:AETHERDROID_RUNTIME_ROOT = $RuntimeRoot
 $env:AETHERDROID_OS_IMAGES_DIR = $OsImagesDir
 $env:ANDROID_AVD_HOME = $AvdDir
 $env:AETHERDROID_CONSOLE_PORT_MIN = "$ConsolePortMin"
+$env:AETHERDROID_CONSOLE_PORT_MAX = "$($ConsolePortMin + 20)"
 
 function Invoke-Api {
     param([string]$Method, [string]$Path, [object]$Body = $null, [string]$Token)
@@ -157,6 +158,9 @@ try {
         )
     } $apiToken
     $mtRel = Invoke-Api POST "/api/v1/instances/$instanceId/release-inputs" $null $apiToken
+    if ($mtSeq.transport -ne "grpc" -or -not $mtRel.released) {
+        throw "Multi-touch gRPC assertion failed: transport=$($mtSeq.transport), released=$($mtRel.released)"
+    }
     Write-Host "Multi-touch gRPC (3-slot + same-ptr Down/Up split): transport=$($mtSeq.transport), released=$($mtRel.released)"
 
     $gp1 = Invoke-Api POST "/api/v1/instances/$instanceId/gamepad" @{
@@ -165,6 +169,7 @@ try {
     $gp2 = Invoke-Api POST "/api/v1/instances/$instanceId/gamepad" @{
         sequence = 2; controller_id = 0; buttons = 0; lx = 0; ly = 0; rx = 0; ry = 0; lt = 0; rt = 35; client_ts_ms = 25
     } $apiToken
+    if (-not $gp1.ok -or -not $gp2.ok) { throw "Gamepad assertion failed: gp1=$($gp1.ok), gp2=$($gp2.ok)" }
     Write-Host "Gamepad press+release (slots 6..=9): seq1_ok=$($gp1.ok), seq2_ok=$($gp2.ok)"
 
     $syncRes = Invoke-Api POST "/api/v1/instances/sync/batch" @{
@@ -175,6 +180,7 @@ try {
             @{ pointer_id = 1; x = 640; y = 360; pressure = 0; phase = "up" }
         )}
     } $apiToken
+    if ($syncRes.delivered -ne 1) { throw "Sync TouchBatch assertion failed: delivered=$($syncRes.delivered)" }
     Write-Host "Sync TouchBatch split: delivered=$($syncRes.delivered)"
 
     Invoke-Api POST "/api/v1/visual-macros" @{
@@ -214,7 +220,9 @@ assert blocked, 'emergency stop did not block tap'
 c.reset_emergency_stop()
 print(f'PYTHON_SDK_OK: screen={scr["width"]}x{scr["height"]} transport={scr["transport"]} nodes={len(tree)} apk_ok={res["ok"]}')
 "@
-    uv run python -c $pyCode | ForEach-Object { Write-Host $_ }
+    $pyOut = & uv run python -c $pyCode
+    if ($LASTEXITCODE -ne 0) { throw "Python SDK live E2E failed with exit code $LASTEXITCODE" }
+    $pyOut | ForEach-Object { Write-Host $_ }
 
     Invoke-Api POST "/api/v1/agent/config" @{ enabled = $false } $apiToken | Out-Null
     $revoked = $false
