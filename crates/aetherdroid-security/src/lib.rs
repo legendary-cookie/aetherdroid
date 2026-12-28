@@ -67,45 +67,7 @@ impl ApiAuthToken {
         let mut bytes = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut bytes);
         let token = hex::encode(bytes);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        // Create empty sibling temp file, apply owner-only ACL BEFORE writing secret bytes, then atomically replace.
-        let nonce: [u8; 8] = rand::random();
-        let tmp = path.with_extension(format!("token.{}.tmp", hex::encode(nonce)));
-        {
-            #[cfg(unix)]
-            let mut f = {
-                use std::os::unix::fs::OpenOptionsExt;
-                OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&tmp)?
-            };
-            #[cfg(not(unix))]
-            let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-
-            if let Err(e) = harden_secret_file_permissions(&tmp) {
-                drop(f);
-                let _ = fs::remove_file(&tmp);
-                return Err(e);
-            }
-            if let Err(e) = f
-                .write_all(token.as_bytes())
-                .and_then(|_| f.flush())
-                .and_then(|_| f.sync_all())
-            {
-                drop(f);
-                let _ = fs::remove_file(&tmp);
-                return Err(SecurityError::Io(e));
-            }
-        }
-        if let Err(e) = fs::rename(&tmp, path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(SecurityError::Io(e));
-        }
-        harden_secret_file_permissions(path)?;
+        write_owner_only_secret(path, &token)?;
         Ok(Self { token })
     }
 
@@ -126,6 +88,68 @@ impl ApiAuthToken {
         }
         diff == 0
     }
+}
+
+/// Atomically write a secret file (`api.token`, `tls/server.key.hex`, etc.) with fail-closed
+/// owner-only ACLs applied BEFORE writing secret bytes and symlink/reparse rejection (DEF-SEC-007).
+pub fn write_owner_only_secret(path: &Path, secret: &str) -> Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        #[cfg(windows)]
+        let is_reparse = {
+            use std::os::windows::fs::MetadataExt;
+            (meta.file_attributes() & 0x0400) != 0
+        };
+        #[cfg(not(windows))]
+        let is_reparse = false;
+        if meta.file_type().is_symlink() || is_reparse || !meta.is_file() {
+            return Err(SecurityError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to write secret to symlink or non-regular file {}",
+                    path.display()
+                ),
+            )));
+        }
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let nonce: [u8; 8] = rand::random();
+    let tmp = path.with_extension(format!("secret.{}.tmp", hex::encode(nonce)));
+    {
+        #[cfg(unix)]
+        let mut f = {
+            use std::os::unix::fs::OpenOptionsExt;
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)?
+        };
+        #[cfg(not(unix))]
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+
+        if let Err(e) = harden_secret_file_permissions(&tmp) {
+            drop(f);
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = f
+            .write_all(secret.as_bytes())
+            .and_then(|_| f.flush())
+            .and_then(|_| f.sync_all())
+        {
+            drop(f);
+            let _ = fs::remove_file(&tmp);
+            return Err(SecurityError::Io(e));
+        }
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(SecurityError::Io(e));
+    }
+    harden_secret_file_permissions(path)?;
+    Ok(())
 }
 
 /// Enforce that management APIs and ADB bind strictly to loopback unless explicitly overridden.

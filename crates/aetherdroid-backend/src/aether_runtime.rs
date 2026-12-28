@@ -1899,8 +1899,25 @@ impl RunningAetherInstance {
             "landscape"
         };
         let vm_heap = match cfg.mode {
-            OperatingMode::Eco | OperatingMode::Afk | OperatingMode::MultiInstance => 256,
+            OperatingMode::Afk => 192,
+            OperatingMode::Eco | OperatingMode::MultiInstance => 256,
+            OperatingMode::Balanced | OperatingMode::Custom => 384,
+            OperatingMode::Performance => 512,
+        };
+        let sdcard_mb = match cfg.mode {
+            OperatingMode::Afk => 128,
+            OperatingMode::Eco | OperatingMode::MultiInstance => 256,
             _ => 512,
+        };
+        let camera_val = if cfg.camera_passthrough {
+            "emulated"
+        } else {
+            "none"
+        };
+        let audio_in = if cfg.microphone_passthrough {
+            "yes"
+        } else {
+            "no"
         };
         let size_str = format!("{}x{}", cfg.display.width, cfg.display.height);
 
@@ -1914,11 +1931,11 @@ impl RunningAetherInstance {
              fastboot.forceColdBoot={force_cold}\n\
              fastboot.forceFastBoot={force_fast}\n\
              hw.accelerometer=yes\n\
-             hw.audioInput=yes\n\
+             hw.audioInput={audio_in}\n\
              hw.audioOutput={audio}\n\
              hw.battery=yes\n\
-             hw.camera.back=emulated\n\
-             hw.camera.front=emulated\n\
+             hw.camera.back={camera_val}\n\
+             hw.camera.front={camera_val}\n\
              hw.cpu.arch=x86_64\n\
              hw.cpu.ncore={vcpus}\n\
              hw.dPad=no\n\
@@ -1940,7 +1957,7 @@ impl RunningAetherInstance {
              image.sysdir.1={sysdir}\n\
              runtime.network.latency=none\n\
              runtime.network.speed=full\n\
-             sdcard.size=512M\n\
+             sdcard.size={sdcard_mb}M\n\
              showDeviceFrame=no\n\
              skin.dynamic=no\n\
              skin.name={size_str}\n\

@@ -13,13 +13,14 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 pub fn load_horizon_preview_image() -> Option<ColorImage> {
-    let candidates = [
-        std::path::PathBuf::from(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../assets/brand/aether_home_wallpaper.png"
-        )),
-        std::path::PathBuf::from("assets/brand/aether_home_wallpaper.png"),
-    ];
+    let mut candidates = vec![std::path::PathBuf::from(
+        "assets/brand/aether_home_wallpaper.png",
+    )];
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1).take(4) {
+            candidates.push(ancestor.join("assets/brand/aether_home_wallpaper.png"));
+        }
+    }
     let path = candidates.into_iter().find(|p| p.exists())?;
     let bytes = std::fs::read(path).ok()?;
     let img = image::load_from_memory(&bytes).ok()?;

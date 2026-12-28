@@ -373,13 +373,122 @@ impl InstanceConfig {
     }
 }
 
+/// Concrete, independently measurable operating profile targets (Gaming / Balanced / Eco / AFK).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OperatingProfileSpec {
+    pub id: &'static str,
+    pub mode: OperatingMode,
+    pub label: &'static str,
+    pub vcpus: u32,
+    pub ram_mb: u32,
+    pub width: u32,
+    pub height: u32,
+    pub dpi: u32,
+    pub fps_limit: u32,
+    pub background_fps_limit: u32,
+    pub audio_enabled: bool,
+    pub headless: bool,
+    pub vm_heap_mb: u32,
+    pub sdcard_mb: u32,
+    pub estimated_host_runtime_overhead_mb: u32,
+    pub estimated_host_private_commit_mb: u32,
+    pub notes: &'static str,
+}
+
+impl OperatingProfileSpec {
+    pub fn catalog() -> Vec<Self> {
+        vec![
+            Self {
+                id: "gaming",
+                mode: OperatingMode::Performance,
+                label: "Gaming",
+                vcpus: 4,
+                ram_mb: 4096,
+                width: 1920,
+                height: 1080,
+                dpi: 320,
+                fps_limit: 120,
+                background_fps_limit: 60,
+                audio_enabled: true,
+                headless: false,
+                vm_heap_mb: 512,
+                sdcard_mb: 512,
+                estimated_host_runtime_overhead_mb: 1150,
+                estimated_host_private_commit_mb: 5246,
+                notes: "Full 1080p60-120 hardware GPU gaming on P-cores with audio enabled.",
+            },
+            Self {
+                id: "balanced",
+                mode: OperatingMode::Balanced,
+                label: "Balanced",
+                vcpus: 4,
+                ram_mb: 3072,
+                width: 1280,
+                height: 720,
+                dpi: 240,
+                fps_limit: 60,
+                background_fps_limit: 15,
+                audio_enabled: true,
+                headless: false,
+                vm_heap_mb: 384,
+                sdcard_mb: 512,
+                estimated_host_runtime_overhead_mb: 1050,
+                estimated_host_private_commit_mb: 4122,
+                notes: "Everyday Android gaming & general apps at 720p60 with balanced commit footprint.",
+            },
+            Self {
+                id: "eco",
+                mode: OperatingMode::Eco,
+                label: "Eco",
+                vcpus: 2,
+                ram_mb: 2048,
+                width: 1280,
+                height: 720,
+                dpi: 240,
+                fps_limit: 30,
+                background_fps_limit: 5,
+                audio_enabled: true,
+                headless: false,
+                vm_heap_mb: 256,
+                sdcard_mb: 256,
+                estimated_host_runtime_overhead_mb: 900,
+                estimated_host_private_commit_mb: 2948,
+                notes: "Lower-power 720p30 on E-cores with reduced VM heap and sdcard footprint.",
+            },
+            Self {
+                id: "afk",
+                mode: OperatingMode::Afk,
+                label: "AFK",
+                vcpus: 2,
+                ram_mb: 1536,
+                width: 960,
+                height: 540,
+                dpi: 180,
+                fps_limit: 15,
+                background_fps_limit: 5,
+                audio_enabled: false,
+                headless: true,
+                vm_heap_mb: 192,
+                sdcard_mb: 128,
+                estimated_host_runtime_overhead_mb: 750,
+                estimated_host_private_commit_mb: 2286,
+                notes: "Headless multi-instance AFK with right-sized SHM, disabled audio/camera/Quickboot staging, and E-core pinning.",
+            },
+        ]
+    }
+}
+
 /// Live runtime telemetry for a running instance.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct InstanceMetrics {
     pub pid: Option<u32>,
     pub state: InstanceState,
     pub cpu_percent: f32,
+    /// Host OS Resident Working Set (MB). Trimmed by EmptyWorkingSet; NOT equivalent to Private Commit.
     pub ram_rss_mb: f64,
+    /// Host OS Private Committed Memory (`PROCESS_MEMORY_COUNTERS_EX.PrivateUsage`, MB) — true commit charge.
+    #[serde(default)]
+    pub private_commit_mb: f64,
     pub disk_overlay_mb: f64,
     pub current_fps: f32,
     pub frame_time_ms_p99: f32,

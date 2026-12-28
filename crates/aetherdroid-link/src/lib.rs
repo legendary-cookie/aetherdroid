@@ -387,6 +387,8 @@ impl AetherLinkService {
 
     /// Enforce post-authentication per-device sliding-window rate limiting and bounded TTL
     /// replay-nonce tracking (used by both `authorize()` and daemon HTTP `auth_middleware`, DEF-SEC-003).
+    /// High-frequency interactive input routes receive a higher burst budget (`6000 rpm`), while
+    /// `/release-inputs` is never rate-limited so key/touch releases cannot be dropped into stuck states.
     pub fn check_http_rate_and_nonce(
         &self,
         device_id: Uuid,
@@ -398,15 +400,29 @@ impl AetherLinkService {
             return Err(LinkError::Disabled);
         }
         let now = Utc::now();
-        // 1. Sliding-window per-device rate limit (60s window)
-        {
+        // 1. Sliding-window per-device rate limit (60s window), exempting essential input releases.
+        let is_essential_release =
+            action.ends_with("/release-inputs") || action.ends_with("/sync/release-all");
+        let is_interactive_input = action.ends_with("/touch")
+            || action.ends_with("/swipe")
+            || action.ends_with("/key")
+            || action.ends_with("/mouse")
+            || action.ends_with("/gamepad")
+            || action.ends_with("/desktop/click")
+            || action.ends_with("/desktop/input");
+        if !is_essential_release {
+            let limit = if is_interactive_input {
+                (cfg.max_requests_per_min as usize).max(6_000)
+            } else {
+                cfg.max_requests_per_min as usize
+            };
             let cutoff = now - Duration::seconds(60);
             let mut windows = self.rate_windows.write();
             let q = windows.entry(device_id).or_default();
             while q.front().is_some_and(|t| *t < cutoff) {
                 q.pop_front();
             }
-            if q.len() >= cfg.max_requests_per_min as usize {
+            if q.len() >= limit {
                 self.log(Some(device_id), action, false, "rate limit exceeded");
                 return Err(LinkError::RateLimited);
             }
