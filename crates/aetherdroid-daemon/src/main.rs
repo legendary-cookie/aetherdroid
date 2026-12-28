@@ -968,6 +968,20 @@ async fn auth_middleware(
     };
 
     // Enforce centralized RBAC, per-instance isolation, rate limit, and optional replay-nonce check for paired AetherLink devices (P0-01 / DEF-SEC-003)
+    if path == "/api/v1/link/desktop/stream.audio"
+        && !can_access_desktop_audio(&principal, &state.link.config())
+    {
+        let reason =
+            "host desktop audio requires global desktop authorization and Admin/Controller role";
+        state
+            .audit
+            .record("aetherlink", "rbac_deny", &path, false, reason);
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": reason })),
+        )
+            .into_response();
+    }
     if let AuthPrincipal::LinkDevice(ref dev) = principal {
         if let Err((status, reason)) = check_link_device_http_auth(dev, &method, &path) {
             state.audit.record(
@@ -4586,15 +4600,24 @@ async fn desktop_stream_h264(
     }
 }
 
+fn matches_runtime_binding(
+    actual: Option<(u64, u32)>,
+    expected_generation: u64,
+    expected_pid: u32,
+) -> bool {
+    actual == Some((expected_generation, expected_pid))
+}
+
 fn is_runtime_bound_to_generation_and_pid(
     runtimes: &BTreeMap<Uuid, LiveRuntime>,
     id: Uuid,
     expected_generation: u64,
     expected_pid: u32,
 ) -> bool {
-    runtimes
+    let actual = runtimes
         .get(&id)
-        .is_some_and(|r| r.generation == expected_generation && r.pid() == Some(expected_pid))
+        .and_then(|r| r.pid().map(|pid| (r.generation, pid)));
+    matches_runtime_binding(actual, expected_generation, expected_pid)
 }
 
 fn can_access_desktop_audio(principal: &AuthPrincipal, cfg: &LinkConfig) -> bool {
@@ -6499,6 +6522,12 @@ mod tests {
 
     #[test]
     fn instance_audio_binding_rejects_replaced_runtime_generation() {
+        // R2-P2-04: Prove positive match succeeds and generation OR PID replacement fails closed.
+        assert!(matches_runtime_binding(Some((1, 1234)), 1, 1234));
+        assert!(!matches_runtime_binding(Some((2, 1234)), 1, 1234));
+        assert!(!matches_runtime_binding(Some((1, 5678)), 1, 1234));
+        assert!(!matches_runtime_binding(None, 1, 1234));
+
         let id = Uuid::new_v4();
         let mut runtimes = BTreeMap::new();
         runtimes.insert(

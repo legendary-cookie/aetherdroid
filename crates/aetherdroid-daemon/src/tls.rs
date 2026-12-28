@@ -124,6 +124,23 @@ fn reject_symlink_or_reparse(path: &Path, expect_dir: bool) -> Result<()> {
     Ok(())
 }
 
+fn harden_tls_directory_permissions(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // R2-P1-01: Directories on Unix MUST keep owner execute bit (0o700) so non-root
+        // processes can traverse and create/reload cert & key files inside `tls_dir`.
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("set 0700 permissions on TLS directory {}", dir.display()))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        aetherdroid_security::harden_secret_file_permissions(dir)
+            .map_err(|e| anyhow::anyhow!("harden TLS directory ACL: {e}"))
+    }
+}
+
 impl TlsIdentity {
     /// Load persisted DER cert/key from `tls_dir`, or generate a new ECDSA P-256 identity.
     pub fn load_or_create(tls_dir: &Path) -> Result<Self> {
@@ -131,10 +148,9 @@ impl TlsIdentity {
         fs::create_dir_all(tls_dir)
             .with_context(|| format!("create TLS directory {}", tls_dir.display()))?;
         reject_symlink_or_reparse(tls_dir, true)?;
-        // P2-01: Harden the parent TLS directory before creating or loading key files so
-        // newly created temp files never inherit permissive directory ACLs.
-        aetherdroid_security::harden_secret_file_permissions(tls_dir)
-            .map_err(|e| anyhow::anyhow!("harden TLS directory ACL: {e}"))?;
+        // P2-01 / R2-P1-01: Harden the parent TLS directory (0700 on Unix, owner-only ACL on Windows)
+        // before creating or loading key files so temp files never inherit permissive ACLs.
+        harden_tls_directory_permissions(tls_dir)?;
 
         let cert_path = tls_dir.join("server.cert.der");
         let key_path = tls_dir.join("server.key.hex");

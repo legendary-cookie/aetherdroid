@@ -44,6 +44,23 @@ const MAX_AUDIO_SESSIONS_TOTAL: usize = 4;
 static STREAM_CLOCK_EPOCH: OnceLock<Instant> = OnceLock::new();
 static ACTIVE_AUDIO_SESSIONS: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
 
+/// Re-anchor sample-progressed audio PTS when drifted >100 ms from host wall clock while
+/// strictly preserving a monotonic lower bound so emitted timestamps NEVER regress (R2-P1-02).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn reanchor_audio_pts(
+    next_frame_pts_us: u64,
+    wall_us: u64,
+    queued_frames: u64,
+    frame_period_us: u64,
+) -> u64 {
+    if wall_us.abs_diff(next_frame_pts_us) > 100_000 {
+        let candidate = wall_us.saturating_sub(queued_frames.saturating_mul(frame_period_us));
+        candidate.max(next_frame_pts_us)
+    } else {
+        next_frame_pts_us
+    }
+}
+
 /// Shared monotonic host clock in microseconds used to correlate video and audio streams.
 /// Offset by +1_000_000 us so valid stream timestamps are always strictly non-zero (0 = unavailable).
 pub fn stream_clock_us() -> u64 {
@@ -658,13 +675,12 @@ fn pump_wasapi_client(
                 packet_len = capture.GetNextPacketSize().unwrap_or(0);
             }
 
-            // Re-anchor sample-progressed PTS only if drifted >100 ms from host clock
-            // so burst-drained frames advance cleanly by exactly +20,000 us per frame.
+            // R2-P1-02: Re-anchor sample-progressed PTS only if drifted >100 ms from host clock
+            // while preserving a strict monotonic lower bound so PTS never regresses.
             let wall_us = stream_clock_us();
-            if wall_us.abs_diff(next_frame_pts_us) > 100_000 {
-                let queued_frames = (pending_pcm.len() / AUDIO_FRAME_BYTES) as u64;
-                next_frame_pts_us = wall_us.saturating_sub(queued_frames * frame_period_us);
-            }
+            let queued_frames = (pending_pcm.len() / AUDIO_FRAME_BYTES) as u64;
+            next_frame_pts_us =
+                reanchor_audio_pts(next_frame_pts_us, wall_us, queued_frames, frame_period_us);
 
             while pending_pcm.len() >= AUDIO_FRAME_BYTES {
                 let chunk: Vec<u8> = pending_pcm.drain(..AUDIO_FRAME_BYTES).collect();
@@ -753,6 +769,31 @@ mod tests {
         assert_eq!(
             AudioSessionGuard::acquire(&key).err(),
             Some(AudioStartError::TooManySessions)
+        );
+    }
+
+    #[test]
+    fn reanchor_audio_pts_is_strictly_monotonic_across_bursts_and_drift() {
+        let period = AUDIO_FRAME_MS as u64 * 1000;
+        // Exact R2-P1-02 regression: wall=2_130_000, next=2_020_000, 8 queued frames -> must NOT regress to 1_970_000!
+        assert_eq!(
+            reanchor_audio_pts(2_020_000, 2_130_000, 8, period),
+            2_020_000
+        );
+        // Large forward jump after stall/silence -> advances cleanly without regressing
+        assert_eq!(
+            reanchor_audio_pts(2_020_000, 2_500_000, 2, period),
+            2_460_000
+        );
+        // Negative wall drift (wall behind next) -> preserves monotonic lower bound
+        assert_eq!(
+            reanchor_audio_pts(2_500_000, 2_300_000, 1, period),
+            2_500_000
+        );
+        // Small drift within 100 ms window -> untouched sample-progressed cadence
+        assert_eq!(
+            reanchor_audio_pts(2_020_000, 2_070_000, 3, period),
+            2_020_000
         );
     }
 }

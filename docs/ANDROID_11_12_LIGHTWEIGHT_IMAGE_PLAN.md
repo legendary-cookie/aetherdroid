@@ -19,7 +19,7 @@ This plan extends Agent 1's existing `legendary-cookie/aether-os` product layout
 
 | Dimension | Target 1: **AetherOS 12L Lightweight** (Priority 1 — Best Balance) | Target 2: **AetherOS 11 Legacy ARM32 / AFK** (Priority 2 — Legacy 32-bit) | Reference: **AetherOS 16** (Current Flagship) |
 | :--- | :--- | :--- | :--- |
-| **Proposed Catalog ID** | `aetheros-12l-tablet` *(proposed Phase 1; existing catalog has `sdk-12l-play-x86_64` Google SDK entry)* | `aetheros-11-legacy-afk` *(proposed Phase 1; existing catalog has `sdk-11-play-legacy-arm32` Google SDK entry)* | `aetheros-16-gaming` *(live in catalog)* |
+| **Proposed Catalog ID** | `aetheros-12l-tablet` *(proposed Phase 1; existing catalog has `sdk-12l-play-tablet` Google SDK entry)* | `aetheros-11-legacy-afk` *(proposed Phase 1; existing catalog has `sdk-11-play-legacy-arm32` Google SDK entry)* | `aetheros-16-gaming` *(live in catalog)* |
 | **Android Version / API** | Android 12L (Sv2) / **API 32** | Android 11 (R) / **API 30** | Android 16 (Baklava) / **API 36** |
 | **Pinned AOSP Tag** | `android-12.1.0_r27` (Apache 2.0 / GPLv2) | `android-11.0.0_r48` (Apache 2.0 / GPLv2) | `android-16.0.0_*` (Agent 1 `aether-os-manifest`) |
 | **Guest Kernel Branch** | `common-android12-5.10` GKI (`5.10-s`) + `goldfish_pipe` WHPX doorbell backport | `common-android11-5.4` GKI (`5.4-r`) + `goldfish_pipe` v1 | `6.12.38-android16-aetheros` (`Kemu-kernel` `3f901503`) |
@@ -57,7 +57,7 @@ Inside `aether-os/products/aether_12l_light_x86_64.mk` and `aether-os/products/a
 
 | Phase | Owner | Deliverable | Exit Gate |
 | :--- | :--- | :--- | :--- |
-| **Phase 0 (Complete)** | Agent 2 | Existing Google SDK compatibility manifests (`sdk-11-play-legacy-arm32`, `sdk-12l-play-x86_64`) in `aetherdroid-catalog`, `abi-audit` CLI/API, SHA-256 offline import + refcount-safe removal, honest availability labels | Verified by Rust unit tests + zero-VM daemon smoke test |
+| **Phase 0 (Complete)** | Agent 2 | Existing Google SDK compatibility manifests (`sdk-11-play-legacy-arm32`, `sdk-12l-play-tablet`) in `aetherdroid-catalog`, `abi-audit` CLI/API, SHA-256 offline import + refcount-safe removal, honest availability labels | Verified by Rust unit tests + zero-VM daemon smoke test |
 | **Phase 1 (Next, needs Agent 1 sign-off)** | Agent 1 + Agent 2 | Register proposed `aetheros-12l-tablet` / `aetheros-11-legacy-afk` (`SourceBuildRequired`) manifests in `aetherdroid-catalog`, add `aether_12l_light_x86_64.mk` + `manifest-12l.xml` + `5.10` kernel config/provenance script in `aether-os` / `aether-os-manifest` | Clean `lunch aether_12l_light-userdebug` dry-run & kernel provenance manifest review |
 | **Phase 2 (Scheduled idle build window)** | Agent 1 + Agent 2 | Single-host WSL/Linux clean-checkout build of `aetheros-12l-tablet` (`KERNEL_SHA256SUMS.txt` + `KERNEL_PROVENANCE.json` + AVB `vbmeta`) | `SafeSoftwareQa` boot to `sys.boot_completed=1`, `getenforce=Enforcing`, idle RSS `<= 1.8 GB`, `aether-agent` + `AetherLink` H.264/audio smoke pass |
 | **Phase 3 (Legacy track)** | Agent 1 + Agent 2 | `aether_11_light_x86_64.mk` + `5.4` kernel provenance + runtime flag compatibility check (`-feature -VulkanSnapshots` where needed) | `SafeSoftwareQa` boot + ABI audit verification on open-source `armeabi-v7a` / `x86` / `x86_64` test APKs |
