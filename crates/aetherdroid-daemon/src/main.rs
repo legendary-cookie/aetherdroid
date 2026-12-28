@@ -4,9 +4,11 @@
 //! CoW storage, resource governor, AFK watchdogs, AetherLink remote companion host,
 //! and exposes a token-authenticated `127.0.0.1` REST API + desktop management UI.
 
+mod audio;
 mod integrated_api;
 mod runtime_adapter;
 mod stream;
+mod tls;
 
 use aetherdroid_automation::{
     verify_plugin_sandbox, MacroScript, PluginManifest, PluginPermission,
@@ -78,6 +80,10 @@ struct Args {
     /// Allow non-loopback bind (explicit security opt-in).
     #[arg(long, default_value_t = false)]
     allow_remote: bool,
+    /// Optional HTTPS TLS port with built-in self-signed ECDSA P-256 cert + SHA-256 pinning (DEF-LINK-002).
+    /// When omitted and `--allow-remote` is set, defaults automatically to `port + 1`.
+    #[arg(long)]
+    tls_port: Option<u16>,
     /// Enable optional Aether Agent subsystem (`/agent/v1/*`, disabled by default).
     #[arg(long, default_value_t = false)]
     enable_agent: bool,
@@ -215,6 +221,8 @@ pub(crate) struct DaemonState {
     >,
     plugins: RwLock<Vec<PluginManifest>>,
     pub(crate) sys: parking_lot::Mutex<System>,
+    tls_port: Option<u16>,
+    tls_fingerprint_sha256: Option<String>,
 }
 
 /// Atomically select an unused even console port inside `5554..=5682` (or the configured
@@ -796,13 +804,16 @@ async fn auth_middleware(
     next.run(req).await
 }
 
-async fn health_handler() -> Json<serde_json::Value> {
+async fn health_handler(State(state): State<Arc<DaemonState>>) -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "status": "ok",
         "service": "aetherdroidd",
         "version": env!("CARGO_PKG_VERSION"),
         "telemetry": false,
         "ads": false,
+        "tls_port": state.tls_port,
+        "tls_fingerprint_sha256": state.tls_fingerprint_sha256,
+        "audio_streaming": true,
     }))
 }
 
@@ -2318,8 +2329,16 @@ async fn save_macro(
 
 // --- AetherLink Remote Companion Handlers ---
 
-async fn link_get_config(State(state): State<Arc<DaemonState>>) -> Json<LinkConfig> {
-    Json(state.link.config())
+async fn link_get_config(State(state): State<Arc<DaemonState>>) -> Json<serde_json::Value> {
+    let mut val = serde_json::to_value(state.link.config()).unwrap();
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("tls_port".into(), serde_json::json!(state.tls_port));
+        obj.insert(
+            "tls_fingerprint_sha256".into(),
+            serde_json::json!(state.tls_fingerprint_sha256),
+        );
+    }
+    Json(val)
 }
 
 async fn link_set_config(
@@ -2359,7 +2378,15 @@ async fn link_start_pair(
                 Json(serde_json::json!({ "error": e.to_string() })),
             )
         })?;
-    Ok(Json(serde_json::to_value(pending).unwrap()))
+    let mut val = serde_json::to_value(pending).unwrap();
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("tls_port".into(), serde_json::json!(state.tls_port));
+        obj.insert(
+            "tls_fingerprint_sha256".into(),
+            serde_json::json!(state.tls_fingerprint_sha256),
+        );
+    }
+    Ok(Json(val))
 }
 
 async fn link_complete_pair(
@@ -3405,17 +3432,22 @@ async fn stream_instance_h264(
             .await
             {
                 Ok(Some(res)) => {
+                    let clock = audio::stream_clock_us().to_string();
                     return (
                         [
-                            (header::CONTENT_TYPE, "video/h264"),
-                            (header::CACHE_CONTROL, "no-store"),
+                            (header::CONTENT_TYPE, "video/h264".to_string()),
+                            (header::CACHE_CONTROL, "no-store".to_string()),
                             (
                                 header::HeaderName::from_static("x-aether-stream-transport"),
-                                res.transport,
+                                res.transport.to_string(),
                             ),
                             (
                                 header::HeaderName::from_static("x-aether-stream-encoder"),
-                                res.encoder,
+                                res.encoder.to_string(),
+                            ),
+                            (
+                                header::HeaderName::from_static("x-aether-stream-clock-us"),
+                                clock,
                             ),
                         ],
                         res.body,
@@ -3682,22 +3714,29 @@ async fn desktop_stream_h264(
         }
     });
     match stream::stream_desktop_h264(w, h, fps, mbps, ox, oy, src_sz, is_still_authorized).await {
-        Ok(Some(res)) => (
-            [
-                (header::CONTENT_TYPE, "video/h264"),
-                (header::CACHE_CONTROL, "no-store"),
-                (
-                    header::HeaderName::from_static("x-aether-stream-transport"),
-                    res.transport,
-                ),
-                (
-                    header::HeaderName::from_static("x-aether-stream-encoder"),
-                    res.encoder,
-                ),
-            ],
-            res.body,
-        )
-            .into_response(),
+        Ok(Some(res)) => {
+            let clock = audio::stream_clock_us().to_string();
+            (
+                [
+                    (header::CONTENT_TYPE, "video/h264".to_string()),
+                    (header::CACHE_CONTROL, "no-store".to_string()),
+                    (
+                        header::HeaderName::from_static("x-aether-stream-transport"),
+                        res.transport.to_string(),
+                    ),
+                    (
+                        header::HeaderName::from_static("x-aether-stream-encoder"),
+                        res.encoder.to_string(),
+                    ),
+                    (
+                        header::HeaderName::from_static("x-aether-stream-clock-us"),
+                        clock,
+                    ),
+                ],
+                res.body,
+            )
+                .into_response()
+        }
         Err(stream::StreamStartError::TooManySessions) => (
             StatusCode::TOO_MANY_REQUESTS,
             Json(serde_json::json!({
@@ -3708,6 +3747,179 @@ async fn desktop_stream_h264(
         Ok(None) => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "FFmpeg H.264 encoder unavailable on host" })),
+        )
+            .into_response(),
+    }
+}
+
+async fn stream_instance_audio(
+    State(state): State<Arc<DaemonState>>,
+    Extension(sess_tok): Extension<AuthSessionToken>,
+    AxumPath(id): AxumPath<Uuid>,
+) -> Response {
+    state.reconcile_dead_runtimes();
+    let Some(vm_pid) = state.runtimes.read().get(&id).and_then(|r| r.pid()) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "instance not running" })),
+        )
+            .into_response();
+    };
+    let st_chk = state.clone();
+    let tok_chk = sess_tok.0;
+    let is_still_authorized: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+        if !st_chk.runtimes.read().contains_key(&id) {
+            return false;
+        }
+        match &tok_chk {
+            None => true,
+            Some(t) => {
+                if !st_chk.link.config().enabled {
+                    return false;
+                }
+                match st_chk.link.verify_session_token(t) {
+                    Some(dev) => {
+                        (dev.role == LinkRole::Admin && dev.allowed_instances.is_empty())
+                            || dev.allowed_instances.contains(&id)
+                    }
+                    None => false,
+                }
+            }
+        }
+    });
+
+    match audio::start_audio_stream(
+        format!("audio-inst:{id}"),
+        audio::AudioCaptureTarget::GuestProcess(vm_pid),
+        is_still_authorized,
+    ) {
+        Ok(res) => (
+            [
+                (
+                    header::CONTENT_TYPE,
+                    "application/vnd.aetherdroid.audio-pcm".to_string(),
+                ),
+                (header::CACHE_CONTROL, "no-store".to_string()),
+                (
+                    header::HeaderName::from_static("x-aether-audio-format"),
+                    "pcm_s16le".to_string(),
+                ),
+                (
+                    header::HeaderName::from_static("x-aether-audio-sample-rate"),
+                    audio::AUDIO_SAMPLE_RATE.to_string(),
+                ),
+                (
+                    header::HeaderName::from_static("x-aether-audio-channels"),
+                    audio::AUDIO_CHANNELS.to_string(),
+                ),
+                (
+                    header::HeaderName::from_static("x-aether-audio-frame-ms"),
+                    audio::AUDIO_FRAME_MS.to_string(),
+                ),
+                (
+                    header::HeaderName::from_static("x-aether-audio-source"),
+                    res.source_label.to_string(),
+                ),
+                (
+                    header::HeaderName::from_static("x-aether-stream-clock-us"),
+                    res.clock_us.to_string(),
+                ),
+            ],
+            res.body,
+        )
+            .into_response(),
+        Err(audio::AudioStartError::TooManySessions) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({
+                "error": "Concurrent audio streaming session limit exceeded"
+            })),
+        )
+            .into_response(),
+    }
+}
+
+async fn desktop_stream_audio(
+    State(state): State<Arc<DaemonState>>,
+    Extension(sess_tok): Extension<AuthSessionToken>,
+) -> Response {
+    let cfg = state.link.config();
+    if !cfg.enabled || !cfg.full_desktop_mode_authorized {
+        state.audit.record(
+            "aetherlink",
+            "desktop_stream_audio",
+            "host",
+            false,
+            "full desktop mode not explicitly authorized",
+        );
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "Full Desktop Mode is disabled by default and must be explicitly authorized"
+            })),
+        )
+            .into_response();
+    }
+    let st_chk = state.clone();
+    let tok_chk = sess_tok.0;
+    let is_still_authorized: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+        let c = st_chk.link.config();
+        if !c.enabled || !c.full_desktop_mode_authorized {
+            return false;
+        }
+        match &tok_chk {
+            None => true,
+            Some(t) => st_chk
+                .link
+                .verify_session_token(t)
+                .is_some_and(|dev| dev.desktop_authorized),
+        }
+    });
+
+    match audio::start_audio_stream(
+        "audio-desktop".to_string(),
+        audio::AudioCaptureTarget::Desktop,
+        is_still_authorized,
+    ) {
+        Ok(res) => (
+            [
+                (
+                    header::CONTENT_TYPE,
+                    "application/vnd.aetherdroid.audio-pcm".to_string(),
+                ),
+                (header::CACHE_CONTROL, "no-store".to_string()),
+                (
+                    header::HeaderName::from_static("x-aether-audio-format"),
+                    "pcm_s16le".to_string(),
+                ),
+                (
+                    header::HeaderName::from_static("x-aether-audio-sample-rate"),
+                    audio::AUDIO_SAMPLE_RATE.to_string(),
+                ),
+                (
+                    header::HeaderName::from_static("x-aether-audio-channels"),
+                    audio::AUDIO_CHANNELS.to_string(),
+                ),
+                (
+                    header::HeaderName::from_static("x-aether-audio-frame-ms"),
+                    audio::AUDIO_FRAME_MS.to_string(),
+                ),
+                (
+                    header::HeaderName::from_static("x-aether-audio-source"),
+                    res.source_label.to_string(),
+                ),
+                (
+                    header::HeaderName::from_static("x-aether-stream-clock-us"),
+                    res.clock_us.to_string(),
+                ),
+            ],
+            res.body,
+        )
+            .into_response(),
+        Err(audio::AudioStartError::TooManySessions) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({
+                "error": "Concurrent desktop audio streaming session limit exceeded"
+            })),
         )
             .into_response(),
     }
@@ -4042,6 +4254,18 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    let effective_tls_port = match args.tls_port {
+        Some(0) => None,
+        Some(p) => Some(p),
+        None if args.allow_remote => args.port.checked_add(1),
+        None => None,
+    };
+    let tls_identity = if effective_tls_port.is_some() {
+        Some(tls::TlsIdentity::load_or_create(&data_dir.join("tls"))?)
+    } else {
+        None
+    };
+
     let catalog = integrated_api::init_catalog(&data_dir)?;
     let state = Arc::new(DaemonState {
         config: RwLock::new(cfg),
@@ -4064,6 +4288,10 @@ async fn main() -> anyhow::Result<()> {
         agent_coordinator: RwLock::new(None),
         plugins: RwLock::new(Vec::new()),
         sys: parking_lot::Mutex::new(System::new()),
+        tls_port: effective_tls_port,
+        tls_fingerprint_sha256: tls_identity
+            .as_ref()
+            .map(|id| id.fingerprint_sha256.clone()),
     });
 
     // Initialize opt-in Aether Agent coordinator (strictly disabled by default unless `--enable-agent`).
@@ -4205,6 +4433,10 @@ async fn main() -> anyhow::Result<()> {
             "/api/v1/instances/{id}/stream.h264",
             get(stream_instance_h264),
         )
+        .route(
+            "/api/v1/instances/{id}/stream.audio",
+            get(stream_instance_audio),
+        )
         .route("/api/v1/instances/{id}/apps", get(list_instance_apps))
         .route(
             "/api/v1/instances/{id}/apps/launch",
@@ -4253,6 +4485,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/v1/link/desktop/info", get(desktop_info_handler))
         .route("/api/v1/link/desktop/screen.png", get(desktop_screen_png))
         .route("/api/v1/link/desktop/stream.h264", get(desktop_stream_h264))
+        .route(
+            "/api/v1/link/desktop/stream.audio",
+            get(desktop_stream_audio),
+        )
         .route("/api/v1/link/desktop/click", post(desktop_click_handler))
         .route("/api/v1/link/desktop/input", post(desktop_input_handler))
         .route("/api/v1/images", get(list_images))
@@ -4322,6 +4558,16 @@ async fn main() -> anyhow::Result<()> {
         addr,
         token_path.display()
     );
+    if let (Some(tp), Some(id)) = (effective_tls_port, tls_identity) {
+        let tls_addr: SocketAddr = format!("{}:{}", args.bind, tp).parse()?;
+        let tls_listener = tokio::net::TcpListener::bind(tls_addr).await?;
+        info!(
+            "aetherdroidd HTTPS pinned-TLS listening on https://{} (sha256={})",
+            tls_addr, id.fingerprint_sha256
+        );
+        let tls_app = app.clone();
+        tokio::spawn(tls::serve_https(tls_listener, id.acceptor, tls_app));
+    }
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, app).await?;
     Ok(())
