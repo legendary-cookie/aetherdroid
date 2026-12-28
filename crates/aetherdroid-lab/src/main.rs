@@ -83,6 +83,9 @@ enum Cmd {
         /// Persistent calling script PID (required for detached CLI leases, P1-13).
         #[arg(long)]
         owner_pid: u32,
+        /// Optional hardware reservation token authorizing GPU reuse (P1-15).
+        #[arg(long)]
+        hw_reservation_token: Option<Uuid>,
     },
     /// Non-acquiring fail-closed preflight check for daemon-driven QA scripts (checks full batch size & RAM).
     PreflightQa {
@@ -100,8 +103,10 @@ enum Cmd {
         ram_mb_per_vm: u32,
         #[arg(long, default_value_t = false)]
         uses_snapshots: bool,
+        #[arg(long)]
+        hw_reservation_token: Option<Uuid>,
     },
-    /// Immutably attach & commit a spawned child VM PID (requires owner_token from acquire-vm).
+    /// Immutably attach & commit a spawned child VM PID (requires owner_token + parent-child ownership).
     AttachVmPid {
         #[arg(long)]
         lease_id: Uuid,
@@ -109,10 +114,16 @@ enum Cmd {
         owner_token: Uuid,
         #[arg(long)]
         pid: u32,
+        #[arg(long)]
+        hw_reservation_token: Option<Uuid>,
+        /// Resume suspended child threads inside the same coordinator-locked critical section (P1-4).
+        #[arg(long, default_value_t = false)]
+        resume: bool,
         #[arg(long, default_value_t = false)]
         verify_software_dlls: bool,
+        /// Allow immediate pre-init audit without requiring software ICD loaded yet (default: require SW ICD!).
         #[arg(long, default_value_t = false)]
-        require_sw_icd_loaded: bool,
+        allow_uninitialized: bool,
     },
     /// Release a VM lease by UUID + owner_token (refuses if attached VM is still alive!).
     ReleaseVm {
@@ -121,12 +132,13 @@ enum Cmd {
         #[arg(long)]
         owner_token: Uuid,
     },
-    /// Inspect a live VM process tree's loaded DLLs to verify zero hardware GPU Vulkan/GL ICDs.
+    /// Inspect a live VM process tree's loaded DLLs to verify positive SW ICD & zero hardware GPU ICDs.
     VerifyNoHwVulkan {
         #[arg(long)]
         pid: u32,
+        /// Allow early pre-init audit before Vulkan ICD initialization completes (default: require SW ICD!).
         #[arg(long, default_value_t = false)]
-        require_sw_icd_loaded: bool,
+        allow_uninitialized: bool,
     },
     /// Preflight check for snapshot create/restore operations (fails closed while gaming or unapproved).
     PreflightSnapshot {
@@ -140,6 +152,10 @@ enum Cmd {
         qemu_img: Option<PathBuf>,
         #[arg(long, default_value_t = false)]
         quickboot: bool,
+        #[arg(long)]
+        owning_vm_lease_id: Option<Uuid>,
+        #[arg(long)]
+        owning_vm_owner_token: Option<Uuid>,
     },
     /// Reserve a named shared hardware target with an authenticated token (requires persistent --owner-pid).
     ReserveHw {
@@ -153,6 +169,15 @@ enum Cmd {
         ttl_mins: u32,
         #[arg(long)]
         owner_pid: u32,
+    },
+    /// Revalidate an existing hardware reservation token + host GPU readiness before launching a competitor step (P1-15).
+    VerifyHwReservation {
+        #[arg(long)]
+        resource: String,
+        #[arg(long)]
+        token: Uuid,
+        #[arg(long, default_value = "single_instance_hardware_test")]
+        mode: String,
     },
     /// Release a named hardware reservation using its unique reservation_token.
     ReleaseHw {
@@ -354,7 +379,6 @@ fn run(cli: Cli) -> aetherdroid_lab::Result<ExitCode> {
                     quickboot_enabled: quickboot,
                     encrypt_userdata: false,
                     extra_features: vec![],
-                    vulkan_loader_version_override: None,
                 },
                 &manifest,
             )?;
@@ -384,6 +408,7 @@ fn run(cli: Cli) -> aetherdroid_lab::Result<ExitCode> {
             quickboot,
             uses_snapshots,
             owner_pid,
+            hw_reservation_token,
         } => {
             if owner_pid == std::process::id() || owner_pid == 0 {
                 return Err(aetherdroid_lab::LabError::InvalidState(
@@ -409,7 +434,7 @@ fn run(cli: Cli) -> aetherdroid_lab::Result<ExitCode> {
                 executable_override: None,
                 daemon_exe,
                 owner_pid_override: Some(owner_pid),
-                vulkan_loader_version_override: None,
+                hw_reservation_token,
             })?;
             let lease = guard.lease.clone();
             let owner_token = guard.owner_token;
@@ -438,6 +463,7 @@ fn run(cli: Cli) -> aetherdroid_lab::Result<ExitCode> {
             max_vms,
             ram_mb_per_vm,
             uses_snapshots,
+            hw_reservation_token,
         } => {
             let parsed = GraphicsPolicyMode::parse_str(&mode)?;
             if max_vms > 1 && parsed != GraphicsPolicyMode::ApprovedMultiInstanceHardwareTest {
@@ -466,7 +492,7 @@ fn run(cli: Cli) -> aetherdroid_lab::Result<ExitCode> {
                     executable_override: None,
                     daemon_exe,
                     owner_pid_override: None,
-                    vulkan_loader_version_override: None,
+                    hw_reservation_token,
                 },
                 max_vms.max(1),
             )?;
@@ -494,16 +520,24 @@ fn run(cli: Cli) -> aetherdroid_lab::Result<ExitCode> {
             lease_id,
             owner_token,
             pid,
+            hw_reservation_token,
+            resume,
             verify_software_dlls,
-            require_sw_icd_loaded,
+            allow_uninitialized,
         } => {
-            let committed = coord.commit_and_attach_vm_pid(lease_id, owner_token, pid)?;
+            let committed = coord.commit_attach_and_resume_vm_pid(
+                lease_id,
+                owner_token,
+                pid,
+                hw_reservation_token,
+                resume,
+            )?;
             if verify_software_dlls {
                 let manifest = coord.load_manifest()?;
                 let audit = verify_process_tree_no_hw_vulkan(
                     pid,
                     &manifest.blocked_hw_vulkan_dlls_in_software_mode,
-                    require_sw_icd_loaded,
+                    !allow_uninitialized,
                 );
                 print_out(
                     cli.json,
@@ -540,13 +574,13 @@ fn run(cli: Cli) -> aetherdroid_lab::Result<ExitCode> {
         }
         Cmd::VerifyNoHwVulkan {
             pid,
-            require_sw_icd_loaded,
+            allow_uninitialized,
         } => {
             let manifest = coord.load_manifest()?;
             let audit = verify_process_tree_no_hw_vulkan(
                 pid,
                 &manifest.blocked_hw_vulkan_dlls_in_software_mode,
-                require_sw_icd_loaded,
+                !allow_uninitialized,
             );
             print_out(
                 cli.json,
@@ -573,6 +607,8 @@ fn run(cli: Cli) -> aetherdroid_lab::Result<ExitCode> {
             mode,
             qemu_img,
             quickboot,
+            owning_vm_lease_id,
+            owning_vm_owner_token,
         } => {
             let parsed = GraphicsPolicyMode::parse_str(&mode)?;
             let guard = coord.acquire_snapshot_lease(&SnapshotPreflightRequest {
@@ -582,6 +618,8 @@ fn run(cli: Cli) -> aetherdroid_lab::Result<ExitCode> {
                 operation: "cli_preflight".into(),
                 qemu_img_path: qemu_img,
                 is_quickboot_save: quickboot,
+                owning_vm_lease_id,
+                owning_vm_owner_token,
             })?;
             guard.release()?;
             let payload = serde_json::json!({ "allowed": true });
@@ -612,6 +650,28 @@ fn run(cli: Cli) -> aetherdroid_lab::Result<ExitCode> {
                 &format!(
                     "Reserved {} for {} until {} (token={token})",
                     res.resource, res.agent_id, res.expires_utc
+                ),
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::VerifyHwReservation {
+            resource,
+            token,
+            mode,
+        } => {
+            let parsed = GraphicsPolicyMode::parse_str(&mode)?;
+            coord.verify_hardware_reservation_and_hw_ready(&resource, token, parsed)?;
+            let payload = serde_json::json!({
+                "resource": resource,
+                "verified": true,
+                "mode": parsed.as_str(),
+            });
+            print_out(
+                cli.json,
+                &payload,
+                &format!(
+                    "Hardware reservation `{resource}` verified ready for {}",
+                    parsed.as_str()
                 ),
             );
             Ok(ExitCode::SUCCESS)

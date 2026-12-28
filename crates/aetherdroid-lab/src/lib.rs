@@ -21,7 +21,7 @@ pub use coordinator::{
     BackendRuntimeKind, CoordinatorState, CoordinatorStatusReport, DriverHealthHold,
     EmergencyStopState, HardwareReservation, HwApprovalWindow, LabCoordinator, SnapshotLeaseGuard,
     SnapshotOperationLease, SnapshotPreflightRequest, VmLease, VmLeaseGuard, VmLeasePhase,
-    VmLeaseRequest, PRIMARY_GPU_RESOURCE,
+    VmLeaseRequest, AUTHORITATIVE_DRIVER_SCAN_HOURS, PRIMARY_GPU_RESOURCE,
 };
 pub use graphics_policy::{
     resolve_graphics_launch_plan, validate_extra_feature_tokens, validate_feature_tokens,
@@ -37,7 +37,8 @@ pub use win_probe::{
     detect_active_gaming_processes, detect_running_emulator_vms, is_approved_vm_executable_name,
     list_process_loaded_modules, list_process_tree_pids, parse_version_tuple,
     query_exact_process_identity, query_host_vulkan_loader_version, query_listening_pid_for_port,
-    query_process_liveness, query_vulkan_loader_version, resume_suspended_process,
+    query_process_liveness, query_process_parent_pid, query_vulkan_loader_version,
+    resolve_windows_local_app_data_dir, resolve_windows_program_data_dir, resume_suspended_process,
     scan_recent_driver_events, terminate_verified_process_handle, verify_process_tree_no_hw_vulkan,
     DriverEventRecord, ObservedProcess, ProcessDllAudit, ProcessLiveness, WinProcessIdentity,
 };

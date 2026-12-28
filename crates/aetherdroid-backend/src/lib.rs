@@ -6,11 +6,11 @@
 pub mod aether_runtime;
 pub mod grpc;
 pub use aether_runtime::{
-    aether_os_image_catalog, begin_quickboot_mode_transition, clone_avd_userdata,
-    compute_quickboot_fingerprint, create_avd_userdata_snapshot,
-    create_avd_userdata_snapshot_with_policy, find_aether_runtime, invalidate_quickboot_snapshots,
-    list_avd_snapshots, parse_validated_extra_features, recover_interrupted_userdata_restore,
-    resolve_aether_os_image, restore_avd_userdata_snapshot,
+    aether_os_image_catalog, begin_quickboot_mode_transition,
+    begin_quickboot_mode_transition_with_policy, clone_avd_userdata, compute_quickboot_fingerprint,
+    create_avd_userdata_snapshot, create_avd_userdata_snapshot_with_policy, find_aether_runtime,
+    invalidate_quickboot_snapshots, list_avd_snapshots, parse_validated_extra_features,
+    recover_interrupted_userdata_restore, resolve_aether_os_image, restore_avd_userdata_snapshot,
     restore_avd_userdata_snapshot_with_policy, transition_quickboot_mode, validate_ini_value,
     AetherOsImageSpec, AetherRuntimePaths, QuickbootStopOutcome, QuickbootTransitionTxn,
     RunningAetherInstance, SnapshotRecord, CONSOLE_PORT_MAX, CONSOLE_PORT_MIN,
@@ -593,6 +593,7 @@ pub struct RunningAospInstance {
     #[cfg(windows)]
     job: aether_runtime::win_job::ProcessJobObject,
     pub lease_guard: Option<aetherdroid_lab::VmLeaseGuard>,
+    stopped: std::sync::atomic::AtomicBool,
     pub effective_graphics_policy: aetherdroid_lab::GraphicsPolicyMode,
     pub effective_gpu_arg: String,
     pub console_port: u16,
@@ -649,7 +650,7 @@ impl RunningAospInstance {
                 executable_override: Some(emulator_bin.clone()),
                 daemon_exe: std::env::current_exe().ok(),
                 owner_pid_override: None,
-                vulkan_loader_version_override: None,
+                hw_reservation_token: None,
             })?;
         let graphics_plan = lease_guard.graphics_plan.clone();
 
@@ -820,21 +821,13 @@ impl RunningAospInstance {
                 )));
             }
         }
-        if let Err(e) = lease_guard.commit_and_attach_vm(pid) {
+        // Atomic commit + pre-resume revalidation + thread resume inside ONE coordinator lock (P1-4).
+        if let Err(e) = lease_guard.commit_attach_and_resume_vm(pid) {
             #[cfg(windows)]
             let _ = job.terminate();
             let _ = child.kill();
             let _ = child.wait();
             return Err(BackendError::Lab(e));
-        }
-        #[cfg(windows)]
-        if let Err(e) = aether_runtime::win_job::resume_process_threads(pid) {
-            let _ = job.terminate();
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(BackendError::Unavailable(format!(
-                "failed to resume AOSP VM process {pid}: {e}"
-            )));
         }
         if graphics_plan.requires_post_spawn_dll_audit {
             std::thread::sleep(Duration::from_millis(350));
@@ -853,6 +846,7 @@ impl RunningAospInstance {
             #[cfg(windows)]
             job,
             lease_guard: Some(lease_guard),
+            stopped: std::sync::atomic::AtomicBool::new(false),
             effective_graphics_policy: graphics_plan.policy_mode,
             effective_gpu_arg: graphics_plan.gpu_arg,
             console_port,
@@ -871,25 +865,77 @@ impl RunningAospInstance {
         self.lease_guard.as_ref().map(|g| g.lease.lease_id)
     }
 
+    /// Idempotent owned-process shutdown (NEW-P0-01 / P1-14):
+    /// Only sends serial-addressed `adb emu kill` while OUR exact child handle is confirmed still alive,
+    /// confirms process exit, and propagates termination/wait/release errors.
     pub fn stop(&mut self) -> Result<()> {
-        let _ = Command::new(&self.adb_bin)
-            .args(["-s", &self.adb_serial, "emu", "kill"])
-            .output();
-        std::thread::sleep(Duration::from_millis(400));
-        #[cfg(windows)]
-        let _ = self.job.terminate();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if let Some(g) = self.lease_guard.take() {
-            let _ = g.release();
+        if self.stopped.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(());
         }
+        let already_exited = self.child.try_wait()?.is_some();
+        if !already_exited {
+            let _ = Command::new(&self.adb_bin)
+                .args(["-s", &self.adb_serial, "emu", "kill"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .output();
+            std::thread::sleep(Duration::from_millis(400));
+            if self.child.try_wait()?.is_none() {
+                #[cfg(windows)]
+                let job_err = self.job.terminate().err();
+                let kill_err = self.child.kill().err();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut exited = false;
+                while Instant::now() < deadline {
+                    if self.child.try_wait()?.is_some() {
+                        exited = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                if !exited {
+                    #[cfg(windows)]
+                    let detail = format!(
+                        "AOSP VM PID {} failed to exit within 5s (job_err={:?}, kill_err={:?})",
+                        self.pid(),
+                        job_err,
+                        kill_err
+                    );
+                    #[cfg(not(windows))]
+                    let detail = format!(
+                        "AOSP VM PID {} failed to exit within 5s (kill_err={:?})",
+                        self.pid(),
+                        kill_err
+                    );
+                    return Err(BackendError::Unavailable(detail));
+                }
+            }
+        }
+        if let Some(g) = self.lease_guard.take() {
+            g.release()?;
+        }
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
 }
 
 impl Drop for RunningAospInstance {
     fn drop(&mut self) {
-        let _ = self.stop();
+        // NEVER send serial-addressed `adb emu kill` from Drop (NEW-P0-01): only terminate
+        // retained owned child/Job Object handles, then release lease if confirmed dead.
+        if !self.stopped.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            if matches!(self.child.try_wait(), Ok(None)) {
+                #[cfg(windows)]
+                let _ = self.job.terminate();
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+            if let Some(g) = self.lease_guard.take() {
+                let _ = g.release();
+            }
+        }
     }
 }
 
@@ -1348,6 +1394,7 @@ pub struct RunningQemuInstance {
     #[cfg(windows)]
     job: aether_runtime::win_job::ProcessJobObject,
     pub lease_guard: Option<aetherdroid_lab::VmLeaseGuard>,
+    stopped: std::sync::atomic::AtomicBool,
     pub qmp_port: u16,
     pub adb_target: String,
 }
@@ -1378,10 +1425,13 @@ impl RunningQemuInstance {
             effective_cfg.display.headless = true;
             effective_cfg.graphics = GraphicsBackend::SwiftShader;
         }
-        let runtime_root = find_aether_runtime()
-            .map(|r| r.root_dir)
-            .or_else(|| qemu_bin.parent().map(Path::to_path_buf))
-            .unwrap_or_else(|| PathBuf::from("."));
+        // Derive runtime_root strictly from the QEMU executable's own directory (never from another installation, P1-5).
+        let runtime_root = qemu_bin.parent().map(Path::to_path_buf).ok_or_else(|| {
+            BackendError::Unavailable(format!(
+                "cannot determine parent directory for QEMU binary {}",
+                qemu_bin.display()
+            ))
+        })?;
         let mut lease_guard =
             coordinator.preflight_and_acquire_vm(&aetherdroid_lab::VmLeaseRequest {
                 backend: aetherdroid_lab::BackendRuntimeKind::QemuWhpx,
@@ -1403,7 +1453,7 @@ impl RunningQemuInstance {
                 executable_override: Some(qemu_bin.to_path_buf()),
                 daemon_exe: std::env::current_exe().ok(),
                 owner_pid_override: None,
-                vulkan_loader_version_override: None,
+                hw_reservation_token: None,
             })?;
         let graphics_plan = lease_guard.graphics_plan.clone();
         let args = build_qemu_whpx_args(&effective_cfg, image, overlay_path, qmp_port)?;
@@ -1440,21 +1490,13 @@ impl RunningQemuInstance {
                 )));
             }
         }
-        if let Err(e) = lease_guard.commit_and_attach_vm(pid) {
+        // Atomic commit + pre-resume revalidation + thread resume inside ONE coordinator lock (P1-4).
+        if let Err(e) = lease_guard.commit_attach_and_resume_vm(pid) {
             #[cfg(windows)]
             let _ = job.terminate();
             let _ = child.kill();
             let _ = child.wait();
             return Err(BackendError::Lab(e));
-        }
-        #[cfg(windows)]
-        if let Err(e) = aether_runtime::win_job::resume_process_threads(pid) {
-            let _ = job.terminate();
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(BackendError::Unavailable(format!(
-                "failed to resume QEMU process {pid}: {e}"
-            )));
         }
         let _ = aetherdroid_governor::apply_to_process(pid, cfg.mode, cfg.cpu_affinity, false);
         Ok(Self {
@@ -1462,6 +1504,7 @@ impl RunningQemuInstance {
             #[cfg(windows)]
             job,
             lease_guard: Some(lease_guard),
+            stopped: std::sync::atomic::AtomicBool::new(false),
             qmp_port,
             adb_target: format!(
                 "{}:{}",
@@ -1479,20 +1522,61 @@ impl RunningQemuInstance {
     }
 
     pub fn stop(&mut self) -> Result<()> {
-        #[cfg(windows)]
-        let _ = self.job.terminate();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if let Some(g) = self.lease_guard.take() {
-            let _ = g.release();
+        if self.stopped.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(());
         }
+        if self.child.try_wait()?.is_none() {
+            #[cfg(windows)]
+            let job_err = self.job.terminate().err();
+            let kill_err = self.child.kill().err();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut exited = false;
+            while Instant::now() < deadline {
+                if self.child.try_wait()?.is_some() {
+                    exited = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if !exited {
+                #[cfg(windows)]
+                let detail = format!(
+                    "QEMU VM PID {} failed to exit within 5s (job_err={:?}, kill_err={:?})",
+                    self.pid(),
+                    job_err,
+                    kill_err
+                );
+                #[cfg(not(windows))]
+                let detail = format!(
+                    "QEMU VM PID {} failed to exit within 5s (kill_err={:?})",
+                    self.pid(),
+                    kill_err
+                );
+                return Err(BackendError::Unavailable(detail));
+            }
+        }
+        if let Some(g) = self.lease_guard.take() {
+            g.release()?;
+        }
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
 }
 
 impl Drop for RunningQemuInstance {
     fn drop(&mut self) {
-        let _ = self.stop();
+        if !self.stopped.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            if matches!(self.child.try_wait(), Ok(None)) {
+                #[cfg(windows)]
+                let _ = self.job.terminate();
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+            if let Some(g) = self.lease_guard.take() {
+                let _ = g.release();
+            }
+        }
     }
 }
 

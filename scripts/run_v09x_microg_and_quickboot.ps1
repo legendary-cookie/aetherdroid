@@ -34,13 +34,21 @@ function Wait-Boot {
 
 function Stop-Clean([int]$TargetPid = 0) {
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    # Stop strictly via daemon API (never raw Stop-Process, P2-23).
-    try { Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/stop" -Method Post -Headers $hdr -TimeoutSec 30 | Out-Null } catch {}
-    if ($TargetPid -gt 0) {
-        for ($i = 0; $i -lt 25; $i++) {
-            if (-not (Get-Process -Id $TargetPid -ErrorAction SilentlyContinue)) { break }
-            Start-Sleep -Milliseconds 300
+    # Stop strictly via daemon API and confirm instance reports stopped before any AVD mutation (P1-11 / P2-23).
+    $null = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/stop" -Method Post -Headers $hdr -TimeoutSec 30 -ErrorAction Stop
+    $confirmedStopped = $false
+    for ($i = 0; $i -lt 30; $i++) {
+        $all = @(Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances" -Headers $hdr -TimeoutSec 5 -ErrorAction Stop)
+        $mine = $all | Where-Object { $_.config.id -eq $InstanceId } | Select-Object -First 1
+        $pidGone = ($TargetPid -le 0) -or (-not (Get-Process -Id $TargetPid -ErrorAction SilentlyContinue))
+        if ($mine -and [string]$mine.metrics.state -eq "stopped" -and $pidGone) {
+            $confirmedStopped = $true
+            break
         }
+        Start-Sleep -Milliseconds 300
+    }
+    if (-not $confirmedStopped) {
+        throw "[AetherLab FAIL-CLOSED] Instance $InstanceId did not confirm stopped state after /stop; refusing AVD snapshot mutation."
     }
     $sw.Stop()
     return [math]::Round($sw.Elapsed.TotalSeconds, 2)
@@ -53,9 +61,10 @@ $report = [ordered]@{
 }
 
 Write-Host "================ PART 1: LIVE microG EVALUATION ON AetherOS 16 ================"
-# Ensure running
-if (-not (Get-Process aether-vm-x86_64 -ErrorAction SilentlyContinue)) {
+# Only adopt an already-running VM if coordinator confirms an active Committed lease under $PolicyMode (P0-1)
+if (-not (Assert-AetherLabExistingVmPolicy -InstanceId $InstanceId -PolicyMode $PolicyMode -ErrorAction Stop)) {
     $null = Assert-AetherLabStillSafe -ErrorAction Stop
+    $null = Stop-Clean
     $null = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/config" -Method Post -Headers $hdr -ContentType "application/json" -Body '{"graphics":"auto","ram_mb":3072,"vcpus":4,"quickboot_enabled":false}' -ErrorAction Stop
     $null = Invoke-AetherLabStartInstance -InstanceId $InstanceId -Headers $hdr -PolicyMode $PolicyMode -ErrorAction Stop
     $null = Wait-Boot -MaxSec 60

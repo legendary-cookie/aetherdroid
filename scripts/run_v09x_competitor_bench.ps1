@@ -8,13 +8,13 @@ $ErrorActionPreference = "Stop"
 Import-Module (Join-Path $PSScriptRoot "AetherLabCoordinator.psm1") -Force
 # Launches hardware-accelerated competitor/AetherDroid comparisons: requires explicit single-instance HW approval window
 # AND holds an exclusive machine-wide `primary-rx9070xt` hardware reservation for the full duration (P1-15 / P2-23).
-$null = Assert-AetherLabQaPreflight -AgentId "agent-1" -PolicyMode $PolicyMode -MaxVms 1 -RamMbPerVm 3072
 $gpuRes = Enter-AetherLabHwReservation -Resource "primary-rx9070xt" -AgentId "agent-1" -Reason "Competitor GPU benchmark" -TtlMins 30
 $gpuToken = [string]$gpuRes.reservation_token
-$launchedMumu = $false
+$null = Assert-AetherLabQaPreflight -AgentId "agent-1" -PolicyMode $PolicyMode -MaxVms 1 -RamMbPerVm 3072 -HwReservationToken $gpuToken
+$ownedMumuPids = @()
 $mumuMgr = "C:\Program Files\Netease\MuMuPlayer\nx_main\MuMuManager.exe"
 $mumuPort = 16384
-$launchedLd = $false
+$ownedLdPids = @()
 $ldCon = "C:\LDPlayer\LDPlayer14\ldconsole.exe"
 $ErrorActionPreference = "Continue"
 $adb = "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\runtime\platform-tools\adb.exe"
@@ -113,10 +113,10 @@ $aetherTrials = @()
 $aetherBoots = @()
 $aetherIdle3g = $null
 for ($trial = 1; $trial -le 2; $trial++) {
-    $null = Assert-AetherLabStillSafe -DisallowThirdPartyEmulators -ErrorAction Stop
+    $null = Assert-AetherLabHwReservationReady -Resource "primary-rx9070xt" -Token $gpuToken -PolicyMode $PolicyMode -ErrorAction Stop
     $null = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$aetherId/config" -Method Post -Headers $hdr -ContentType "application/json" -Body '{"graphics":"auto","ram_mb":3072,"vcpus":4,"quickboot_enabled":false}' -ErrorAction Stop
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $stA = Invoke-AetherLabStartInstance -InstanceId $aetherId -Headers $hdr -PolicyMode $PolicyMode -ErrorAction Stop
+    $stA = Invoke-AetherLabStartInstance -InstanceId $aetherId -Headers $hdr -PolicyMode $PolicyMode -HwReservationToken $gpuToken -ErrorAction Stop
     $vmPidA = [int]$stA.pid
     $aetherBooted = $false
     for ($i = 0; $i -lt 60; $i++) {
@@ -162,7 +162,21 @@ for ($trial = 1; $trial -le 2; $trial++) {
         $aetherIdle3g.mindustry_p99_ms = $p99
         & $adb -s emulator-5562 shell am force-stop io.anuke.mindustry 2>$null
     }
-    try { Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$aetherId/stop" -Method Post -Headers $hdr -TimeoutSec 20 | Out-Null } catch {}
+    # Require confirmed AetherDroid shutdown (never suppress /stop failures before competitor launch, P1-15)
+    $null = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$aetherId/stop" -Method Post -Headers $hdr -TimeoutSec 25 -ErrorAction Stop
+    $aetherStopped = $false
+    for ($w = 0; $w -lt 25; $w++) {
+        $allInsts = @(Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances" -Headers $hdr -TimeoutSec 5 -ErrorAction Stop)
+        $mineA = $allInsts | Where-Object { $_.config.id -eq $aetherId } | Select-Object -First 1
+        if ($mineA -and [string]$mineA.metrics.state -eq "stopped" -and -not (Get-Process -Id $vmPidA -ErrorAction SilentlyContinue)) {
+            $aetherStopped = $true
+            break
+        }
+        Start-Sleep -Milliseconds 400
+    }
+    if (-not $aetherStopped) {
+        throw "[AetherLab FAIL-CLOSED] AetherDroid VM PID $vmPidA did not confirm stopped state; aborting before subsequent trials or competitor launches."
+    }
     Start-Sleep -Seconds 2
 }
 $report.aetherdroid = [ordered]@{
@@ -175,19 +189,27 @@ $report.aetherdroid = [ordered]@{
     idle_3gb_profile = $aetherIdle3g
 }
 
-# 2. MuMuPlayer live benchmark (fail-closed if any pre-existing third-party emulator is running; never kill user instances, P1-15)
+# 2. MuMuPlayer live benchmark (full GPU reservation + policy revalidation + strict owned-PID proof, P1-15 / NEW-P1-01)
 Write-Host "`n=== 2. Benchmarking installed MuMuPlayer ==="
 if (Test-Path $mumuMgr) {
-    $null = Assert-AetherLabStillSafe -DisallowThirdPartyEmulators -ErrorAction Stop
-    $mumuInfo = (& $mumuMgr info -v all 2>&1 | Out-String).Trim()
-    Write-Host "  MuMu info: $($mumuInfo.Substring(0, [Math]::Min(240, $mumuInfo.Length)))"
-    if ($mumuInfo -match '"is_process_started"\s*:\s*true') {
-        throw "[AetherLab FAIL-CLOSED] Pre-existing MuMuPlayer instance is already running; refusing to shut down or overwrite user session."
+    $null = Assert-AetherLabHwReservationReady -Resource "primary-rx9070xt" -Token $gpuToken -PolicyMode $PolicyMode -ErrorAction Stop
+    $mumuInfoRaw = (& $mumuMgr info -v 0 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0) {
+        throw "[AetherLab FAIL-CLOSED] MuMuManager info -v 0 failed (exit=$LASTEXITCODE); refusing unverified competitor launch."
     }
+    $mumuObj = $mumuInfoRaw | ConvertFrom-Json -ErrorAction Stop
+    if ($mumuObj.is_process_started -ne $false) {
+        throw "[AetherLab FAIL-CLOSED] MuMuPlayer index 0 is not positively confirmed stopped (is_process_started=$($mumuObj.is_process_started)); refusing to touch user instance."
+    }
+    $preMumuPids = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "MuMu*" -or $_.Name -like "Nemu*" } | Select-Object -ExpandProperty Id)
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     & $mumuMgr control -v 0 launch 2>&1 | Out-Null
-    $launchedMumu = $true
-    if ($mumuInfo -match '"adb_port"\s*:\s*(\d+)') { $mumuPort = [int]$Matches[1] }
+    if ($LASTEXITCODE -ne 0) {
+        throw "[AetherLab FAIL-CLOSED] MuMuManager launch failed (exit=$LASTEXITCODE)."
+    }
+    Start-Sleep -Seconds 2
+    $ownedMumuPids = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { ($_.Name -like "MuMu*" -or $_.Name -like "Nemu*") -and ($preMumuPids -notcontains $_.Id) } | Select-Object -ExpandProperty Id)
+    if ($mumuObj.adb_port) { $mumuPort = [int]$mumuObj.adb_port }
     $mumuBooted = $false
     for ($i = 0; $i -lt 90; $i++) {
         & $adb connect "127.0.0.1:$mumuPort" 2>&1 | Out-Null
@@ -210,24 +232,33 @@ if (Test-Path $mumuMgr) {
         idle_metrics = $mumuSample
         guest_meminfo = $mumuMem
     }
-    & $mumuMgr control -v 0 shutdown 2>&1 | Out-Null
-    $launchedMumu = $false
-    Start-Sleep -Seconds 3
-    & $adb disconnect "127.0.0.1:$mumuPort" 2>&1 | Out-Null
+    if ($ownedMumuPids.Count -gt 0 -and @(Get-Process -Id $ownedMumuPids -ErrorAction SilentlyContinue).Count -gt 0) {
+        & $mumuMgr control -v 0 shutdown 2>&1 | Out-Null
+        $ownedMumuPids = @()
+        Start-Sleep -Seconds 3
+        & $adb disconnect "127.0.0.1:$mumuPort" 2>&1 | Out-Null
+    } else {
+        Write-Warning "[AetherLab] Skipping MuMuPlayer shutdown because owned launch PIDs could not be positively matched."
+    }
 } else {
     $report.mumuplayer = [ordered]@{ installed = $false }
 }
 
-# 3. LDPlayer 14 live benchmark (fail-closed if any pre-existing third-party emulator is running; never kill user instances, P1-15)
+# 3. LDPlayer 14 live benchmark (full GPU reservation + policy revalidation + strict owned-PID proof, P1-15 / NEW-P1-01)
 Write-Host "`n=== 3. Benchmarking installed LDPlayer 14 ==="
 if (Test-Path $ldCon) {
-    $null = Assert-AetherLabStillSafe -DisallowThirdPartyEmulators -ErrorAction Stop
+    $null = Assert-AetherLabHwReservationReady -Resource "primary-rx9070xt" -Token $gpuToken -PolicyMode $PolicyMode -ErrorAction Stop
     $ldList = (& $ldCon list2 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0) {
+        throw "[AetherLab FAIL-CLOSED] ldconsole list2 failed (exit=$LASTEXITCODE); refusing unverified competitor launch."
+    }
     Write-Host "  LDPlayer list2: $ldList"
     $ldPreRunning = (& $ldCon isrunning --index 0 2>&1 | Out-String).Trim()
-    if ($ldPreRunning -eq "running") {
-        throw "[AetherLab FAIL-CLOSED] Pre-existing LDPlayer instance 0 is already running; refusing to quit user session."
+    $ldRow0Pre = ($ldList -split "`r?`n" | Where-Object { $_ -match '^0,' } | Select-Object -First 1)
+    if ($LASTEXITCODE -ne 0 -or $ldPreRunning -ne "stop" -or (-not ($ldRow0Pre -match '^0,[^,]*,\d+,\d+,0,'))) {
+        throw "[AetherLab FAIL-CLOSED] LDPlayer index 0 is not positively confirmed stopped (isrunning='$ldPreRunning', row='$ldRow0Pre'); refusing to touch user instance."
     }
+    $preLdPids = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "dnplayer*" -or $_.Name -like "Ld9Box*" -or $_.Name -like "LdVBox*" } | Select-Object -ExpandProperty Id)
     # Snapshot pre-existing ADB serials BEFORE launch (requiring exit code 0) so LDPlayer cannot claim an unrelated guest (R3-P2-03).
     $preAdbLines = @(& $adb devices 2>&1)
     $preAdbOk = ($LASTEXITCODE -eq 0 -and ($preAdbLines -join "`n") -match 'List of devices attached')
@@ -236,7 +267,11 @@ if (Test-Path $ldCon) {
     } else { @() }
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     & $ldCon launch --index 0 2>&1 | Out-Null
-    $launchedLd = $true
+    if ($LASTEXITCODE -ne 0) {
+        throw "[AetherLab FAIL-CLOSED] ldconsole launch failed (exit=$LASTEXITCODE)."
+    }
+    Start-Sleep -Seconds 2
+    $ownedLdPids = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { ($_.Name -like "dnplayer*" -or $_.Name -like "Ld9Box*" -or $_.Name -like "LdVBox*") -and ($preLdPids -notcontains $_.Id) } | Select-Object -ExpandProperty Id)
     $ldBooted = $false
     $ldSerial = $null
     for ($i = 0; $i -lt 90; $i++) {
@@ -271,9 +306,13 @@ if (Test-Path $ldCon) {
         idle_metrics = $ldSample
         guest_meminfo = $ldMem
     }
-    & $ldCon quit --index 0 2>&1 | Out-Null
-    $launchedLd = $false
-    Start-Sleep -Seconds 3
+    if ($ownedLdPids.Count -gt 0 -and @(Get-Process -Id $ownedLdPids -ErrorAction SilentlyContinue).Count -gt 0) {
+        & $ldCon quit --index 0 2>&1 | Out-Null
+        $ownedLdPids = @()
+        Start-Sleep -Seconds 3
+    } else {
+        Write-Warning "[AetherLab] Skipping LDPlayer shutdown because owned launch PIDs could not be positively matched."
+    }
 } else {
     $report.ldplayer14 = [ordered]@{ installed = $false }
 }
@@ -281,11 +320,11 @@ if (Test-Path $ldCon) {
 $report | ConvertTo-Json -Depth 6 | Set-Content -Path $OutJson -Encoding UTF8
 Write-Host "`nSaved fair competitor benchmark to $OutJson"
 } finally {
-    if ($launchedMumu -and (Test-Path $mumuMgr)) {
+    if ($ownedMumuPids.Count -gt 0 -and @(Get-Process -Id $ownedMumuPids -ErrorAction SilentlyContinue).Count -gt 0 -and (Test-Path $mumuMgr)) {
         try { & $mumuMgr control -v 0 shutdown 2>&1 | Out-Null } catch {}
         try { & $adb disconnect "127.0.0.1:$mumuPort" 2>&1 | Out-Null } catch {}
     }
-    if ($launchedLd -and (Test-Path $ldCon)) {
+    if ($ownedLdPids.Count -gt 0 -and @(Get-Process -Id $ownedLdPids -ErrorAction SilentlyContinue).Count -gt 0 -and (Test-Path $ldCon)) {
         try { & $ldCon quit --index 0 2>&1 | Out-Null } catch {}
     }
     if ($gpuToken) {

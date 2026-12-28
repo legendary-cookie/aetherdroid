@@ -29,6 +29,8 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -55,20 +57,6 @@ pub(crate) mod win_job {
     pub type HANDLE = *mut c_void;
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
-    const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
-    const THREAD_SUSPEND_RESUME: u32 = 0x0002;
-    const INVALID_HANDLE_VALUE: HANDLE = (-1isize) as HANDLE;
-
-    #[repr(C)]
-    struct THREADENTRY32 {
-        dw_size: u32,
-        cnt_usage: u32,
-        th32_thread_id: u32,
-        th32_owner_process_id: u32,
-        tp_base_pri: i32,
-        tp_delta_pri: i32,
-        dw_flags: u32,
-    }
 
     #[repr(C)]
     #[derive(Default)]
@@ -113,11 +101,6 @@ pub(crate) mod win_job {
         fn AssignProcessToJobObject(job: HANDLE, process: HANDLE) -> i32;
         fn TerminateJobObject(job: HANDLE, exit_code: u32) -> i32;
         fn CloseHandle(h: HANDLE) -> i32;
-        fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> HANDLE;
-        fn Thread32First(snapshot: HANDLE, entry: *mut THREADENTRY32) -> i32;
-        fn Thread32Next(snapshot: HANDLE, entry: *mut THREADENTRY32) -> i32;
-        fn OpenThread(access: u32, inherit: i32, tid: u32) -> HANDLE;
-        fn ResumeThread(thread: HANDLE) -> u32;
         fn ReplaceFileW(
             replaced: *const u16,
             replacement: *const u16,
@@ -204,54 +187,11 @@ pub(crate) mod win_job {
         }
     }
 
-    /// Resume all threads of a process spawned with `CREATE_SUSPENDED` after Job Object assignment (P1-03).
+    /// Resume all threads of a process spawned with `CREATE_SUSPENDED` (delegates to shared `aetherdroid_lab` helper).
+    #[cfg(test)]
     pub fn resume_process_threads(pid: u32) -> std::io::Result<()> {
-        unsafe {
-            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-            if snap.is_null() || snap == INVALID_HANDLE_VALUE {
-                return Err(std::io::Error::last_os_error());
-            }
-            let mut entry = THREADENTRY32 {
-                dw_size: std::mem::size_of::<THREADENTRY32>() as u32,
-                cnt_usage: 0,
-                th32_thread_id: 0,
-                th32_owner_process_id: 0,
-                tp_base_pri: 0,
-                tp_delta_pri: 0,
-                dw_flags: 0,
-            };
-            let mut resumed = 0u32;
-            let mut last_err: Option<std::io::Error> = None;
-            if Thread32First(snap, &mut entry) != 0 {
-                loop {
-                    if entry.th32_owner_process_id == pid {
-                        let th = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32_thread_id);
-                        if th.is_null() {
-                            last_err = Some(std::io::Error::last_os_error());
-                        } else {
-                            let prev = ResumeThread(th);
-                            CloseHandle(th);
-                            if prev == u32::MAX {
-                                last_err = Some(std::io::Error::last_os_error());
-                            } else {
-                                resumed += 1;
-                            }
-                        }
-                    }
-                    entry.dw_size = std::mem::size_of::<THREADENTRY32>() as u32;
-                    if Thread32Next(snap, &mut entry) == 0 {
-                        break;
-                    }
-                }
-            }
-            CloseHandle(snap);
-            if resumed == 0 {
-                return Err(last_err.unwrap_or_else(|| {
-                    std::io::Error::other(format!("no suspended threads found for PID {pid}"))
-                }));
-            }
-            Ok(())
-        }
+        aetherdroid_lab::resume_suspended_process(pid)
+            .map_err(|e| std::io::Error::other(e.to_string()))
     }
 
     /// Mark an open Windows file as NTFS sparse (`FSCTL_SET_SPARSE`); fails closed on error (P1-06).
@@ -1070,14 +1010,31 @@ impl Drop for QuickbootTransitionTxn {
     }
 }
 
-/// Begin a recoverable offline Quickboot mode transition (P1-03 / P2-04).
+/// Begin a recoverable offline Quickboot mode transition (P1-03 / P1-11 / P2-04).
 /// Stages existing RAM snapshots/eligibility files via reversible renames, prepares atomic
-/// QCOW2 -> sparse raw flattening when disabling Quickboot (retaining backups until `commit()`),
-/// and advances userdata generation.
+/// QCOW2 -> sparse raw flattening when disabling Quickboot (protected by coordinator snapshot lease
+/// + verified `aether-qemu-img.exe` SHA-256), and advances userdata generation.
 pub fn begin_quickboot_mode_transition(
     instance_dir: &Path,
     enable_quickboot: bool,
     qemu_img: Option<&Path>,
+) -> Result<QuickbootTransitionTxn> {
+    let policy_mode = GraphicsPolicyMode::resolve_from_env(None)?;
+    begin_quickboot_mode_transition_with_policy(
+        instance_dir,
+        enable_quickboot,
+        qemu_img,
+        policy_mode,
+        None,
+    )
+}
+
+pub fn begin_quickboot_mode_transition_with_policy(
+    instance_dir: &Path,
+    enable_quickboot: bool,
+    qemu_img: Option<&Path>,
+    policy_mode: GraphicsPolicyMode,
+    owning_pending_lease: Option<(Uuid, Uuid)>,
 ) -> Result<QuickbootTransitionTxn> {
     let avd_root = instance_dir.join("avd");
     let Some(avd_dir) = find_avd_dir(&avd_root) else {
@@ -1159,6 +1116,24 @@ pub fn begin_quickboot_mode_transition(
                     "cannot disable Quickboot while QCOW2 userdata exists without aether-qemu-img to flatten the backing chain".into(),
                 )
             })?;
+            // Gate QCOW2 flattening through the coordinator snapshot lease + pinned aether-qemu-img.exe SHA-256 (P1-11).
+            let canonical_inst_id = instance_dir
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "unknown".into());
+            let _snap_lease = LabCoordinator::open_default()?.acquire_snapshot_lease(
+                &SnapshotPreflightRequest {
+                    agent_id: std::env::var("AETHER_AGENT_ID")
+                        .unwrap_or_else(|_| "aetherdroid-backend".into()),
+                    instance_id: canonical_inst_id,
+                    policy_mode,
+                    operation: "quickboot_flatten_qcow2".into(),
+                    qemu_img_path: Some(qimg.to_path_buf()),
+                    is_quickboot_save: false,
+                    owning_vm_lease_id: owning_pending_lease.map(|(id, _)| id),
+                    owning_vm_owner_token: owning_pending_lease.map(|(_, tok)| tok),
+                },
+            )?;
 
             let src_str = src_qcow2.to_string_lossy();
             let src_clean = src_str.strip_prefix(r"\\?\").unwrap_or(&src_str);
@@ -1477,6 +1452,8 @@ pub struct RunningAetherInstance {
     #[cfg(windows)]
     job: win_job::ProcessJobObject,
     pub lease_guard: Option<VmLeaseGuard>,
+    pub instance_id: String,
+    watchdog_stop: Arc<AtomicBool>,
     pub effective_graphics_policy: GraphicsPolicyMode,
     pub effective_gpu_arg: String,
     pub console_port: u16,
@@ -1507,14 +1484,18 @@ impl RunningAetherInstance {
         instance_dir: &Path,
         cfg: &InstanceConfig,
     ) -> Result<Self> {
-        Self::spawn_with_policy(rt, image_dir, api_level, edition, instance_dir, cfg, None)
+        Self::spawn_with_policy_and_token(
+            rt,
+            image_dir,
+            api_level,
+            edition,
+            instance_dir,
+            cfg,
+            None,
+            None,
+        )
     }
 
-    /// Launch a source-built, Qt-free `aether-vm-x86_64.exe` instance directly with WHPX,
-    /// centralized `Aether Lab Coordinator` reservation, runtime SHA-256 verification,
-    /// centralized `GraphicsPolicyMode` (`SafeSoftwareQa` / `SingleInstanceHardwareTest` /
-    /// `ApprovedMultiInstanceHardwareTest` / `NormalConsumerGaming`), Windows Job Object containment,
-    /// post-spawn loaded-DLL software isolation audit, and unpredictable Win32 SHM v2 framebuffers.
     pub fn spawn_with_policy(
         rt: &AetherRuntimePaths,
         image_dir: &Path,
@@ -1523,6 +1504,34 @@ impl RunningAetherInstance {
         instance_dir: &Path,
         cfg: &InstanceConfig,
         policy_override: Option<GraphicsPolicyMode>,
+    ) -> Result<Self> {
+        Self::spawn_with_policy_and_token(
+            rt,
+            image_dir,
+            api_level,
+            edition,
+            instance_dir,
+            cfg,
+            policy_override,
+            None,
+        )
+    }
+
+    /// Launch a source-built, Qt-free `aether-vm-x86_64.exe` instance directly with WHPX,
+    /// centralized `Aether Lab Coordinator` reservation, runtime SHA-256 verification,
+    /// centralized `GraphicsPolicyMode`, Windows Job Object containment, atomic single-lock
+    /// commit + resume, independent 45-second hard-deadline software isolation watchdog,
+    /// and unpredictable Win32 SHM v2 framebuffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_with_policy_and_token(
+        rt: &AetherRuntimePaths,
+        image_dir: &Path,
+        api_level: u32,
+        edition: &str,
+        instance_dir: &Path,
+        cfg: &InstanceConfig,
+        policy_override: Option<GraphicsPolicyMode>,
+        hw_reservation_token: Option<Uuid>,
     ) -> Result<Self> {
         validate_adb_policy(&cfg.network, false)?;
         validate_ini_value("instance.name", &cfg.name)?;
@@ -1582,7 +1591,7 @@ impl RunningAetherInstance {
             executable_override: Some(rt.vm_executable.clone()),
             daemon_exe: std::env::current_exe().ok(),
             owner_pid_override: None,
-            vulkan_loader_version_override: None,
+            hw_reservation_token,
         })?;
         let graphics_plan = lease_guard.graphics_plan.clone();
         let gpu_mode = graphics_plan.gpu_arg.as_str();
@@ -1728,7 +1737,14 @@ impl RunningAetherInstance {
                     || avd_dir.join("userdata-qemu.img.qcow2").is_file()
                     || file_has_qcow2_magic(&avd_dir.join("userdata-qemu.img"));
                 if has_qb_state {
-                    transition_quickboot_mode(instance_dir, false, rt.qemu_img.as_deref())?;
+                    let txn = begin_quickboot_mode_transition_with_policy(
+                        instance_dir,
+                        false,
+                        rt.qemu_img.as_deref(),
+                        policy_mode,
+                        Some((lease_guard.lease.lease_id, lease_guard.owner_token)),
+                    )?;
+                    txn.commit();
                 }
                 (false, None, None)
             };
@@ -1849,10 +1865,9 @@ impl RunningAetherInstance {
             }
         }
 
-        // Synchronized Phase-2 commit under coordinator lock BEFORE resuming suspended threads (P1-4):
-        // revalidates EMERGENCY_STOP, active user games, driver hold, approval window, and exact
-        // executable path + SHA-256 while the child is still suspended!
-        if let Err(e) = lease_guard.commit_and_attach_vm(pid) {
+        // Synchronized Phase-2 commit + pre-resume revalidation + thread resume inside ONE
+        // coordinator-locked critical section (P0-2 / P1-4).
+        if let Err(e) = lease_guard.commit_attach_and_resume_vm(pid) {
             #[cfg(windows)]
             let _ = job.terminate();
             let _ = child.kill();
@@ -1860,21 +1875,8 @@ impl RunningAetherInstance {
             return Err(BackendError::Lab(e));
         }
 
-        #[cfg(windows)]
-        {
-            if let Err(e) = win_job::resume_process_threads(pid) {
-                let _ = job.terminate();
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(BackendError::Unavailable(format!(
-                    "failed to resume VM process {pid} after Job Object containment: {e}"
-                )));
-            }
-        }
-
         // Early post-spawn process-tree DLL check: verifies >0 modules inspected and zero blocked
-        // hardware GPU ICDs loaded. Full positive software-ICD verification runs within the
-        // daemon's bounded 45-second post-init audit deadline (P1-7 / P1-8).
+        // hardware GPU ICDs loaded.
         if graphics_plan.requires_post_spawn_dll_audit {
             std::thread::sleep(Duration::from_millis(350));
             if let Err(e) = lease_guard.verify_post_spawn_software_isolation(pid, false) {
@@ -1884,6 +1886,107 @@ impl RunningAetherInstance {
                 let _ = child.wait();
                 return Err(BackendError::Lab(e));
             }
+        }
+
+        // Independent hard 45-second backend-owned software-isolation watchdog (P1-8 / P2-21A):
+        // runs for EVERY SafeSoftwareQa caller (daemon, CLI, direct backend) with an absolute
+        // wall-clock deadline checked BEFORE and AFTER each poll, terminating the exact verified
+        // process via same-handle verification if a blocked HW ICD loads or positive SW ICD is
+        // never confirmed within 45 seconds.
+        let watchdog_stop = Arc::new(AtomicBool::new(false));
+        if graphics_plan.requires_post_spawn_dll_audit {
+            let stop_flag = watchdog_stop.clone();
+            let coord_bg = coordinator.clone();
+            let lease_id = lease_guard.lease.lease_id;
+            let expected_ft = lease_guard.lease.vm_creation_filetime.unwrap_or(0);
+            let expected_img = lease_guard.lease.vm_image_path.clone().unwrap_or_default();
+            std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(45);
+                loop {
+                    if stop_flag.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let now_pre = Instant::now();
+                    if now_pre >= deadline {
+                        if !stop_flag.load(Ordering::SeqCst)
+                            && coord_bg.is_lease_still_active(lease_id).unwrap_or(false)
+                        {
+                            let _ = aetherdroid_lab::terminate_verified_process_handle(
+                                pid,
+                                expected_ft,
+                                &expected_img,
+                            );
+                        }
+                        return;
+                    }
+                    if matches!(
+                        aetherdroid_lab::query_process_liveness(pid, expected_ft, &expected_img),
+                        aetherdroid_lab::ProcessLiveness::ConfirmedDead
+                    ) {
+                        return;
+                    }
+                    let manifest = match coord_bg.load_manifest() {
+                        Ok(m) => m,
+                        Err(e) => {
+                            if !stop_flag.load(Ordering::SeqCst)
+                                && coord_bg.is_lease_still_active(lease_id).unwrap_or(false)
+                            {
+                                let _ = aetherdroid_lab::terminate_verified_process_handle(
+                                    pid,
+                                    expected_ft,
+                                    &expected_img,
+                                );
+                                let _ = coord_bg.trigger_emergency_stop(
+                                    &format!("SafeSoftwareQa watchdog manifest failure for PID {pid}: {e}"),
+                                    "aether-backend-sw-watchdog",
+                                );
+                            }
+                            return;
+                        }
+                    };
+                    let audit = aetherdroid_lab::verify_process_tree_no_hw_vulkan(
+                        pid,
+                        &manifest.blocked_hw_vulkan_dlls_in_software_mode,
+                        true,
+                    );
+                    if !audit.blocked_hw_vulkan_dlls_loaded.is_empty() {
+                        if !stop_flag.load(Ordering::SeqCst)
+                            && coord_bg.is_lease_still_active(lease_id).unwrap_or(false)
+                        {
+                            let _ = aetherdroid_lab::terminate_verified_process_handle(
+                                pid,
+                                expected_ft,
+                                &expected_img,
+                            );
+                            let _ = coord_bg.trigger_emergency_stop(
+                                &format!(
+                                    "SafeSoftwareQa VM PID {pid} loaded blocked HW GPU DLLs: {:?}",
+                                    audit.blocked_hw_vulkan_dlls_loaded
+                                ),
+                                "aether-backend-sw-watchdog",
+                            );
+                        }
+                        return;
+                    }
+                    // Strictly reject post-deadline passes: deadline MUST be checked BEFORE accepting pass (P1-8)!
+                    if Instant::now() >= deadline {
+                        if !stop_flag.load(Ordering::SeqCst)
+                            && coord_bg.is_lease_still_active(lease_id).unwrap_or(false)
+                        {
+                            let _ = aetherdroid_lab::terminate_verified_process_handle(
+                                pid,
+                                expected_ft,
+                                &expected_img,
+                            );
+                        }
+                        return;
+                    }
+                    if audit.passed {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            });
         }
 
         let _ = aetherdroid_governor::apply_to_process(pid, cfg.mode, cfg.cpu_affinity, false);
@@ -1898,6 +2001,8 @@ impl RunningAetherInstance {
             #[cfg(windows)]
             job,
             lease_guard: Some(lease_guard),
+            instance_id: cfg.id.to_string(),
+            watchdog_stop,
             effective_graphics_policy: graphics_plan.policy_mode,
             effective_gpu_arg: graphics_plan.gpu_arg,
             console_port,
@@ -1952,10 +2057,11 @@ impl RunningAetherInstance {
     /// Requires confirmed ADB shutdown success, `status.success()`, fresh `snapshot.pb`, and readable clean
     /// VM log before committing Quickboot eligibility; abnormal/ambiguous stops fail closed (P1-01).
     pub fn stop(&mut self) -> Result<()> {
+        self.watchdog_stop.store(true, Ordering::SeqCst);
         // Check whether VM already exited/crashed BEFORE graceful shutdown was even requested (P1-01).
         if let Ok(Some(pre_status)) = self.child.try_wait() {
             if let Some(g) = self.lease_guard.take() {
-                let _ = g.release();
+                g.release()?;
             }
             self.last_stop_outcome = finalize_quickboot_on_stop(
                 &self.avd_dir,
@@ -1968,18 +2074,23 @@ impl RunningAetherInstance {
             return Ok(());
         }
 
-        // Revalidate shutdown-time Quickboot snapshot admission before sending `adb emu kill` (P1-11):
-        // if EMERGENCY_STOP is armed or user started gaming while the VM was running, skip graceful
-        // Quickboot snapshot write and terminate directly via Job Object instead!
+        // Revalidate shutdown-time Quickboot snapshot admission using canonical `instance_id` AND
+        // owning VM lease credentials before sending `adb emu kill` (P1-11 / P1-12):
         let _qb_snap_lease = if self.quickboot_enabled {
+            let own_creds = self
+                .lease_guard
+                .as_ref()
+                .map(|g| (g.lease.lease_id, g.owner_token));
             match LabCoordinator::open_default().and_then(|c| {
                 c.acquire_snapshot_lease(&SnapshotPreflightRequest {
                     agent_id: "aetherdroid-runtime".into(),
-                    instance_id: self.avd_name.clone(),
+                    instance_id: self.instance_id.clone(),
                     policy_mode: self.effective_graphics_policy,
                     operation: "quickboot_shutdown_save".into(),
                     qemu_img_path: None,
                     is_quickboot_save: true,
+                    owning_vm_lease_id: own_creds.map(|(id, _)| id),
+                    owning_vm_owner_token: own_creds.map(|(_, tok)| tok),
                 })
             }) {
                 Ok(lease) => Some(lease),
@@ -1992,7 +2103,7 @@ impl RunningAetherInstance {
                     while Instant::now() < term_deadline {
                         if let Ok(Some(_)) = self.child.try_wait() {
                             if let Some(g) = self.lease_guard.take() {
-                                let _ = g.release();
+                                g.release()?;
                             }
                             self.last_stop_outcome = finalize_quickboot_on_stop(
                                 &self.avd_dir,
@@ -2044,7 +2155,7 @@ impl RunningAetherInstance {
         while Instant::now() < wait_deadline {
             if let Ok(Some(status)) = self.child.try_wait() {
                 if let Some(g) = self.lease_guard.take() {
-                    let _ = g.release();
+                    g.release()?;
                 }
                 self.last_stop_outcome = finalize_quickboot_on_stop(
                     &self.avd_dir,
@@ -2063,12 +2174,12 @@ impl RunningAetherInstance {
         let job_term_err = self.job.terminate().err();
         let kill_err = self.child.kill().err();
 
-        // Confirm child process actually exited before reporting stopped (P1-03).
+        // Confirm child process actually exited before reporting stopped (P1-03 / P1-14).
         let term_deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < term_deadline {
             if let Ok(Some(_)) = self.child.try_wait() {
                 if let Some(g) = self.lease_guard.take() {
-                    let _ = g.release();
+                    g.release()?;
                 }
                 self.last_stop_outcome = finalize_quickboot_on_stop(
                     &self.avd_dir,
@@ -2086,7 +2197,7 @@ impl RunningAetherInstance {
         match self.child.try_wait() {
             Ok(Some(_)) => {
                 if let Some(g) = self.lease_guard.take() {
-                    let _ = g.release();
+                    g.release()?;
                 }
                 self.last_stop_outcome = finalize_quickboot_on_stop(
                     &self.avd_dir,
@@ -2116,6 +2227,12 @@ impl RunningAetherInstance {
             }
             Err(e) => Err(BackendError::Io(e)),
         }
+    }
+}
+
+impl Drop for RunningAetherInstance {
+    fn drop(&mut self) {
+        self.watchdog_stop.store(true, Ordering::SeqCst);
     }
 }
 
@@ -2315,6 +2432,8 @@ pub fn create_avd_userdata_snapshot_with_policy(
             operation: "create_avd_userdata_snapshot".into(),
             qemu_img_path: Some(qimg.to_path_buf()),
             is_quickboot_save: false,
+            owning_vm_lease_id: None,
+            owning_vm_owner_token: None,
         })?;
     let avd_root = instance_dir.join("avd");
     if let Some(avd_dir) = find_avd_dir(&avd_root) {
@@ -2435,6 +2554,8 @@ pub fn restore_avd_userdata_snapshot_with_policy(
             operation: "restore_avd_userdata_snapshot".into(),
             qemu_img_path: Some(qimg.to_path_buf()),
             is_quickboot_save: false,
+            owning_vm_lease_id: None,
+            owning_vm_owner_token: None,
         })?;
     let canon_inst = fs::canonicalize(instance_dir)?;
     let snaps_dir = instance_dir.join("snapshots");

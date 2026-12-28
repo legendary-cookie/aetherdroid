@@ -175,12 +175,20 @@ pub fn load_manifest_with_floor(path: Option<&Path>) -> Result<RuntimeManifest> 
     })?;
     validate_manifest_invariants(&loaded)?;
 
-    // Reject any attempt to weaken required approved runtime files or loader floor (P1-6).
-    for required_rel in floor.approved_runtime_files.keys() {
-        if !loaded.approved_runtime_files.contains_key(required_rel) {
+    // Reject any attempt to weaken required approved runtime files, swap mandatory digests, or lower loader floor (P1-6).
+    for (required_rel, floor_entry) in &floor.approved_runtime_files {
+        let Some(ext_entry) = loaded.approved_runtime_files.get(required_rel) else {
             return Err(LabError::BinaryVerification(format!(
                 "external runtime manifest at {} omitted mandatory pinned file `{required_rel}`",
                 p.display()
+            )));
+        };
+        if !ext_entry.sha256.eq_ignore_ascii_case(&floor_entry.sha256) {
+            return Err(LabError::BinaryVerification(format!(
+                "external runtime manifest at {} altered mandatory pinned SHA-256 for `{required_rel}` (got {}, embedded floor requires {})",
+                p.display(),
+                ext_entry.sha256,
+                floor_entry.sha256
             )));
         }
     }
@@ -556,5 +564,17 @@ mod tests {
         let p2 = tmp.path().join("low_loader.json");
         fs::write(&p2, serde_json::to_string(&low_loader).unwrap()).unwrap();
         assert!(load_manifest_with_floor(Some(&p2)).is_err());
+
+        // Swapping a mandatory pinned digest with an arbitrary non-quarantined digest MUST fail (P1-6).
+        let mut swapped = default_embedded_manifest().unwrap();
+        if let Some(entry) = swapped
+            .approved_runtime_files
+            .get_mut("qemu/windows-x86_64/aether-vm-x86_64.exe")
+        {
+            entry.sha256 = "f".repeat(64);
+        }
+        let p3 = tmp.path().join("swapped.json");
+        fs::write(&p3, serde_json::to_string(&swapped).unwrap()).unwrap();
+        assert!(load_manifest_with_floor(Some(&p3)).is_err());
     }
 }

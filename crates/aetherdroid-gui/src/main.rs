@@ -142,6 +142,8 @@ enum ToolSubTab {
 
 struct SharedState {
     daemon_online: bool,
+    daemon_verified: bool,
+    verified_daemon_identity: Option<(u32, String)>,
     instances: Vec<InstanceView>,
     host: Option<Value>,
     lab_status: Option<Value>,
@@ -164,10 +166,14 @@ impl Default for SharedState {
     fn default() -> Self {
         Self {
             daemon_online: false,
+            daemon_verified: false,
+            verified_daemon_identity: None,
             instances: Vec::new(),
             host: None,
             lab_status: None,
-            daemon_trust_error: None,
+            daemon_trust_error: Some(
+                "Awaiting verified coordinator daemon handshake (protocol_version >= 2)…".into(),
+            ),
             link_cfg: None,
             link_devices: Vec::new(),
             audit_logs: Vec::new(),
@@ -234,7 +240,11 @@ impl AetherApp {
         install_native_fonts(&cc.egui_ctx);
         let client = DaemonClient::connect_or_autostart();
         let shared = Arc::new(Mutex::new(SharedState {
-            daemon_trust_error: client.startup_trust_error.clone(),
+            daemon_verified: false,
+            verified_daemon_identity: None,
+            daemon_trust_error: Some(client.startup_trust_error.clone().unwrap_or_else(|| {
+                "Awaiting verified coordinator daemon handshake (protocol_version >= 2)…".into()
+            })),
             ..Default::default()
         }));
 
@@ -355,20 +365,33 @@ impl AetherApp {
                                             Ok((live_pid, live_sha))
                                                 if proto >= 2
                                                     && live_pid == reported_pid
-                                                    && live_sha == reported_sha =>
+                                                    && live_sha == reported_sha
+                                                    && c.startup_trust_error.is_none() =>
                                             {
                                                 g.lab_status = Some(ls);
-                                                g.daemon_trust_error =
-                                                    c.startup_trust_error.clone();
+                                                g.daemon_verified = true;
+                                                g.verified_daemon_identity =
+                                                    Some((live_pid, live_sha));
+                                                g.daemon_trust_error = None;
                                             }
                                             Ok((live_pid, _)) => {
                                                 g.lab_status = None;
-                                                g.daemon_trust_error = Some(format!(
-                                                    "Connected daemon failed coordinator capability/identity verification (proto={proto}, os_pid={live_pid}, api_pid={reported_pid}); lifecycle operations blocked."
-                                                ));
+                                                g.daemon_verified = false;
+                                                g.verified_daemon_identity = None;
+                                                g.daemon_trust_error = Some(
+                                                    c.startup_trust_error.clone().unwrap_or_else(
+                                                        || {
+                                                            format!(
+                                                                "Connected daemon failed coordinator capability/identity verification (proto={proto}, os_pid={live_pid}, api_pid={reported_pid}); lifecycle operations blocked."
+                                                            )
+                                                        },
+                                                    ),
+                                                );
                                             }
                                             Err(err) => {
                                                 g.lab_status = None;
+                                                g.daemon_verified = false;
+                                                g.verified_daemon_identity = None;
                                                 g.daemon_trust_error = Some(format!(
                                                     "Connected daemon OS verification failed: {err}"
                                                 ));
@@ -378,6 +401,8 @@ impl AetherApp {
                                     Err(e) => {
                                         let mut g = s.lock();
                                         g.lab_status = None;
+                                        g.daemon_verified = false;
+                                        g.verified_daemon_identity = None;
                                         g.daemon_trust_error = Some(format!(
                                             "Coordinator status unavailable (legacy or unverified daemon): {e}"
                                         ));
@@ -455,7 +480,16 @@ impl AetherApp {
                             ctx.request_repaint();
                         }
                         Err(_) => {
-                            s.lock().daemon_online = false;
+                            let mut g = s.lock();
+                            g.daemon_online = false;
+                            g.daemon_verified = false;
+                            g.verified_daemon_identity = None;
+                            g.lab_status = None;
+                            g.daemon_trust_error = Some(
+                                "Disconnected from daemon; re-verifying coordinator handshake before allowing lifecycle actions."
+                                    .into(),
+                            );
+                            drop(g);
                             c.reload_token();
                         }
                     }
@@ -553,22 +587,39 @@ impl AetherApp {
             || path.ends_with("/restart")
             || path.ends_with("/snapshot")
             || path.ends_with("/snapshot/restore")
-            || path.ends_with("/batch/start");
-        if is_guarded_lifecycle {
-            let block_reason = {
+            || path.ends_with("/batch/start")
+            || path.ends_with("/batch/restart");
+        let expected_ident = if is_guarded_lifecycle {
+            let (block_reason, ident) = {
                 let g = self.shared.lock();
-                if let Some(ref trust_err) = g.daemon_trust_error {
-                    Some(format!("Blocked (unverified daemon): {trust_err}"))
+                if !g.daemon_verified || g.lab_status.is_none() {
+                    (
+                        Some(format!(
+                            "Blocked (unverified daemon): {}",
+                            g.daemon_trust_error
+                                .as_deref()
+                                .unwrap_or("coordinator handshake incomplete")
+                        )),
+                        None,
+                    )
+                } else if let Some(ref trust_err) = g.daemon_trust_error {
+                    (
+                        Some(format!("Blocked (unverified daemon): {trust_err}")),
+                        None,
+                    )
                 } else if g
                     .lab_status
                     .as_ref()
                     .and_then(|ls| ls.pointer("/coordinator/emergency_stop_active"))
                     .and_then(|v| v.as_bool())
-                    .unwrap_or(false)
+                    .unwrap_or(true)
                 {
-                    Some("Blocked: Machine-wide EMERGENCY_STOP is active".into())
+                    (
+                        Some("Blocked: Machine-wide EMERGENCY_STOP is active".into()),
+                        None,
+                    )
                 } else {
-                    None
+                    (None, g.verified_daemon_identity.clone())
                 }
             };
             if let Some(msg) = block_reason {
@@ -577,12 +628,61 @@ impl AetherApp {
                 g.toast = Some((msg, Instant::now()));
                 return;
             }
-        }
+            ident
+        } else {
+            None
+        };
         let c = self.client.clone();
         let s = self.shared.clone();
         std::thread::spawn(move || {
+            // Revalidate live listening daemon OS identity right before dispatching guarded lifecycle POST (P1-16).
+            if is_guarded_lifecycle {
+                match (
+                    expected_ident,
+                    client::verify_listening_daemon_identity(47290),
+                ) {
+                    (Some(exp), Ok(live)) if live == exp => {}
+                    (exp, live) => {
+                        let msg = format!(
+                            "Blocked: daemon identity changed or became unverified before dispatch (expected={exp:?}, live={live:?})"
+                        );
+                        let mut g = s.lock();
+                        g.daemon_verified = false;
+                        g.verified_daemon_identity = None;
+                        g.lab_status = None;
+                        g.daemon_trust_error = Some(msg.clone());
+                        g.notifications.push(msg.clone());
+                        g.toast = Some((msg, Instant::now()));
+                        return;
+                    }
+                }
+            }
             let msg = match c.post_json(&path, body) {
-                Ok(_) => ok_msg,
+                Ok(val) => {
+                    // Surface mixed batch start/restart partial safety failures instead of masking them (P2-22).
+                    let failed = val.get("failed").and_then(|v| v.as_u64()).unwrap_or(0);
+                    if failed > 0 && val.get("results").and_then(|v| v.as_array()).is_some() {
+                        let succeeded = val
+                            .get("started")
+                            .or_else(|| val.get("restarted"))
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        let first_err = val
+                            .get("results")
+                            .and_then(|v| v.as_array())
+                            .and_then(|arr| {
+                                arr.iter()
+                                    .find(|r| {
+                                        !r.get("ok").and_then(|o| o.as_bool()).unwrap_or(false)
+                                    })
+                                    .and_then(|r| r.get("error").and_then(|e| e.as_str()))
+                            })
+                            .unwrap_or("safety policy blocked one or more instances");
+                        format!("Partial batch result: {succeeded} ok, {failed} blocked/failed ({first_err})")
+                    } else {
+                        ok_msg
+                    }
+                }
                 Err(e) => format!("Failed: {e}"),
             };
             let mut g = s.lock();

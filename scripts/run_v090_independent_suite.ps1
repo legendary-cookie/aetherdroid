@@ -44,16 +44,16 @@ function Run-Adb([string[]]$a, [int]$TimeoutMs = 15000) {
 }
 
 function Ensure-VmReady {
-    $alive = (Get-Process -Name "aether-vm-x86_64" -ErrorAction SilentlyContinue).Count -gt 0
+    $verifiedLease = Assert-AetherLabExistingVmPolicy -InstanceId $InstanceId -PolicyMode $PolicyMode -ErrorAction Stop
     $online = $false
-    if ($alive) {
+    if ($verifiedLease) {
         $bc = Run-Adb @("shell","getprop","sys.boot_completed") 5000
         if ($bc -eq "1") { $online = $true }
     }
     if (-not $online) {
         $null = Assert-AetherLabStillSafe -ErrorAction Stop
         Write-Host "[recovery] Restarting AetherOS-16-Live via hardened daemon API ($PolicyMode)..."
-        $null = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/stop" -Headers $hdr -ErrorAction SilentlyContinue
+        $null = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/stop" -Headers $hdr -ErrorAction Stop
         Start-Sleep -Seconds 2
         $st = Invoke-AetherLabStartInstance -InstanceId $InstanceId -Headers $hdr -PolicyMode $PolicyMode -ErrorAction Stop
         for ($i = 0; $i -lt 90; $i++) {

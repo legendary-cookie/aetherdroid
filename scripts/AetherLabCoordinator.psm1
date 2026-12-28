@@ -1,9 +1,12 @@
 <#
 .SYNOPSIS
-    Shared PowerShell wrapper around the machine-wide `aether-lab.exe` Coordinator CLI.
-    Fails closed on any safety violation, stale/legacy daemon, policy mismatch (P0-1),
+    Shared PowerShell wrapper around the machine-wide `aether-lab.exe` Coordinator CLI
+    and protocol-v2 daemon `/api/v1/lab/*` endpoints.
+    Fails closed on any safety violation, missing/legacy/replaced daemon, policy mismatch (P0-1),
     active user game, driver hold, missing coordinator executable, or active EMERGENCY_STOP.
 #>
+
+$script:AetherLabVerifiedSession = $null
 
 function Resolve-AetherLabCli {
     param([string]$RepoRoot = (Split-Path $PSScriptRoot -Parent))
@@ -18,12 +21,74 @@ function Resolve-AetherLabCli {
     throw "[AetherLab FAIL-CLOSED] Required aether-lab.exe not found in release/debug/coordinator paths. Build with `cargo build --release -p aetherdroid-lab` before running QA scripts."
 }
 
+function Invoke-AetherLabDaemonHandshake {
+    <#
+    .SYNOPSIS
+        Mandatory authenticated daemon identity & policy handshake (P0-1 / P1-16).
+        Fails closed if listener inspection fails, no verified protocol-v2 daemon is listening,
+        PID/SHA-256 do not match OS process state, or daemon graphics policy mismatches.
+    #>
+    param(
+        [Parameter(Mandatory)]
+        [ValidateSet("safe_software_qa", "single_instance_hardware_test", "approved_multi_instance_hardware_test")]
+        [string]$PolicyMode,
+        [int]$DaemonPort = 47290,
+        [string]$TokenPath = ""
+    )
+    $conns = @(Get-NetTCPConnection -LocalPort $DaemonPort -State Listen -ErrorAction Stop)
+    if ($conns.Count -eq 0) {
+        throw "[AetherLab FAIL-CLOSED] No verified AetherDroid daemon listening on port $DaemonPort (start with `aetherdroidd.exe --graphics-policy $PolicyMode` before running QA)."
+    }
+    $listeningPid = [int]$conns[0].OwningProcess
+    $liveProc = Get-Process -Id $listeningPid -ErrorAction Stop
+    if (-not $liveProc.Path) {
+        throw "[AetherLab FAIL-CLOSED] Listening daemon PID $listeningPid executable path cannot be inspected."
+    }
+    $daemonExe = $liveProc.Path
+    $diskSha = (Get-FileHash -LiteralPath $daemonExe -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+
+    if ([string]::IsNullOrWhiteSpace($TokenPath)) {
+        $TokenPath = Join-Path $env:LOCALAPPDATA "aetherdroid\AetherDroid\data\api.token"
+    }
+    if (-not (Test-Path -LiteralPath $TokenPath)) {
+        throw "[AetherLab FAIL-CLOSED] Daemon listening on port $DaemonPort (PID $listeningPid) but API token missing at $TokenPath."
+    }
+    $tok = (Get-Content -LiteralPath $TokenPath -Raw -ErrorAction Stop).Trim()
+    try {
+        $labSt = Invoke-RestMethod -Uri "http://127.0.0.1:$DaemonPort/api/v1/lab/status" -Headers @{ Authorization = "Bearer $tok" } -TimeoutSec 5 -ErrorAction Stop
+    } catch {
+        throw "[AetherLab FAIL-CLOSED] Listening daemon on port $DaemonPort (PID $listeningPid) failed /api/v1/lab/status handshake (legacy/pre-coordinator daemon): $($_.Exception.Message)"
+    }
+    if ([int]$labSt.protocol_version -lt 2) {
+        throw "[AetherLab FAIL-CLOSED] Listening daemon protocol_version=$($labSt.protocol_version) < 2; upgrade daemon before running QA."
+    }
+    if ([int]$labSt.daemon_pid -ne $listeningPid) {
+        throw "[AetherLab FAIL-CLOSED] Listening daemon PID mismatch (OS=$listeningPid vs API=$($labSt.daemon_pid))."
+    }
+    if ([string]$labSt.daemon_sha256 -ne $diskSha) {
+        throw "[AetherLab FAIL-CLOSED] Listening daemon SHA-256 mismatch (OS=$diskSha vs API=$($labSt.daemon_sha256))."
+    }
+    if ([string]$labSt.daemon_graphics_policy -ne $PolicyMode) {
+        throw "[AetherLab FAIL-CLOSED] Listening daemon graphics policy '$($labSt.daemon_graphics_policy)' != requested QA policy '$PolicyMode'. Restart daemon with `--graphics-policy $PolicyMode` (never run QA through a consumer daemon)."
+    }
+
+    $session = [pscustomobject]@{
+        Port      = $DaemonPort
+        Pid       = $listeningPid
+        DaemonExe = $daemonExe
+        Sha256    = $diskSha
+        Policy    = $PolicyMode
+        Status    = $labSt
+    }
+    $script:AetherLabVerifiedSession = $session
+    return $session
+}
+
 function Assert-AetherLabQaPreflight {
     <#
     .SYNOPSIS
         Fail-closed preflight check for daemon-driven QA scripts. Defaults to `safe_software_qa`.
-        Performs an authenticated daemon policy handshake (`GET /api/v1/lab/status`) when a daemon
-        is listening on port 47290, rejecting legacy daemons or mismatched graphics policies (P0-1),
+        Requires a mandatory authenticated daemon policy/PID/SHA handshake on `$DaemonPort`
         and validates runtime/daemon SHA-256 checksums, EMERGENCY_STOP, active user games,
         driver health holds, untracked VMs, batch RAM budgets, and approved hardware windows.
     #>
@@ -35,6 +100,8 @@ function Assert-AetherLabQaPreflight {
         [int]$RamMbPerVm = 2048,
         [switch]$UsesSnapshots,
         [int]$DaemonPort = 47290,
+        [string]$TokenPath = "",
+        [string]$HwReservationToken = "",
         [string]$RepoRoot = (Split-Path $PSScriptRoot -Parent),
         [string]$RuntimeRoot = "",
         [string]$DaemonExe = ""
@@ -46,59 +113,26 @@ function Assert-AetherLabQaPreflight {
         if ([string]::IsNullOrWhiteSpace($RuntimeRoot)) {
             $RuntimeRoot = Join-Path $RepoRoot "runtime\aether-runtime"
         }
-        if ([string]::IsNullOrWhiteSpace($DaemonExe)) {
-            $cand = Join-Path $RepoRoot "target\release\aetherdroidd.exe"
-            if (Test-Path -LiteralPath $cand) { $DaemonExe = $cand }
-        }
 
-        # Authenticated daemon policy & identity handshake when port is listening (P0-1 / P1-16).
-        $listeningPid = (Get-NetTCPConnection -LocalPort $DaemonPort -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty OwningProcess)
-        if ($listeningPid) {
-            $liveProc = Get-Process -Id $listeningPid -ErrorAction SilentlyContinue
-            if (-not $liveProc -or -not $liveProc.Path) {
-                throw "[AetherLab FAIL-CLOSED] Listening daemon PID $listeningPid executable path cannot be inspected."
-            }
-            $DaemonExe = $liveProc.Path
-
-            $tokPath = Join-Path $env:LOCALAPPDATA "aetherdroid\AetherDroid\data\api.token"
-            if (-not (Test-Path -LiteralPath $tokPath)) {
-                throw "[AetherLab FAIL-CLOSED] Daemon listening on port $DaemonPort but API token missing at $tokPath."
-            }
-            $tok = (Get-Content -LiteralPath $tokPath -Raw).Trim()
-            try {
-                $labSt = Invoke-RestMethod -Uri "http://127.0.0.1:$DaemonPort/api/v1/lab/status" -Headers @{ Authorization = "Bearer $tok" } -TimeoutSec 5
-            } catch {
-                throw "[AetherLab FAIL-CLOSED] Listening daemon on port $DaemonPort failed /api/v1/lab/status handshake (legacy/pre-coordinator daemon): $($_.Exception.Message)"
-            }
-            if ([int]$labSt.protocol_version -lt 2) {
-                throw "[AetherLab FAIL-CLOSED] Listening daemon protocol_version=$($labSt.protocol_version) < 2; upgrade daemon before running QA."
-            }
-            if ([int]$labSt.daemon_pid -ne [int]$listeningPid) {
-                throw "[AetherLab FAIL-CLOSED] Listening daemon PID mismatch (OS=$listeningPid vs API=$($labSt.daemon_pid))."
-            }
-            $diskSha = (Get-FileHash -LiteralPath $DaemonExe -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ([string]$labSt.daemon_sha256 -ne $diskSha) {
-                throw "[AetherLab FAIL-CLOSED] Listening daemon SHA-256 mismatch (OS=$diskSha vs API=$($labSt.daemon_sha256))."
-            }
-            if ($labSt.daemon_graphics_policy -ne $PolicyMode) {
-                throw "[AetherLab FAIL-CLOSED] Listening daemon graphics policy '$($labSt.daemon_graphics_policy)' != requested QA policy '$PolicyMode'. Restart daemon with `--graphics-policy $PolicyMode` (never run QA through a consumer daemon)."
-            }
-        }
+        # Mandatory authenticated daemon handshake (fails closed on missing/legacy/mismatched daemon, P0-1).
+        $session = Invoke-AetherLabDaemonHandshake -PolicyMode $PolicyMode -DaemonPort $DaemonPort -TokenPath $TokenPath
+        $DaemonExe = $session.DaemonExe
 
         $argsList = @(
             "preflight-qa",
             "--agent", $AgentId,
             "--mode", $PolicyMode,
             "--runtime-root", $RuntimeRoot,
+            "--daemon-exe", $DaemonExe,
             "--max-vms", $MaxVms.ToString(),
             "--ram-mb-per-vm", $RamMbPerVm.ToString(),
             "--json"
         )
-        if (-not [string]::IsNullOrWhiteSpace($DaemonExe)) {
-            $argsList += @("--daemon-exe", $DaemonExe)
-        }
         if ($UsesSnapshots) {
             $argsList += "--uses-snapshots"
+        }
+        if (-not [string]::IsNullOrWhiteSpace($HwReservationToken)) {
+            $argsList += @("--hw-reservation-token", $HwReservationToken)
         }
 
         $output = & $cli @argsList 2>&1
@@ -115,8 +149,9 @@ function Assert-AetherLabQaPreflight {
 function Invoke-AetherLabStartInstance {
     <#
     .SYNOPSIS
-        Start an instance through aetherdroidd.exe with explicit server-side `graphics_policy`
-        binding (P0-1) so QA workloads can never silently escalate to consumer hardware Vulkan.
+        Start an instance through the dedicated protocol-v2 `/api/v1/lab/instances/{id}/start`
+        endpoint (returns HTTP 404 on legacy daemons, P0-1), re-verifying daemon identity and
+        requiring explicit `graphics_policy`, `daemon_pid`, `daemon_sha256`, and `lease_id`.
     #>
     param(
         [Parameter(Mandatory)][string]$InstanceId,
@@ -124,14 +159,63 @@ function Invoke-AetherLabStartInstance {
         [Parameter(Mandatory)]
         [ValidateSet("safe_software_qa", "single_instance_hardware_test", "approved_multi_instance_hardware_test")]
         [string]$PolicyMode,
-        [int]$DaemonPort = 47290
+        [string]$HwReservationToken = "",
+        [int]$DaemonPort = 47290,
+        [string]$TokenPath = ""
     )
-    $body = @{ graphics_policy = $PolicyMode } | ConvertTo-Json -Compress
-    $res = Invoke-RestMethod -Uri "http://127.0.0.1:$DaemonPort/api/v1/instances/$InstanceId/start" -Method Post -Headers $Headers -ContentType "application/json" -Body $body
-    if ($res.graphics_policy -and $res.graphics_policy -ne $PolicyMode) {
-        throw "[AetherLab FAIL-CLOSED] Daemon started instance $InstanceId under unexpected policy '$($res.graphics_policy)' (expected '$PolicyMode')."
+    $session = Invoke-AetherLabDaemonHandshake -PolicyMode $PolicyMode -DaemonPort $DaemonPort -TokenPath $TokenPath
+    $payload = @{ graphics_policy = $PolicyMode }
+    if (-not [string]::IsNullOrWhiteSpace($HwReservationToken)) {
+        $payload["hw_reservation_token"] = $HwReservationToken
+    }
+    $body = $payload | ConvertTo-Json -Compress
+    $res = Invoke-RestMethod -Uri "http://127.0.0.1:$DaemonPort/api/v1/lab/instances/$InstanceId/start" -Method Post -Headers $Headers -ContentType "application/json" -Body $body -ErrorAction Stop
+    if ([string]$res.graphics_policy -ne $PolicyMode) {
+        throw "[AetherLab FAIL-CLOSED] Daemon start response graphics_policy='$($res.graphics_policy)' != expected '$PolicyMode'."
+    }
+    if ([int]$res.daemon_pid -ne $session.Pid -or [string]$res.daemon_sha256 -ne $session.Sha256) {
+        throw "[AetherLab FAIL-CLOSED] Daemon start response identity mismatch (pid=$($res.daemon_pid) expected=$($session.Pid))."
+    }
+    if ([string]::IsNullOrWhiteSpace([string]$res.lease_id)) {
+        throw "[AetherLab FAIL-CLOSED] Daemon start response missing mandatory coordinator lease_id."
     }
     return $res
+}
+
+function Assert-AetherLabExistingVmPolicy {
+    <#
+    .SYNOPSIS
+        Verify whether an already-running VM for `$InstanceId` holds an active `Committed`
+        coordinator lease under the exact expected `$PolicyMode` before adopting it (P0-1).
+    #>
+    param(
+        [Parameter(Mandatory)][string]$InstanceId,
+        [Parameter(Mandatory)]
+        [ValidateSet("safe_software_qa", "single_instance_hardware_test", "approved_multi_instance_hardware_test")]
+        [string]$PolicyMode,
+        [string]$RepoRoot = (Split-Path $PSScriptRoot -Parent)
+    )
+    $cli = Resolve-AetherLabCli -RepoRoot $RepoRoot
+    $raw = & $cli status --json 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw "[AetherLab FAIL-CLOSED] Coordinator status check failed while verifying existing VM: $($raw -join "`n")"
+    }
+    $st = $raw -join "`n" | ConvertFrom-Json
+    if ($st.emergency_stop_active) {
+        throw "[AetherLab FAIL-CLOSED] EMERGENCY_STOP is active."
+    }
+    if ($st.untracked_aether_vms -and $st.untracked_aether_vms.Count -gt 0) {
+        throw "[AetherLab FAIL-CLOSED] Untracked Aether VM process detected; refusing to adopt unverified VM."
+    }
+    $leasesProp = $st.state.vm_leases
+    if ($null -eq $leasesProp) { return $false }
+    foreach ($p in $leasesProp.PSObject.Properties) {
+        $l = $p.Value
+        if ([string]$l.instance_id -eq $InstanceId -and [string]$l.phase -eq "committed" -and [string]$l.mode -eq $PolicyMode) {
+            return $true
+        }
+    }
+    return $false
 }
 
 function Assert-AetherLabStillSafe {
@@ -180,6 +264,28 @@ function Enter-AetherLabHwReservation {
     return ($out -join "`n" | ConvertFrom-Json)
 }
 
+function Assert-AetherLabHwReservationReady {
+    <#
+    .SYNOPSIS
+        Revalidate reservation token, TTL, EMERGENCY_STOP, gaming guard, driver health hold,
+        approval window, zero active Aether VMs, and zero third-party emulators immediately
+        before each competitor benchmark launch (P1-15).
+    #>
+    param(
+        [Parameter(Mandatory)][string]$Resource,
+        [Parameter(Mandatory)][string]$Token,
+        [ValidateSet("single_instance_hardware_test", "approved_multi_instance_hardware_test")]
+        [string]$PolicyMode = "single_instance_hardware_test",
+        [string]$RepoRoot = (Split-Path $PSScriptRoot -Parent)
+    )
+    $cli = Resolve-AetherLabCli -RepoRoot $RepoRoot
+    $out = & $cli verify-hw-reservation --resource $Resource --token $Token --mode $PolicyMode --json 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw "[AetherLab FAIL-CLOSED verify-hw-reservation '$Resource']`n$($out -join "`n")"
+    }
+    return ($out -join "`n" | ConvertFrom-Json)
+}
+
 function Exit-AetherLabHwReservation {
     param(
         [Parameter(Mandatory)][string]$Resource,
@@ -189,19 +295,24 @@ function Exit-AetherLabHwReservation {
     if ([string]::IsNullOrWhiteSpace($Token)) { return }
     try {
         $cli = Resolve-AetherLabCli -RepoRoot $RepoRoot
-        & $cli release-hw --resource $Resource --token $Token 2>&1 | Out-Null
-    } catch {}
+        $out = & $cli release-hw --resource $Resource --token $Token --json 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning "[AetherLab WARNING] Failed releasing hardware reservation '$Resource' (exit=$LASTEXITCODE): $($out -join ' ')"
+        }
+    } catch {
+        Write-Warning "[AetherLab WARNING] Exception releasing hardware reservation '$Resource': $($_.Exception.Message)"
+    }
 }
 
 function Assert-AetherVmNoHwVulkan {
     param(
         [Parameter(Mandatory)][int]$VmPid,
-        [switch]$RequireSwIcdLoaded,
+        [switch]$AllowUninitialized,
         [string]$RepoRoot = (Split-Path $PSScriptRoot -Parent)
     )
     $cli = Resolve-AetherLabCli -RepoRoot $RepoRoot
     $argsList = @("verify-no-hw-vulkan", "--pid", $VmPid.ToString(), "--json")
-    if ($RequireSwIcdLoaded) { $argsList += "--require-sw-icd-loaded" }
+    if ($AllowUninitialized) { $argsList += "--allow-uninitialized" }
     $out = & $cli @argsList 2>&1
     if ($LASTEXITCODE -ne 0) {
         throw "[AetherLab FAIL-CLOSED verify-no-hw-vulkan PID=$VmPid]`n$($out -join "`n")"
@@ -219,4 +330,4 @@ function Invoke-AetherLabEmergencyStop {
     & $cli emergency-stop --reason $Reason --by $By --json
 }
 
-Export-ModuleMember -Function Resolve-AetherLabCli, Assert-AetherLabQaPreflight, Invoke-AetherLabStartInstance, Assert-AetherLabStillSafe, Enter-AetherLabHwReservation, Exit-AetherLabHwReservation, Assert-AetherVmNoHwVulkan, Invoke-AetherLabEmergencyStop
+Export-ModuleMember -Function Resolve-AetherLabCli, Invoke-AetherLabDaemonHandshake, Assert-AetherLabQaPreflight, Invoke-AetherLabStartInstance, Assert-AetherLabExistingVmPolicy, Assert-AetherLabStillSafe, Enter-AetherLabHwReservation, Assert-AetherLabHwReservationReady, Exit-AetherLabHwReservation, Assert-AetherVmNoHwVulkan, Invoke-AetherLabEmergencyStop

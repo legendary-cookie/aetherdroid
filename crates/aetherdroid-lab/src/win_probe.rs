@@ -646,6 +646,209 @@ pub fn resume_suspended_process(_pid: u32) -> Result<()> {
     Ok(())
 }
 
+/// Resolve OS-authoritative Windows Known Folder (`SHGetKnownFolderPath`), completely immune
+/// to process environment variable spoofing (`PROGRAMDATA` / `LOCALAPPDATA`, P1-03).
+#[cfg(windows)]
+fn resolve_known_folder_win32(rfid: &[u8; 16], label: &str) -> Result<PathBuf> {
+    use std::ffi::c_void;
+
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHGetKnownFolderPath(
+            rfid: *const Guid,
+            dw_flags: u32,
+            h_token: *mut c_void,
+            ppsz_path: *mut *mut u16,
+        ) -> i32;
+    }
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoTaskMemFree(pv: *mut c_void);
+    }
+
+    let guid = Guid {
+        data1: u32::from_le_bytes([rfid[0], rfid[1], rfid[2], rfid[3]]),
+        data2: u16::from_le_bytes([rfid[4], rfid[5]]),
+        data3: u16::from_le_bytes([rfid[6], rfid[7]]),
+        data4: [
+            rfid[8], rfid[9], rfid[10], rfid[11], rfid[12], rfid[13], rfid[14], rfid[15],
+        ],
+    };
+    let mut ptr: *mut u16 = std::ptr::null_mut();
+    let hr = unsafe { SHGetKnownFolderPath(&guid, 0, std::ptr::null_mut(), &mut ptr) };
+    if hr < 0 || ptr.is_null() {
+        return Err(LabError::LockFailed(format!(
+            "SHGetKnownFolderPath({label}) failed with HRESULT 0x{:08x}",
+            hr as u32
+        )));
+    }
+    let mut len = 0usize;
+    unsafe {
+        while *ptr.add(len) != 0 {
+            len += 1;
+        }
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let path_str = String::from_utf16_lossy(slice);
+    unsafe {
+        CoTaskMemFree(ptr as *mut c_void);
+    }
+    let p = PathBuf::from(&path_str);
+    if !p.is_absolute() {
+        return Err(LabError::LockFailed(format!(
+            "resolved {label} path `{}` is not absolute",
+            p.display()
+        )));
+    }
+    let meta = std::fs::symlink_metadata(&p).map_err(|e| {
+        LabError::LockFailed(format!(
+            "cannot inspect resolved {label} directory `{}`: {e}",
+            p.display()
+        ))
+    })?;
+    use std::os::windows::fs::MetadataExt;
+    if !meta.is_dir()
+        || meta.file_type().is_symlink()
+        || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    {
+        return Err(LabError::LockFailed(format!(
+            "resolved {label} directory `{}` is a reparse point or non-directory (refusing redirected root)",
+            p.display()
+        )));
+    }
+    Ok(p)
+}
+
+/// Resolve OS-authoritative Windows `ProgramData` directory (`FOLDERID_ProgramData`) ignoring env vars (P1-03).
+#[cfg(windows)]
+pub fn resolve_windows_program_data_dir() -> Result<PathBuf> {
+    // FOLDERID_ProgramData = {62AB5D82-FDC1-4DC3-A9DD-070D1D495D97}
+    const FOLDERID_PROGRAM_DATA: [u8; 16] = [
+        0x82, 0x5D, 0xAB, 0x62, 0xC1, 0xFD, 0xC3, 0x4D, 0xA9, 0xDD, 0x07, 0x0D, 0x1D, 0x49, 0x5D,
+        0x97,
+    ];
+    resolve_known_folder_win32(&FOLDERID_PROGRAM_DATA, "FOLDERID_ProgramData")
+}
+
+#[cfg(not(windows))]
+pub fn resolve_windows_program_data_dir() -> Result<PathBuf> {
+    Err(LabError::LockFailed(
+        "machine-wide Windows ProgramData resolution is unsupported on this OS".into(),
+    ))
+}
+
+/// Resolve OS-authoritative Windows `LocalAppData` directory (`FOLDERID_LocalAppData`) ignoring env vars (P1-03).
+#[cfg(windows)]
+pub fn resolve_windows_local_app_data_dir() -> Result<PathBuf> {
+    // FOLDERID_LocalAppData = {F1B32785-6FBA-4FCF-9D55-7B8E7F157091}
+    const FOLDERID_LOCAL_APP_DATA: [u8; 16] = [
+        0x85, 0x27, 0xB3, 0xF1, 0xBA, 0x6F, 0xCF, 0x4F, 0x9D, 0x55, 0x7B, 0x8E, 0x7F, 0x15, 0x70,
+        0x91,
+    ];
+    resolve_known_folder_win32(&FOLDERID_LOCAL_APP_DATA, "FOLDERID_LocalAppData")
+}
+
+#[cfg(not(windows))]
+pub fn resolve_windows_local_app_data_dir() -> Result<PathBuf> {
+    Err(LabError::LockFailed(
+        "Windows LocalAppData resolution is unsupported on this OS".into(),
+    ))
+}
+
+#[cfg(windows)]
+mod win32_snap_proc {
+    use std::ffi::c_void;
+
+    pub const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    pub const MAX_PATH: usize = 260;
+    pub const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
+
+    #[repr(C)]
+    pub struct ProcessEntry32W {
+        pub dw_size: u32,
+        pub cnt_usage: u32,
+        pub th32_process_id: u32,
+        pub th32_default_heap_id: usize,
+        pub th32_module_id: u32,
+        pub cnt_threads: u32,
+        pub th32_parent_process_id: u32,
+        pub pc_pri_class_base: i32,
+        pub dw_flags: u32,
+        pub sz_exe_file: [u16; MAX_PATH],
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> *mut c_void;
+        pub fn Process32FirstW(snapshot: *mut c_void, lppe: *mut ProcessEntry32W) -> i32;
+        pub fn Process32NextW(snapshot: *mut c_void, lppe: *mut ProcessEntry32W) -> i32;
+        pub fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+}
+
+/// Query the exact Win32 parent PID (`th32ParentProcessID`) for a live process via `TH32CS_SNAPPROCESS` (P0-02).
+#[cfg(windows)]
+pub fn query_process_parent_pid(pid: u32) -> Result<u32> {
+    if pid == 0 {
+        return Err(LabError::InvalidState(
+            "PID 0 has no valid parent process".into(),
+        ));
+    }
+    let snap = unsafe {
+        win32_snap_proc::CreateToolhelp32Snapshot(win32_snap_proc::TH32CS_SNAPPROCESS, 0)
+    };
+    if snap.is_null() || snap == win32_snap_proc::INVALID_HANDLE_VALUE {
+        return Err(LabError::Io(std::io::Error::last_os_error()));
+    }
+    let mut entry = win32_snap_proc::ProcessEntry32W {
+        dw_size: std::mem::size_of::<win32_snap_proc::ProcessEntry32W>() as u32,
+        cnt_usage: 0,
+        th32_process_id: 0,
+        th32_default_heap_id: 0,
+        th32_module_id: 0,
+        cnt_threads: 0,
+        th32_parent_process_id: 0,
+        pc_pri_class_base: 0,
+        dw_flags: 0,
+        sz_exe_file: [0u16; win32_snap_proc::MAX_PATH],
+    };
+    let mut found: Option<u32> = None;
+    let mut ok = unsafe { win32_snap_proc::Process32FirstW(snap, &mut entry) };
+    while ok != 0 {
+        if entry.th32_process_id == pid {
+            found = Some(entry.th32_parent_process_id);
+            break;
+        }
+        entry.dw_size = std::mem::size_of::<win32_snap_proc::ProcessEntry32W>() as u32;
+        ok = unsafe { win32_snap_proc::Process32NextW(snap, &mut entry) };
+    }
+    unsafe {
+        win32_snap_proc::CloseHandle(snap);
+    }
+    found.ok_or_else(|| {
+        LabError::InvalidState(format!(
+            "PID {pid} not found in Win32 process snapshot when verifying parent ownership"
+        ))
+    })
+}
+
+#[cfg(not(windows))]
+pub fn query_process_parent_pid(_pid: u32) -> Result<u32> {
+    Err(LabError::InvalidState(
+        "process parent ownership verification is unsupported on this OS".into(),
+    ))
+}
+
 #[cfg(windows)]
 fn query_file_version_win32(path: &Path) -> Option<String> {
     use std::ffi::c_void;
@@ -730,42 +933,16 @@ fn query_file_version_win32(path: &Path) -> Option<String> {
 /// Enumerate root PID plus all live descendant PIDs via Win32 `TH32CS_SNAPPROCESS` (P1-8).
 #[cfg(windows)]
 pub fn list_process_tree_pids(root_pid: u32) -> Result<Vec<u32>> {
-    use std::ffi::c_void;
-
-    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
-    const MAX_PATH: usize = 260;
-    const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
-
-    #[repr(C)]
-    struct ProcessEntry32W {
-        dw_size: u32,
-        cnt_usage: u32,
-        th32_process_id: u32,
-        th32_default_heap_id: usize,
-        th32_module_id: u32,
-        cnt_threads: u32,
-        th32_parent_process_id: u32,
-        pc_pri_class_base: i32,
-        dw_flags: u32,
-        sz_exe_file: [u16; MAX_PATH],
-    }
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> *mut c_void;
-        fn Process32FirstW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
-        fn Process32NextW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
-        fn CloseHandle(h: *mut c_void) -> i32;
-    }
-
-    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-    if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+    let snap = unsafe {
+        win32_snap_proc::CreateToolhelp32Snapshot(win32_snap_proc::TH32CS_SNAPPROCESS, 0)
+    };
+    if snap.is_null() || snap == win32_snap_proc::INVALID_HANDLE_VALUE {
         return Err(LabError::Io(std::io::Error::last_os_error()));
     }
 
     let mut edges: Vec<(u32, u32)> = Vec::new();
-    let mut entry = ProcessEntry32W {
-        dw_size: std::mem::size_of::<ProcessEntry32W>() as u32,
+    let mut entry = win32_snap_proc::ProcessEntry32W {
+        dw_size: std::mem::size_of::<win32_snap_proc::ProcessEntry32W>() as u32,
         cnt_usage: 0,
         th32_process_id: 0,
         th32_default_heap_id: 0,
@@ -774,21 +951,21 @@ pub fn list_process_tree_pids(root_pid: u32) -> Result<Vec<u32>> {
         th32_parent_process_id: 0,
         pc_pri_class_base: 0,
         dw_flags: 0,
-        sz_exe_file: [0u16; MAX_PATH],
+        sz_exe_file: [0u16; win32_snap_proc::MAX_PATH],
     };
 
-    let first_ok = unsafe { Process32FirstW(snap, &mut entry) };
+    let first_ok = unsafe { win32_snap_proc::Process32FirstW(snap, &mut entry) };
     if first_ok == 0 {
         let err = std::io::Error::last_os_error();
-        unsafe { CloseHandle(snap) };
+        unsafe { win32_snap_proc::CloseHandle(snap) };
         return Err(LabError::Io(err));
     }
     loop {
         edges.push((entry.th32_parent_process_id, entry.th32_process_id));
-        entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
-        if unsafe { Process32NextW(snap, &mut entry) } == 0 {
+        entry.dw_size = std::mem::size_of::<win32_snap_proc::ProcessEntry32W>() as u32;
+        if unsafe { win32_snap_proc::Process32NextW(snap, &mut entry) } == 0 {
             let err = std::io::Error::last_os_error();
-            unsafe { CloseHandle(snap) };
+            unsafe { win32_snap_proc::CloseHandle(snap) };
             if err.raw_os_error() != Some(win32_proc::ERROR_NO_MORE_FILES) {
                 return Err(LabError::Io(err));
             }

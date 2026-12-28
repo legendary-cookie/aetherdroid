@@ -161,6 +161,7 @@ pub struct GraphicsPolicyRequest {
     pub quickboot_enabled: bool,
     pub encrypt_userdata: bool,
     pub extra_features: Vec<String>,
+    #[cfg(test)]
     pub vulkan_loader_version_override: Option<String>,
 }
 
@@ -199,10 +200,14 @@ pub fn resolve_graphics_launch_plan(
 ) -> Result<GraphicsLaunchPlan> {
     validate_extra_feature_tokens(&req.extra_features)?;
 
+    #[cfg(test)]
     let loader_ver = req
         .vulkan_loader_version_override
         .clone()
         .or_else(query_host_vulkan_loader_version);
+    #[cfg(not(test))]
+    let loader_ver = query_host_vulkan_loader_version();
+
     let min_ver = manifest.min_vulkan_loader_version;
     let host_implicit_supported = loader_ver
         .as_deref()
@@ -215,9 +220,11 @@ pub fn resolve_graphics_launch_plan(
         .join("vulkan-1.dll");
     let bundled_loader = bundled_loader_path.is_file();
     let bundled_loader_ver = if bundled_loader {
-        req.vulkan_loader_version_override
-            .clone()
-            .or_else(|| query_vulkan_loader_version(&bundled_loader_path))
+        #[cfg(test)]
+        let ov = req.vulkan_loader_version_override.clone();
+        #[cfg(not(test))]
+        let ov: Option<String> = None;
+        ov.or_else(|| query_vulkan_loader_version(&bundled_loader_path))
     } else {
         None
     };
@@ -290,9 +297,20 @@ pub fn resolve_graphics_launch_plan(
         validate_feature_tokens(&features)?;
 
         if !implicit_supported {
+            let mut failing = Vec::new();
+            if !host_implicit_supported {
+                failing.push(format!("System32 vulkan-1.dll ({:?})", loader_ver));
+            }
+            if !bundled_implicit_supported {
+                failing.push(format!(
+                    "bundled lib64/vulkan/vulkan-1.dll ({:?})",
+                    bundled_loader_ver
+                ));
+            }
             notes.push(format!(
-                "Host System32 vulkan-1.dll version {:?} is below {:?}; relying on pinned software ICD + bundled loader (present={bundled_loader}) + per-layer disable vars.",
-                loader_ver, min_ver
+                "Vulkan loader(s) below minimum {:?}: {}; relying on pinned software ICD + per-layer disable vars.",
+                min_ver,
+                failing.join(", ")
             ));
         }
         notes.push(format!(

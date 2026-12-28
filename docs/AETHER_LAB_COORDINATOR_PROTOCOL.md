@@ -2,8 +2,8 @@
 
 **Status:** Mandatory across all AetherDroid workspaces, Git worktrees, daemons, GUI launches, and automated QA scripts on the shared Windows workstation.  
 **Canonical Implementation:** `crates/aetherdroid-lab` (`aether-lab.exe`) in `legendary-cookie/aetherdroid`  
-**Canonical Shared State Directory:** `C:\ProgramData\aetherdroid\lab-coordinator\` (`%PROGRAMDATA%\aetherdroid\lab-coordinator\`, single machine-wide directory across all accounts and worktrees; no production override)  
-**State Schema / Daemon Lab API Protocol:** `schema_version = 2` / `protocol_version = 2`  
+**Canonical Shared State Directory:** `C:\ProgramData\aetherdroid\lab-coordinator\` (resolved directly via Win32 `SHGetKnownFolderPath(FOLDERID_ProgramData)`, ignoring process `PROGRAMDATA` environment variables and rejecting reparse points)  
+**State Schema / Daemon Lab API Protocol:** `schema_version = 2` / `protocol_version = 2` (`POST /api/v1/lab/instances/{id}/start`)  
 **Related Incident Report:** [HOST_FREEZE_INCIDENT_2026_12_28.md](HOST_FREEZE_INCIDENT_2026_12_28.md)
 
 ---
@@ -23,8 +23,8 @@ Every agent (Agents 1, 2, 3, and 4), daemon (`aetherdroidd.exe`), desktop app (`
 | `%PROGRAMDATA%\aetherdroid\lab-coordinator\coordinator.lock` | Cross-process OS mutex | Win32 `LockFileEx` (`LOCKFILE_EXCLUSIVE_LOCK`), 10 s timeout, fail-closed (unsupported non-Windows OSes fail closed) |
 | `%PROGRAMDATA%\aetherdroid\lab-coordinator\state.json` | Active VM leases (`Pending`/`Committed`/`CleanupRequired`), active snapshot leases, tokenized HW reservations, emergency stop, driver hold, HW approval window, CPU/RAM budgets | `schema_version = 2`, strict invariant validation, atomic temp-write + `ReplaceFileW` (no silent rename fallback); corrupted JSON fails closed |
 | `%PROGRAMDATA%\aetherdroid\lab-coordinator\sessions.jsonl` | Persistent append-only audit log of every grant, commit, denial, release, DLL audit, snapshot lease, and emergency stop | Appended under `coordinator.lock` |
-| `%PROGRAMDATA%\aetherdroid\lab-coordinator\approved_runtimes.json` | Synced canonical runtime SHA-256 manifest + quarantined stale binary denylist (`crates/aetherdroid-lab/runtime-manifest.json`) | Always validated against compile-time floor (mandatory files, monotonic min loader version, unioned quarantine & blocked DLLs) |
-| `%PROGRAMDATA%\aetherdroid\EMERGENCY_STOP`<br>`%LOCALAPPDATA%\aetherdroid\EMERGENCY_STOP`<br>`%PROGRAMDATA%\aetherdroid\lab-coordinator\EMERGENCY_STOP` | Instant machine-wide kill-switch sentinels (compatible with Agent 4's `qa_safety_guard.py`) | Fallible `symlink_metadata` check; any sentinel present, inspection error, **or** `state.json` flag blocks all VM & snapshot launches |
+| `C:\ProgramData\aetherdroid\lab-coordinator\approved_runtimes.json` | Synced canonical runtime SHA-256 manifest + quarantined stale binary denylist (`crates/aetherdroid-lab/runtime-manifest.json`) | Always validated against compile-time floor (exact mandatory pinned digests, monotonic min loader version, unioned quarantine & blocked DLLs) |
+| `SHGetKnownFolderPath(ProgramData)\aetherdroid\EMERGENCY_STOP`<br>`SHGetKnownFolderPath(LocalAppData)\aetherdroid\EMERGENCY_STOP`<br>`C:\ProgramData\aetherdroid\lab-coordinator\EMERGENCY_STOP` | Machine-wide kill-switch sentinels (compatible with Agent 4's `qa_safety_guard.py`) | Fallible `symlink_metadata` check; any sentinel present, inspection error, **or** `state.json` flag blocks all new VM admissions, pre-resume commits, snapshot/Quickboot ops, and WHPX execution (does not forcibly kill already-running VMs without explicit stop/cleanup) |
 
 ---
 
@@ -51,16 +51,16 @@ Use `C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\target\release\aet
 $ErrorActionPreference = "Stop"
 Import-Module "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\scripts\AetherLabCoordinator.psm1" -Force
 
-# 1. Fail-closed preflight + authenticated daemon /api/v1/lab/status policy/PID/SHA handshake
+# 1. Mandatory authenticated daemon handshake + fail-closed preflight
 $null = Assert-AetherLabQaPreflight -AgentId "agent-2" -PolicyMode "safe_software_qa" -MaxVms 1 -RamMbPerVm 2048
 
 # 2. Optional tokenized shared hardware reservation (concurrent scripts cannot clobber each other)
 $res = Enter-AetherLabHwReservation -Resource "s22-ultra" -AgentId "agent-2" -Reason "S22U H264 E2E" -TtlMins 20
 try {
-    # 3. Start VM with server-side policy binding (refuses escalation to consumer HW Vulkan)
+    # 3. Start VM via protocol-v2 `/api/v1/lab/instances/{id}/start` (404s on legacy daemons)
     $st = Invoke-AetherLabStartInstance -InstanceId $instanceId -Headers $hdr -PolicyMode "safe_software_qa"
     # 4. Verify spawned VM process tree loaded software ICD and ZERO hardware GPU Vulkan ICDs
-    Assert-AetherVmNoHwVulkan -VmPid ([int]$st.pid) -RequireSwIcdLoaded
+    Assert-AetherVmNoHwVulkan -VmPid ([int]$st.pid)
 } finally {
     Exit-AetherLabHwReservation -Resource "s22-ultra" -Token $res.reservation_token
 }
@@ -85,10 +85,10 @@ granted = json.loads(proc.stdout)
 lease_id = granted["lease"]["lease_id"]
 owner_token = granted["owner_token"]
 try:
-    # Spawn VM suspended, commit & attach immutable verified PID under OS lock BEFORE resuming!
+    # Spawn VM suspended, commit, verify parent-child provenance, and resume under ONE coordinator lock!
     subprocess.run(
         [AETHER_LAB, "attach-vm-pid", "--lease-id", lease_id, "--owner-token", owner_token,
-         "--pid", str(vm_pid), "--verify-software-dlls"],
+         "--pid", str(vm_pid), "--resume", "--verify-software-dlls", "--allow-uninitialized"],
         check=True,
     )
 finally:
@@ -109,7 +109,7 @@ aether-lab scan-workspaces --root "C:\Users\Zhen Li\.gemini\antigravity\scratch"
 # Scan Windows Event Logs (last 24h) for Kernel-Power 41 / EventLog 6008 / Display 4101 / AMD timeouts and arm hold
 aether-lab check-driver-events --hours 24 --arm-hold --json
 
-# Immediately halt ALL VM and snapshot activity across all workspaces
+# Arm machine-wide EMERGENCY_STOP (blocks all new VM/snapshot/WHPX admissions & commits and writes global sentinels)
 aether-lab emergency-stop --reason "Desktop stutter observed" --by "user"
 
 # Sync canonical crates/aetherdroid-lab/runtime-manifest.json into machine-wide coordinator storage
@@ -127,10 +127,12 @@ aether-lab grant-hw-window --mode single_instance_hardware_test --max-vms 1 --tt
 
 ## 5. Owned-Process Cleanup & Process Identity Verification
 
+Attachment (`attach-vm-pid` / `commit_attach_and_resume_vm`) requires exact parent-child ownership (`query_process_parent_pid(vm_pid) == lease.owner_pid` and `vm_creation_filetime >= owner_creation_filetime`) and rejects any PID already attached to another lease.
+
 `aether-lab cleanup-owned --lease-id <uuid> --owner-token <hex>` requires the lease's unguessable `owner_token` (matched against `owner_token_sha256` in `state.json`), opens a single Win32 process handle (`OpenProcess`), and verifies on **that exact same handle** before `TerminateProcess` + `WaitForSingleObject(5000)`:
 1. Exact 64-bit Win32 `FILETIME` creation timestamp matches `vm_creation_filetime`.
 2. Canonical full executable path (`QueryFullProcessImageNameW`) matches `vm_image_path`.
 3. Executable basename is an approved VM binary (`aether-vm-x86_64.exe`, `qemu-system-x86_64.exe`, `emulator.exe`, etc.) and NOT in the user gaming denylist.
 4. `PID != 0` and `PID != current_pid`.
 
-Uncertain, recycled, or mismatched identities fail closed without terminating any process, and the lease remains in `CleanupRequired` state until the target process is confirmed dead. All in-process daemon/backend launches additionally bind each spawned VM to a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Windows Job Object.
+Uncertain, recycled, or mismatched identities fail closed without terminating any process, and the lease remains in `CleanupRequired` state until the target process is confirmed dead. All in-process daemon/backend launches additionally bind each spawned VM to a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Windows Job Object, and `RunningAospInstance::drop` terminates only retained child/Job Object handles (never serial-addressed `adb emu kill`).

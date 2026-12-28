@@ -163,8 +163,11 @@ function Get-PackagePresence([string]$PkgName) {
 }
 
 function Ensure-VmRunning {
-    $chk = Invoke-AdbBounded -ArgList @("-s",$Serial,"shell","getprop","sys.boot_completed") -TimeoutSec 6
-    if (-not $chk.TimedOut -and $chk.ExitCode -eq 0 -and $chk.Stdout.Trim() -eq "1") { return $true }
+    $verifiedLease = Assert-AetherLabExistingVmPolicy -InstanceId $InstanceId -PolicyMode $PolicyMode -ErrorAction Stop
+    if ($verifiedLease) {
+        $chk = Invoke-AdbBounded -ArgList @("-s",$Serial,"shell","getprop","sys.boot_completed") -TimeoutSec 6
+        if (-not $chk.TimedOut -and $chk.ExitCode -eq 0 -and $chk.Stdout.Trim() -eq "1") { return $true }
+    }
     $null = Assert-AetherLabStillSafe -ErrorAction Stop
     Write-Host "[Harness] (Re)starting target test instance $InstanceId ($Serial, policy=$PolicyMode)..."
     Stop-TargetInstanceOnly

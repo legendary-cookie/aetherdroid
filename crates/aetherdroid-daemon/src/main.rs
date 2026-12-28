@@ -12,7 +12,7 @@ use aetherdroid_automation::{
 use aetherdroid_backend::{
     adb_gfxinfo, adb_gpu_info, adb_guest_meminfo, adb_launch_package, adb_list_packages,
     adb_push_file, adb_screencap_png, adb_send_key, adb_send_touch, adb_set_clipboard, adb_swipe,
-    adb_vulkan_vkjson, aether_os_image_catalog, begin_quickboot_mode_transition,
+    adb_vulkan_vkjson, aether_os_image_catalog, begin_quickboot_mode_transition_with_policy,
     capture_windows_desktop_png, clone_avd_userdata, create_avd_userdata_snapshot_with_policy,
     install_android_package, install_sdk_image, list_avd_snapshots, official_sdk_image_catalog,
     provision_aether_home, resolve_aether_os_image, restore_avd_userdata_snapshot_with_policy,
@@ -87,6 +87,7 @@ struct Args {
 
 struct LiveRuntime {
     started_at: Instant,
+    effective_policy: GraphicsPolicyMode,
     aether: Option<RunningAetherInstance>,
     aosp: Option<RunningAospInstance>,
     qemu: Option<RunningQemuInstance>,
@@ -955,9 +956,10 @@ async fn clone_instance(
 #[derive(Deserialize, Default)]
 struct StartInstanceReq {
     graphics_policy: Option<String>,
+    hw_reservation_token: Option<Uuid>,
 }
 
-/// Resolve server-side effective policy for a start request (P0-1):
+/// Resolve server-side effective policy for a start/restart request (P0-1 / NEW-P1-02):
 /// - QA daemons NEVER permit escalation to `normal_consumer_gaming`.
 /// - Consumer daemons ALWAYS honor an explicit QA policy request (`safe_software_qa` etc.)
 ///   so QA scripts can never silently run hardware Vulkan through a GUI-launched consumer daemon.
@@ -988,6 +990,31 @@ fn resolve_effective_start_policy(
     Ok(parsed)
 }
 
+/// Protocol-v2 QA-specific start endpoint (`POST /api/v1/lab/instances/{id}/start`, P0-1):
+/// Unavailable (HTTP 404) on legacy pre-coordinator daemons; requires explicit `graphics_policy`
+/// and returns verified `daemon_pid`, `daemon_sha256`, `graphics_policy`, and `lease_id`.
+async fn lab_start_instance_handler(
+    State(state): State<Arc<DaemonState>>,
+    AxumPath(id): AxumPath<Uuid>,
+    Json(req): Json<StartInstanceReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let raw_policy = req
+        .graphics_policy
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "explicit graphics_policy is required on /api/v1/lab/instances/{id}/start"
+                })),
+            )
+        })?;
+    let effective_policy = resolve_effective_start_policy(state.graphics_policy, Some(raw_policy))?;
+    start_instance_with_policy(state, id, effective_policy, req.hw_reservation_token).await
+}
+
 async fn start_instance(
     State(state): State<Arc<DaemonState>>,
     AxumPath(id): AxumPath<Uuid>,
@@ -1005,13 +1032,14 @@ async fn start_instance(
     };
     let effective_policy =
         resolve_effective_start_policy(state.graphics_policy, req.graphics_policy.as_deref())?;
-    start_instance_with_policy(state, id, effective_policy).await
+    start_instance_with_policy(state, id, effective_policy, req.hw_reservation_token).await
 }
 
 async fn start_instance_with_policy(
     state: Arc<DaemonState>,
     id: Uuid,
     effective_policy: GraphicsPolicyMode,
+    hw_reservation_token: Option<Uuid>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let _guard = state.try_lock_instance(id)?;
     state.reconcile_dead_runtimes();
@@ -1070,7 +1098,7 @@ async fn start_instance_with_policy(
                     )
                 })?;
             let inst_dir = state.storage.instance_dir(id);
-            let running = RunningAetherInstance::spawn_with_policy(
+            let running = RunningAetherInstance::spawn_with_policy_and_token(
                 &rt,
                 &os_img.image_dir,
                 os_img.api_level,
@@ -1078,6 +1106,7 @@ async fn start_instance_with_policy(
                 &inst_dir,
                 &cfg,
                 Some(effective_policy),
+                hw_reservation_token,
             )
             .map_err(|e| {
                 let code = match &e {
@@ -1106,6 +1135,7 @@ async fn start_instance_with_policy(
                 id,
                 LiveRuntime {
                     started_at: Instant::now(),
+                    effective_policy: eff_policy,
                     aether: Some(running),
                     aosp: None,
                     qemu: None,
@@ -1118,7 +1148,8 @@ async fn start_instance_with_policy(
             let st_bg = state.clone();
             tokio::spawn(async move {
                 // Bounded 45s deadline for positive SafeSoftwareQa DLL tree verification (P1-8)
-                // bound strictly to `expected_lease_id` so a replacement VM can never be stopped (P2-21).
+                // bound strictly to `expected_lease_id` (P2-21 / P2-21A). Note: RunningAetherInstance
+                // ALSO runs an independent OS watchdog thread directly inside the backend lifecycle!
                 let audit_deadline = Instant::now() + std::time::Duration::from_secs(45);
                 let mut sw_icd_verified = eff_policy != GraphicsPolicyMode::SafeSoftwareQa;
                 for _ in 0..90 {
@@ -1142,37 +1173,47 @@ async fn start_instance_with_policy(
                             ))
                         })
                         .await;
-                        let violation: Option<String> = match audit_res {
+                        let violation: Option<(String, bool)> = match audit_res {
                             Ok(Ok(audit)) => {
                                 if !audit.blocked_hw_vulkan_dlls_loaded.is_empty() {
-                                    Some(format!(
-                                        "SafeSoftwareQa VM PID {pid} loaded blocked HW GPU DLLs: {:?}",
-                                        audit.blocked_hw_vulkan_dlls_loaded
+                                    Some((
+                                        format!(
+                                            "SafeSoftwareQa VM PID {pid} loaded blocked HW GPU DLLs: {:?}",
+                                            audit.blocked_hw_vulkan_dlls_loaded
+                                        ),
+                                        true,
+                                    ))
+                                } else if Instant::now() >= audit_deadline {
+                                    // Check deadline BEFORE accepting audit.passed (P1-8)!
+                                    Some((
+                                        format!(
+                                            "SafeSoftwareQa VM PID {pid} failed positive SW Vulkan ICD audit within 45s deadline: errors={:?}",
+                                            audit.errors
+                                        ),
+                                        false,
                                     ))
                                 } else if audit.passed {
                                     sw_icd_verified = true;
                                     None
-                                } else if Instant::now() >= audit_deadline {
-                                    Some(format!(
-                                        "SafeSoftwareQa VM PID {pid} failed positive SW Vulkan ICD audit within 45s deadline: errors={:?}",
-                                        audit.errors
-                                    ))
                                 } else {
                                     None
                                 }
                             }
-                            Ok(Err(e)) => Some(format!(
-                                "SafeSoftwareQa audit manifest/coordinator failure for PID {pid}: {e}"
+                            Ok(Err(e)) => Some((
+                                format!(
+                                    "SafeSoftwareQa audit manifest/coordinator failure for PID {pid}: {e}"
+                                ),
+                                true,
                             )),
-                            Err(e) => Some(format!(
-                                "SafeSoftwareQa audit task join failure for PID {pid}: {e}"
+                            Err(e) => Some((
+                                format!(
+                                    "SafeSoftwareQa audit task join failure for PID {pid}: {e}"
+                                ),
+                                true,
                             )),
                         };
-                        if let Some(reason) = violation {
-                            warn!("CRITICAL {reason}");
-                            let _ = st_bg
-                                .coordinator
-                                .trigger_emergency_stop(&reason, "aetherdroidd-sw-audit");
+                        if let Some((reason, arm_global_estop)) = violation {
+                            // Revalidate lease identity under write lock BEFORE arming global EMERGENCY_STOP (P2-21A)!
                             let removed = {
                                 let mut w = st_bg.runtimes.write();
                                 if w.get(&id)
@@ -1184,6 +1225,12 @@ async fn start_instance_with_policy(
                                 }
                             };
                             if let Some(mut rt_bad) = removed {
+                                warn!("CRITICAL {reason}");
+                                if arm_global_estop {
+                                    let _ = st_bg
+                                        .coordinator
+                                        .trigger_emergency_stop(&reason, "aetherdroidd-sw-audit");
+                                }
                                 let _ = tokio::task::spawn_blocking(move || rt_bad.stop()).await;
                             }
                             return;
@@ -1231,9 +1278,12 @@ async fn start_instance_with_policy(
             Ok(Json(serde_json::json!({
                 "status": "started",
                 "backend": "aether_runtime",
+                "instance_id": id,
                 "graphics_policy": eff_policy.as_str(),
                 "gpu_mode": eff_gpu,
                 "lease_id": expected_lease_id,
+                "daemon_pid": std::process::id(),
+                "daemon_sha256": state.daemon_sha256,
                 "image": os_img.id,
                 "native_bridge": os_img.native_bridge,
                 "pid": pid,
@@ -1266,6 +1316,8 @@ async fn start_instance_with_policy(
                 (code, Json(serde_json::json!({ "error": e.to_string() })))
             })?;
             let pid = running.pid();
+            let aosp_lease_id = running.lease_id();
+            let aosp_policy = running.effective_graphics_policy;
             let serial = running.adb_serial.clone();
             let grpc_port = running.grpc_port;
             let adb_bin_bg = running.adb_bin.clone();
@@ -1280,6 +1332,7 @@ async fn start_instance_with_policy(
                 id,
                 LiveRuntime {
                     started_at: Instant::now(),
+                    effective_policy: aosp_policy,
                     aether: None,
                     aosp: Some(running),
                     qemu: None,
@@ -1330,6 +1383,11 @@ async fn start_instance_with_policy(
             Ok(Json(serde_json::json!({
                 "status": "started",
                 "backend": "aosp_whpx",
+                "instance_id": id,
+                "graphics_policy": aosp_policy.as_str(),
+                "lease_id": aosp_lease_id,
+                "daemon_pid": std::process::id(),
+                "daemon_sha256": state.daemon_sha256,
                 "pid": pid,
                 "adb_serial": serial,
                 "grpc_port": grpc_port,
@@ -1379,6 +1437,7 @@ async fn start_instance_with_policy(
                 (code, Json(serde_json::json!({ "error": e.to_string() })))
             })?;
             let pid = running.pid();
+            let qemu_lease_id = running.lease_id();
             let boot_ms = start.elapsed().as_millis() as u64;
             let live_state = if cfg.display.headless {
                 InstanceState::AfkHeadless
@@ -1389,6 +1448,7 @@ async fn start_instance_with_policy(
                 id,
                 LiveRuntime {
                     started_at: Instant::now(),
+                    effective_policy,
                     aether: None,
                     aosp: None,
                     qemu: Some(running),
@@ -1401,12 +1461,27 @@ async fn start_instance_with_policy(
             Ok(Json(serde_json::json!({
                 "status": "started",
                 "backend": "qemu_whpx",
+                "instance_id": id,
+                "graphics_policy": effective_policy.as_str(),
+                "lease_id": qemu_lease_id,
+                "daemon_pid": std::process::id(),
+                "daemon_sha256": state.daemon_sha256,
                 "pid": pid,
                 "boot_ms": boot_ms,
                 "adb": format!("{}:{}", cfg.network.adb_bind_address, cfg.network.adb_host_port),
             })))
         }
         BackendKind::WhpxNative | BackendKind::Auto | BackendKind::Kvm => {
+            // Gate native WHPX hypervisor partition execution behind coordinator EMERGENCY_STOP (NEW-P1-03).
+            state
+                .coordinator
+                .check_emergency_stop_and_whpx_gate()
+                .map_err(|e| {
+                    (
+                        StatusCode::LOCKED,
+                        Json(serde_json::json!({ "error": e.to_string() })),
+                    )
+                })?;
             #[cfg(windows)]
             {
                 let report = run_whpx_selftest_payload().map_err(|e| {
@@ -1425,6 +1500,7 @@ async fn start_instance_with_policy(
                     id,
                     LiveRuntime {
                         started_at: Instant::now(),
+                        effective_policy,
                         aether: None,
                         aosp: None,
                         qemu: None,
@@ -1437,6 +1513,10 @@ async fn start_instance_with_policy(
                 Ok(Json(serde_json::json!({
                     "status": "started",
                     "backend": "whpx_native",
+                    "instance_id": id,
+                    "graphics_policy": effective_policy.as_str(),
+                    "daemon_pid": std::process::id(),
+                    "daemon_sha256": state.daemon_sha256,
                     "boot_ms": boot_ms,
                     "whpx_report": report,
                 })))
@@ -1818,6 +1898,8 @@ async fn snapshot_instance(
             operation: "qemu_storage_snapshot".into(),
             qemu_img_path: qimg,
             is_quickboot_save: false,
+            owning_vm_lease_id: None,
+            owning_vm_owner_token: None,
         })
         .map_err(|e| {
             (
@@ -2023,7 +2105,19 @@ async fn batch_stop(
     Json(serde_json::json!({ "stopped": stopped, "failed": failed }))
 }
 
-async fn whpx_selftest() -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+async fn whpx_selftest(
+    State(state): State<Arc<DaemonState>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    // Gate WHPX partition creation behind coordinator EMERGENCY_STOP (NEW-P1-03).
+    state
+        .coordinator
+        .check_emergency_stop_and_whpx_gate()
+        .map_err(|e| {
+            (
+                StatusCode::LOCKED,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
     #[cfg(windows)]
     {
         let report = run_whpx_selftest_payload().map_err(|e| {
@@ -2789,7 +2883,13 @@ async fn update_instance_config(
             let qimg = BackendProbe::detect()
                 .aether_runtime
                 .and_then(|r| r.qemu_img);
-            match begin_quickboot_mode_transition(&inst_dir, new_qb, qimg.as_deref()) {
+            match begin_quickboot_mode_transition_with_policy(
+                &inst_dir,
+                new_qb,
+                qimg.as_deref(),
+                state.graphics_policy,
+                None,
+            ) {
                 Ok(txn) => qb_txn = Some(txn),
                 Err(e) => {
                     tracing::error!(instance = %id, error = %e, "quickboot mode transition rejected");
@@ -2800,7 +2900,10 @@ async fn update_instance_config(
                         false,
                         &format!("quickboot transition failed: {e}"),
                     );
-                    return Err(StatusCode::CONFLICT);
+                    return Err(match e {
+                        aetherdroid_backend::BackendError::Lab(_) => StatusCode::LOCKED,
+                        _ => StatusCode::CONFLICT,
+                    });
                 }
             }
         }
@@ -3637,21 +3740,56 @@ async fn desktop_input_handler(
 async fn batch_restart_handler(
     State(state): State<Arc<DaemonState>>,
     Json(req): Json<BatchStartReq>,
-) -> Json<serde_json::Value> {
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let explicit_policy = match req.graphics_policy.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => Some(resolve_effective_start_policy(
+            state.graphics_policy,
+            Some(raw),
+        )?),
+        _ => None,
+    };
     let interval = req.interval_secs.unwrap_or(3).min(60);
     let mut restarted = 0usize;
+    let mut locked_failures = 0usize;
+    let mut results = Vec::new();
     for (idx, id) in req.ids.into_iter().enumerate() {
         if idx > 0 && interval > 0 {
             tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
         }
-        if restart_instance_handler(State(state.clone()), AxumPath(id))
-            .await
-            .is_ok()
-        {
-            restarted += 1;
+        let body = explicit_policy
+            .map(|p| {
+                axum::body::Bytes::from(
+                    serde_json::json!({ "graphics_policy": p.as_str() }).to_string(),
+                )
+            })
+            .unwrap_or_default();
+        match restart_instance_handler(State(state.clone()), AxumPath(id), body).await {
+            Ok(_) => {
+                restarted += 1;
+                results.push(serde_json::json!({ "id": id, "ok": true, "status": 200 }));
+            }
+            Err((code, Json(err_body))) => {
+                if code == StatusCode::LOCKED {
+                    locked_failures += 1;
+                }
+                results.push(serde_json::json!({
+                    "id": id,
+                    "ok": false,
+                    "status": code.as_u16(),
+                    "error": err_body.get("error").cloned().unwrap_or(err_body),
+                }));
+            }
         }
     }
-    Json(serde_json::json!({ "restarted": restarted }))
+    let payload = serde_json::json!({
+        "restarted": restarted,
+        "failed": results.len().saturating_sub(restarted),
+        "results": results,
+    });
+    if restarted == 0 && locked_failures > 0 {
+        return Err((StatusCode::LOCKED, Json(payload)));
+    }
+    Ok(Json(payload))
 }
 
 async fn backup_instance_handler(
@@ -3756,6 +3894,7 @@ struct BatchStartReq {
     ids: Vec<Uuid>,
     interval_secs: Option<u64>,
     graphics_policy: Option<String>,
+    hw_reservation_token: Option<Uuid>,
 }
 
 async fn batch_start_handler(
@@ -3787,7 +3926,14 @@ async fn batch_start_handler(
         if idx > 0 && interval > 0 {
             tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
         }
-        match start_instance_with_policy(state.clone(), id, effective_policy).await {
+        match start_instance_with_policy(
+            state.clone(),
+            id,
+            effective_policy,
+            req.hw_reservation_token,
+        )
+        .await
+        {
             Ok(_) => {
                 started += 1;
                 results.push(serde_json::json!({ "id": id, "ok": true, "status": 200 }));
@@ -3899,14 +4045,32 @@ async fn lab_clear_emergency_stop_handler(
     ))
 }
 
+/// Restart an instance while strictly preserving its prior effective QA policy (NEW-P1-02):
+/// - If the caller supplies an explicit `graphics_policy`, validate it via `resolve_effective_start_policy`
+///   and NEVER escalate a running QA instance to `normal_consumer_gaming`.
+/// - If no policy is supplied, preserve the stopped runtime's `effective_policy` (or `state.graphics_policy`).
 async fn restart_instance_handler(
     State(state): State<Arc<DaemonState>>,
     AxumPath(id): AxumPath<Uuid>,
+    body: axum::body::Bytes,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let req: StartInstanceReq = if body.is_empty() {
+        StartInstanceReq::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": format!("invalid restart payload: {e}") })),
+            )
+        })?
+    };
+    let prev_policy = state.runtimes.read().get(&id).map(|r| r.effective_policy);
+    let baseline_policy = prev_policy.unwrap_or(state.graphics_policy);
+    let effective_policy =
+        resolve_effective_start_policy(baseline_policy, req.graphics_policy.as_deref())?;
     let _ = stop_instance(State(state.clone()), AxumPath(id)).await;
     tokio::time::sleep(std::time::Duration::from_millis(700)).await;
-    let policy = state.graphics_policy;
-    start_instance_with_policy(state, id, policy).await
+    start_instance_with_policy(state, id, effective_policy, req.hw_reservation_token).await
 }
 
 #[tokio::main]
@@ -4007,6 +4171,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/v1/audit", get(audit_tail_handler))
         .route("/api/v1/bootstrap/status", get(bootstrap_status_handler))
         .route("/api/v1/lab/status", get(lab_status_handler))
+        .route(
+            "/api/v1/lab/instances/{id}/start",
+            post(lab_start_instance_handler),
+        )
         .route(
             "/api/v1/lab/emergency-stop",
             post(lab_emergency_stop_handler),
