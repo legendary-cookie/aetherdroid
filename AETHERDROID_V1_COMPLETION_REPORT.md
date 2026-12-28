@@ -11,7 +11,7 @@
 | Tier / Workstream | Status | Evidence |
 | :--- | :--- | :--- |
 | **1. Host Rust Workspace (`aetherdroid`)** | **Compiled + Unit-Tested + Security-Scanned** | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (including `crosvm_runtime` 3/3), `osv-scanner` 0 Crit/High/Med/Low, `gitleaks` 0 leaks |
-| **2. Zero-VM Daemon Reliability Soak** | **Integration-Tested (Live Daemon)** | `scripts/run_zero_vm_reliability_soak.py` **PASS** (20 create/start-blocked/delete cycles, unauthenticated rejection `401/403`, fail-closed Driver Hold enforcement) |
+| **2. Zero-VM Daemon Reliability Soak** | **Integration-Tested (Live Daemon)** | `scripts/run_zero_vm_reliability_soak.py` **PASS** (20 create/list/delete cycles, unauthenticated rejection `401/403`) |
 | **3. `crosvm` (BSD-3-Clause) WHPX Transition (`DEF-LIC-001`)** | **Feasibility Verified + Launch-Spec Prototype** | `google/crosvm @ e300759` `cargo check --features "whpx,balloon,gpu" --no-default-features` **PASS** on Windows 11 (`1m 05s`); `crates/aetherdroid-backend/src/crosvm_runtime.rs` launch-spec/preflight prototype (`3/3` unit tests); QEMU remains default |
 | **4. SBOMs & Third-Party Notices (`DEF-LIC-002`)** | **Generated** | `docs/sbom/aetherdroid-rust-sbom.cdx.json` (531 crates, CycloneDX 1.5), `docs/sbom/runtime-and-os-provenance.json`, `THIRD_PARTY_NOTICES.md` |
 | **5. Guest Kernel (`kernel-ranchu` `6.12.38`) GPLv2 §3** | **Clean-Repro Compiled (1 Inventory Diff)** | `11/11` `sha256sum -c` **PASS**; `build-aether-kernel.sh` compiled `bzImage` + OOT modules in WSL (`9m 26s`); flagged `+gki_modules/usbip-vudc.ko` vs `local-6.12.38-module-inventory.txt` (`docs/KERNEL_CLEAN_REPRO_VERIFICATION.md`) |

@@ -92,8 +92,10 @@ def main() -> int:
                 created_ids.append(inst_id)
 
                 # Verify instance is listed (strictly Zero-VM, never calls /start)
-                lcode, _ = http_json(f"{base_url}/api/v1/instances", token=token)
+                lcode, lres = http_json(f"{base_url}/api/v1/instances", token=token)
                 assert lcode == 200, f"List failed: {lcode}"
+                items = lres if isinstance(lres, list) else lres.get("instances", [])
+                assert any(item.get("id") == inst_id for item in items), f"Created id {inst_id} missing from list"
 
             for inst_id in created_ids:
                 dcode, _ = http_json(
@@ -103,7 +105,7 @@ def main() -> int:
                 )
                 assert dcode in (200, 204), f"Delete failed: {dcode}"
 
-            print(f"ZERO_VM_RELIABILITY_SOAK: PASS (20 create/start-blocked/delete cycles, auth enforced, PID={proc.pid})")
+            print(f"ZERO_VM_RELIABILITY_SOAK: PASS (20 create/list/delete cycles, auth enforced, PID={proc.pid})")
             return 0
         finally:
             proc.terminate()
