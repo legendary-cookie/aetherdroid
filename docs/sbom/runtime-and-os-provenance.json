@@ -34,7 +34,7 @@
     {
       "name": "crosvm-whpx-experimental",
       "license": "BSD-3-Clause",
-      "status": "Experimental opt-in backend (CrosvmWhpxBackend)",
+      "status": "Experimental launch-spec & preflight prototype (crosvm_runtime)",
       "public_binary_redistribution": "TARGET_PUBLIC_VMM"
     }
   ]

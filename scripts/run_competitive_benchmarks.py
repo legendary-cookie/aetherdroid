@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Apples-to-apples Competitive Benchmark Harness (AetherDroid vs MuMuPlayer vs LDPlayer).
+"""Competitive Benchmark Planning Stub (AetherDroid vs MuMuPlayer vs LDPlayer).
 
-Supports `--dry-run` (safe under Driver Hold / Zero-VM) and full execution in
-an approved non-gaming window.
+Currently implements `--dry-run` planning output only; live benchmark execution
+is not yet implemented and exits with code 2.
 """
 
 import argparse

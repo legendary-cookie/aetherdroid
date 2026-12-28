@@ -149,15 +149,21 @@ pub fn preflight_crosvm_launch(spec: &CrosvmLaunchSpec, _instance_id: &str) -> R
     }
 
     let coordinator = LabCoordinator::open_default()?;
+    let status = coordinator.status()?;
+    if status.emergency_stop_active {
+        return Err(BackendError::Unavailable(
+            "LabCoordinator blocked crosvm launch (Emergency Stop active)".to_string(),
+        ));
+    }
     let uses_host_gpu = matches!(spec.gpu_mode, CrosvmGpuMode::GfxstreamVulkan);
-    if uses_host_gpu {
-        let status = coordinator.status()?;
-        if status.driver_hold_blocks_hw_qa || status.emergency_stop_active {
-            return Err(BackendError::Unavailable(
-                "LabCoordinator blocked host-GPU crosvm launch (Driver Hold or Active Game)"
-                    .to_string(),
-            ));
-        }
+    if uses_host_gpu
+        && (status.driver_hold_blocks_hw_qa
+            || !aetherdroid_lab::detect_active_gaming_processes().is_empty())
+    {
+        return Err(BackendError::Unavailable(
+            "LabCoordinator blocked host-GPU crosvm launch (Driver Hold or Active Game)"
+                .to_string(),
+        ));
     }
     Ok(())
 }
