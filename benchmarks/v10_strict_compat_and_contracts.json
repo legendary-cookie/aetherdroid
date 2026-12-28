@@ -1,9 +1,9 @@
 {
-  "timestamp_utc": "2026-12-28T14:15:25.927650+00:00",
+  "timestamp_utc": "2026-12-28T14:24:06.233896+00:00",
   "mode": "verify_contracts_zero_vm",
   "binaries": {
-    "aetherdroidd.exe": "09ed64cb3cb76084",
-    "aether-lab.exe": "eee7fa5aad18202f"
+    "aetherdroidd.exe": "f5c8640029dd8d56",
+    "aether-lab.exe": "7bb21c2c95b1422a"
   },
   "level4_grader_self_test": {
     "passed": true,

@@ -2,7 +2,7 @@
 
 **Audited Baseline:** Agent 4 `DEFECT_REGISTER.md` (all P0/P1/P2/P3 IDs) & `ROUND2_DEFECT_RECONCILIATION.md`  
 **Verified Release Candidate:** `release/v1.0-integration` (`aetherdroid` 20-crate workspace + `aetherlink-android @ 2b2f684` + `aether-home` v1.0 + `aether-os @ 663e365`)  
-**Verified Combined Release Binaries (`local_user_path_leak=False`):** `aetherdroidd.exe` (`09ed64cb3cb76084`), `AetherDroid-Setup.exe` (`0b73fe9d3dc938d8`), `aether-lab.exe` (`eee7fa5aad18202f`), `AetherDroid.exe` (`81e99871fc83394d`)  
+**Verified Combined Release Binaries (`CFG=True`, `local_user_path_leak=False`):** `aetherdroidd.exe` (`f5c8640029dd8d56`), `AetherDroid-Setup.exe` (`701506af8cd3ad48`), `aether-lab.exe` (`7bb21c2c95b1422a`), `AetherDroid.exe` (`c63d4ca07c33fe7b`)  
 **Live Automated Evidence (Zero-VM, Safe During Host Gaming):**
 - `benchmarks/v092_zero_vm_regression_results.json` (`19/19` check groups PASS, `vm_launched: false`)
 - `benchmarks/v092_agent4_zero_vm_suite_results.json` (`29/29` Agent 4 protocol/security fuzz vectors 0 crashes / 0 HTTP 500s + `17/17` Agent 4 security live probe + `13/13` Agent 4 installer suite including isolated `--purge-data`)

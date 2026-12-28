@@ -23,16 +23,16 @@
 
 ---
 
-## 2. Verified Release Binary SHA-256 Manifest (`local_user_path_leak=False`)
+## 2. Verified Release Binary SHA-256 Manifest (`CFG=True`, `ASLR=True`, `DEP=True`, `path_leak=False`)
 
-Built with `CARGO_ENCODED_RUSTFLAGS` path-prefix remapping and zero `CARGO_MANIFEST_DIR` path embeds:
+Built with `CARGO_ENCODED_RUSTFLAGS` (`-C control-flow-guard=yes` + `--remap-path-prefix`) and zero `CARGO_MANIFEST_DIR` path embeds:
 
-| Binary | SHA-256 Prefix (16) | Full SHA-256 | Local User Path Leak |
-| :--- | :--- | :--- | :---: |
-| `target\release\aetherdroidd.exe` | `09ed64cb3cb76084` | `09ed64cb3cb76084054c90b06415817fee675242cd6b66f18d03cf82451d2a37` | **False** |
-| `target\release\aether-lab.exe` | `eee7fa5aad18202f` | `eee7fa5aad18202f5bc2017b5161ec8dfb1f89e9ba94f0da862bfc7a55e6c32a` | **False** |
-| `target\release\AetherDroid-Setup.exe` | `0b73fe9d3dc938d8` | `0b73fe9d3dc938d8f4ff07151883081a1a6347c674594c8fefa14aed67c4bcba` | **False** |
-| `target\release\AetherDroid.exe` | `81e99871fc83394d` | `81e99871fc83394d29ba45b9bd243b7d32b52adb5858b4d22b239b8e0c226406` | **False** |
+| Binary | SHA-256 Prefix (16) | Full SHA-256 | CFG / ASLR / DEP | Local User Path Leak |
+| :--- | :--- | :--- | :---: | :---: |
+| `target\release\aetherdroidd.exe` | `f5c8640029dd8d56` | `f5c8640029dd8d569775620b6307b4fd241f0309c56a39033533b5d5d7be9a5d` | **True / True / True** | **False** |
+| `target\release\aether-lab.exe` | `7bb21c2c95b1422a` | `7bb21c2c95b1422a01e4efacc6d70f356b4fc0ec978e523e9d3230535c4624dc` | **True / True / True** | **False** |
+| `target\release\AetherDroid-Setup.exe` | `701506af8cd3ad48` | `701506af8cd3ad48b5e987101c7c5734a04492307b7ed6106b54c4d38d34597c` | **True / True / True** | **False** |
+| `target\release\AetherDroid.exe` | `c63d4ca07c33fe7b` | `c63d4ca07c33fe7b141d81daf67c0368a5e6c0f9981156e072ab6694cd92dcfe` | **True / True / True** | **False** |
 
 ---
 
