@@ -247,10 +247,12 @@ pub fn find_daemon_binary() -> Option<PathBuf> {
 }
 
 pub fn list_local_apks() -> Vec<LocalApk> {
-    let mut dirs = vec![
-        PathBuf::from(r"C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\test-apks"),
-        default_data_dir().join("apks"),
-    ];
+    let mut dirs = vec![default_data_dir().join("apks")];
+    if let Ok(extra) = std::env::var("AETHERDROID_APKS_DIR") {
+        if !extra.trim().is_empty() {
+            dirs.push(PathBuf::from(extra));
+        }
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(d) = exe.parent() {
             dirs.push(d.join("companion"));

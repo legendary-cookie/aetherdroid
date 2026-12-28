@@ -220,71 +220,144 @@ impl StorageManager {
     }
 
     /// Recursively export an instance directory (config, CoW overlay, nested `avd/` userdata,
-    /// and `snapshots/`) to a portable `.zip` archive with normalized relative paths.
+    /// and `snapshots/`) atomically via `.tmp` + `sync_all` + rename (DEF-DATA-003).
     pub fn export_instance_backup(&self, instance_id: Uuid, dest_zip: &Path) -> Result<u64> {
         let dir = self.instance_dir(instance_id);
-        let file = File::create(dest_zip)?;
-        let mut zip = zip::ZipWriter::new(file);
-        let options = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated);
+        let tmp_zip = dest_zip.with_extension(format!("zip.{}.tmp", Uuid::new_v4().simple()));
+        let res = (|| -> Result<u64> {
+            let file = File::create(&tmp_zip)?;
+            let mut zip = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
 
-        fn add_dir_recursive(
-            root: &Path,
-            cur: &Path,
-            zip: &mut zip::ZipWriter<File>,
-            options: zip::write::SimpleFileOptions,
-        ) -> Result<()> {
-            for entry in fs::read_dir(cur)? {
-                let entry = entry?;
-                let meta = fs::symlink_metadata(entry.path())?;
-                if meta.file_type().is_symlink() {
-                    continue;
+            fn add_dir_recursive(
+                root: &Path,
+                cur: &Path,
+                zip: &mut zip::ZipWriter<File>,
+                options: zip::write::SimpleFileOptions,
+            ) -> Result<()> {
+                for entry in fs::read_dir(cur)? {
+                    let entry = entry?;
+                    let meta = fs::symlink_metadata(entry.path())?;
+                    if meta.file_type().is_symlink() {
+                        continue;
+                    }
+                    let path = entry.path();
+                    if meta.is_dir() {
+                        add_dir_recursive(root, &path, zip, options)?;
+                    } else if meta.is_file() {
+                        let rel = path
+                            .strip_prefix(root)
+                            .unwrap_or(&path)
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        zip.start_file(rel, options)?;
+                        let mut f = File::open(&path)?;
+                        std::io::copy(&mut f, zip)?;
+                    }
                 }
-                let path = entry.path();
-                if meta.is_dir() {
-                    add_dir_recursive(root, &path, zip, options)?;
-                } else if meta.is_file() {
-                    let rel = path
-                        .strip_prefix(root)
-                        .unwrap_or(&path)
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    zip.start_file(rel, options)?;
-                    let mut f = File::open(&path)?;
-                    std::io::copy(&mut f, zip)?;
-                }
+                Ok(())
             }
-            Ok(())
-        }
 
-        add_dir_recursive(&dir, &dir, &mut zip, options)?;
-        zip.finish()?;
-        Ok(fs::metadata(dest_zip)?.len())
+            add_dir_recursive(&dir, &dir, &mut zip, options)?;
+            let finished = zip.finish()?;
+            finished.sync_all()?;
+            if dest_zip.exists() {
+                let _ = fs::remove_file(dest_zip);
+            }
+            fs::rename(&tmp_zip, dest_zip)?;
+            Ok(fs::metadata(dest_zip)?.len())
+        })();
+        if res.is_err() {
+            let _ = fs::remove_file(&tmp_zip);
+        }
+        res
     }
 
-    /// Restore an instance directory from a previously exported `.zip` backup with strict path containment.
+    /// Restore an instance directory from a previously exported `.zip` backup with strict path
+    /// containment, zip-bomb decompression byte caps (`Read::take`), and sibling staging +
+    /// rollback so mid-restore failures never clobber live userdata (DEF-SEC-006 / DEF-DATA-003).
     pub fn restore_instance_backup(&self, instance_id: Uuid, src_zip: &Path) -> Result<usize> {
+        use std::io::Read;
+        const MAX_SINGLE_FILE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+        const MAX_TOTAL_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
         let dir = self.instance_dir(instance_id);
-        fs::create_dir_all(&dir)?;
-        let file = File::open(src_zip)?;
-        let mut archive = zip::ZipArchive::new(file)?;
-        let mut restored = 0usize;
-        for i in 0..archive.len() {
-            let mut entry = archive.by_index(i)?;
-            let Some(rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
-                continue;
-            };
-            let out = dir.join(&rel);
-            if entry.is_dir() {
-                fs::create_dir_all(&out)?;
-            } else {
-                if let Some(parent) = out.parent() {
-                    fs::create_dir_all(parent)?;
+        let stage = self.instances_dir.join(format!(
+            ".restore_{}_{}",
+            instance_id,
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&stage)?;
+
+        let extract_res = (|| -> Result<usize> {
+            let file = File::open(src_zip)?;
+            let mut archive = zip::ZipArchive::new(file)?;
+            let mut restored = 0usize;
+            let mut total_bytes: u64 = 0;
+            for i in 0..archive.len() {
+                let entry = archive.by_index(i)?;
+                let Some(rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+                    return Err(StorageError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "unsafe archive entry path rejected",
+                    )));
+                };
+                let out = stage.join(&rel);
+                if entry.is_dir() {
+                    fs::create_dir_all(&out)?;
+                } else {
+                    if let Some(parent) = out.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    let mut of = File::create(&out)?;
+                    let mut limited = entry.take(MAX_SINGLE_FILE_BYTES + 1);
+                    let written = std::io::copy(&mut limited, &mut of)?;
+                    if written > MAX_SINGLE_FILE_BYTES {
+                        return Err(StorageError::Io(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "backup archive entry exceeds per-file decompression limit",
+                        )));
+                    }
+                    total_bytes = total_bytes.saturating_add(written);
+                    if total_bytes > MAX_TOTAL_BYTES {
+                        return Err(StorageError::Io(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "backup archive exceeds total decompression limit",
+                        )));
+                    }
+                    restored += 1;
                 }
-                let mut of = File::create(&out)?;
-                std::io::copy(&mut entry, &mut of)?;
-                restored += 1;
             }
+            Ok(restored)
+        })();
+
+        let restored = match extract_res {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&stage);
+                return Err(e);
+            }
+        };
+
+        let prev =
+            self.instances_dir
+                .join(format!(".prev_{}_{}", instance_id, Uuid::new_v4().simple()));
+        let moved_prev = if dir.exists() {
+            fs::rename(&dir, &prev)?;
+            true
+        } else {
+            false
+        };
+        if let Err(e) = fs::rename(&stage, &dir) {
+            let _ = fs::remove_dir_all(&stage);
+            if moved_prev {
+                let _ = fs::rename(&prev, &dir);
+            }
+            return Err(StorageError::Io(e));
+        }
+        if moved_prev {
+            let _ = fs::remove_dir_all(&prev);
         }
         Ok(restored)
     }

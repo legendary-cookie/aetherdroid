@@ -2819,7 +2819,35 @@ fn edition_badges(image_id: &str) -> (&'static str, Option<&'static str>) {
     (ver, ed)
 }
 
+fn parse_cli_overrides() {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if let Some(p) = arg.strip_prefix("--port=") {
+            if p.parse::<u16>().is_ok() {
+                std::env::set_var("AETHERDROID_DAEMON_PORT", p);
+            }
+        } else if arg == "--port" {
+            if let Some(p) = args.next() {
+                if p.parse::<u16>().is_ok() {
+                    std::env::set_var("AETHERDROID_DAEMON_PORT", p);
+                }
+            }
+        } else if let Some(d) = arg.strip_prefix("--data-dir=") {
+            if !d.trim().is_empty() {
+                std::env::set_var("AETHERDROID_DATA_DIR", d);
+            }
+        } else if arg == "--data-dir" {
+            if let Some(d) = args.next() {
+                if !d.trim().is_empty() {
+                    std::env::set_var("AETHERDROID_DATA_DIR", d);
+                }
+            }
+        }
+    }
+}
+
 fn main() -> eframe::Result<()> {
+    parse_cli_overrides();
     let icon = image::load_from_memory(include_bytes!("../../../desktop/src-tauri/icons/icon.png"))
         .ok()
         .map(|img| {

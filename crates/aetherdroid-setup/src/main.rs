@@ -200,12 +200,15 @@ pub fn install_from_payload_checked(
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
     {
+        const MAX_SINGLE_FILE_BYTES: u64 = 512 * 1024 * 1024;
+        const MAX_TOTAL_EXTRACT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
         let f = File::open(payload)?;
         let mut archive = zip::ZipArchive::new(f)?;
+        let mut total_extracted: u64 = 0;
         for i in 0..archive.len() {
-            let mut entry = archive.by_index(i)?;
+            let entry = archive.by_index(i)?;
             let Some(rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
-                continue;
+                bail!("Unsafe archive entry path rejected");
             };
             let key = rel.to_string_lossy().replace('\\', "/");
             if !is_safe_relative_path(&key) {
@@ -215,20 +218,35 @@ pub fn install_from_payload_checked(
             if entry.is_dir() {
                 fs::create_dir_all(&out)?;
             } else {
+                // Fail closed on unlisted archive entries when a checksum manifest is supplied (DEF-SEC-006).
+                let expected_hash = if let Some(ref sums) = expected_sums {
+                    let Some(exp) = sums.get(&key) else {
+                        bail!("Unlisted archive entry blocked by checksum manifest: {key}");
+                    };
+                    Some(exp.as_str())
+                } else {
+                    None
+                };
                 if let Some(parent) = out.parent() {
                     fs::create_dir_all(parent)?;
                 }
                 let mut of = File::create(&out)?;
-                std::io::copy(&mut entry, &mut of)?;
+                let mut limited = entry.take(MAX_SINGLE_FILE_BYTES + 1);
+                let written = std::io::copy(&mut limited, &mut of)?;
+                if written > MAX_SINGLE_FILE_BYTES {
+                    let _ = fs::remove_file(&out);
+                    bail!("Archive entry `{key}` exceeds maximum single-file extraction limit");
+                }
+                total_extracted = total_extracted.saturating_add(written);
+                if total_extracted > MAX_TOTAL_EXTRACT_BYTES {
+                    let _ = fs::remove_file(&out);
+                    bail!("Archive exceeds maximum total decompression size limit");
+                }
                 let actual = sha256_file(&out)?;
-                if let Some(ref sums) = expected_sums {
-                    if let Some(exp) = sums.get(&key) {
-                        if *exp != actual {
-                            let _ = fs::remove_file(&out);
-                            bail!(
-                                "Payload checksum mismatch for {key}: expected {exp}, got {actual}"
-                            );
-                        }
+                if let Some(exp) = expected_hash {
+                    if exp != actual {
+                        let _ = fs::remove_file(&out);
+                        bail!("Payload checksum mismatch for {key}: expected {exp}, got {actual}");
                     }
                 }
                 files.insert(key, actual);
@@ -507,11 +525,52 @@ pub struct PreflightReport {
     pub install_dir: String,
     pub data_dir: String,
     pub os_arch: String,
+    pub free_disk_mb: Option<u64>,
     pub existing_instances_detected: usize,
     pub ffmpeg_detected: bool,
     pub adb_detected: bool,
     pub whpx_dll_present: bool,
     pub runtime_licensing_note: String,
+}
+
+fn probe_free_disk_mb(path: &Path) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetDiskFreeSpaceExW(
+                lp_directory_name: *const u16,
+                lp_free_bytes_available_to_caller: *mut u64,
+                lp_total_number_of_bytes: *mut u64,
+                lp_total_number_of_free_bytes: *mut u64,
+            ) -> i32;
+        }
+        let mut target = path.to_path_buf();
+        while !target.exists() {
+            if !target.pop() {
+                break;
+            }
+        }
+        let wide: Vec<u16> = target
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut avail: u64 = 0;
+        let mut total: u64 = 0;
+        let mut free: u64 = 0;
+        let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free) };
+        if ok != 0 {
+            return Some(avail / (1024 * 1024));
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 pub fn run_preflight(install_dir: &Path, data_dir: &Path) -> PreflightReport {
@@ -537,6 +596,7 @@ pub fn run_preflight(install_dir: &Path, data_dir: &Path) -> PreflightReport {
         install_dir: install_dir.to_string_lossy().into_owned(),
         data_dir: data_dir.to_string_lossy().into_owned(),
         os_arch: format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH),
+        free_disk_mb: probe_free_disk_mb(data_dir).or_else(|| probe_free_disk_mb(install_dir)),
         existing_instances_detected,
         ffmpeg_detected,
         adb_detected,
@@ -596,7 +656,32 @@ pub fn uninstall_files(install_dir: &Path) -> Result<usize> {
     }
     let _ = fs::remove_file(&manifest_path);
     let _ = fs::remove_file(install_dir.join(".portable"));
+    let rb_dir = install_dir.join(".rollback");
+    if rb_dir.is_dir() {
+        let _ = fs::remove_dir_all(&rb_dir);
+    }
     let _ = fs::remove_dir(install_dir);
+    #[cfg(windows)]
+    {
+        // DEF-PKG-003: if AetherDroid-Setup.exe is running from inside `install_dir`, Windows
+        // locks the running EXE; schedule a strictly scoped deferred self-delete + empty rmdir.
+        if let Ok(cur_exe) = std::env::current_exe() {
+            if let Ok(canon_exe) = fs::canonicalize(&cur_exe) {
+                if canon_exe.starts_with(&canon_root) {
+                    let exe_s = cur_exe.to_string_lossy().replace('"', "");
+                    let dir_s = install_dir.to_string_lossy().replace('"', "");
+                    let _ = Command::new("cmd.exe")
+                        .args([
+                            "/C",
+                            &format!(
+                                "ping 127.0.0.1 -n 2 >nul & del /f /q \"{exe_s}\" >nul 2>&1 & rmdir \"{dir_s}\" >nul 2>&1"
+                            ),
+                        ])
+                        .spawn();
+                }
+            }
+        }
+    }
     Ok(removed)
 }
 
@@ -790,8 +875,12 @@ fn main() -> Result<()> {
                 remove_windows_shortcuts();
             }
             if purge_data {
+                // DEF-PKG-004: purge BOTH canonical ProjectDirs (`%LOCALAPPDATA%\aetherdroid\AetherDroid`)
+                // and legacy/UI-state (`%LOCALAPPDATA%\AetherDroid`) data directories.
                 if let Ok(local) = std::env::var("LOCALAPPDATA") {
-                    let _ = fs::remove_dir_all(PathBuf::from(local).join(APP_NAME));
+                    let local_path = PathBuf::from(local);
+                    let _ = fs::remove_dir_all(local_path.join(APP_NAME));
+                    let _ = fs::remove_dir_all(local_path.join("aetherdroid").join(APP_NAME));
                 }
             }
             println!("Uninstalled {removed} files from {}", dest.display());
@@ -963,5 +1052,36 @@ mod tests {
 
         let pf = run_preflight(dest_dir.path(), dest_dir.path());
         assert_eq!(pf.existing_instances_detected, 0);
+        #[cfg(windows)]
+        assert!(pf.free_disk_mb.is_some());
+    }
+
+    #[test]
+    fn reject_unlisted_zip_entry_when_checksums_provided() {
+        let src = tempdir().unwrap();
+        let dest = tempdir().unwrap();
+        let zip_path = src.path().join("bundle.zip");
+        let gui_bytes = b"verified-gui-bin";
+        {
+            let f = File::create(&zip_path).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            z.start_file("AetherDroid.exe", opts).unwrap();
+            z.write_all(gui_bytes).unwrap();
+            z.start_file("evil_unlisted.dll", opts).unwrap();
+            z.write_all(b"tampered-unlisted-dll").unwrap();
+            z.finish().unwrap();
+        }
+        let gui_hash = hex::encode(Sha256::digest(gui_bytes));
+        let sums = src.path().join("SHA256SUMS.txt");
+        fs::write(&sums, format!("{gui_hash}  AetherDroid.exe\n")).unwrap();
+
+        let err = install_from_payload_checked(&zip_path, dest.path(), true, Some(&sums), true)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("Unlisted archive entry blocked"),
+            "unexpected error: {err}"
+        );
+        assert!(!dest.path().join("evil_unlisted.dll").exists());
     }
 }

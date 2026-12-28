@@ -36,16 +36,14 @@ impl ApiAuthToken {
         if path.exists() {
             let t = fs::read_to_string(path)?.trim().to_string();
             if t.len() >= 64 {
+                let _ = harden_token_acl(path);
                 return Ok(Self { token: t });
             }
         }
         let mut bytes = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut bytes);
         let token = hex::encode(bytes);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(path, &token)?;
+        write_owner_only_secret(path, &token)?;
         Ok(Self { token })
     }
 
@@ -90,32 +88,213 @@ pub fn validate_adb_policy(net: &NetworkConfig, allow_remote_adb: bool) -> Resul
     Ok(())
 }
 
-/// Validate a shared folder grant: rejects root/system directories and path traversal.
+/// Write a secret file atomically with fail-closed owner-only permissions (DEF-SEC-007).
+pub fn write_owner_only_secret(path: &Path, secret: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("tmp.{}", rand::random::<u64>()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(secret.as_bytes())?;
+        f.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        drop(OpenOptions::new().write(true).create_new(true).open(&tmp)?);
+        if let Err(e) = harden_token_acl(&tmp) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = OpenOptions::new().write(true).truncate(true).open(&tmp)?;
+            f.write_all(secret.as_bytes())?;
+            f.sync_all()
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(SecurityError::Io(e));
+        }
+    }
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn harden_token_acl(path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        let user = std::env::var("USERNAME").map_err(|_| {
+            SecurityError::Io(std::io::Error::other(
+                "USERNAME env var missing; refusing to write unprotected token",
+            ))
+        })?;
+        let out = std::process::Command::new("icacls")
+            .args([
+                path.to_string_lossy().as_ref(),
+                "/inheritance:r",
+                "/grant:r",
+                &format!("{user}:(R,W)"),
+            ])
+            .output()?;
+        if !out.status.success() {
+            return Err(SecurityError::Io(std::io::Error::other(format!(
+                "icacls failed hardening token ACL: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))));
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+fn normalize_host_path_str(raw: &str) -> String {
+    let mut s = raw.trim().replace('/', "\\");
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        s = format!(r"\\{rest}");
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        s = rest.to_string();
+    } else if let Some(rest) = s.strip_prefix(r"\\.\") {
+        s = rest.to_string();
+    }
+    s.to_ascii_lowercase()
+}
+
+/// Validate a shared folder grant: rejects traversal, symlinks, UNC/ADS paths, system roots,
+/// user-profile/credential directories, and sensitive token files (DEF-SEC-002).
 pub fn validate_shared_folder(grant: &SharedFolderGrant) -> Result<()> {
+    validate_shared_folder_with_blocked_roots(grant, &[])
+}
+
+/// Validate a shared folder or file-push path, additionally blocking caller-supplied sensitive
+/// roots such as the daemon `data_dir` (DEF-SEC-002).
+pub fn validate_shared_folder_with_blocked_roots(
+    grant: &SharedFolderGrant,
+    extra_blocked_roots: &[&Path],
+) -> Result<()> {
     let raw = grant.host_path.to_string_lossy();
+    if raw.trim().is_empty() || raw.contains('\0') {
+        return Err(SecurityError::UnsafeSharedFolder(
+            "empty or NUL-containing host path is prohibited".into(),
+        ));
+    }
     if raw.contains("..") {
         return Err(SecurityError::UnsafeSharedFolder(
             "path traversal (`..`) is prohibited".into(),
         ));
     }
-    let lower = raw.to_ascii_lowercase();
-    let blocked_prefixes = [
-        "c:\\windows",
-        "c:\\program files",
-        "c:\\programdata",
-        "/etc",
-        "/usr",
-        "/bin",
-        "/sbin",
-    ];
-    for b in blocked_prefixes {
-        if lower.starts_with(b) {
-            return Err(SecurityError::UnsafeSharedFolder(format!(
-                "system directory `{}` cannot be shared with guest",
-                raw
-            )));
+
+    // Reject symlinks/reparse points directly when present on disk.
+    if let Ok(meta) = fs::symlink_metadata(&grant.host_path) {
+        if meta.file_type().is_symlink() {
+            return Err(SecurityError::UnsafeSharedFolder(
+                "symlinks and reparse points are prohibited".into(),
+            ));
         }
     }
+
+    let mut candidates = vec![normalize_host_path_str(&raw)];
+    if let Ok(canon) = fs::canonicalize(&grant.host_path) {
+        candidates.push(normalize_host_path_str(&canon.to_string_lossy()));
+    }
+
+    let mut blocked_extras: Vec<String> = Vec::new();
+    for root in extra_blocked_roots {
+        blocked_extras.push(normalize_host_path_str(&root.to_string_lossy()));
+        if let Ok(c) = fs::canonicalize(root) {
+            blocked_extras.push(normalize_host_path_str(&c.to_string_lossy()));
+        }
+    }
+
+    let blocked_windows_suffixes = [
+        r":\windows",
+        r":\program files",
+        r":\program files (x86)",
+        r":\programdata",
+        r":\system volume information",
+        r":\$recycle.bin",
+        r":\recovery",
+        r":\boot",
+    ];
+    let blocked_unix_prefixes = ["/etc", "/usr", "/bin", "/sbin", "/proc", "/sys", "/root"];
+    let blocked_filenames = [
+        "api.token",
+        "agent.token",
+        "ntuser.dat",
+        "sam",
+        "security",
+        "auth.json",
+        "id_rsa",
+        "id_ed25519",
+    ];
+
+    for norm in &candidates {
+        if norm.starts_with(r"\\") {
+            return Err(SecurityError::UnsafeSharedFolder(
+                "UNC network/device paths are prohibited".into(),
+            ));
+        }
+        // Reject NTFS Alternate Data Streams (colon beyond drive prefix `x:`).
+        if norm.len() > 2 && norm[2..].contains(':') {
+            return Err(SecurityError::UnsafeSharedFolder(
+                "alternate data streams are prohibited".into(),
+            ));
+        }
+        for suf in blocked_windows_suffixes {
+            if norm.len() > suf.len() && norm[1..].starts_with(suf) {
+                let tail = &norm[1 + suf.len()..];
+                if tail.is_empty() || tail.starts_with('\\') {
+                    return Err(SecurityError::UnsafeSharedFolder(format!(
+                        "system directory `{raw}` cannot be shared with guest"
+                    )));
+                }
+            }
+        }
+        for b in blocked_unix_prefixes {
+            let unix_norm = norm.replace('\\', "/");
+            if unix_norm == b || unix_norm.starts_with(&format!("{b}/")) {
+                return Err(SecurityError::UnsafeSharedFolder(format!(
+                    "system directory `{raw}` cannot be shared with guest"
+                )));
+            }
+        }
+        // Block Windows user profile directories (`:\users\*`) except explicitly public shared dir
+        if norm.len() >= 8 && norm[1..].starts_with(r":\users\") {
+            let under_public = norm[1..].starts_with(r":\users\public\");
+            if !under_public {
+                return Err(SecurityError::UnsafeSharedFolder(format!(
+                    "user profile path `{raw}` cannot be shared with guest"
+                )));
+            }
+        }
+        if let Some(fname) = norm.rsplit('\\').next() {
+            if blocked_filenames.contains(&fname) {
+                return Err(SecurityError::UnsafeSharedFolder(format!(
+                    "sensitive credential file `{raw}` cannot be shared with guest"
+                )));
+            }
+        }
+        for extra in &blocked_extras {
+            if !extra.is_empty() && (norm == extra || norm.starts_with(&format!("{extra}\\"))) {
+                return Err(SecurityError::UnsafeSharedFolder(format!(
+                    "daemon data directory path `{raw}` cannot be shared with guest"
+                )));
+            }
+        }
+    }
+
     if grant.guest_mount.contains("..") || !grant.guest_mount.starts_with('/') {
         return Err(SecurityError::UnsafeSharedFolder(
             "guest mount must be an absolute path without `..`".into(),
@@ -182,13 +361,37 @@ mod tests {
 
     #[test]
     fn shared_folder_blocks_system_paths_and_traversal() {
-        let bad_sys = SharedFolderGrant {
-            name: "win".into(),
-            host_path: PathBuf::from(r"C:\Windows\System32"),
+        for bad in [
+            r"C:\Windows\System32",
+            "C:/Windows/win.ini",
+            r"\\?\C:\Windows\win.ini",
+            r"C:\Users\Alice\Documents\secret.txt",
+            r"D:\safe\api.token",
+        ] {
+            let grant = SharedFolderGrant {
+                name: "bad".into(),
+                host_path: PathBuf::from(bad),
+                guest_mount: "/mnt/shared".into(),
+                writable: false,
+            };
+            assert!(
+                validate_shared_folder(&grant).is_err(),
+                "expected `{bad}` to be blocked"
+            );
+        }
+
+        let blocked_data = PathBuf::from(r"D:\AetherData");
+        let token_in_data = SharedFolderGrant {
+            name: "data".into(),
+            host_path: blocked_data.join("instances.json"),
             guest_mount: "/mnt/shared".into(),
             writable: false,
         };
-        assert!(validate_shared_folder(&bad_sys).is_err());
+        assert!(validate_shared_folder_with_blocked_roots(
+            &token_in_data,
+            &[blocked_data.as_path()]
+        )
+        .is_err());
 
         let ok = SharedFolderGrant {
             name: "downloads".into(),

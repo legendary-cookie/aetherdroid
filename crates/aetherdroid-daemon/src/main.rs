@@ -28,10 +28,10 @@ use aetherdroid_core::{
 use aetherdroid_governor::{sample_system_profile_with_goal, HostResources, SchedulingGoal};
 use aetherdroid_input::{KeymapProfile, TouchEvent};
 use aetherdroid_link::{
-    AetherLinkService, LinkConfig, LinkRole, PairedDevice, StreamQualityProfile,
+    AetherLinkService, LinkConfig, LinkError, LinkRole, PairedDevice, StreamQualityProfile,
 };
 use aetherdroid_security::{
-    validate_loopback_bind, validate_shared_folder, ApiAuthToken, AuditLogger,
+    validate_loopback_bind, validate_shared_folder_with_blocked_roots, ApiAuthToken, AuditLogger,
 };
 use aetherdroid_storage::StorageManager;
 use axum::{
@@ -615,6 +615,9 @@ fn check_link_device_http_auth(
         || path.starts_with("/api/v1/link/pair")
         || path.starts_with("/api/v1/link/devices")
         || path.starts_with("/api/v1/link/relay")
+        || path.starts_with("/api/v1/link/logs")
+        || path.starts_with("/api/v1/host")
+        || path.starts_with("/api/v1/profiler")
         || path.starts_with("/api/v1/agent/")
         || path.starts_with("/api/v1/catalog")
         || path.starts_with("/api/v1/apks/")
@@ -631,16 +634,20 @@ fn check_link_device_http_auth(
         ));
     }
 
-    // 2. Full Desktop Mode endpoints require explicit per-device desktop authorization
-    if path.starts_with("/api/v1/link/desktop/") && !dev.desktop_authorized {
+    // 2. Full Desktop Mode endpoints (including monitor enumeration) require explicit per-device desktop authorization
+    if (path.starts_with("/api/v1/link/desktop/") || path.starts_with("/api/v1/link/monitors"))
+        && !dev.desktop_authorized
+    {
         return Err((
             StatusCode::FORBIDDEN,
             "paired device is not authorized for Full Desktop Mode",
         ));
     }
 
-    // 3. Viewer role is strictly read-only across all endpoints
-    if dev.role == LinkRole::Viewer && *method != axum::http::Method::GET {
+    // 3. Viewer role is strictly read-only across all endpoints and cannot inspect host SHM/PID transport metadata
+    if dev.role == LinkRole::Viewer
+        && (*method != axum::http::Method::GET || path.ends_with("/display-transport"))
+    {
         return Err((StatusCode::FORBIDDEN, "viewer role is read-only"));
     }
 
@@ -655,6 +662,7 @@ fn check_link_device_http_auth(
             || rest.ends_with("/config")
             || rest.ends_with("/mode")
             || rest.ends_with("/group")
+            || rest.ends_with("/trim")
             || rest.ends_with("/install-apk")
             || rest.ends_with("/files")
             || rest.ends_with("/snapshot")
@@ -747,8 +755,30 @@ async fn auth_middleware(
         }
     };
 
-    // Enforce centralized RBAC & per-instance isolation for paired AetherLink devices (P0-01)
+    // Enforce centralized RBAC, per-instance isolation, post-auth rate limiting, and replay protection (P0-01 / DEF-SEC-003)
     if let AuthPrincipal::LinkDevice(ref dev) = principal {
+        let req_nonce = headers
+            .get("x-aether-nonce")
+            .and_then(|v| v.to_str().ok())
+            .filter(|s| !s.trim().is_empty());
+        if let Err(err) = state
+            .link
+            .check_http_rate_and_nonce(dev.device_id, &path, req_nonce)
+        {
+            let (status, reason) = match err {
+                LinkError::RateLimited => (StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded"),
+                LinkError::ReplayDetected(_) => (StatusCode::CONFLICT, "replay nonce rejected"),
+                _ => (StatusCode::FORBIDDEN, "request rejected"),
+            };
+            state.audit.record(
+                "aetherlink",
+                "rate_or_replay_deny",
+                &path,
+                false,
+                &format!("device {}: {reason}", dev.device_id),
+            );
+            return (status, Json(serde_json::json!({ "error": reason }))).into_response();
+        }
         if let Err((status, reason)) = check_link_device_http_auth(dev, &method, &path) {
             state.audit.record(
                 "aetherlink",
@@ -2027,20 +2057,21 @@ async fn runtime_images_handler() -> Json<serde_json::Value> {
 async fn trim_instance(
     State(state): State<Arc<DaemonState>>,
     AxumPath(id): AxumPath<Uuid>,
-) -> Json<serde_json::Value> {
-    let pid = state
-        .runtimes
-        .read()
-        .get(&id)
-        .and_then(|rt| rt.pid())
-        .unwrap_or_else(std::process::id);
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    state.reconcile_dead_runtimes();
+    let Some(pid) = state.runtimes.read().get(&id).and_then(|rt| rt.pid()) else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "instance is not running" })),
+        ));
+    };
     let cfg = state.instances.read().get(&id).cloned();
     let (mode, aff) = cfg.map(|c| (c.mode, c.cpu_affinity)).unwrap_or((
         OperatingMode::Afk,
         aetherdroid_core::CpuAffinityPolicy::Auto,
     ));
     let res = aetherdroid_governor::apply_to_process(pid, mode, aff, true);
-    Json(serde_json::to_value(res).unwrap())
+    Ok(Json(serde_json::to_value(res).unwrap()))
 }
 
 async fn batch_stop(
@@ -2339,10 +2370,11 @@ async fn link_complete_pair(
         .link
         .complete_pairing(&req.code, req.device_name, req.platform)
         .map_err(|e| {
-            (
-                StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
+            let status = match e {
+                LinkError::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+                _ => StatusCode::UNAUTHORIZED,
+            };
+            (status, Json(serde_json::json!({ "error": e.to_string() })))
         })?;
     Ok(Json(serde_json::json!({
         "device": dev,
@@ -2508,12 +2540,16 @@ async fn push_file_handler(
     AxumPath(id): AxumPath<Uuid>,
     Json(req): Json<FilePushReq>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    validate_shared_folder(&aetherdroid_core::SharedFolderGrant {
-        name: "api-push".into(),
-        host_path: req.local_path.clone(),
-        guest_mount: req.remote_path.clone(),
-        writable: false,
-    })
+    let data_dir = state.config.read().data_dir.clone();
+    validate_shared_folder_with_blocked_roots(
+        &aetherdroid_core::SharedFolderGrant {
+            name: "api-push".into(),
+            host_path: req.local_path.clone(),
+            guest_mount: req.remote_path.clone(),
+            writable: false,
+        },
+        &[data_dir.as_path()],
+    )
     .map_err(|e| {
         (
             StatusCode::FORBIDDEN,
@@ -2776,12 +2812,27 @@ async fn get_settings(State(state): State<Arc<DaemonState>>) -> Json<GlobalConfi
 async fn update_settings(
     State(state): State<Arc<DaemonState>>,
     Json(new_cfg): Json<GlobalConfig>,
-) -> Json<GlobalConfig> {
-    *state.config.write() = new_cfg.clone();
+) -> Result<Json<GlobalConfig>, (StatusCode, Json<serde_json::Value>)> {
+    // DEF-SEC-010: daemon storage roots are immutable at runtime via HTTP to prevent
+    // redirecting audit/token/instance reads to attacker-controlled host directories.
+    let mut cfg_guard = state.config.write();
+    if new_cfg.data_dir != cfg_guard.data_dir
+        || new_cfg.images_dir != cfg_guard.images_dir
+        || new_cfg.instances_dir != cfg_guard.instances_dir
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "data_dir, images_dir, and instances_dir cannot be mutated at runtime via HTTP"
+            })),
+        ));
+    }
+    *cfg_guard = new_cfg.clone();
+    drop(cfg_guard);
     state
         .audit
         .record("api", "settings_update", "global", true, "updated");
-    Json(new_cfg)
+    Ok(Json(new_cfg))
 }
 
 async fn list_plugins(State(state): State<Arc<DaemonState>>) -> Json<Vec<PluginManifest>> {
@@ -3484,14 +3535,22 @@ async fn screen_jpg(
 ) -> Response {
     state.reconcile_dead_runtimes();
     let quality = q.q.unwrap_or(75);
-    // 0. Fastest path: direct Win32 SHM v2 framebuffer snapshot (checks producer liveness + generation, P1-04)
+    // 0. Fastest path: direct Win32 SHM v2 framebuffer snapshot (verifies exact producer PID + liveness + generation, DEF-SEC-010)
     #[cfg(windows)]
     {
-        let shm_pair = state.runtimes.read().get(&id).and_then(|r| r.shm_names());
-        if let Some((shm_map, shm_evt)) = shm_pair {
+        let shm_info = state
+            .runtimes
+            .read()
+            .get(&id)
+            .and_then(|r| r.shm_names().map(|(m, e)| (m, e, r.pid())));
+        if let Some((shm_map, shm_evt, expected_pid)) = shm_info {
             if let Some(jpg) = tokio::task::spawn_blocking(move || {
-                let mut reader =
-                    aetherdroid_core::shm_fb::AetherShmReader::open(&shm_map, &shm_evt).ok()?;
+                let mut reader = aetherdroid_core::shm_fb::AetherShmReader::open_for_pid(
+                    &shm_map,
+                    &shm_evt,
+                    expected_pid,
+                )
+                .ok()?;
                 if !reader.is_producer_alive() {
                     return None;
                 }
@@ -4513,5 +4572,51 @@ mod tests {
         assert_eq!(batches[1][0].pressure, 0);
         assert_eq!(batches[1][1].identifier, 2);
         assert_eq!(batches[1][1].pressure, 0);
+    }
+
+    #[test]
+    fn rbac_blocks_host_info_monitors_trim_and_viewer_transport_leak() {
+        let inst_id = Uuid::new_v4();
+        let viewer = sample_dev(LinkRole::Viewer, vec![inst_id], false);
+        let controller = sample_dev(LinkRole::Controller, vec![inst_id], false);
+        let desktop_ctrl = sample_dev(LinkRole::Controller, vec![inst_id], true);
+        let admin = sample_dev(LinkRole::Admin, vec![inst_id], true);
+
+        // Host admin only routes blocked for ALL paired devices (DEF-SEC-004)
+        for dev in [&viewer, &controller, &admin] {
+            for p in ["/api/v1/link/logs", "/api/v1/host", "/api/v1/profiler"] {
+                assert!(
+                    check_link_device_http_auth(dev, &axum::http::Method::GET, p).is_err(),
+                    "expected {p} blocked for {:?}",
+                    dev.role
+                );
+            }
+        }
+        // /api/v1/link/monitors requires desktop_authorized
+        assert!(check_link_device_http_auth(
+            &controller,
+            &axum::http::Method::GET,
+            "/api/v1/link/monitors"
+        )
+        .is_err());
+        assert!(check_link_device_http_auth(
+            &desktop_ctrl,
+            &axum::http::Method::GET,
+            "/api/v1/link/monitors"
+        )
+        .is_ok());
+        // /trim requires Admin
+        let trim_path = format!("/api/v1/instances/{inst_id}/trim");
+        assert!(
+            check_link_device_http_auth(&controller, &axum::http::Method::POST, &trim_path)
+                .is_err()
+        );
+        assert!(check_link_device_http_auth(&admin, &axum::http::Method::POST, &trim_path).is_ok());
+        // /display-transport blocked for Viewer
+        let dt_path = format!("/api/v1/instances/{inst_id}/display-transport");
+        assert!(check_link_device_http_auth(&viewer, &axum::http::Method::GET, &dt_path).is_err());
+        assert!(
+            check_link_device_http_auth(&controller, &axum::http::Method::GET, &dt_path).is_ok()
+        );
     }
 }
