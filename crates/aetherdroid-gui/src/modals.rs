@@ -836,22 +836,30 @@ pub fn show_device_settings_modal(
                             DeviceTab::Performance => {
                                 section_label(ui, p, "Graphics & Compute");
                                 settings_group(ui, p, |ui| {
-                                    settings_group_row(ui, p, "Graphics renderer", None, false, |ui| {
-                                        fluent_dropdown(
-                                            ui,
-                                            p,
-                                            "ds_gfx",
-                                            &mut st.graphics,
-                                            &[
-                                                ("auto".into(), "Automatic"),
-                                                ("vulkan".into(), "Vulkan"),
-                                                ("direct3d11".into(), "Direct3D 11"),
-                                                ("opengles".into(), "OpenGL ES"),
-                                                ("swiftshader".into(), "Software (SwiftShader)"),
-                                            ],
-                                            190.0,
-                                        );
-                                    });
+                                    settings_group_row(
+                                        ui,
+                                        p,
+                                        "Graphics renderer",
+                                        Some("Auto/Vulkan/D3D11/GLES use host GPU (-GuestAngle + implicit-layer shield); SwiftShader uses software QA path"),
+                                        false,
+                                        |ui| {
+                                            fluent_dropdown(
+                                                ui,
+                                                p,
+                                                "ds_gfx",
+                                                &mut st.graphics,
+                                                &[
+                                                    ("auto".into(), "Automatic (Host GPU)"),
+                                                    ("vulkan".into(), "Vulkan (Host GPU)"),
+                                                    ("direct3d11".into(), "Direct3D 11 (Host GPU)"),
+                                                    ("angle".into(), "ANGLE (Indirect)"),
+                                                    ("opengles".into(), "OpenGL ES (Host GPU)"),
+                                                    ("swiftshader".into(), "Software (SwiftShader)"),
+                                                ],
+                                                205.0,
+                                            );
+                                        },
+                                    );
                                     settings_group_row(
                                         ui,
                                         p,

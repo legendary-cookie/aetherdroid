@@ -39,6 +39,7 @@ pub struct DaemonClient {
     pub base_url: String,
     pub token: String,
     pub data_dir: PathBuf,
+    pub autostart_block_reason: Option<String>,
     http: reqwest::blocking::Client,
 }
 
@@ -53,37 +54,47 @@ impl DaemonClient {
             .unwrap_or(false);
         let addr = format!("127.0.0.1:{port}");
         let data_dir = default_data_dir();
+        let mut autostart_block_reason = None;
 
         if !no_autostart
             && TcpStream::connect_timeout(&addr.parse().unwrap(), Duration::from_millis(200))
                 .is_err()
         {
-            if let Some(bin) = find_daemon_binary() {
-                let mut cmd = Command::new(bin);
-                cmd.args([
-                    "--data-dir",
-                    &data_dir.to_string_lossy(),
-                    "--bind",
-                    "127.0.0.1",
-                    "--port",
-                    &port.to_string(),
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-                #[cfg(windows)]
-                cmd.creation_flags(CREATE_NO_WINDOW);
-                let _ = cmd.spawn();
-                for _ in 0..25 {
-                    if TcpStream::connect_timeout(
-                        &addr.parse().unwrap(),
-                        Duration::from_millis(150),
-                    )
-                    .is_ok()
-                    {
-                        break;
+            let daemon_bin = find_daemon_binary();
+            let safety = crate::lab_safety::LabSafetySnapshot::inspect(daemon_bin.as_deref());
+            match safety.evaluate_autostart_gate() {
+                Err(reason) => {
+                    autostart_block_reason = Some(reason);
+                }
+                Ok(()) => {
+                    if let Some(bin) = daemon_bin {
+                        let mut cmd = Command::new(bin);
+                        cmd.args([
+                            "--data-dir",
+                            &data_dir.to_string_lossy(),
+                            "--bind",
+                            "127.0.0.1",
+                            "--port",
+                            &port.to_string(),
+                        ])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null());
+                        #[cfg(windows)]
+                        cmd.creation_flags(CREATE_NO_WINDOW);
+                        let _ = cmd.spawn();
+                        for _ in 0..25 {
+                            if TcpStream::connect_timeout(
+                                &addr.parse().unwrap(),
+                                Duration::from_millis(150),
+                            )
+                            .is_ok()
+                            {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(150));
+                        }
                     }
-                    std::thread::sleep(Duration::from_millis(150));
                 }
             }
         }
@@ -101,6 +112,7 @@ impl DaemonClient {
             base_url: format!("http://{addr}"),
             token,
             data_dir,
+            autostart_block_reason,
             http,
         }
     }

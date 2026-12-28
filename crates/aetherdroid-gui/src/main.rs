@@ -11,6 +11,7 @@ mod client;
 mod components;
 mod emulator_window;
 mod icons;
+mod lab_safety;
 mod modals;
 mod qa_fixture;
 mod theme;
@@ -18,7 +19,7 @@ mod widgets;
 mod win32_dwm;
 
 use aetherdroid_core::InstanceState;
-use client::{list_local_apks, DaemonClient, InstanceView, LocalApk};
+use client::{find_daemon_binary, list_local_apks, DaemonClient, InstanceView, LocalApk};
 use components::{
     circle_action_button, context_menu_item, dialog_footer, dialog_header, empty_state,
     error_banner, filter_pill, fluent_checkbox, fluent_search_field, fluent_text_field,
@@ -32,6 +33,9 @@ use egui::{
 };
 use emulator_window::{EmulatorAction, EmulatorWindowState};
 use icons::{paint_icon, Icon};
+use lab_safety::{
+    backend_uses_host_gpu, short_sha, CoordinatorStatus, GraphicsExecutionMode, LabSafetySnapshot,
+};
 use modals::{
     create_payload_json, show_arrange_windows_modal, show_create_device_modal, show_delete_modal,
     show_device_settings_modal, show_global_settings_modal, update_config_json,
@@ -208,6 +212,8 @@ struct AetherApp {
     selected_ids: BTreeSet<String>,
     show_notifications: bool,
     inline_error: Option<String>,
+    lab_safety: LabSafetySnapshot,
+    last_safety_refresh: Instant,
     last_dwm_dark: Option<bool>,
     last_saved_ui: Instant,
     brand_tex: Option<TextureHandle>,
@@ -286,7 +292,11 @@ impl AetherApp {
         let mut qa_screenshot_path: Option<String> = None;
         let mut dpi_override: Option<f32> = None;
         let mut grid_view = grid_view;
-        let mut inline_error: Option<String> = None;
+        let lab_safety = LabSafetySnapshot::inspect(find_daemon_binary().as_deref());
+        if lab_safety.graphics_mode == GraphicsExecutionMode::SafeSoftwareQa {
+            create_modal.graphics = "swiftshader".into();
+        }
+        let mut inline_error: Option<String> = client.autostart_block_reason.clone();
         for w in args.windows(2) {
             match w[0].as_str() {
                 "--theme" => match w[1].as_str() {
@@ -570,6 +580,8 @@ impl AetherApp {
             selected_ids: BTreeSet::new(),
             show_notifications: false,
             inline_error,
+            lab_safety,
+            last_safety_refresh: Instant::now(),
             last_dwm_dark: None,
             last_saved_ui: Instant::now(),
             brand_tex,
@@ -606,6 +618,119 @@ impl AetherApp {
             installing_image: Arc::new(Mutex::new(None)),
             input_tx,
         }
+    }
+
+    fn refresh_lab_safety(&mut self) {
+        let daemon_bin = find_daemon_binary();
+        self.lab_safety = LabSafetySnapshot::inspect(daemon_bin.as_deref());
+        self.last_safety_refresh = Instant::now();
+    }
+
+    fn report_safety_block(&mut self, reason: String) {
+        self.inline_error = Some(reason.clone());
+        let mut g = self.shared.lock();
+        g.notifications.push(reason.clone());
+        g.toast = Some((reason, Instant::now()));
+    }
+
+    fn try_start_instance(&mut self, inst: &InstanceView) {
+        self.refresh_lab_safety();
+        let all_instances = self.shared.lock().instances.clone();
+        let running_total = all_instances
+            .iter()
+            .filter(|i| is_online(i.metrics.state))
+            .count();
+        let running_hw = all_instances
+            .iter()
+            .filter(|i| is_online(i.metrics.state) && backend_uses_host_gpu(i.config.graphics))
+            .count();
+        if let Err(reason) =
+            self.lab_safety
+                .evaluate_start_gate(&[inst.config.graphics], running_total, running_hw)
+        {
+            self.report_safety_block(reason);
+            return;
+        }
+        self.spawn_post(
+            format!("/api/v1/instances/{}/start", inst.config.id),
+            None,
+            format!("Starting {}…", inst.config.name),
+        );
+    }
+
+    fn try_restart_instance(&mut self, inst: &InstanceView) {
+        self.refresh_lab_safety();
+        if self.lab_safety.policy.emergency_stop
+            || matches!(
+                self.lab_safety.status,
+                CoordinatorStatus::FailClosedError(_)
+            )
+        {
+            self.report_safety_block(
+                "Restart blocked by Aether Lab Coordinator safety hold.".into(),
+            );
+            return;
+        }
+        if backend_uses_host_gpu(inst.config.graphics)
+            && (self.lab_safety.policy.driver_fault_detected
+                || self.lab_safety.policy.user_gaming_active
+                || self.lab_safety.graphics_mode == GraphicsExecutionMode::SafeSoftwareQa)
+        {
+            self.report_safety_block(
+                "Hardware-accelerated VM restart blocked by active host safety policy.".into(),
+            );
+            return;
+        }
+        self.spawn_post(
+            format!("/api/v1/instances/{}/restart", inst.config.id),
+            None,
+            format!("Restarting {}…", inst.config.name),
+        );
+    }
+
+    fn try_batch_start(&mut self, ids: Vec<String>, all_instances: &[InstanceView]) {
+        self.refresh_lab_safety();
+        let running_total = all_instances
+            .iter()
+            .filter(|i| is_online(i.metrics.state))
+            .count();
+        let running_hw = all_instances
+            .iter()
+            .filter(|i| is_online(i.metrics.state) && backend_uses_host_gpu(i.config.graphics))
+            .count();
+        let target_backends: Vec<_> = all_instances
+            .iter()
+            .filter(|i| {
+                ids.iter().any(|id| *id == i.config.id.to_string()) && !is_online(i.metrics.state)
+            })
+            .map(|i| i.config.graphics)
+            .collect();
+        if let Err(reason) =
+            self.lab_safety
+                .evaluate_start_gate(&target_backends, running_total, running_hw)
+        {
+            self.report_safety_block(reason);
+            return;
+        }
+        let count = ids.len();
+        self.spawn_post(
+            "/api/v1/instances/batch/start".into(),
+            Some(json!({ "ids": ids, "interval_secs": self.prefs.batch_interval_secs })),
+            format!("Starting {count} device(s)…"),
+        );
+    }
+
+    fn try_create_snapshot(&mut self, id: String) {
+        self.refresh_lab_safety();
+        if let Err(reason) = self.lab_safety.evaluate_snapshot_gate() {
+            self.report_safety_block(reason);
+            return;
+        }
+        self.spawn_post(
+            format!("/api/v1/instances/{id}/snapshot"),
+            Some(json!({ "name": "manual" })),
+            "Snapshot saved".into(),
+        );
     }
 
     fn spawn_install_image(&self, image_id: String) {
@@ -1545,6 +1670,14 @@ impl AetherApp {
         p: &Palette,
         instances: &[InstanceView],
     ) {
+        if let Some((is_err, msg)) = self.lab_safety.active_banner_message() {
+            if is_err {
+                error_banner(ui, p, true, &msg);
+            } else {
+                warn_banner(ui, p, &msg);
+            }
+            ui.add_space(8.0);
+        }
         if let Some(ref err_msg) = self.inline_error.clone() {
             error_banner(ui, p, true, err_msg);
             ui.add_space(10.0);
@@ -1650,18 +1783,27 @@ impl AetherApp {
                         );
                         ui.add_space(6.0);
                         if secondary_button(ui, p, Some(Icon::Play), "Start", true).clicked() {
-                            self.spawn_post(
-                                "/api/v1/instances/batch/start".into(),
-                                Some(json!({ "ids": ids, "interval_secs": self.prefs.batch_interval_secs })),
-                                format!("Starting {count} device(s)…"),
-                            );
+                            self.try_batch_start(ids.clone(), instances);
                         }
                         if secondary_button(ui, p, Some(Icon::Restart), "Restart", true).clicked() {
-                            self.spawn_post(
-                                "/api/v1/instances/batch/restart".into(),
-                                Some(json!({ "ids": ids, "interval_secs": self.prefs.batch_interval_secs })),
-                                format!("Restarting {count} device(s)…"),
-                            );
+                            self.refresh_lab_safety();
+                            if self.lab_safety.policy.emergency_stop
+                                || matches!(
+                                    self.lab_safety.status,
+                                    CoordinatorStatus::FailClosedError(_)
+                                )
+                            {
+                                self.report_safety_block(
+                                    "Batch restart blocked by Aether Lab Coordinator safety hold."
+                                        .into(),
+                                );
+                            } else {
+                                self.spawn_post(
+                                    "/api/v1/instances/batch/restart".into(),
+                                    Some(json!({ "ids": ids, "interval_secs": self.prefs.batch_interval_secs })),
+                                    format!("Restarting {count} device(s)…"),
+                                );
+                            }
                         }
                         if secondary_button(ui, p, Some(Icon::Stop), "Stop", true).clicked() {
                             self.spawn_post(
@@ -1976,11 +2118,7 @@ impl AetherApp {
                         )
                         .clicked()
                         {
-                            self.spawn_post(
-                                format!("/api/v1/instances/{id}/start"),
-                                None,
-                                format!("Starting {}…", inst.config.name),
-                            );
+                            self.try_start_instance(inst);
                         }
 
                         if prev_hovered {
@@ -2118,11 +2256,7 @@ impl AetherApp {
                             )
                             .clicked()
                             {
-                                self.spawn_post(
-                                    format!("/api/v1/instances/{id}/start"),
-                                    None,
-                                    format!("Starting {}…", inst.config.name),
-                                );
+                                self.try_start_instance(inst);
                             }
                         });
                     });
@@ -2160,20 +2294,12 @@ impl AetherApp {
                     format!("Stopped {}", inst.config.name),
                 );
             } else {
-                self.spawn_post(
-                    format!("/api/v1/instances/{id}/start"),
-                    None,
-                    format!("Starting {}…", inst.config.name),
-                );
+                self.try_start_instance(inst);
             }
             ui.close_menu();
         }
         if running && context_menu_item(ui, p, Icon::Restart, "Restart", false).clicked() {
-            self.spawn_post(
-                format!("/api/v1/instances/{id}/restart"),
-                None,
-                format!("Restarting {}…", inst.config.name),
-            );
+            self.try_restart_instance(inst);
             ui.close_menu();
         }
         ui.separator();
@@ -2837,13 +2963,9 @@ impl AetherApp {
                             Some(&sub),
                             idx + 1 == instances.len(),
                             |ui| {
-                                if secondary_btn(ui, p, None, "Snapshot").clicked() {
-                                    self.spawn_post(
-                                        format!("/api/v1/instances/{id}/snapshot"),
-                                        Some(json!({ "name": "manual" })),
-                                        "Snapshot saved".into(),
-                                    );
-                                }
+                            if secondary_btn(ui, p, None, "Snapshot").clicked() {
+                                self.try_create_snapshot(id.clone());
+                            }
                             },
                         );
                     }
@@ -2860,6 +2982,130 @@ impl AetherApp {
                     .and_then(|v| v.get("daemon_rss_mb"))
                     .and_then(|v| v.as_f64())
                     .unwrap_or(0.0);
+                section_label(ui, p, "Host Safety & Runtime Integrity");
+                let safety = self.lab_safety.clone();
+                let running_total = instances
+                    .iter()
+                    .filter(|i| is_online(i.metrics.state))
+                    .count();
+                let running_hw = instances
+                    .iter()
+                    .filter(|i| {
+                        is_online(i.metrics.state) && backend_uses_host_gpu(i.config.graphics)
+                    })
+                    .count();
+                let max_hw = safety
+                    .policy
+                    .max_concurrent_hw_vms
+                    .unwrap_or_else(|| safety.graphics_mode.max_hw_vms_default());
+                settings_group(ui, p, |ui| {
+                    settings_group_row(
+                        ui,
+                        p,
+                        "Aether Lab Coordinator",
+                        safety
+                            .coordinator_dir
+                            .as_ref()
+                            .map(|d| d.display().to_string())
+                            .as_deref(),
+                        false,
+                        |ui| {
+                            let badge = match safety.status {
+                                CoordinatorStatus::EmergencyStop
+                                | CoordinatorStatus::FailClosedError(_) => {
+                                    Some((p.danger_soft, p.danger))
+                                }
+                                CoordinatorStatus::CoordinatorActive => {
+                                    Some((p.accent_soft, p.accent))
+                                }
+                                CoordinatorStatus::StandaloneConsumer => None,
+                            };
+                            metadata_tag(ui, p, safety.status.label(), badge);
+                            if secondary_button(ui, p, None, "Re-check", true).clicked() {
+                                self.refresh_lab_safety();
+                            }
+                        },
+                    );
+                    settings_group_row(
+                        ui,
+                        p,
+                        "Runtime graphics policy",
+                        Some("Mitigations: -GuestAngle + VK_LOADER_LAYERS_DISABLE=~implicit~ (runtime-verified)"),
+                        false,
+                        |ui| {
+                            metadata_tag(
+                                ui,
+                                p,
+                                safety.graphics_mode.label(),
+                                Some((p.accent_soft, p.accent)),
+                            );
+                        },
+                    );
+                    settings_group_row(
+                        ui,
+                        p,
+                        "Host GPU VM budget",
+                        safety
+                            .policy
+                            .gpu_reservation_owner
+                            .as_deref()
+                            .map(|o| format!("GPU reservation owner: {o}"))
+                            .as_deref(),
+                        false,
+                        |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{running_hw}/{max_hw} HW GPU · {running_total} total running"
+                                ))
+                                .monospace()
+                                .size(12.0)
+                                .color(p.text_sec),
+                            );
+                        },
+                    );
+                    settings_group_row(
+                        ui,
+                        p,
+                        "GUI executable SHA-256",
+                        Some(&safety.gui_binary_path),
+                        false,
+                        |ui| {
+                            metadata_tag(
+                                ui,
+                                p,
+                                &short_sha(safety.gui_sha256.as_deref()),
+                                if safety.gui_checksum_mismatch {
+                                    Some((p.danger_soft, p.danger))
+                                } else {
+                                    None
+                                },
+                            );
+                        },
+                    );
+                    settings_group_row(
+                        ui,
+                        p,
+                        "Daemon executable verification",
+                        safety.daemon_binary_path.as_deref().or(Some(
+                            "No local aetherdroidd.exe resolved (isolated GUI / remote daemon)",
+                        )),
+                        true,
+                        |ui| {
+                            let (lbl, tint) = if safety.daemon_checksum_mismatch {
+                                ("Checksum mismatch — Blocked".into(), Some((p.danger_soft, p.danger)))
+                            } else if safety.daemon_sha256.is_some() {
+                                (
+                                    format!("SHA-256 {}", short_sha(safety.daemon_sha256.as_deref())),
+                                    Some((p.online_soft, p.online)),
+                                )
+                            } else {
+                                ("Not resolved".into(), None)
+                            };
+                            metadata_tag(ui, p, &lbl, tint);
+                        },
+                    );
+                });
+
                 section_label(ui, p, "Host");
                 settings_group(ui, p, |ui| {
                     settings_group_row(ui, p, "Processor", None, false, |ui| {
