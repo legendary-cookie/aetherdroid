@@ -2351,7 +2351,15 @@ impl AetherApp {
                         let size_mb = img.get("download_size_mb").and_then(|v| v.as_u64()).unwrap_or(1400);
                         let is_dl = active_dl.as_deref() == Some(id);
 
-                        let sub = format!("{desc} (~{:.1} GB)", size_mb as f32 / 1024.0);
+                        let rt_lbl = if is_aether_os { "Aether Runtime" } else { "SDK Compat" };
+                        let mut tags = vec![rt_lbl];
+                        if arm64 {
+                            tags.push(if is_aether_os { "Digitalis ARM64" } else { "ARM64" });
+                        }
+                        if play {
+                            tags.push("Play Store");
+                        }
+                        let sub = format!("{} · ~{:.1} GB — {desc}", tags.join(" · "), size_mb as f32 / 1024.0);
                         settings_group_row(ui, p, name, Some(&sub), idx + 1 == images.len(), |ui| {
                             if is_dl {
                                 ui.label(RichText::new("Downloading…").size(12.0).color(p.accent));
@@ -2369,17 +2377,6 @@ impl AetherApp {
                                 self.spawn_install_image(id.to_string());
                             } else if is_aether_os {
                                 metadata_tag(ui, p, "Source build", None);
-                            }
-                            if is_aether_os {
-                                metadata_tag(ui, p, "Aether Runtime", Some((p.accent_soft, p.accent)));
-                            } else {
-                                metadata_tag(ui, p, "SDK Compat", None);
-                            }
-                            if play {
-                                metadata_tag(ui, p, "Play Store", Some((p.accent_soft, p.accent)));
-                            }
-                            if arm64 {
-                                metadata_tag(ui, p, if is_aether_os { "Digitalis ARM64" } else { "ARM64" }, None);
                             }
                         });
                     }

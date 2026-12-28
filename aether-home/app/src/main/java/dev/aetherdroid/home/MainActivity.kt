@@ -179,9 +179,23 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun applyIntentTriggers(intent: Intent) {
-        if (intent.getBooleanExtra("open_drawer", false)) drawerTrigger.value = true
-        if (intent.getBooleanExtra("open_folder", false)) folderTrigger.value = true
-        if (intent.getBooleanExtra("open_customize", false)) customizeTrigger.value = true
+        when {
+            intent.getBooleanExtra("open_drawer", false) -> {
+                folderTrigger.value = false
+                customizeTrigger.value = false
+                drawerTrigger.value = true
+            }
+            intent.getBooleanExtra("open_folder", false) -> {
+                drawerTrigger.value = false
+                customizeTrigger.value = false
+                folderTrigger.value = true
+            }
+            intent.getBooleanExtra("open_customize", false) -> {
+                drawerTrigger.value = false
+                folderTrigger.value = false
+                customizeTrigger.value = true
+            }
+        }
     }
 }
 
@@ -689,14 +703,17 @@ private fun AetherTabletHome(
 
         // 4. Full Searchable App Drawer Overlay
         if (showDrawer) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color(0xF012151B))
-                    .statusBarsPadding()
-                    .navigationBarsPadding()
-                    .padding(horizontal = 28.dp, vertical = 20.dp),
+            Surface(
+                color = Color(0xF711141B),
+                modifier = Modifier.fillMaxSize(),
             ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .statusBarsPadding()
+                        .navigationBarsPadding()
+                        .padding(horizontal = 28.dp, vertical = 20.dp),
+                ) {
                 Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -785,6 +802,7 @@ private fun AetherTabletHome(
                         }
                     }
                 }
+            }
             }
         }
 

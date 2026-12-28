@@ -108,6 +108,16 @@ class AetherAgentClient:
             {"package_name": package_name},
         )
 
+    def install_apk(self, instance_id: str, apk_path: str) -> Dict[str, Any]:
+        return self._request(
+            "POST",
+            f"/agent/v1/instances/{instance_id}/apps/install",
+            {"apk_path": apk_path},
+        )
+
+    def capture_screen(self, instance_id: str) -> Dict[str, Any]:
+        return self._request("GET", f"/agent/v1/instances/{instance_id}/screen")
+
     def read_accessibility_tree(self, instance_id: str) -> List[Dict[str, Any]]:
         return self._request("GET", f"/agent/v1/instances/{instance_id}/accessibility").get(
             "nodes", []
