@@ -31,8 +31,10 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
@@ -52,6 +54,8 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -64,15 +68,18 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private val BgDark = Color(0xFF14171D)
-private val SurfaceDark = Color(0xFF1E222A)
-private val SurfaceGlass = Color(0xB4151920)
-private val SurfaceGlassLight = Color(0xCCF4F7FB)
-private val BorderSubtle = Color(0x26FFFFFF)
-private val BorderDark = Color(0xFF2D333E)
-private val AccentBlue = Color(0xFF36A9F4)
-private val TextPrimary = Color(0xFFF3F5F8)
-private val TextMuted = Color(0xFFA2ABB8)
+private val BgDark = Color(0xFF12151B)
+private val SurfaceDark = Color(0xFF191D25)
+private val SurfaceGlass = Color(0xBA141820)
+private val SurfaceGlassLight = Color(0xD9F4F7FC)
+private val BorderSubtle = Color(0x1EFFFFFF)
+private val BorderSubtleLight = Color(0x1F141923)
+private val BorderDark = Color(0xFF28303E)
+private val AccentBlue = Color(0xFF2E9BFF)
+private val TextPrimary = Color(0xFFF2F5F9)
+private val TextPrimaryLight = Color(0xFF141923)
+private val TextMuted = Color(0xFF8792A4)
+private val TextMutedLight = Color(0xFF5D697E)
 
 // Legacy AOSP telephony/search clutter hidden by default on tablet Gaming/Lite desktops (always unhideable!)
 private val LEGACY_HIDDEN_PACKAGES = setOf(
@@ -106,10 +113,16 @@ enum class WallpaperStyle(
     val swatchA: Color,
     val swatchB: Color,
 ) {
-    ObsidianSilk("obsidian", "Obsidian Silk", R.drawable.wallpaper_aether_obsidian, false, Color(0xFF101319), Color(0xFF3A4B63)),
-    AlpineDusk("alpine", "Alpine Dusk", R.drawable.wallpaper_aether_alpine, false, Color(0xFF1A2840), Color(0xFF476484)),
-    StudioFold("studio", "Studio Fold", R.drawable.wallpaper_aether_studio, false, Color(0xFF1E2126), Color(0xFF3B4049)),
-    DaylightMist("daylight", "Daylight Mist", null, true, Color(0xFFEAF0F7), Color(0xFFC8DCF0)),
+    AetherHorizon("horizon", "Aether Horizon", R.drawable.wallpaper_aether_horizon, false, Color(0xFF10141C), Color(0xFF2E6CA8)),
+    AetherGlacier("glacier", "Aether Glacier", R.drawable.wallpaper_aether_glacier, true, Color(0xFFEEF2F7), Color(0xFF9ACCF4)),
+    AetherObsidian("obsidian", "Obsidian", R.drawable.wallpaper_aether_obsidian, false, Color(0xFF0E1117), Color(0xFF2B3240)),
+    AetherDusk("dusk", "Twilight Dusk", R.drawable.wallpaper_aether_dusk, false, Color(0xFF141B2D), Color(0xFF58657E)),
+}
+
+enum class IconShape(val id: String, val label: String, val cornerPercent: Int) {
+    Squircle("squircle", "Squircle", 28),
+    Circle("circle", "Circle", 50),
+    Rounded("rounded", "Rounded", 20),
 }
 
 enum class GridPreset(val id: String, val label: String, val cols: Int, val rows: Int) {
@@ -224,21 +237,37 @@ private fun queryLaunchableApps(pm: PackageManager, selfPkg: String): List<Launc
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun AetherTabletHome(
+internal fun AetherTabletHome(
     drawerTrigger: MutableState<Boolean>,
     folderTrigger: MutableState<Boolean>,
     customizeTrigger: MutableState<Boolean>,
+    initialAppsOverride: List<LaunchableApp>? = null,
+    initialWallpaperOverride: WallpaperStyle? = null,
 ) {
     val ctx = LocalContext.current
     val pm = ctx.packageManager
     val prefs = remember { ctx.getSharedPreferences("aether_home_v6", Context.MODE_PRIVATE) }
 
-    var apps by remember { mutableStateOf(queryLaunchableApps(pm, ctx.packageName)) }
+    var apps by remember { mutableStateOf(initialAppsOverride ?: queryLaunchableApps(pm, ctx.packageName)) }
     var showHiddenLegacy by remember { mutableStateOf(prefs.getBoolean("show_hidden_legacy", false)) }
     var wallpaper by remember {
-        val saved = prefs.getString("wallpaper", WallpaperStyle.ObsidianSilk.id)
-        mutableStateOf(WallpaperStyle.entries.find { it.id == saved } ?: WallpaperStyle.ObsidianSilk)
+        val saved = prefs.getString("wallpaper", WallpaperStyle.AetherHorizon.id)
+        mutableStateOf(
+            initialWallpaperOverride
+                ?: WallpaperStyle.entries.find { it.id == saved }
+                ?: WallpaperStyle.AetherHorizon,
+        )
     }
+    var iconShape by remember {
+        val saved = prefs.getString("icon_shape", IconShape.Squircle.id)
+        mutableStateOf(IconShape.entries.find { it.id == saved } ?: IconShape.Squircle)
+    }
+    val isPortrait = androidx.compose.ui.platform.LocalConfiguration.current.let { it.screenHeightDp > it.screenWidthDp }
+    val onWallText = if (wallpaper.isLight) TextPrimaryLight else TextPrimary
+    val onWallMuted = if (wallpaper.isLight) TextMutedLight else Color(0xD9E4E9F2)
+    val glassBg = if (wallpaper.isLight) SurfaceGlassLight else SurfaceGlass
+    val glassBorder = if (wallpaper.isLight) BorderSubtleLight else BorderSubtle
+    val tileShape = RoundedCornerShape(percent = iconShape.cornerPercent)
     var gridPreset by remember {
         val saved = prefs.getString("grid", GridPreset.Standard6x4.id)
         mutableStateOf(GridPreset.entries.find { it.id == saved } ?: GridPreset.Standard6x4)
@@ -372,8 +401,10 @@ private fun AetherTabletHome(
         }
     }
 
-    // Build home screen pages: first slot on page 0 is the translucent "System" folder (if non-empty)
-    val itemsPerPage = (gridPreset.cols * (gridPreset.rows - 1)).coerceAtLeast(8)
+    // Responsive Landscape & Portrait Grid Columns (6x4 landscape / 4x5 portrait)
+    val effectiveCols = if (isPortrait) 4 else gridPreset.cols
+    val effectiveRows = if (isPortrait) 5 else (gridPreset.rows - 1)
+    val itemsPerPage = (effectiveCols * effectiveRows).coerceAtLeast(8)
     val totalSlots = homeApps.size + if (systemFolderApps.isNotEmpty()) 1 else 0
     val pageCount = ((totalSlots + itemsPerPage - 1) / itemsPerPage).coerceAtLeast(1)
     val pagerState = rememberPagerState(pageCount = { pageCount })
@@ -406,10 +437,10 @@ private fun AetherTabletHome(
                 .fillMaxSize()
                 .statusBarsPadding()
                 .navigationBarsPadding()
-                .padding(horizontal = 32.dp, vertical = 18.dp),
+                .padding(horizontal = if (isPortrait) 20.dp else 36.dp, vertical = 18.dp),
             verticalArrangement = Arrangement.SpaceBetween,
         ) {
-            // Top Pixel-Tablet / MuMu 12 Glance Row
+            // Top Pixel-Tablet / One UI Glance Row (zero harsh outline borders!)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -418,13 +449,13 @@ private fun AetherTabletHome(
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
                         text = timeStr,
-                        color = TextPrimary,
-                        fontSize = 38.sp,
+                        color = onWallText,
+                        fontSize = if (isPortrait) 34.sp else 40.sp,
                         fontWeight = FontWeight.Light,
-                        letterSpacing = (-1.0).sp,
+                        letterSpacing = (-1.2).sp,
                         style = TextStyle(
-                            shadow = Shadow(
-                                color = Color(0x66000000),
+                            shadow = if (wallpaper.isLight) null else Shadow(
+                                color = Color(0x55000000),
                                 offset = Offset(0f, 2f),
                                 blurRadius = 8f,
                             )
@@ -432,12 +463,12 @@ private fun AetherTabletHome(
                     )
                     Text(
                         text = dateStr,
-                        color = Color(0xD9E4E9F2),
+                        color = onWallMuted,
                         fontSize = 13.5.sp,
                         fontWeight = FontWeight.Normal,
                         style = TextStyle(
-                            shadow = Shadow(
-                                color = Color(0x55000000),
+                            shadow = if (wallpaper.isLight) null else Shadow(
+                                color = Color(0x44000000),
                                 offset = Offset(0f, 1f),
                                 blurRadius = 4f,
                             )
@@ -445,15 +476,15 @@ private fun AetherTabletHome(
                     )
                 }
 
-                // Subtle top-right quick pills (Search + Customize) — quiet and refined
+                // Frosted borderless top-right quick pills (Search + Customize)
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Surface(
-                        color = SurfaceGlass,
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, BorderSubtle),
+                        color = glassBg,
+                        shape = RoundedCornerShape(999.dp),
+                        border = BorderStroke(0.5.dp, glassBorder),
                         modifier = Modifier.clickable {
                             apps = queryLaunchableApps(pm, ctx.packageName)
                             drawerFilter = "All"
@@ -461,23 +492,23 @@ private fun AetherTabletHome(
                         },
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(7.dp),
                         ) {
-                            Icon(Icons.Rounded.Search, contentDescription = "Search apps", tint = TextMuted, modifier = Modifier.size(16.dp))
-                            Text("Search apps", color = TextMuted, fontSize = 12.5.sp)
+                            Icon(Icons.Rounded.Search, contentDescription = "Search apps", tint = onWallMuted, modifier = Modifier.size(16.dp))
+                            Text("Search apps", color = onWallMuted, fontSize = 12.5.sp)
                         }
                     }
 
                     Surface(
-                        color = SurfaceGlass,
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, BorderSubtle),
+                        color = glassBg,
+                        shape = CircleShape,
+                        border = BorderStroke(0.5.dp, glassBorder),
                         modifier = Modifier.clickable { showCustomize = true },
                     ) {
-                        Box(modifier = Modifier.padding(7.dp)) {
-                            Icon(Icons.Rounded.Tune, contentDescription = "Home settings", tint = TextPrimary, modifier = Modifier.size(18.dp))
+                        Box(modifier = Modifier.padding(8.dp)) {
+                            Icon(Icons.Rounded.Tune, contentDescription = "Home settings", tint = onWallText, modifier = Modifier.size(18.dp))
                         }
                     }
                 }
@@ -500,7 +531,7 @@ private fun AetherTabletHome(
                     val slotsOnPage = mutableListOf<LaunchableApp?>()
                     for (slot in startIdx until (startIdx + itemsPerPage).coerceAtMost(totalSlots)) {
                         if (hasFolderFirst && slot == 0) {
-                            slotsOnPage.add(null) // null represents the translucent 2x2 System folder
+                            slotsOnPage.add(null)
                         } else {
                             val appIdx = if (hasFolderFirst) slot - 1 else slot
                             if (appIdx in homeApps.indices) {
@@ -510,7 +541,7 @@ private fun AetherTabletHome(
                     }
 
                     LazyVerticalGrid(
-                        columns = GridCells.Fixed(gridPreset.cols),
+                        columns = GridCells.Fixed(effectiveCols),
                         verticalArrangement = Arrangement.spacedBy(18.dp),
                         horizontalArrangement = Arrangement.spacedBy(14.dp),
                         modifier = Modifier.fillMaxSize(),
@@ -521,12 +552,18 @@ private fun AetherTabletHome(
                                 SystemFolderIcon(
                                     previewApps = systemFolderApps.take(4),
                                     iconSize = iconScale.sizeDp,
+                                    tileShape = tileShape,
+                                    labelColor = onWallText,
+                                    lightWallpaper = wallpaper.isLight,
                                     onClick = { showSystemFolder = true },
                                 )
                             } else {
                                 TabletAppIcon(
                                     app = item,
                                     iconSize = iconScale.sizeDp,
+                                    tileShape = tileShape,
+                                    labelColor = onWallText,
+                                    lightWallpaper = wallpaper.isLight,
                                     onClick = { launchPkg(item.packageName) },
                                     onLongClick = { contextMenuApp = item },
                                 )
@@ -548,28 +585,29 @@ private fun AetherTabletHome(
                                     .padding(horizontal = 4.dp)
                                     .size(if (active) 7.dp else 5.dp)
                                     .clip(CircleShape)
-                                    .background(if (active) TextPrimary else Color(0x66FFFFFF))
+                                    .background(if (active) onWallText else onWallMuted.copy(alpha = 0.45f))
                             )
                         }
                     }
                 }
             }
 
-            // Bottom Floating Translucent Tablet Dock (Real native icons + All Apps button — zero duplicates!)
+            // Bottom Floating Translucent Tablet Dock (Unified adaptive shape + frosted pill!)
             Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                 Surface(
-                    color = SurfaceGlass,
-                    shape = RoundedCornerShape(20.dp),
-                    border = BorderStroke(1.dp, BorderSubtle),
+                    color = glassBg,
+                    shape = RoundedCornerShape(22.dp),
+                    border = BorderStroke(0.5.dp, glassBorder),
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
-                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(13.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        dockApps.forEach { app ->
+                        dockApps.take(if (isPortrait) 4 else 5).forEach { app ->
                             DockNativeAppButton(
                                 app = app,
+                                tileShape = tileShape,
                                 onClick = { launchPkg(app.packageName) },
                                 onLongClick = { contextMenuApp = app },
                             )
@@ -579,15 +617,15 @@ private fun AetherTabletHome(
                                 modifier = Modifier
                                     .width(1.dp)
                                     .height(28.dp)
-                                    .background(BorderSubtle)
+                                    .background(glassBorder)
                             )
                         }
-                        // All Apps Drawer trigger
+                        // All Apps Drawer trigger (unified shape!)
                         Box(
                             modifier = Modifier
                                 .size(44.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(Color(0x28FFFFFF))
+                                .clip(tileShape)
+                                .background(if (wallpaper.isLight) Color(0x18141923) else Color(0x26FFFFFF))
                                 .clickable {
                                     apps = queryLaunchableApps(pm, ctx.packageName)
                                     drawerFilter = "All"
@@ -598,7 +636,7 @@ private fun AetherTabletHome(
                             Icon(
                                 Icons.Rounded.Apps,
                                 contentDescription = "All apps",
-                                tint = TextPrimary,
+                                tint = onWallText,
                                 modifier = Modifier.size(22.dp),
                             )
                         }
@@ -786,11 +824,15 @@ private fun AetherTabletHome(
                     shape = RoundedCornerShape(16.dp),
                     border = BorderStroke(1.dp, BorderDark),
                     modifier = Modifier
-                        .width(460.dp)
+                        .widthIn(max = 460.dp)
+                        .fillMaxWidth(0.92f)
+                        .heightIn(max = 540.dp)
                         .clickable(enabled = false) {},
                 ) {
                     Column(
-                        modifier = Modifier.padding(20.dp),
+                        modifier = Modifier
+                            .verticalScroll(rememberScrollState())
+                            .padding(20.dp),
                         verticalArrangement = Arrangement.spacedBy(16.dp),
                     ) {
                         Row(
@@ -865,6 +907,36 @@ private fun AetherTabletHome(
                                     ) {
                                         Text(
                                             gp.label,
+                                            color = if (active) Color(0xFF0A1016) else TextPrimary,
+                                            fontSize = 12.sp,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        // Icon shape selector (Unified Adaptive Masking)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text("Icon shape", color = TextPrimary, fontSize = 13.5.sp)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                IconShape.entries.forEach { sh ->
+                                    val active = iconShape == sh
+                                    Surface(
+                                        color = if (active) AccentBlue else BgDark,
+                                        shape = RoundedCornerShape(7.dp),
+                                        border = BorderStroke(1.dp, if (active) AccentBlue else BorderDark),
+                                        modifier = Modifier.clickable {
+                                            iconShape = sh
+                                            prefs.edit().putString("icon_shape", sh.id).apply()
+                                        },
+                                    ) {
+                                        Text(
+                                            sh.label,
                                             color = if (active) Color(0xFF0A1016) else TextPrimary,
                                             fontSize = 12.sp,
                                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
@@ -1038,46 +1110,30 @@ private fun AtmosphericTabletWallpaper(style: WallpaperStyle, modifier: Modifier
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),
             )
-            // Subtle top/bottom vignette so clock, app labels, and dock always maintain crisp AA contrast
+            // Subtle edge scrim tuned for Dark vs Light (Glacier) legibility
+            val scrim = if (style.isLight) {
+                Brush.verticalGradient(
+                    0.0f to Color(0x18FFFFFF),
+                    0.5f to Color.Transparent,
+                    1.0f to Color(0x20D4E2F0),
+                )
+            } else {
+                Brush.verticalGradient(
+                    0.0f to Color(0x380A0D12),
+                    0.28f to Color.Transparent,
+                    0.74f to Color.Transparent,
+                    1.0f to Color(0x4C0A0D12),
+                )
+            }
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(
-                        Brush.verticalGradient(
-                            0.0f to Color(0x400A0D12),
-                            0.25f to Color.Transparent,
-                            0.75f to Color.Transparent,
-                            1.0f to Color(0x520A0D12),
-                        )
-                    )
+                    .background(scrim)
             )
         }
         return
     }
-    // Daylight Mist clean alabaster-pearl light tablet wallpaper
-    Canvas(modifier = modifier) {
-        val w = size.width
-        val h = size.height
-        drawRect(Brush.verticalGradient(listOf(Color(0xFFEAF0F7), Color(0xFFD8E4F2))))
-        drawCircle(
-            brush = Brush.radialGradient(
-                colors = listOf(Color(0x99FFFFFF), Color.Transparent),
-                center = Offset(w * 0.25f, h * 0.22f),
-                radius = w * 0.62f,
-            ),
-            radius = w * 0.62f,
-            center = Offset(w * 0.25f, h * 0.22f),
-        )
-        drawCircle(
-            brush = Brush.radialGradient(
-                colors = listOf(Color(0x558CC8F5), Color.Transparent),
-                center = Offset(w * 0.80f, h * 0.78f),
-                radius = w * 0.56f,
-            ),
-            radius = w * 0.56f,
-            center = Offset(w * 0.80f, h * 0.78f),
-        )
-    }
+    Box(modifier = modifier.background(Brush.verticalGradient(listOf(style.swatchA, style.swatchB))))
 }
 
 /**
@@ -1121,12 +1177,36 @@ private fun ModernAppIconContent(app: LaunchableApp, iconSize: Dp) {
             modifier = Modifier.fillMaxSize(),
         )
     } else {
-        Icon(
-            Icons.Rounded.Android,
-            contentDescription = app.label,
-            tint = AccentBlue,
-            modifier = Modifier.size(iconSize * 0.56f),
-        )
+        // Distinctive category-matched vector adaptive icon fallback when no APK bitmap is attached (e.g., offline QA fixture)
+        val (vec, grad) = when {
+            pkg == "com.android.vending" || pkg.contains("store") ->
+                Icons.Rounded.ShoppingBag to listOf(Color(0xFF0EA5E9), Color(0xFF0369A1))
+            pkg.contains("firefox") || pkg.contains("chrome") || pkg.contains("browser") ->
+                Icons.Rounded.Language to listOf(Color(0xFFF97316), Color(0xFFEA580C))
+            pkg.contains("note") ->
+                Icons.Rounded.Description to listOf(Color(0xFFF59E0B), Color(0xFFD97706))
+            pkg.contains("mindustry") ->
+                Icons.Rounded.PrecisionManufacturing to listOf(Color(0xFF14B8A6), Color(0xFF0F766E))
+            pkg.contains("tactics") || pkg.contains("strategy") ->
+                Icons.Rounded.Shield to listOf(Color(0xFF8B5CF6), Color(0xFF5B21B6))
+            app.isGame ->
+                Icons.Rounded.SportsEsports to listOf(Color(0xFF3B82F6), Color(0xFF1D4ED8))
+            else ->
+                Icons.Rounded.Apps to listOf(Color(0xFF475569), Color(0xFF334155))
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Brush.linearGradient(grad)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                vec,
+                contentDescription = app.label,
+                tint = Color.White,
+                modifier = Modifier.size(iconSize * 0.52f),
+            )
+        }
     }
 }
 
@@ -1135,6 +1215,9 @@ private fun ModernAppIconContent(app: LaunchableApp, iconSize: Dp) {
 private fun TabletAppIcon(
     app: LaunchableApp,
     iconSize: Dp,
+    tileShape: RoundedCornerShape = RoundedCornerShape(percent = 28),
+    labelColor: Color = TextPrimary,
+    lightWallpaper: Boolean = false,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
 ) {
@@ -1142,6 +1225,7 @@ private fun TabletAppIcon(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(6.dp),
         modifier = Modifier
+            .semantics { contentDescription = app.label }
             .clip(RoundedCornerShape(12.dp))
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
             .padding(vertical = 4.dp, horizontal = 4.dp),
@@ -1149,22 +1233,22 @@ private fun TabletAppIcon(
         Box(
             modifier = Modifier
                 .size(iconSize)
-                .clip(RoundedCornerShape(14.dp))
-                .background(Color(0x30202632)),
+                .clip(tileShape)
+                .background(if (lightWallpaper) Color(0xCCFFFFFF) else Color(0x38202632)),
             contentAlignment = Alignment.Center,
         ) {
             ModernAppIconContent(app = app, iconSize = iconSize)
         }
         Text(
             text = app.label,
-            color = TextPrimary,
+            color = labelColor,
             fontSize = 11.5.sp,
             fontWeight = FontWeight.Medium,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             textAlign = TextAlign.Center,
             style = TextStyle(
-                shadow = Shadow(
+                shadow = if (lightWallpaper) null else Shadow(
                     color = Color(0x80000000),
                     offset = Offset(0f, 1f),
                     blurRadius = 3f,
@@ -1178,6 +1262,9 @@ private fun TabletAppIcon(
 private fun SystemFolderIcon(
     previewApps: List<LaunchableApp>,
     iconSize: Dp,
+    tileShape: RoundedCornerShape = RoundedCornerShape(percent = 28),
+    labelColor: Color = TextPrimary,
+    lightWallpaper: Boolean = false,
     onClick: () -> Unit,
 ) {
     Column(
@@ -1191,9 +1278,9 @@ private fun SystemFolderIcon(
         Box(
             modifier = Modifier
                 .size(iconSize)
-                .clip(RoundedCornerShape(13.dp))
-                .background(Color(0x661C222D))
-                .border(1.dp, BorderSubtle, RoundedCornerShape(13.dp))
+                .clip(tileShape)
+                .background(if (lightWallpaper) Color(0xCCEEF3FA) else Color(0x701B212C))
+                .border(0.5.dp, if (lightWallpaper) BorderSubtleLight else BorderSubtle, tileShape)
                 .padding(5.dp),
         ) {
             Column(
@@ -1212,8 +1299,8 @@ private fun SystemFolderIcon(
                                 modifier = Modifier
                                     .weight(1f)
                                     .fillMaxHeight()
-                                    .clip(RoundedCornerShape(4.dp))
-                                    .background(Color(0x28FFFFFF)),
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(if (lightWallpaper) Color(0x18141923) else Color(0x28FFFFFF)),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 if (mini?.icon != null) {
@@ -1231,13 +1318,13 @@ private fun SystemFolderIcon(
             }
         }
         Text(
-            text = "System",
-            color = TextPrimary,
+            text = "System Tools",
+            color = labelColor,
             fontSize = 11.5.sp,
             fontWeight = FontWeight.Medium,
             maxLines = 1,
             style = TextStyle(
-                shadow = Shadow(
+                shadow = if (lightWallpaper) null else Shadow(
                     color = Color(0x80000000),
                     offset = Offset(0f, 1f),
                     blurRadius = 3f,
@@ -1251,13 +1338,14 @@ private fun SystemFolderIcon(
 @Composable
 private fun DockNativeAppButton(
     app: LaunchableApp,
+    tileShape: RoundedCornerShape = RoundedCornerShape(percent = 28),
     onClick: () -> Unit,
     onLongClick: () -> Unit,
 ) {
     Box(
         modifier = Modifier
             .size(44.dp)
-            .clip(RoundedCornerShape(13.dp))
+            .clip(tileShape)
             .background(Color(0x24FFFFFF))
             .combinedClickable(onClick = onClick, onLongClick = onLongClick),
         contentAlignment = Alignment.Center,

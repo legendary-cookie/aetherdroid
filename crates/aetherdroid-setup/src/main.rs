@@ -66,6 +66,18 @@ enum Cmd {
         #[arg(long)]
         dir: Option<PathBuf>,
     },
+    /// Roll back to the previous verified installation snapshot saved before upgrade/repair
+    Rollback {
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// Check host hardware/virtualization readiness, storage location, and existing instance migration
+    Preflight {
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
     /// Cleanly uninstall binaries, shortcuts, and Add/Remove Programs registration
     Uninstall {
         #[arg(long)]
@@ -178,6 +190,9 @@ pub fn install_from_payload_checked(
     };
 
     fs::create_dir_all(dest_dir).with_context(|| format!("create {}", dest_dir.display()))?;
+    // Snapshot any existing verified installation into `.rollback/` atomically before mutating
+    // files; propagate errors fail-closed instead of silently dropping rollback safety.
+    snapshot_for_rollback(dest_dir)?;
     let mut files = BTreeMap::new();
 
     if payload.is_file()
@@ -320,6 +335,253 @@ pub fn install_from_payload_checked(
     Ok(manifest)
 }
 
+fn ensure_confined_non_symlink(root_canon: &Path, candidate: &Path, label: &str) -> Result<()> {
+    let mut reached_root = false;
+    match fs::symlink_metadata(candidate) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!("Symlink rejected for {label}: {}", candidate.display());
+            }
+            let canon = fs::canonicalize(candidate)
+                .with_context(|| format!("canonicalize {label} {}", candidate.display()))?;
+            if !canon.starts_with(root_canon) {
+                bail!(
+                    "Path escapes containment root for {label}: {}",
+                    candidate.display()
+                );
+            }
+            if canon == root_canon {
+                reached_root = true;
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e).with_context(|| format!("stat {label} {}", candidate.display()));
+        }
+    }
+
+    if !reached_root {
+        let mut cur = candidate.parent();
+        while let Some(anc) = cur {
+            match fs::symlink_metadata(anc) {
+                Ok(ameta) => {
+                    if ameta.file_type().is_symlink() {
+                        bail!("Symlink ancestor rejected for {label}: {}", anc.display());
+                    }
+                    let acanon = fs::canonicalize(anc).with_context(|| {
+                        format!("canonicalize ancestor of {label} {}", anc.display())
+                    })?;
+                    if !acanon.starts_with(root_canon) {
+                        bail!(
+                            "Ancestor escapes containment root for {label}: {}",
+                            anc.display()
+                        );
+                    }
+                    if acanon == root_canon {
+                        reached_root = true;
+                        break;
+                    }
+                    cur = anc.parent();
+                }
+                Err(ae) if ae.kind() == std::io::ErrorKind::NotFound => {
+                    cur = anc.parent();
+                }
+                Err(ae) => {
+                    return Err(ae)
+                        .with_context(|| format!("stat ancestor of {label} {}", anc.display()));
+                }
+            }
+        }
+    }
+    if !reached_root {
+        bail!(
+            "Path is outside containment root for {label}: {}",
+            candidate.display()
+        );
+    }
+    Ok(())
+}
+
+pub fn snapshot_for_rollback(install_dir: &Path) -> Result<bool> {
+    let manifest_path = install_dir.join("install_manifest.json");
+    if fs::symlink_metadata(&manifest_path).is_err() {
+        return Ok(false);
+    }
+    let canon_root = fs::canonicalize(install_dir)
+        .with_context(|| format!("canonicalize {}", install_dir.display()))?;
+    ensure_confined_non_symlink(&canon_root, &manifest_path, "install_manifest.json")?;
+    if !manifest_path.is_file() {
+        return Ok(false);
+    }
+    let raw = fs::read_to_string(&manifest_path)?;
+    let manifest: InstallManifest = serde_json::from_str(&raw)?;
+    if manifest.files.is_empty() {
+        return Ok(false);
+    }
+
+    let rb_dir = install_dir.join(".rollback");
+    let rb_tmp = install_dir.join(".rollback.tmp");
+    let rb_prev = install_dir.join(".rollback.prev");
+    ensure_confined_non_symlink(&canon_root, &rb_dir, ".rollback")?;
+    ensure_confined_non_symlink(&canon_root, &rb_tmp, ".rollback.tmp")?;
+    ensure_confined_non_symlink(&canon_root, &rb_prev, ".rollback.prev")?;
+    if fs::symlink_metadata(&rb_tmp).is_ok() {
+        fs::remove_dir_all(&rb_tmp)?;
+    }
+    fs::create_dir_all(&rb_tmp)?;
+    let canon_tmp = fs::canonicalize(&rb_tmp)?;
+
+    for (rel, expected_sha) in &manifest.files {
+        if !is_safe_relative_path(rel) {
+            let _ = fs::remove_dir_all(&rb_tmp);
+            bail!("Unsafe manifest path blocked during snapshot: {rel}");
+        }
+        let src = install_dir.join(rel);
+        ensure_confined_non_symlink(&canon_root, &src, rel)?;
+        if !src.is_file() {
+            let _ = fs::remove_dir_all(&rb_tmp);
+            return Ok(false);
+        }
+        let dst = rb_tmp.join(rel);
+        if let Some(parent) = dst.parent() {
+            ensure_confined_non_symlink(&canon_tmp, parent, rel)?;
+            fs::create_dir_all(parent)?;
+        }
+        ensure_confined_non_symlink(&canon_tmp, &dst, rel)?;
+        fs::copy(&src, &dst)?;
+        let staged_sha = sha256_file(&dst)?;
+        if staged_sha != *expected_sha {
+            let _ = fs::remove_dir_all(&rb_tmp);
+            return Ok(false);
+        }
+    }
+    let tmp_manifest = rb_tmp.join("install_manifest.json");
+    ensure_confined_non_symlink(&canon_tmp, &tmp_manifest, "staged install_manifest.json")?;
+    fs::write(&tmp_manifest, &raw)?;
+
+    if fs::symlink_metadata(&rb_prev).is_ok() {
+        fs::remove_dir_all(&rb_prev)?;
+    }
+    let moved_prev = if fs::symlink_metadata(&rb_dir).is_ok() {
+        fs::rename(&rb_dir, &rb_prev)?;
+        true
+    } else {
+        false
+    };
+    if let Err(e) = fs::rename(&rb_tmp, &rb_dir) {
+        let _ = fs::remove_dir_all(&rb_tmp);
+        if moved_prev {
+            if let Err(restore_err) = fs::rename(&rb_prev, &rb_dir) {
+                bail!(
+                    "atomic swap of .rollback.tmp into .rollback failed: {e}; \
+                     additionally failed to restore previous snapshot from .rollback.prev: {restore_err}"
+                );
+            }
+        }
+        return Err(e).context("atomic swap of .rollback.tmp into .rollback failed");
+    }
+    if moved_prev {
+        let _ = fs::remove_dir_all(&rb_prev);
+    }
+    Ok(true)
+}
+
+pub fn rollback_installation(install_dir: &Path) -> Result<usize> {
+    let canon_root = fs::canonicalize(install_dir)
+        .with_context(|| format!("canonicalize {}", install_dir.display()))?;
+    let rb_dir = install_dir.join(".rollback");
+    ensure_confined_non_symlink(&canon_root, &rb_dir, ".rollback")?;
+    let canon_rb = fs::canonicalize(&rb_dir)
+        .with_context(|| format!("No rollback snapshot found in {}", rb_dir.display()))?;
+    let rb_manifest = rb_dir.join("install_manifest.json");
+    ensure_confined_non_symlink(&canon_rb, &rb_manifest, "rollback manifest")?;
+    if !rb_manifest.is_file() {
+        bail!("No rollback snapshot found in {}", rb_dir.display());
+    }
+    let raw = fs::read_to_string(&rb_manifest)?;
+    let manifest: InstallManifest = serde_json::from_str(&raw)?;
+
+    let dst_manifest = install_dir.join("install_manifest.json");
+    ensure_confined_non_symlink(&canon_root, &dst_manifest, "install_manifest.json")?;
+    let mut verified_pairs: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(manifest.files.len());
+    for (rel, expected) in &manifest.files {
+        if !is_safe_relative_path(rel) {
+            bail!("Unsafe rollback manifest path rejected: {rel}");
+        }
+        let src = rb_dir.join(rel);
+        ensure_confined_non_symlink(&canon_rb, &src, rel)?;
+        if !src.is_file() {
+            bail!("Rollback file missing: {}", src.display());
+        }
+        let actual = sha256_file(&src)?;
+        if actual != *expected {
+            bail!("Rollback checksum mismatch for {rel}");
+        }
+        let dst = install_dir.join(rel);
+        ensure_confined_non_symlink(&canon_root, &dst, rel)?;
+        verified_pairs.push((src, dst));
+    }
+
+    let mut restored = 0usize;
+    for (src, dst) in verified_pairs {
+        if let Some(parent) = dst.parent() {
+            ensure_confined_non_symlink(&canon_root, parent, "rollback parent")?;
+            fs::create_dir_all(parent)?;
+        }
+        ensure_confined_non_symlink(&canon_root, &dst, "rollback target")?;
+        fs::copy(&src, &dst)?;
+        restored += 1;
+    }
+    ensure_confined_non_symlink(&canon_root, &dst_manifest, "install_manifest.json")?;
+    fs::write(&dst_manifest, raw)?;
+    Ok(restored)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PreflightReport {
+    pub install_dir: String,
+    pub data_dir: String,
+    pub os_arch: String,
+    pub existing_instances_detected: usize,
+    pub ffmpeg_detected: bool,
+    pub adb_detected: bool,
+    pub whpx_dll_present: bool,
+    pub runtime_licensing_note: String,
+}
+
+pub fn run_preflight(install_dir: &Path, data_dir: &Path) -> PreflightReport {
+    let existing_instances_detected = data_dir
+        .join("instances.json")
+        .is_file()
+        .then(|| fs::read_to_string(data_dir.join("instances.json")).ok())
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<Vec<serde_json::Value>>(&raw).ok())
+        .map(|v| v.len())
+        .unwrap_or(0);
+    let ffmpeg_detected = Command::new("where")
+        .arg("ffmpeg.exe")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let adb_detected = Command::new("where")
+        .arg("adb.exe")
+        .output()
+        .is_ok_and(|o| o.status.success())
+        || Path::new(r"C:\Android\Sdk\platform-tools\adb.exe").is_file();
+    let whpx_dll_present = Path::new(r"C:\Windows\System32\WinHvPlatform.dll").is_file();
+    PreflightReport {
+        install_dir: install_dir.to_string_lossy().into_owned(),
+        data_dir: data_dir.to_string_lossy().into_owned(),
+        os_arch: format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH),
+        existing_instances_detected,
+        ffmpeg_detected,
+        adb_detected,
+        whpx_dll_present,
+        runtime_licensing_note:
+            "Installer distributes only Apache/MIT-cleared AetherDroid desktop/companion binaries; public runtime binary redistribution remains on hold pending GPL-2.0-only/Apache-2.0 licensing resolution."
+                .into(),
+    }
+}
+
 pub fn verify_installation(install_dir: &Path) -> Result<usize> {
     let manifest_path = install_dir.join("install_manifest.json");
     let raw = fs::read_to_string(&manifest_path)
@@ -369,6 +631,10 @@ pub fn uninstall_files(install_dir: &Path) -> Result<usize> {
     }
     let _ = fs::remove_file(&manifest_path);
     let _ = fs::remove_file(install_dir.join(".portable"));
+    let rb_dir = install_dir.join(".rollback");
+    if ensure_confined_non_symlink(&canon_root, &rb_dir, ".rollback").is_ok() && rb_dir.is_dir() {
+        let _ = fs::remove_dir_all(&rb_dir);
+    }
     let _ = fs::remove_dir(install_dir);
     Ok(removed)
 }
@@ -540,6 +806,24 @@ fn main() -> Result<()> {
                 "Verified {count} installed files in {} (SHA-256 OK)",
                 dest.display()
             );
+        }
+        Cmd::Rollback { dir } => {
+            let dest = dir.unwrap_or_else(default_install_dir);
+            let restored = rollback_installation(&dest)?;
+            println!(
+                "Rolled back {restored} verified files in {}",
+                dest.display()
+            );
+        }
+        Cmd::Preflight { dir, data_dir } => {
+            let dest = dir.unwrap_or_else(default_install_dir);
+            let data = data_dir.unwrap_or_else(|| {
+                std::env::var("LOCALAPPDATA")
+                    .map(|p| PathBuf::from(p).join("aetherdroid").join(APP_NAME))
+                    .unwrap_or_else(|_| PathBuf::from(".").join("data"))
+            });
+            let report = run_preflight(&dest, &data);
+            println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Cmd::Uninstall {
             dir,
@@ -725,5 +1009,44 @@ mod tests {
         assert!(err.to_string().contains("Unlisted archive entry"));
         assert!(!dest.path().join("unlisted_sideload_test.dll").exists());
         assert!(!dest.path().join("AetherDroid.exe").exists());
+    }
+
+    #[test]
+    fn install_upgrade_and_rollback_restores_previous_verified_release() {
+        let v1_dir = tempdir().unwrap();
+        let v2_dir = tempdir().unwrap();
+        let dest_dir = tempdir().unwrap();
+
+        fs::write(v1_dir.path().join("AetherDroid.exe"), b"gui-v1").unwrap();
+        fs::write(v1_dir.path().join("aetherdroidd.exe"), b"daemon-v1").unwrap();
+        fs::write(v2_dir.path().join("AetherDroid.exe"), b"gui-v2").unwrap();
+        fs::write(v2_dir.path().join("aetherdroidd.exe"), b"daemon-v2").unwrap();
+
+        install_from_payload(v1_dir.path(), dest_dir.path(), true).unwrap();
+        assert_eq!(
+            fs::read(dest_dir.path().join("AetherDroid.exe")).unwrap(),
+            b"gui-v1"
+        );
+
+        install_from_payload(v2_dir.path(), dest_dir.path(), true).unwrap();
+        assert_eq!(
+            fs::read(dest_dir.path().join("AetherDroid.exe")).unwrap(),
+            b"gui-v2"
+        );
+
+        fs::write(dest_dir.path().join("AetherDroid.exe"), b"corrupt-v2").unwrap();
+        assert!(!snapshot_for_rollback(dest_dir.path()).unwrap());
+        assert!(!dest_dir.path().join(".rollback.tmp").exists());
+
+        let restored = rollback_installation(dest_dir.path()).unwrap();
+        assert_eq!(restored, 2);
+        assert_eq!(
+            fs::read(dest_dir.path().join("AetherDroid.exe")).unwrap(),
+            b"gui-v1"
+        );
+        assert_eq!(verify_installation(dest_dir.path()).unwrap(), 2);
+
+        let pf = run_preflight(dest_dir.path(), dest_dir.path());
+        assert_eq!(pf.existing_instances_detected, 0);
     }
 }

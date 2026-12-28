@@ -10,6 +10,11 @@ path = "src/main.rs"
 
 [dependencies]
 aetherdroid-core = { path = "../aetherdroid-core" }
+aetherdroid-contracts = { path = "../aetherdroid-contracts" }
+aetherdroid-catalog = { path = "../aetherdroid-catalog" }
+aetherdroid-gaming = { path = "../aetherdroid-gaming" }
+aetherdroid-agent = { path = "../aetherdroid-agent" }
+aetherdroid-redroid = { path = "../aetherdroid-redroid" }
 aetherdroid-lab = { path = "../aetherdroid-lab" }
 aetherdroid-whpx = { path = "../aetherdroid-whpx" }
 aetherdroid-storage = { path = "../aetherdroid-storage" }
@@ -34,5 +39,7 @@ anyhow.workspace = true
 sysinfo.workspace = true
 directories.workspace = true
 image.workspace = true
+hex.workspace = true
+rand.workspace = true
 tokio-stream = "0.1"
 bytes = "1"

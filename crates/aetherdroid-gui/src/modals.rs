@@ -6,7 +6,7 @@ use crate::components::{
     danger_button, dialog_footer, dialog_header, error_banner, fluent_dropdown, fluent_radio_row,
     fluent_slider_f32, fluent_slider_u32, fluent_text_field, loading_spinner, metadata_tag,
     numeric_stepper, primary_button, secondary_button, section_label, segmented_control,
-    settings_group, settings_group_row, subtle_button, tab_strip, toggle_switch,
+    settings_group, settings_group_row, subtle_button, tab_strip, toggle_switch, warn_banner,
 };
 use crate::icons::{paint_icon, Icon};
 use crate::theme::{semibold_font, AccentChoice, Density, Palette, ThemeMode};
@@ -213,24 +213,18 @@ pub struct DeviceSettingsState {
     pub vcpus: u32,
     pub ram_gb: u32,
     pub bg_fps: u32,
-    pub memory_opt: bool,
-    pub shader_cache: bool,
     // Display
     pub width: u32,
     pub height: u32,
     pub dpi: u32,
     pub fps_limit: u32,
     pub vsync: bool,
-    pub auto_rotate: bool,
     pub headless: bool,
     // Sound
     pub audio_enabled: bool,
-    pub mic_enabled: bool,
-    pub bg_mute: bool,
     pub volume: u32,
     // Network
     pub net_mode: String,
-    pub proxy_url: String,
     // Model
     pub manufacturer: String,
     pub model: String,
@@ -240,52 +234,76 @@ pub struct DeviceSettingsState {
     // Developer
     pub adb_port: u16,
     pub root_enabled: bool,
-    // Other
-    pub clipboard_sync: bool,
-    pub auto_recover: bool,
+    // Baseline snapshot for honest "Restart required" dirty detection
+    pub orig_graphics: String,
+    pub orig_vcpus: u32,
+    pub orig_ram_gb: u32,
+    pub orig_width: u32,
+    pub orig_height: u32,
+    pub orig_dpi: u32,
+    pub orig_disk_gb: u32,
+    pub orig_root_enabled: bool,
 }
 
 impl DeviceSettingsState {
+    pub fn needs_restart(&self) -> bool {
+        self.graphics != self.orig_graphics
+            || self.vcpus != self.orig_vcpus
+            || self.ram_gb != self.orig_ram_gb
+            || self.width != self.orig_width
+            || self.height != self.orig_height
+            || self.dpi != self.orig_dpi
+            || self.disk_gb != self.orig_disk_gb
+            || self.root_enabled != self.orig_root_enabled
+    }
+
     pub fn from_instance(inst: &InstanceView) -> Self {
-        let mode = format!("{:?}", inst.config.mode).to_lowercase();
-        let graphics = format!("{:?}", inst.config.graphics).to_lowercase();
+        let mode = serde_json::to_value(inst.config.mode)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_else(|| "balanced".into());
+        let graphics = serde_json::to_value(inst.config.graphics)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_else(|| "auto".into());
         let w = inst.config.display.width;
         let h = inst.config.display.height;
+        let ram_gb = (inst.config.ram_mb / 1024).max(1);
         Self {
             open: true,
             id: inst.config.id.to_string(),
             name: inst.config.name.clone(),
             image_id: inst.config.image_id.clone(),
             tab: DeviceTab::Performance,
-            graphics,
+            graphics: graphics.clone(),
             gpu_selection: "Auto-select optimal".into(),
             mode,
             vcpus: inst.config.vcpus,
-            ram_gb: (inst.config.ram_mb / 1024).max(1),
+            ram_gb,
             bg_fps: 15,
-            memory_opt: true,
-            shader_cache: true,
             width: w,
             height: h,
             dpi: inst.config.display.dpi,
             fps_limit: inst.config.display.fps_limit,
             vsync: true,
-            auto_rotate: true,
             headless: inst.config.display.headless,
             audio_enabled: inst.config.audio_enabled,
-            mic_enabled: false,
-            bg_mute: true,
             volume: 80,
             net_mode: "NAT (Isolated)".into(),
-            proxy_url: String::new(),
             manufacturer: inst.config.device.manufacturer.clone(),
             model: inst.config.device.model.clone(),
             disk_gb: inst.config.disk_size_gb,
             small_disk: true,
             adb_port: inst.config.network.adb_host_port,
             root_enabled: inst.config.root_enabled,
-            clipboard_sync: true,
-            auto_recover: true,
+            orig_graphics: graphics,
+            orig_vcpus: inst.config.vcpus,
+            orig_ram_gb: ram_gb,
+            orig_width: w,
+            orig_height: h,
+            orig_dpi: inst.config.display.dpi,
+            orig_disk_gb: inst.config.disk_size_gb,
+            orig_root_enabled: inst.config.root_enabled,
         }
     }
 
@@ -296,15 +314,12 @@ impl DeviceSettingsState {
         self.vcpus = 4;
         self.ram_gb = 4;
         self.bg_fps = 15;
-        self.memory_opt = true;
-        self.shader_cache = true;
         self.width = 1280;
         self.height = 720;
         self.dpi = 240;
         self.fps_limit = 60;
         self.vsync = true;
         self.audio_enabled = true;
-        self.bg_mute = true;
         self.root_enabled = false;
         self.disk_gb = 16;
     }
@@ -477,8 +492,10 @@ pub fn show_create_device_modal(
             close = true;
         }
 
+        let max_scroll_h = (ctx.screen_rect().height() - 210.0).clamp(240.0, 460.0);
         egui::ScrollArea::vertical()
-            .max_height(395.0)
+            .max_height(max_scroll_h)
+            .auto_shrink([false, true])
             .show(ui, |ui| {
                 settings_group(ui, p, |ui| {
                     settings_group_row(ui, p, "Device name", None, false, |ui| {
@@ -732,68 +749,86 @@ pub fn show_device_settings_modal(
         st.image_id.contains("playstore") || st.image_id.contains("google-play");
 
     egui::Modal::new(egui::Id::new("device_settings_modal")).show(ctx, |ui| {
-        ui.set_width(720.0);
+        let avail_w = (ctx.screen_rect().width() - 32.0).max(460.0);
+        let modal_w = avail_w.min(740.0);
+        let nav_w = if modal_w < 580.0 { 126.0 } else { 148.0 };
+        let banner_h = if st.needs_restart() { 44.0 } else { 22.0 };
+        let avail_h = (ctx.screen_rect().height() - 148.0 - banner_h).max(120.0);
+        let body_h = avail_h.min(450.0);
+        ui.set_width(modal_w);
         if dialog_header(ui, p, &format!("Settings — {}", st.name), None) {
             close = true;
         }
 
         ui.horizontal_top(|ui| {
-            // Left navigation list with Windows 11 Fluent 3px blue accent indicator
+            // Left navigation list with Windows 11 Fluent 3px blue accent indicator (scrollable at 200% DPI)
             ui.vertical(|ui| {
-                ui.set_width(148.0);
-                for (tab, label, icon) in DeviceTab::ALL {
-                    let active = st.tab == tab;
-                    let (rect, resp) =
-                        ui.allocate_exact_size(Vec2::new(144.0, 34.0), Sense::click());
-                    if active || resp.hovered() {
-                        ui.painter().rect_filled(
-                            rect,
-                            CornerRadius::same(6),
-                            if active { p.surface } else { p.surface_hover },
-                        );
-                    }
-                    if active {
-                        let bar = Rect::from_min_size(
-                            Pos2::new(rect.left() + 2.0, rect.center().y - 8.0),
-                            Vec2::new(3.0, 16.0),
-                        );
-                        ui.painter().rect_filled(bar, CornerRadius::same(2), p.accent);
-                    }
-                    let fg = if active { p.accent } else { p.muted };
-                    paint_icon(
-                        ui.painter(),
-                        Rect::from_center_size(
-                            Pos2::new(rect.left() + 20.0, rect.center().y),
-                            Vec2::splat(14.5),
-                        ),
-                        icon,
-                        fg,
-                    );
-                    ui.painter().text(
-                        Pos2::new(rect.left() + 36.0, rect.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        label,
-                        if active { semibold_font(13.0) } else { egui::FontId::proportional(13.0) },
-                        if active { p.text } else { p.text_sec },
-                    );
-                    if resp.clicked() {
-                        st.tab = tab;
-                    }
-                    ui.add_space(2.0);
-                }
+                ui.set_width(nav_w);
+                egui::ScrollArea::vertical()
+                    .id_salt("dev_settings_nav_scroll")
+                    .max_height(body_h)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for (tab, label, icon) in DeviceTab::ALL {
+                            let active = st.tab == tab;
+                            let (rect, resp) = ui
+                                .allocate_exact_size(Vec2::new(nav_w - 4.0, 30.0), Sense::click());
+                            if active || resp.hovered() {
+                                ui.painter().rect_filled(
+                                    rect,
+                                    CornerRadius::same(6),
+                                    if active { p.surface } else { p.surface_hover },
+                                );
+                            }
+                            if active {
+                                let bar = Rect::from_min_size(
+                                    Pos2::new(rect.left() + 2.0, rect.center().y - 7.5),
+                                    Vec2::new(3.0, 15.0),
+                                );
+                                ui.painter().rect_filled(bar, CornerRadius::same(2), p.accent);
+                            }
+                            let fg = if active { p.accent } else { p.muted };
+                            paint_icon(
+                                ui.painter(),
+                                Rect::from_center_size(
+                                    Pos2::new(rect.left() + 19.0, rect.center().y),
+                                    Vec2::splat(14.0),
+                                ),
+                                icon,
+                                fg,
+                            );
+                            ui.painter().text(
+                                Pos2::new(rect.left() + 34.0, rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                label,
+                                if active {
+                                    semibold_font(12.5)
+                                } else {
+                                    egui::FontId::proportional(12.5)
+                                },
+                                if active { p.text } else { p.text_sec },
+                            );
+                            if resp.clicked() {
+                                st.tab = tab;
+                            }
+                            ui.add_space(2.0);
+                        }
+                    });
             });
 
             // Quiet 1px vertical hairline
-            let (div_rect, _) = ui.allocate_exact_size(Vec2::new(1.0, 384.0), Sense::hover());
+            let (div_rect, _) = ui.allocate_exact_size(Vec2::new(1.0, body_h), Sense::hover());
             ui.painter()
                 .rect_filled(div_rect, CornerRadius::ZERO, p.divider);
             ui.add_space(12.0);
 
             // Right grouped Fluent settings area
             ui.vertical(|ui| {
-                ui.set_width(536.0);
+                ui.set_width((modal_w - nav_w - 28.0).max(280.0));
                 egui::ScrollArea::vertical()
-                    .max_height(388.0)
+                    .id_salt("dev_settings_body_scroll")
+                    .max_height(body_h)
+                    .auto_shrink([false, false])
                     .show(ui, |ui| {
                         let heading = DeviceTab::ALL
                             .iter()
@@ -807,36 +842,40 @@ pub fn show_device_settings_modal(
                             DeviceTab::Performance => {
                                 section_label(ui, p, "Graphics & Compute");
                                 settings_group(ui, p, |ui| {
-                                    settings_group_row(ui, p, "Graphics renderer", None, false, |ui| {
-                                        fluent_dropdown(
-                                            ui,
-                                            p,
-                                            "ds_gfx",
-                                            &mut st.graphics,
-                                            &[
-                                                ("auto".into(), "Automatic"),
-                                                ("vulkan".into(), "Vulkan"),
-                                                ("direct3d11".into(), "Direct3D 11"),
-                                                ("opengles".into(), "OpenGL ES"),
-                                                ("swiftshader".into(), "Software (SwiftShader)"),
-                                            ],
-                                            190.0,
-                                        );
-                                    });
-                                    settings_group_row(ui, p, "GPU preference", None, false, |ui| {
-                                        fluent_dropdown(
-                                            ui,
-                                            p,
-                                            "ds_gpu",
-                                            &mut st.gpu_selection,
-                                            &[
-                                                ("Auto-select optimal".into(), "Auto-select optimal"),
-                                                ("Discrete GPU".into(), "Discrete GPU"),
-                                                ("Integrated GPU".into(), "Integrated GPU"),
-                                            ],
-                                            190.0,
-                                        );
-                                    });
+                                    settings_group_row(
+                                        ui,
+                                        p,
+                                        "Graphics renderer",
+                                        Some("Auto/Vulkan/D3D11/GLES use host GPU (-GuestAngle + implicit-layer shield); SwiftShader uses software QA path"),
+                                        false,
+                                        |ui| {
+                                            fluent_dropdown(
+                                                ui,
+                                                p,
+                                                "ds_gfx",
+                                                &mut st.graphics,
+                                                &[
+                                                    ("auto".into(), "Automatic (Host GPU)"),
+                                                    ("vulkan".into(), "Vulkan (Host GPU)"),
+                                                    ("direct3d11".into(), "Direct3D 11 (Host GPU)"),
+                                                    ("angle".into(), "ANGLE (Indirect)"),
+                                                    ("open_gl_es".into(), "OpenGL ES (Host GPU)"),
+                                                    ("swift_shader".into(), "Software (SwiftShader)"),
+                                                ],
+                                                205.0,
+                                            );
+                                        },
+                                    );
+                                    settings_group_row(
+                                        ui,
+                                        p,
+                                        "GPU preference",
+                                        Some("Selected automatically by the host graphics runtime"),
+                                        false,
+                                        |ui| {
+                                            metadata_tag(ui, p, &st.gpu_selection, None);
+                                        },
+                                    );
                                     settings_group_row(ui, p, "Performance preset", None, false, |ui| {
                                         fluent_dropdown(
                                             ui,
@@ -862,24 +901,29 @@ pub fn show_device_settings_modal(
 
                                 section_label(ui, p, "Background & Memory");
                                 settings_group(ui, p, |ui| {
-                                    settings_group_row(ui, p, "Background FPS cap", None, false, |ui| {
-                                        segmented_control(
-                                            ui,
-                                            p,
-                                            &mut st.bg_fps,
-                                            &[(5, "5"), (10, "10"), (15, "15"), (30, "30")],
-                                        );
-                                    });
                                     settings_group_row(
                                         ui,
                                         p,
-                                        "Memory optimization",
-                                        Some("Reclaim idle guest pages without disrupting apps"),
+                                        "Background FPS cap",
+                                        Some("Managed by the selected performance preset"),
+                                        false,
+                                        |ui| {
+                                            metadata_tag(
+                                                ui,
+                                                p,
+                                                &format!("{} FPS (Preset)", st.bg_fps),
+                                                None,
+                                            );
+                                        },
+                                    );
+                                    settings_group_row(
+                                        ui,
+                                        p,
+                                        "Host working-set trim",
+                                        Some("Trims Windows OS working set (EmptyWorkingSet); does not shrink guest private commit"),
                                         true,
                                         |ui| {
-                                            toggle_switch(ui, p, &mut st.memory_opt);
-                                            ui.add_space(6.0);
-                                            if secondary_button(ui, p, None, "Trim now", true)
+                                            if secondary_button(ui, p, None, "Trim working set", true)
                                                 .clicked()
                                             {
                                                 action = ModalAction::TrimMemory(st.id.clone());
@@ -927,12 +971,21 @@ pub fn show_device_settings_modal(
                                             &[(30, "30"), (60, "60"), (90, "90"), (120, "120")],
                                         );
                                     });
-                                    settings_group_row(ui, p, "VSync", None, false, |ui| {
-                                        toggle_switch(ui, p, &mut st.vsync);
-                                    });
-                                    settings_group_row(ui, p, "Auto-rotate display", None, false, |ui| {
-                                        toggle_switch(ui, p, &mut st.auto_rotate);
-                                    });
+                                    settings_group_row(
+                                        ui,
+                                        p,
+                                        "VSync & frame pacing",
+                                        Some("Managed automatically by compositor"),
+                                        false,
+                                        |ui| {
+                                            metadata_tag(
+                                                ui,
+                                                p,
+                                                if st.vsync { "Enabled" } else { "Off" },
+                                                None,
+                                            );
+                                        },
+                                    );
                                     settings_group_row(
                                         ui,
                                         p,
@@ -950,46 +1003,35 @@ pub fn show_device_settings_modal(
                                     settings_group_row(ui, p, "Audio output", None, false, |ui| {
                                         toggle_switch(ui, p, &mut st.audio_enabled);
                                     });
-                                    settings_group_row(ui, p, "Microphone passthrough", None, false, |ui| {
-                                        toggle_switch(ui, p, &mut st.mic_enabled);
-                                    });
-                                    settings_group_row(ui, p, "Mute when minimized", None, false, |ui| {
-                                        toggle_switch(ui, p, &mut st.bg_mute);
-                                    });
-                                    settings_group_row(ui, p, "Volume", None, true, |ui| {
-                                        ui.label(
-                                            RichText::new(format!("{}%", st.volume))
-                                                .size(12.5)
-                                                .color(p.text_sec),
-                                        );
-                                        fluent_slider_u32(ui, p, "ds_vol", &mut st.volume, 0..=100, 170.0);
-                                    });
+                                    settings_group_row(
+                                        ui,
+                                        p,
+                                        "Microphone & per-device mixer",
+                                        Some("Host audio routing (daemon audio API pending)"),
+                                        true,
+                                        |ui| {
+                                            metadata_tag(
+                                                ui,
+                                                p,
+                                                &format!("System · {}%", st.volume),
+                                                None,
+                                            );
+                                        },
+                                    );
                                 });
                             }
                             DeviceTab::Network => {
                                 settings_group(ui, p, |ui| {
-                                    settings_group_row(ui, p, "Network mode", None, false, |ui| {
-                                        fluent_dropdown(
-                                            ui,
-                                            p,
-                                            "ds_net",
-                                            &mut st.net_mode,
-                                            &[
-                                                ("NAT (Isolated)".into(), "NAT (Isolated)"),
-                                                ("Bridged (Host LAN)".into(), "Bridged (Host LAN)"),
-                                            ],
-                                            190.0,
-                                        );
-                                    });
-                                    settings_group_row(ui, p, "HTTP proxy", Some("Optional outbound proxy URL"), true, |ui| {
-                                        fluent_text_field(
-                                            ui,
-                                            p,
-                                            &mut st.proxy_url,
-                                            "http://127.0.0.1:8080",
-                                            210.0,
-                                        );
-                                    });
+                                    settings_group_row(
+                                        ui,
+                                        p,
+                                        "Network mode",
+                                        Some("Isolated virtual NAT with loopback ADB"),
+                                        true,
+                                        |ui| {
+                                            metadata_tag(ui, p, &st.net_mode, None);
+                                        },
+                                    );
                                 });
                             }
                             DeviceTab::Model => {
@@ -1037,10 +1079,15 @@ pub fn show_device_settings_modal(
                                         ui,
                                         p,
                                         "Dynamic CoW overlay",
-                                        Some("Share read-only Android base image across devices"),
+                                        Some("Shared read-only Android base image across devices"),
                                         true,
                                         |ui| {
-                                            toggle_switch(ui, p, &mut st.small_disk);
+                                            metadata_tag(
+                                                ui,
+                                                p,
+                                                if st.small_disk { "Enabled" } else { "Full" },
+                                                None,
+                                            );
                                         },
                                     );
                                 });
@@ -1097,31 +1144,37 @@ pub fn show_device_settings_modal(
                                     settings_group_row(ui, p, "Device name", None, false, |ui| {
                                         fluent_text_field(ui, p, &mut st.name, "Android-Device", 210.0);
                                     });
-                                    settings_group_row(ui, p, "Clipboard synchronization", None, false, |ui| {
-                                        toggle_switch(ui, p, &mut st.clipboard_sync);
-                                    });
                                     settings_group_row(
                                         ui,
                                         p,
-                                        "Automatic crash recovery",
-                                        Some("Restart Android VM automatically if it exits unexpectedly"),
+                                        "Clipboard & crash recovery",
+                                        Some("Managed by the local daemon runtime"),
                                         true,
                                         |ui| {
-                                            toggle_switch(ui, p, &mut st.auto_recover);
+                                            metadata_tag(ui, p, "Active", None);
                                         },
                                     );
                                 });
                             }
                         }
-
-                        ui.label(
-                            RichText::new("Hardware changes apply the next time the device starts.")
-                                .size(11.5)
-                                .color(p.muted),
-                        );
                     });
             });
         });
+
+        ui.add_space(8.0);
+        if st.needs_restart() {
+            warn_banner(
+                ui,
+                p,
+                "Restart required to apply hardware, display, or root changes.",
+            );
+        } else {
+            ui.label(
+                RichText::new("Hardware changes take effect the next time the device starts.")
+                    .size(11.5)
+                    .color(p.muted),
+            );
+        }
 
         dialog_footer(ui, p, |ui| {
             if secondary_button(ui, p, None, "Restore defaults", true).clicked() {
@@ -1241,8 +1294,9 @@ pub fn show_arrange_windows_modal(
         }
         ui.add_space(10.0);
 
+        let arr_scroll_h = (ctx.screen_rect().height() - 335.0).clamp(180.0, 290.0);
         egui::ScrollArea::vertical()
-            .max_height(254.0)
+            .max_height(arr_scroll_h)
             .show(ui, |ui| {
                 settings_group(ui, p, |ui| {
                     settings_group_row(ui, p, "Windows per row", None, false, |ui| {
@@ -1474,7 +1528,7 @@ pub fn show_global_settings_modal(
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(
-                            "AetherDroid v0.8.0 · Native Rust Desktop + MMAP/gRPC Engine",
+                            "AetherDroid v0.9.0 · Native Rust Desktop + Aether Runtime (SHM v2)",
                         )
                         .font(semibold_font(13.5))
                         .color(p.text),
@@ -1619,11 +1673,22 @@ mod tests {
         let st_aether = CreateDeviceState {
             engine: EngineChoice::AetherRuntime,
             edition: AndroidEdition::Lite,
+            graphics: "swift_shader".into(),
             ..Default::default()
         };
         let p2 = create_payload_json(&st_aether, "Aether-Lite".into());
         assert_eq!(p2["backend"], "aether_runtime");
         assert_eq!(p2["image_id"], "aetheros-16-lite");
+        assert_eq!(
+            serde_json::from_value::<aetherdroid_core::GraphicsBackend>(p2["graphics"].clone())
+                .expect("swift_shader must deserialize cleanly on daemon"),
+            aetherdroid_core::GraphicsBackend::SwiftShader
+        );
+        assert_eq!(
+            serde_json::from_value::<aetherdroid_core::GraphicsBackend>(json!("open_gl_es"))
+                .expect("open_gl_es must deserialize cleanly on daemon"),
+            aetherdroid_core::GraphicsBackend::OpenGlEs
+        );
     }
 
     #[test]
@@ -1634,37 +1699,39 @@ mod tests {
             name: "Dev".into(),
             image_id: "google-15-arm64".into(),
             tab: DeviceTab::Performance,
-            graphics: "swiftshader".into(),
+            graphics: "swift_shader".into(),
             gpu_selection: "Integrated GPU".into(),
             mode: "afk".into(),
             vcpus: 1,
             ram_gb: 2,
             bg_fps: 5,
-            memory_opt: false,
-            shader_cache: false,
             width: 800,
             height: 600,
             dpi: 160,
             fps_limit: 15,
             vsync: false,
-            auto_rotate: false,
             headless: true,
             audio_enabled: false,
-            mic_enabled: true,
-            bg_mute: false,
             volume: 10,
             net_mode: "Bridged".into(),
-            proxy_url: "http://x".into(),
             manufacturer: "X".into(),
             model: "Y".into(),
             disk_gb: 64,
             small_disk: false,
             adb_port: 5555,
             root_enabled: true,
-            clipboard_sync: false,
-            auto_recover: false,
+            orig_graphics: "swift_shader".into(),
+            orig_vcpus: 1,
+            orig_ram_gb: 2,
+            orig_width: 800,
+            orig_height: 600,
+            orig_dpi: 160,
+            orig_disk_gb: 64,
+            orig_root_enabled: true,
         };
+        assert!(!st.needs_restart());
         st.restore_defaults();
+        assert!(st.needs_restart());
         assert_eq!(st.mode, "balanced");
         assert_eq!(st.vcpus, 4);
         assert_eq!(st.ram_gb, 4);
