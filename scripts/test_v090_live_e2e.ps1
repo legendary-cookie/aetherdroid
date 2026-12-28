@@ -28,14 +28,21 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-# Fail-closed machine-wide Aether Lab Coordinator safety pre-check (OS-authoritative ProgramData path)
+# Fail-closed machine-wide Aether Lab Coordinator safety pre-check (all canonical sentinels)
 $progData = [Environment]::GetFolderPath('CommonApplicationData')
 if (-not $progData) { throw "Could not resolve OS CommonApplicationData (ProgramData) path" }
 $coordDir = Join-Path $progData "AetherDroid\lab-coordinator"
 New-Item -ItemType Directory -Force -Path $coordDir | Out-Null
-$stopFlag = Join-Path $coordDir "emergency_stop.flag"
-if (Test-Path $stopFlag) {
-    throw "Aether Lab Coordinator EMERGENCY STOP active ($stopFlag): $((Get-Content $stopFlag -Raw).Trim())"
+$stopFlags = @(
+    (Join-Path $coordDir "emergency_stop.flag"),
+    (Join-Path $progData "aetherdroid\EMERGENCY_STOP"),
+    (Join-Path $env:LOCALAPPDATA "aetherdroid\EMERGENCY_STOP"),
+    (Join-Path $env:LOCALAPPDATA "aetherdroid\lab-coordinator\EMERGENCY_STOP")
+)
+foreach ($sf in $stopFlags) {
+    if (Test-Path $sf) {
+        throw "Aether Lab Coordinator EMERGENCY STOP active ($sf): $((Get-Content $sf -Raw -ErrorAction SilentlyContinue).Trim())"
+    }
 }
 if ($GraphicsPolicy -eq "single_hw" -and $env:AETHERDROID_ALLOW_HW_VULKAN -ne "1") {
     throw "single_hw requires exact AETHERDROID_ALLOW_HW_VULKAN=1; default automated QA must use safe_software_qa"
