@@ -1,8 +1,13 @@
 param(
-    [string]$OutJson = "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\benchmarks\v09x_competitor_bench.json"
+    [string]$OutJson = "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\benchmarks\v09x_competitor_bench.json",
+    [ValidateSet("single_instance_hardware_test")]
+    [string]$PolicyMode = "single_instance_hardware_test"
 )
 
 $ErrorActionPreference = "Continue"
+Import-Module (Join-Path $PSScriptRoot "AetherLabCoordinator.psm1") -Force
+# Launches hardware-accelerated competitor/AetherDroid comparisons: requires explicit single-instance HW approval window.
+$null = Assert-AetherLabQaPreflight -AgentId "agent-1" -PolicyMode $PolicyMode -MaxVms 1
 $adb = "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\runtime\platform-tools\adb.exe"
 $tok = (Get-Content "$env:LOCALAPPDATA\aetherdroid\AetherDroid\data\api.token" -Raw).Trim()
 $hdr = @{ Authorization = "Bearer $tok" }

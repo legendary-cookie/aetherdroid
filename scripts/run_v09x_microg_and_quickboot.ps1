@@ -2,10 +2,15 @@ param(
     [string]$InstanceId = "4e92409e-366c-4ac3-b20d-379a01412f95",
     [string]$Serial = "emulator-5562",
     [string]$OutJson = "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\benchmarks\v09x_microg_quickboot.json",
-    [switch]$AllowOverwriteExisting
+    [switch]$AllowOverwriteExisting,
+    [ValidateSet("safe_software_qa", "single_instance_hardware_test")]
+    [string]$PolicyMode = "safe_software_qa"
 )
 
 $ErrorActionPreference = "Continue"
+Import-Module (Join-Path $PSScriptRoot "AetherLabCoordinator.psm1") -Force
+# Exercises Quickboot RAM snapshots: strictly requires -UsesSnapshots coordinator preflight (blocked while gaming or unapproved).
+$null = Assert-AetherLabQaPreflight -AgentId "agent-1" -PolicyMode $PolicyMode -MaxVms 1 -UsesSnapshots
 $adb = "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\runtime\platform-tools\adb.exe"
 $tok = (Get-Content "$env:LOCALAPPDATA\aetherdroid\AetherDroid\data\api.token" -Raw).Trim()
 $hdr = @{ Authorization = "Bearer $tok" }

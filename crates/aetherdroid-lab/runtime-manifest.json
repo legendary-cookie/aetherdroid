@@ -1,0 +1,64 @@
+{
+  "schema_version": 1,
+  "updated_utc": "2026-12-28T09:45:00Z",
+  "aether_runtime_git_rev": "8164c2113b635f74e9cfda81ab61ddf56f418ca2",
+  "aether_runtime_emulator_revision": "37.2.10",
+  "aether_os_git_rev": "bd3c5728a424ad842a19d590e16cf5e4b5fe2ce6",
+  "min_vulkan_loader_version": [1, 3, 234],
+  "hw_vulkan_qa_suspended": true,
+  "approved_runtime_files": {
+    "qemu/windows-x86_64/aether-vm-x86_64.exe": {
+      "sha256": "6b4f15ffa0f4c22f439efdff7c2bcec90ea1b1316dd0b90533b45ec39478d8fb",
+      "description": "Source-built Qt-free Aether Runtime VM (post-2026-12-28 13:34 RX 9070 XT fix)"
+    },
+    "lib64/libgfxstream_backend.dll": {
+      "sha256": "b66e5570dfc74649edda90eaf9ef1548dd08538aaae31541d02d1c1f42f32527",
+      "description": "Source-built gfxstream backend with #if defined(__linux__) AMD memory guard"
+    },
+    "aether-qemu-img.exe": {
+      "sha256": "3f013a42769817e248e79d4dfa0a653ac568592e9ed13a7e0f07093aa83240ae",
+      "description": "Source-built QCOW2 storage utility"
+    },
+    "lib64/vulkan/libvulkan_lvp.dll": {
+      "sha256": "dc2377b3cdc44c06e697329bbba71ce2df014828940e7c8419d7555f98193221",
+      "description": "Bundled Mesa Lavapipe CPU software Vulkan 1.4.318 ICD"
+    },
+    "lib64/vulkan/lvp_icd.json": {
+      "sha256": "86fca984943cbc73b18c7a3ede313e9791b5b62f3f8c434e09345fc782c59d4c",
+      "description": "Mesa Lavapipe ICD manifest"
+    },
+    "lib64/vulkan/vk_swiftshader.dll": {
+      "sha256": "00763c46935be93f44f4a328a6f3359b48335abb06dda025b57c49b85a780afb",
+      "description": "Bundled SwiftShader CPU software Vulkan 1.0.5 ICD"
+    },
+    "lib64/vulkan/vk_swiftshader_icd.json": {
+      "sha256": "a3749d1edd6f36d06920d6c35eab292c99b90a79b39a98250896d15ff3ce0b1c",
+      "description": "SwiftShader ICD manifest"
+    }
+  },
+  "blocked_hw_vulkan_dlls_in_software_mode": [
+    "amdvlk64.dll",
+    "amdvlk32.dll",
+    "amdxc64.dll",
+    "amdxn64.dll",
+    "atioglxx.dll",
+    "atio6axx.dll",
+    "nvoglv64.dll",
+    "nvoglv32.dll",
+    "igvk64.dll",
+    "igvk32.dll"
+  ],
+  "quarantined_stale_binaries": {
+    "69996f57d48c216cb4e8a89a254705f0fabfce6fc9286a9a768d7ccb2b2716b6": "Pre-Freeze #1 aether-runtime-src/build/libgfxstream_backend.dll (2026-12-28 12:07)",
+    "30642b709f9a3c8019448ac82965b1f7a0fa2a1d2e514115df73a60e5c322ecc": "Stale Agent 2 debug aetherdroidd.exe (missing -GuestAngle, implicit-layer shielding, and coordinator)",
+    "4680f9db6a376e06ff07f27fa5d8f73c25469a5e90fe6351f20198647b0ea94c": "Stale Agent 4 v0.9.0 release aetherdroidd.exe (missing -GuestAngle, implicit-layer shielding, and coordinator)",
+    "b8bfa0a2b01a37b3d2a73e1e094ce3446b7e25e0061c70f31637c31a48ec9bbf": "Stale Agent 4 v0.9.0 release AetherDroid.exe",
+    "4769b6be73db471ccee75bfad2a5590d86991d836258eaf383ea2ffe99757238": "Google SDK prebuilt libgfxstream_backend.dll (not approved Aether Runtime)",
+    "a5d4f71de1124faa95f635cc45710086a11989b2bbea99779296bc5eae5ab6f3": "Superseded v0.9.1 aetherdroidd.exe (predates machine-wide Aether Lab Coordinator and SW ICD pinning)",
+    "fa9a36c004197d2d2e5b9401f9b6aab1f6d886a25cc65a655252cf625dbea0fe": "Superseded v0.9.1 AetherDroid.exe (predates machine-wide Aether Lab Coordinator)",
+    "b055bbf385b0ffa2ec3a5f5d0528a40d3b74b2f8fe8c9241f1dbc8b15b732b0b": "Ancient v0.1.0 dist aetherdroidd.exe",
+    "353d14c4af36fa53cf8ebc1736934abf3c916b8b201f60222a81c78dfbbba91c": "Ancient v0.2.0 dist aetherdroidd.exe",
+    "1cd2b5939ab6d957d43cd640befb8f424c2b8919bc75d08bea1601689c8eb9ba": "Ancient v0.3.0 dist aetherdroidd.exe",
+    "428ecff1da7d8e3351e75aa05accd93deb6296dc2c8b6dbd4d7d019a4b873c91": "Ancient v0.4.0 dist aetherdroidd.exe"
+  }
+}

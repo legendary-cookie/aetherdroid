@@ -4,10 +4,14 @@ param(
     [string]$ApkDir = "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\test-apks",
     [string]$OutJson = "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\benchmarks\v09x_compat_results.json",
     [string]$ShotsDir = "C:\Users\Zhen Li\.gemini\antigravity\brain\fc340eb5-fbe9-4227-af91-eff391db5b2c\screenshots\v09x_compat",
-    [int]$MaxApps = 100
+    [int]$MaxApps = 100,
+    [ValidateSet("safe_software_qa", "single_instance_hardware_test")]
+    [string]$PolicyMode = "safe_software_qa"
 )
 
 $ErrorActionPreference = "Continue"
+Import-Module (Join-Path $PSScriptRoot "AetherLabCoordinator.psm1") -Force
+$null = Assert-AetherLabQaPreflight -AgentId "agent-1" -PolicyMode $PolicyMode -MaxVms 1
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 $adb = "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\runtime\platform-tools\adb.exe"

@@ -11,9 +11,13 @@ param(
     [string]$InstanceId = "4e92409e-366c-4ac3-b20d-379a01412f95",
     [string]$ApkDir     = "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\test-apks",
     [string]$OutJson    = "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\benchmarks\v090_independent_compat.json",
-    [string]$ShotDir    = "C:\Users\Zhen Li\.gemini\antigravity\brain\fc340eb5-fbe9-4227-af91-eff391db5b2c\screenshots"
+    [string]$ShotDir    = "C:\Users\Zhen Li\.gemini\antigravity\brain\fc340eb5-fbe9-4227-af91-eff391db5b2c\screenshots",
+    [ValidateSet("safe_software_qa", "single_instance_hardware_test")]
+    [string]$PolicyMode = "safe_software_qa"
 )
 $ErrorActionPreference = 'Continue'
+Import-Module (Join-Path $PSScriptRoot "AetherLabCoordinator.psm1") -Force
+$null = Assert-AetherLabQaPreflight -AgentId "agent-1" -PolicyMode $PolicyMode -MaxVms 1
 New-Item -ItemType Directory -Force -Path (Split-Path $OutJson -Parent), $ShotDir | Out-Null
 
 $tok = (Get-Content "$env:LOCALAPPDATA\aetherdroid\AetherDroid\data\api.token" -Raw).Trim()

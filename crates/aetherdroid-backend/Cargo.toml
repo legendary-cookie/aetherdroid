@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 aetherdroid-core = { path = "../aetherdroid-core" }
+aetherdroid-lab = { path = "../aetherdroid-lab" }
 aetherdroid-whpx = { path = "../aetherdroid-whpx" }
 aetherdroid-storage = { path = "../aetherdroid-storage" }
 aetherdroid-governor = { path = "../aetherdroid-governor" }

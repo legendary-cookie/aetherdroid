@@ -16,7 +16,10 @@
 
 use crate::shm_fb::{required_shm_slot_size, shm_event_name, shm_mapping_name};
 use crate::{BackendError, Result};
-use aetherdroid_core::{GraphicsBackend, InstanceConfig, OperatingMode};
+use aetherdroid_core::{InstanceConfig, OperatingMode};
+use aetherdroid_lab::{
+    GraphicsPolicyMode, LabCoordinator, ProcessDllAudit, VmLeaseGuard, VmLeaseRequest,
+};
 use aetherdroid_security::validate_adb_policy;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1476,6 +1479,9 @@ pub struct RunningAetherInstance {
     pub child: Child,
     #[cfg(windows)]
     job: win_job::ProcessJobObject,
+    pub lease_guard: Option<VmLeaseGuard>,
+    pub effective_graphics_policy: GraphicsPolicyMode,
+    pub effective_gpu_arg: String,
     pub console_port: u16,
     pub grpc_port: u16,
     pub adb_serial: String,
@@ -1494,10 +1500,8 @@ pub struct RunningAetherInstance {
 }
 
 impl RunningAetherInstance {
-    /// Launch a source-built, Qt-free `aether-vm-x86_64.exe` instance directly with WHPX,
-    /// gfxstream Vulkan/ANGLE GPU acceleration, `virtio-balloon` free-page reclamation,
-    /// persistent gRPC control (`-grpc`), Windows Job Object containment, and unpredictable
-    /// per-launch Win32 SHM v2 framebuffer objects.
+    /// Launch a source-built, Qt-free `aether-vm-x86_64.exe` instance using the centralized
+    /// `Aether Lab Coordinator` and `GraphicsPolicyMode` resolved from environment (`SafeSoftwareQa` default).
     pub fn spawn(
         rt: &AetherRuntimePaths,
         image_dir: &Path,
@@ -1505,6 +1509,23 @@ impl RunningAetherInstance {
         edition: &str,
         instance_dir: &Path,
         cfg: &InstanceConfig,
+    ) -> Result<Self> {
+        Self::spawn_with_policy(rt, image_dir, api_level, edition, instance_dir, cfg, None)
+    }
+
+    /// Launch a source-built, Qt-free `aether-vm-x86_64.exe` instance directly with WHPX,
+    /// centralized `Aether Lab Coordinator` reservation, runtime SHA-256 verification,
+    /// centralized `GraphicsPolicyMode` (`SafeSoftwareQa` / `SingleInstanceHardwareTest` /
+    /// `ApprovedMultiInstanceHardwareTest` / `NormalConsumerGaming`), Windows Job Object containment,
+    /// post-spawn loaded-DLL software isolation audit, and unpredictable Win32 SHM v2 framebuffers.
+    pub fn spawn_with_policy(
+        rt: &AetherRuntimePaths,
+        image_dir: &Path,
+        api_level: u32,
+        edition: &str,
+        instance_dir: &Path,
+        cfg: &InstanceConfig,
+        policy_override: Option<GraphicsPolicyMode>,
     ) -> Result<Self> {
         validate_adb_policy(&cfg.network, false)?;
         validate_ini_value("instance.name", &cfg.name)?;
@@ -1534,6 +1555,41 @@ impl RunningAetherInstance {
             )));
         }
         let grpc_port = 8554 + (console_port - CONSOLE_PORT_MIN);
+
+        let policy_mode = GraphicsPolicyMode::resolve_from_env(policy_override)?;
+        let encrypt_userdata = image_encrypt_userdata(image_dir);
+        let extra_raw = std::env::var("AETHER_EMU_EXTRA_FEATURES").unwrap_or_default();
+        let validated_extras = parse_validated_extra_features(&extra_raw)?;
+
+        // Fail-closed machine-wide Aether Lab Coordinator admission & graphics policy resolution:
+        // verifies EMERGENCY_STOP, runtime binary SHA-256 integrity, calling daemon non-quarantine,
+        // active user gaming guard, driver health hold, hardware approval windows, untracked VMs,
+        // concurrent VM limits, CPU/RAM budgets, and Vulkan loader >= 1.3.234.
+        let coordinator = LabCoordinator::open_default();
+        let mut lease_guard = coordinator.preflight_and_acquire_vm(&VmLeaseRequest {
+            agent_id: std::env::var("AETHER_AGENT_ID").unwrap_or_else(|_| "aetherdroidd".into()),
+            workspace_path: std::env::current_dir()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            instance_id: cfg.id.to_string(),
+            mode: policy_mode,
+            requested_backend: cfg.graphics,
+            vcpus: cfg.vcpus.clamp(1, 16),
+            ram_mb: cfg.ram_mb.clamp(1024, 16384),
+            quickboot_enabled: cfg.quickboot_enabled,
+            encrypt_userdata,
+            uses_snapshots: cfg.quickboot_enabled,
+            extra_features: validated_extras,
+            runtime_root: rt.root_dir.clone(),
+            daemon_exe: std::env::current_exe().ok(),
+            verify_aether_runtime_checksums: true,
+            owner_pid_override: None,
+            synthetic_test_bypass_host_probes: false,
+            vulkan_loader_version_override: None,
+        })?;
+        let graphics_plan = lease_guard.graphics_plan.clone();
+        let gpu_mode = graphics_plan.gpu_arg.as_str();
+        let features = graphics_plan.feature_flag_csv();
 
         // Unpredictable 128-bit CSPRNG launch nonce prevents same-session SHM spoofing & collision.
         let launch_nonce = Uuid::new_v4().simple().to_string();
@@ -1650,39 +1706,6 @@ impl RunningAetherInstance {
         );
         fs::write(avd_dir.join("config.ini"), config_ini)?;
 
-        let gpu_mode = match cfg.graphics {
-            GraphicsBackend::SwiftShader => "swiftshader_indirect",
-            GraphicsBackend::Angle => "angle_indirect",
-            GraphicsBackend::Vulkan
-            | GraphicsBackend::Direct3d11
-            | GraphicsBackend::Auto
-            | GraphicsBackend::OpenGlEs => "host",
-        };
-
-        let encrypt_userdata = image_encrypt_userdata(image_dir);
-        let encrypt_feat = if encrypt_userdata {
-            "EncryptUserData"
-        } else {
-            "-EncryptUserData"
-        };
-        // Use host hardware OpenGL ES Translator (`-GuestAngle`) for Android HWUI/GLES (`skiagl`)
-        // while keeping native hardware Vulkan 1.3/1.4 passthrough enabled for Vulkan apps/games.
-        // On AMD RDNA 4 (`amdvlk64.dll` 26.12.1 / RX 9070 XT), enabling `GuestAngle` + `skiavkthreaded`
-        // disables `m_emulationGl` and triggers `VK_ERROR_DEVICE_LOST` in `VkEmulation::readColorBufferToBytesLocked`
-        // (`vk_common_operations.cpp:3607`) when WebView (`2048-OpenSource`) or DocumentsUI (`MuPDF-Native`)
-        // initialize concurrent Vulkan contexts.
-        let extra_raw = std::env::var("AETHER_EMU_EXTRA_FEATURES").unwrap_or_default();
-        let validated_extras = parse_validated_extra_features(&extra_raw)?;
-        let mut features = if cfg.quickboot_enabled {
-            format!("-GuestAngle,VulkanBatchedDescriptorSetUpdate,VulkanSnapshots,{encrypt_feat}")
-        } else {
-            format!("-GuestAngle,VulkanBatchedDescriptorSetUpdate,{encrypt_feat}")
-        };
-        for extra in &validated_extras {
-            features.push(',');
-            features.push_str(extra);
-        }
-
         let (quickboot_preserved, quickboot_fingerprint, pre_launch_snapshot_pb_sha256) =
             if cfg.quickboot_enabled {
                 let fp = compute_quickboot_fingerprint(
@@ -1792,16 +1815,15 @@ impl RunningAetherInstance {
             .env("AETHER_SHM_FB_NAME", &shm_name)
             .env("AETHER_SHM_FB_EVT", &evt_name)
             .env("AETHER_SHM_SLOT_BYTES", shm_slot_bytes.to_string())
-            // Shield headless Vulkan VM process from third-party desktop overlay hooks
-            // (OBS/Wallpaper Engine/Steam/Epic implicit Vulkan layers).
-            .env("VK_LOADER_LAYERS_DISABLE", "~implicit~")
-            .env("DISABLE_VK_LAYER_VALVE_steam_overlay_1", "1")
-            .env("DISABLE_VK_LAYER_VALVE_steam_fossilize_1", "1")
-            .env("DISABLE_VK_LAYER_EOS_OVERLAY_1", "1")
-            .env("DISABLE_VK_LAYER_OBS_HOOK_1", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::from(log_file))
             .stderr(Stdio::from(log_err));
+        for rm_key in &graphics_plan.env_remove {
+            cmd.env_remove(rm_key);
+        }
+        for (k, v) in &graphics_plan.env_set {
+            cmd.env(k, v);
+        }
         if cfg.quickboot_enabled {
             cmd.env("AETHER_ENABLE_QUICKBOOT", "1");
         } else {
@@ -1838,6 +1860,28 @@ impl RunningAetherInstance {
             }
         }
 
+        if let Err(e) = lease_guard.attach_vm_pid(pid) {
+            #[cfg(windows)]
+            let _ = job.terminate();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(BackendError::Lab(e));
+        }
+
+        // Empirical post-spawn software-rendering isolation check: never assume `-gpu` flags alone
+        // avoid hardware Vulkan (`amdvlk64.dll` etc.). Fail closed and terminate our owned child
+        // immediately if any blocked hardware GPU ICD DLL is detected.
+        if graphics_plan.requires_post_spawn_dll_audit {
+            std::thread::sleep(Duration::from_millis(350));
+            if let Err(e) = lease_guard.verify_post_spawn_software_isolation(pid) {
+                #[cfg(windows)]
+                let _ = job.terminate();
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(BackendError::Lab(e));
+            }
+        }
+
         let _ = aetherdroid_governor::apply_to_process(pid, cfg.mode, cfg.cpu_affinity, false);
 
         let adb_bin = rt
@@ -1849,6 +1893,9 @@ impl RunningAetherInstance {
             child,
             #[cfg(windows)]
             job,
+            lease_guard: Some(lease_guard),
+            effective_graphics_policy: graphics_plan.policy_mode,
+            effective_gpu_arg: graphics_plan.gpu_arg,
             console_port,
             grpc_port,
             adb_serial: format!("emulator-{console_port}"),
@@ -1867,6 +1914,19 @@ impl RunningAetherInstance {
         })
     }
 
+    /// Re-run loaded-DLL software isolation audit after full Android/gfxstream initialization.
+    pub fn verify_software_isolation(&self) -> Result<Option<ProcessDllAudit>> {
+        if self.effective_graphics_policy != GraphicsPolicyMode::SafeSoftwareQa {
+            return Ok(None);
+        }
+        let Some(ref guard) = self.lease_guard else {
+            return Ok(None);
+        };
+        Ok(Some(
+            guard.verify_post_spawn_software_isolation(self.pid())?,
+        ))
+    }
+
     pub fn pid(&self) -> u32 {
         self.child.id()
     }
@@ -1882,6 +1942,9 @@ impl RunningAetherInstance {
     pub fn stop(&mut self) -> Result<()> {
         // Check whether VM already exited/crashed BEFORE graceful shutdown was even requested (P1-01).
         if let Ok(Some(pre_status)) = self.child.try_wait() {
+            if let Some(g) = self.lease_guard.take() {
+                let _ = g.release();
+            }
             self.last_stop_outcome = finalize_quickboot_on_stop(
                 &self.avd_dir,
                 &self.log_path,
@@ -1920,6 +1983,9 @@ impl RunningAetherInstance {
         let wait_deadline = Instant::now() + Duration::from_secs(graceful_secs);
         while Instant::now() < wait_deadline {
             if let Ok(Some(status)) = self.child.try_wait() {
+                if let Some(g) = self.lease_guard.take() {
+                    let _ = g.release();
+                }
                 self.last_stop_outcome = finalize_quickboot_on_stop(
                     &self.avd_dir,
                     &self.log_path,
@@ -1941,6 +2007,9 @@ impl RunningAetherInstance {
         let term_deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < term_deadline {
             if let Ok(Some(_)) = self.child.try_wait() {
+                if let Some(g) = self.lease_guard.take() {
+                    let _ = g.release();
+                }
                 self.last_stop_outcome = finalize_quickboot_on_stop(
                     &self.avd_dir,
                     &self.log_path,
@@ -1956,6 +2025,9 @@ impl RunningAetherInstance {
 
         match self.child.try_wait() {
             Ok(Some(_)) => {
+                if let Some(g) = self.lease_guard.take() {
+                    let _ = g.release();
+                }
                 self.last_stop_outcome = finalize_quickboot_on_stop(
                     &self.avd_dir,
                     &self.log_path,

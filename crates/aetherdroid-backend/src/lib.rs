@@ -35,6 +35,8 @@ pub enum BackendError {
     Io(#[from] std::io::Error),
     #[error("security policy rejected launch: {0}")]
     Security(#[from] aetherdroid_security::SecurityError),
+    #[error("aether lab coordinator blocked launch (fail-closed): {0}")]
+    Lab(#[from] aetherdroid_lab::LabError),
     #[error("whpx error: {0}")]
     Whpx(#[from] aetherdroid_whpx::WhpxError),
     #[error("backend unavailable: {0}")]
@@ -587,6 +589,9 @@ pub fn provision_aether_home(adb_bin: &Path, serial: &str, apk_path: &Path) -> R
 /// Live handle to a running AOSP WHPX + gfxstream Android instance with native gRPC control port.
 pub struct RunningAospInstance {
     pub child: Child,
+    pub lease_guard: Option<aetherdroid_lab::VmLeaseGuard>,
+    pub effective_graphics_policy: aetherdroid_lab::GraphicsPolicyMode,
+    pub effective_gpu_arg: String,
     pub console_port: u16,
     pub grpc_port: u16,
     pub adb_serial: String,
@@ -596,8 +601,17 @@ pub struct RunningAospInstance {
 
 impl RunningAospInstance {
     /// Prepare an isolated per-instance AVD referencing the shared read-only Android system image
-    /// and launch the AOSP WHPX + gfxstream hardware-accelerated emulator.
+    /// and launch via the centralized Aether Lab Coordinator and Graphics Policy.
     pub fn spawn(sdk_root: &Path, instance_dir: &Path, cfg: &InstanceConfig) -> Result<Self> {
+        Self::spawn_with_policy(sdk_root, instance_dir, cfg, None)
+    }
+
+    pub fn spawn_with_policy(
+        sdk_root: &Path,
+        instance_dir: &Path,
+        cfg: &InstanceConfig,
+        policy_override: Option<aetherdroid_lab::GraphicsPolicyMode>,
+    ) -> Result<Self> {
         validate_adb_policy(&cfg.network, false)?;
 
         let emulator_bin = sdk_root.join("emulator").join("emulator.exe");
@@ -608,6 +622,33 @@ impl RunningAospInstance {
                 emulator_bin.display()
             )));
         }
+
+        let policy_mode = aetherdroid_lab::GraphicsPolicyMode::resolve_from_env(policy_override)?;
+        let coordinator = aetherdroid_lab::LabCoordinator::open_default();
+        let mut lease_guard =
+            coordinator.preflight_and_acquire_vm(&aetherdroid_lab::VmLeaseRequest {
+                agent_id: std::env::var("AETHER_AGENT_ID")
+                    .unwrap_or_else(|_| "aetherdroidd".into()),
+                workspace_path: std::env::current_dir()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default(),
+                instance_id: cfg.id.to_string(),
+                mode: policy_mode,
+                requested_backend: cfg.graphics,
+                vcpus: cfg.vcpus.clamp(1, 16),
+                ram_mb: cfg.ram_mb.clamp(1024, 16384),
+                quickboot_enabled: false,
+                encrypt_userdata: false,
+                uses_snapshots: false,
+                extra_features: Vec::new(),
+                runtime_root: sdk_root.join("emulator"),
+                daemon_exe: std::env::current_exe().ok(),
+                verify_aether_runtime_checksums: false,
+                owner_pid_override: None,
+                synthetic_test_bypass_host_probes: false,
+                vulkan_loader_version_override: None,
+            })?;
+        let graphics_plan = lease_guard.graphics_plan.clone();
 
         // Console port must be even in 5554..=5682; ADB port is console_port + 1 (loopback-only).
         let raw_port = cfg.network.adb_host_port.clamp(5554, 5682);
@@ -711,15 +752,6 @@ impl RunningAospInstance {
         );
         fs::write(avd_dir.join("config.ini"), config_ini)?;
 
-        let gpu_mode = match cfg.graphics {
-            GraphicsBackend::SwiftShader => "swiftshader_indirect",
-            GraphicsBackend::Angle => "angle_indirect",
-            GraphicsBackend::Vulkan
-            | GraphicsBackend::Direct3d11
-            | GraphicsBackend::Auto
-            | GraphicsBackend::OpenGlEs => "host",
-        };
-
         let mut args: Vec<String> = vec![
             "-avd".into(),
             avd_name.clone(),
@@ -728,7 +760,9 @@ impl RunningAospInstance {
             "-grpc".into(),
             grpc_port.to_string(),
             "-gpu".into(),
-            gpu_mode.into(),
+            graphics_plan.gpu_arg.clone(),
+            "-feature".into(),
+            graphics_plan.feature_flag_csv(),
             "-cores".into(),
             cfg.vcpus.clamp(1, 16).to_string(),
             "-memory".into(),
@@ -745,21 +779,43 @@ impl RunningAospInstance {
             args.push("-no-audio".into());
         }
 
-        let child = Command::new(&emulator_bin)
-            .args(&args)
+        let mut cmd = Command::new(&emulator_bin);
+        cmd.args(&args)
             .env("ANDROID_SDK_ROOT", sdk_root)
             .env("ANDROID_HOME", sdk_root)
             .env("ANDROID_AVD_HOME", &avd_home)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
+            .stderr(Stdio::null());
+        for rm_key in &graphics_plan.env_remove {
+            cmd.env_remove(rm_key);
+        }
+        for (k, v) in &graphics_plan.env_set {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn()?;
 
         let pid = child.id();
+        if let Err(e) = lease_guard.attach_vm_pid(pid) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(BackendError::Lab(e));
+        }
+        if graphics_plan.requires_post_spawn_dll_audit {
+            std::thread::sleep(Duration::from_millis(350));
+            if let Err(e) = lease_guard.verify_post_spawn_software_isolation(pid) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(BackendError::Lab(e));
+            }
+        }
         let _ = aetherdroid_governor::apply_to_process(pid, cfg.mode, cfg.cpu_affinity, false);
 
         Ok(Self {
             child,
+            lease_guard: Some(lease_guard),
+            effective_graphics_policy: graphics_plan.policy_mode,
+            effective_gpu_arg: graphics_plan.gpu_arg,
             console_port,
             grpc_port,
             adb_serial: format!("emulator-{console_port}"),
@@ -780,6 +836,9 @@ impl RunningAospInstance {
         std::thread::sleep(Duration::from_millis(400));
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some(g) = self.lease_guard.take() {
+            let _ = g.release();
+        }
         Ok(())
     }
 }
@@ -1236,6 +1295,7 @@ pub fn build_qemu_whpx_args(
 /// Live handle to a running QEMU-WHPX instance.
 pub struct RunningQemuInstance {
     pub child: Child,
+    pub lease_guard: Option<aetherdroid_lab::VmLeaseGuard>,
     pub qmp_port: u16,
     pub adb_target: String,
 }
@@ -1248,17 +1308,75 @@ impl RunningQemuInstance {
         overlay_path: &Path,
         qmp_port: u16,
     ) -> Result<Self> {
-        let args = build_qemu_whpx_args(cfg, image, overlay_path, qmp_port)?;
-        let child = Command::new(qemu_bin)
-            .args(&args)
+        Self::spawn_with_policy(qemu_bin, cfg, image, overlay_path, qmp_port, None)
+    }
+
+    pub fn spawn_with_policy(
+        qemu_bin: &Path,
+        cfg: &InstanceConfig,
+        image: &SystemImage,
+        overlay_path: &Path,
+        qmp_port: u16,
+        policy_override: Option<aetherdroid_lab::GraphicsPolicyMode>,
+    ) -> Result<Self> {
+        let policy_mode = aetherdroid_lab::GraphicsPolicyMode::resolve_from_env(policy_override)?;
+        let coordinator = aetherdroid_lab::LabCoordinator::open_default();
+        let mut effective_cfg = cfg.clone();
+        if policy_mode == aetherdroid_lab::GraphicsPolicyMode::SafeSoftwareQa {
+            effective_cfg.display.headless = true;
+            effective_cfg.graphics = GraphicsBackend::SwiftShader;
+        }
+        let runtime_root = find_aether_runtime()
+            .map(|r| r.root_dir)
+            .or_else(|| qemu_bin.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| PathBuf::from("."));
+        let mut lease_guard =
+            coordinator.preflight_and_acquire_vm(&aetherdroid_lab::VmLeaseRequest {
+                agent_id: std::env::var("AETHER_AGENT_ID")
+                    .unwrap_or_else(|_| "aetherdroidd".into()),
+                workspace_path: std::env::current_dir()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default(),
+                instance_id: cfg.id.to_string(),
+                mode: policy_mode,
+                requested_backend: effective_cfg.graphics,
+                vcpus: cfg.vcpus.clamp(1, 16),
+                ram_mb: cfg.ram_mb.clamp(1024, 16384),
+                quickboot_enabled: false,
+                encrypt_userdata: false,
+                uses_snapshots: false,
+                extra_features: Vec::new(),
+                runtime_root,
+                daemon_exe: std::env::current_exe().ok(),
+                verify_aether_runtime_checksums: false,
+                owner_pid_override: None,
+                synthetic_test_bypass_host_probes: false,
+                vulkan_loader_version_override: None,
+            })?;
+        let graphics_plan = lease_guard.graphics_plan.clone();
+        let args = build_qemu_whpx_args(&effective_cfg, image, overlay_path, qmp_port)?;
+        let mut cmd = Command::new(qemu_bin);
+        cmd.args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()?;
+            .stderr(Stdio::piped());
+        for rm_key in &graphics_plan.env_remove {
+            cmd.env_remove(rm_key);
+        }
+        for (k, v) in &graphics_plan.env_set {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn()?;
         let pid = child.id();
+        if let Err(e) = lease_guard.attach_vm_pid(pid) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(BackendError::Lab(e));
+        }
         let _ = aetherdroid_governor::apply_to_process(pid, cfg.mode, cfg.cpu_affinity, false);
         Ok(Self {
             child,
+            lease_guard: Some(lease_guard),
             qmp_port,
             adb_target: format!(
                 "{}:{}",
@@ -1274,6 +1392,9 @@ impl RunningQemuInstance {
     pub fn stop(&mut self) -> Result<()> {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some(g) = self.lease_guard.take() {
+            let _ = g.release();
+        }
         Ok(())
     }
 }

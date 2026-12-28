@@ -80,6 +80,7 @@ dependencies = [
  "aetherdroid-core",
  "aetherdroid-governor",
  "aetherdroid-input",
+ "aetherdroid-lab",
  "aetherdroid-security",
  "aetherdroid-storage",
  "aetherdroid-whpx",
@@ -143,6 +144,7 @@ dependencies = [
  "aetherdroid-core",
  "aetherdroid-governor",
  "aetherdroid-input",
+ "aetherdroid-lab",
  "aetherdroid-link",
  "aetherdroid-security",
  "aetherdroid-storage",
@@ -182,6 +184,7 @@ name = "aetherdroid-gui"
 version = "0.9.0"
 dependencies = [
  "aetherdroid-core",
+ "aetherdroid-lab",
  "directories",
  "eframe",
  "egui",
@@ -201,6 +204,23 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.24",
  "toml",
+]
+
+[[package]]
+name = "aetherdroid-lab"
+version = "0.9.0"
+dependencies = [
+ "aetherdroid-core",
+ "chrono",
+ "clap",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sysinfo",
+ "tempfile",
+ "thiserror 2.0.24",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

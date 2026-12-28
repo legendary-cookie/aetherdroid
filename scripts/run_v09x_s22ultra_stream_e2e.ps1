@@ -3,10 +3,15 @@ param(
     [string]$VmSerial = "emulator-5562",
     [string]$PhoneSerial = "R5CT43RHBYV",
     [int]$StreamDurationSec = 185,
-    [string]$OutJson = "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\benchmarks\v09x_s22ultra_e2e.json"
+    [string]$OutJson = "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\benchmarks\v09x_s22ultra_e2e.json",
+    [ValidateSet("safe_software_qa", "single_instance_hardware_test")]
+    [string]$PolicyMode = "safe_software_qa"
 )
 
 $ErrorActionPreference = "Stop"
+Import-Module (Join-Path $PSScriptRoot "AetherLabCoordinator.psm1") -Force
+$null = Assert-AetherLabQaPreflight -AgentId "agent-1" -PolicyMode $PolicyMode -MaxVms 1
+$s22Reserved = $false
 $adb = "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\runtime\platform-tools\adb.exe"
 $tok = (Get-Content "$env:LOCALAPPDATA\aetherdroid\AetherDroid\data\api.token" -Raw).Trim()
 $hdr = @{ Authorization = "Bearer $tok" }
@@ -79,6 +84,8 @@ $client = $null; $respMsg = $null; $netStream = $null
 $revocationError = $null
 
 try {
+$null = Enter-AetherLabHwReservation -Resource "s22-ultra" -AgentId "agent-1" -Reason "S22 Ultra stream E2E" -TtlMins 25
+$s22Reserved = $true
 Write-Host "=== 1. Boot dedicated AetherOS 16 test instance on daemon PID $myDaemonPid ==="
 try { Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/stop" -Method Post -Headers $hdr -TimeoutSec 15 | Out-Null } catch {}
 Start-Sleep -Seconds 1
@@ -400,5 +407,8 @@ if ($revocationError) {
     }
     if ($vmStarted) {
         try { Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/stop" -Method Post -Headers $hdr -TimeoutSec 15 | Out-Null } catch {}
+    }
+    if ($s22Reserved) {
+        Exit-AetherLabHwReservation -Resource "s22-ultra" -AgentId "agent-1"
     }
 }

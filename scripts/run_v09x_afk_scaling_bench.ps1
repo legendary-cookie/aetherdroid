@@ -1,10 +1,15 @@
 param(
     [string]$OutJson = "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\benchmarks\v09x_afk_scaling.json",
     [int]$GuestRamMb = 1024,
-    [int]$GuestVcpus = 2
+    [int]$GuestVcpus = 2,
+    [ValidateSet("approved_multi_instance_hardware_test")]
+    [string]$PolicyMode = "approved_multi_instance_hardware_test"
 )
 
 $ErrorActionPreference = "Continue"
+Import-Module (Join-Path $PSScriptRoot "AetherLabCoordinator.psm1") -Force
+# Multi-instance scaling benchmarks strictly require an explicit user-approved multi-instance window + zero active gaming.
+$null = Assert-AetherLabQaPreflight -AgentId "agent-1" -PolicyMode $PolicyMode -MaxVms 8
 $adb = "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\runtime\platform-tools\adb.exe"
 $tok = (Get-Content "$env:LOCALAPPDATA\aetherdroid\AetherDroid\data\api.token" -Raw).Trim()
 $hdr = @{ Authorization = "Bearer $tok" }

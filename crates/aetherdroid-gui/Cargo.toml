@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 aetherdroid-core = { path = "../aetherdroid-core" }
+aetherdroid-lab = { path = "../aetherdroid-lab" }
 # Disable unused `accesskit` default feature on eframe 0.31 to eliminate the transitive Linux-only
 # `accesskit_unix -> atspi -> zbus 4.4 / zbus_xml 4.0 / quick-xml 0.30` advisory chain
 # (RUSTSEC-2026-0194/0195/0724; unrelated newer `quick-xml 0.41` remains elsewhere in Cargo.lock).

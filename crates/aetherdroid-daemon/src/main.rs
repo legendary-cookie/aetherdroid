@@ -25,6 +25,10 @@ use aetherdroid_core::{
 };
 use aetherdroid_governor::{sample_system_profile_with_goal, HostResources, SchedulingGoal};
 use aetherdroid_input::{KeymapProfile, TouchEvent};
+use aetherdroid_lab::{
+    verify_binary_not_quarantined, verify_process_no_hw_vulkan, GraphicsPolicyMode, LabCoordinator,
+    SnapshotPreflightRequest,
+};
 use aetherdroid_link::{
     AetherLinkService, LinkConfig, LinkRole, PairedDevice, StreamQualityProfile,
 };
@@ -76,6 +80,9 @@ struct Args {
     /// Allow non-loopback bind (explicit security opt-in).
     #[arg(long, default_value_t = false)]
     allow_remote: bool,
+    /// Centralized graphics compatibility policy (`safe_software_qa` | `single_instance_hardware_test` | `approved_multi_instance_hardware_test` | `normal_consumer_gaming`).
+    #[arg(long)]
+    graphics_policy: Option<String>,
 }
 
 struct LiveRuntime {
@@ -188,6 +195,9 @@ struct DaemonState {
     audit: AuditLogger,
     storage: StorageManager,
     link: AetherLinkService,
+    coordinator: LabCoordinator,
+    graphics_policy: GraphicsPolicyMode,
+    daemon_sha256: String,
     instances: RwLock<BTreeMap<Uuid, InstanceConfig>>,
     persist_lock: parking_lot::Mutex<()>,
     runtimes: RwLock<BTreeMap<Uuid, LiveRuntime>>,
@@ -420,6 +430,7 @@ fn check_link_device_http_auth(
         || path.starts_with("/api/v1/plugins")
         || path.starts_with("/api/v1/audit")
         || path.starts_with("/api/v1/whpx")
+        || path.starts_with("/api/v1/lab/")
         || path.starts_with("/api/v1/images/install")
         || path.starts_with("/api/v1/images/uninstall");
     if host_admin_only {
@@ -994,21 +1005,25 @@ async fn start_instance(
                     )
                 })?;
             let inst_dir = state.storage.instance_dir(id);
-            let running = RunningAetherInstance::spawn(
+            let running = RunningAetherInstance::spawn_with_policy(
                 &rt,
                 &os_img.image_dir,
                 os_img.api_level,
                 &os_img.edition,
                 &inst_dir,
                 &cfg,
+                Some(state.graphics_policy),
             )
             .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({ "error": e.to_string() })),
-                )
+                let code = match &e {
+                    aetherdroid_backend::BackendError::Lab(_) => StatusCode::LOCKED,
+                    _ => StatusCode::INTERNAL_SERVER_ERROR,
+                };
+                (code, Json(serde_json::json!({ "error": e.to_string() })))
             })?;
             let pid = running.pid();
+            let eff_policy = running.effective_graphics_policy;
+            let eff_gpu = running.effective_gpu_arg.clone();
             let serial = running.adb_serial.clone();
             let grpc_port = running.grpc_port;
             let shm_map = running.shm_mapping_name.clone();
@@ -1053,6 +1068,42 @@ async fn start_instance(
                     .await
                     .unwrap_or(false);
                     if booted {
+                        // Post-boot software-mode DLL audit: verify zero HW Vulkan ICDs loaded after full SurfaceFlinger init.
+                        if eff_policy == GraphicsPolicyMode::SafeSoftwareQa {
+                            let coord = st_bg.coordinator.clone();
+                            let audit_failed = tokio::task::spawn_blocking(move || {
+                                coord.load_manifest().ok().map(|m| {
+                                    verify_process_no_hw_vulkan(
+                                        pid,
+                                        &m.blocked_hw_vulkan_dlls_in_software_mode,
+                                    )
+                                })
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            if let Some(audit) = audit_failed {
+                                if !audit.passed {
+                                    warn!(
+                                        "CRITICAL SafeSoftwareQa violation post-boot for PID {pid}: {:?}",
+                                        audit.blocked_hw_vulkan_dlls_loaded
+                                    );
+                                    let _ = st_bg.coordinator.trigger_emergency_stop(
+                                        &format!(
+                                            "SafeSoftwareQa VM PID {pid} loaded blocked HW GPU DLLs post-boot: {:?}",
+                                            audit.blocked_hw_vulkan_dlls_loaded
+                                        ),
+                                        "aetherdroidd-post-boot-audit",
+                                    );
+                                    let removed = st_bg.runtimes.write().remove(&id);
+                                    if let Some(mut rt_bad) = removed {
+                                        let _ = tokio::task::spawn_blocking(move || rt_bad.stop())
+                                            .await;
+                                    }
+                                    return;
+                                }
+                            }
+                        }
                         let _ = st_bg.get_or_connect_grpc(id).await;
                         if let Some(apk) = find_aether_home_apk() {
                             let adb_p = adb_bin_bg.clone();
@@ -1072,11 +1123,17 @@ async fn start_instance(
                 "instance_start",
                 &id.to_string(),
                 true,
-                "aether_runtime",
+                &format!(
+                    "aether_runtime policy={} gpu={}",
+                    eff_policy.as_str(),
+                    eff_gpu
+                ),
             );
             Ok(Json(serde_json::json!({
                 "status": "started",
                 "backend": "aether_runtime",
+                "graphics_policy": eff_policy.as_str(),
+                "gpu_mode": eff_gpu,
                 "image": os_img.id,
                 "native_bridge": os_img.native_bridge,
                 "pid": pid,
@@ -1095,11 +1152,18 @@ async fn start_instance(
                 )
             })?;
             let inst_dir = state.storage.instance_dir(id);
-            let running = RunningAospInstance::spawn(&sdk_root, &inst_dir, &cfg).map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({ "error": e.to_string() })),
-                )
+            let running = RunningAospInstance::spawn_with_policy(
+                &sdk_root,
+                &inst_dir,
+                &cfg,
+                Some(state.graphics_policy),
+            )
+            .map_err(|e| {
+                let code = match &e {
+                    aetherdroid_backend::BackendError::Lab(_) => StatusCode::LOCKED,
+                    _ => StatusCode::INTERNAL_SERVER_ERROR,
+                };
+                (code, Json(serde_json::json!({ "error": e.to_string() })))
             })?;
             let pid = running.pid();
             let serial = running.adb_serial.clone();
@@ -1199,13 +1263,21 @@ async fn start_instance(
                 );
             }
             let qmp_port = 44000 + (cfg.network.adb_host_port % 1000);
-            let running = RunningQemuInstance::spawn(&qemu_bin, &cfg, &base, &overlay, qmp_port)
-                .map_err(|e| {
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(serde_json::json!({ "error": e.to_string() })),
-                    )
-                })?;
+            let running = RunningQemuInstance::spawn_with_policy(
+                &qemu_bin,
+                &cfg,
+                &base,
+                &overlay,
+                qmp_port,
+                Some(state.graphics_policy),
+            )
+            .map_err(|e| {
+                let code = match &e {
+                    aetherdroid_backend::BackendError::Lab(_) => StatusCode::LOCKED,
+                    _ => StatusCode::INTERNAL_SERVER_ERROR,
+                };
+                (code, Json(serde_json::json!({ "error": e.to_string() })))
+            })?;
             let pid = running.pid();
             let boot_ms = start.elapsed().as_millis() as u64;
             let live_state = if cfg.display.headless {
@@ -1582,6 +1654,21 @@ async fn snapshot_instance(
     let _guard = state.try_lock_instance(id)?;
     state.reconcile_dead_runtimes();
 
+    // Fail-closed Lab Coordinator snapshot gate (blocks snapshots during EMERGENCY_STOP, active user gaming, or unapproved QA).
+    state
+        .coordinator
+        .preflight_snapshot_op(&SnapshotPreflightRequest {
+            agent_id: "aetherdroidd".into(),
+            instance_id: id.to_string(),
+            policy_mode: state.graphics_policy,
+        })
+        .map_err(|e| {
+            (
+                StatusCode::LOCKED,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
+
     let cfg = state.instances.read().get(&id).cloned().ok_or_else(|| {
         (
             StatusCode::NOT_FOUND,
@@ -1676,6 +1763,20 @@ async fn restore_snapshot_instance(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let _guard = state.try_lock_instance(id)?;
     state.reconcile_dead_runtimes();
+
+    state
+        .coordinator
+        .preflight_snapshot_op(&SnapshotPreflightRequest {
+            agent_id: "aetherdroidd".into(),
+            instance_id: id.to_string(),
+            policy_mode: state.graphics_policy,
+        })
+        .map_err(|e| {
+            (
+                StatusCode::LOCKED,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
 
     if !state.instances.read().contains_key(&id) {
         return Err((
@@ -3559,7 +3660,22 @@ struct BatchStartReq {
 async fn batch_start_handler(
     State(state): State<Arc<DaemonState>>,
     Json(req): Json<BatchStartReq>,
-) -> Json<serde_json::Value> {
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    if req.ids.len() > 1
+        && state.graphics_policy.is_qa_mode()
+        && state.graphics_policy != GraphicsPolicyMode::ApprovedMultiInstanceHardwareTest
+    {
+        return Err((
+            StatusCode::LOCKED,
+            Json(serde_json::json!({
+                "error": format!(
+                    "multi-instance batch start ({} VMs) blocked under graphics policy `{}`",
+                    req.ids.len(),
+                    state.graphics_policy.as_str()
+                )
+            })),
+        ));
+    }
     let interval = req.interval_secs.unwrap_or(5).min(60);
     let mut started = 0usize;
     for (idx, id) in req.ids.into_iter().enumerate() {
@@ -3573,7 +3689,88 @@ async fn batch_start_handler(
             started += 1;
         }
     }
-    Json(serde_json::json!({ "started": started }))
+    Ok(Json(serde_json::json!({ "started": started })))
+}
+
+#[derive(Deserialize)]
+struct EmergencyStopReq {
+    reason: String,
+    by: Option<String>,
+}
+
+async fn lab_status_handler(
+    State(state): State<Arc<DaemonState>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let coord = state.coordinator.clone();
+    let policy = state.graphics_policy;
+    let sha = state.daemon_sha256.clone();
+    let report = tokio::task::spawn_blocking(move || coord.status())
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
+    Ok(Json(serde_json::json!({
+        "daemon_graphics_policy": policy.as_str(),
+        "daemon_sha256": sha,
+        "coordinator": report,
+    })))
+}
+
+async fn lab_emergency_stop_handler(
+    State(state): State<Arc<DaemonState>>,
+    Json(req): Json<EmergencyStopReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let by = req.by.unwrap_or_else(|| "daemon-admin".into());
+    let res = state
+        .coordinator
+        .trigger_emergency_stop(&req.reason, &by)
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
+    state.audit.record(
+        "api",
+        "lab_emergency_stop",
+        "coordinator",
+        true,
+        &req.reason,
+    );
+    Ok(Json(serde_json::to_value(res).unwrap()))
+}
+
+async fn lab_clear_emergency_stop_handler(
+    State(state): State<Arc<DaemonState>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let rem = state
+        .coordinator
+        .clear_emergency_stop("daemon-admin")
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
+    state.audit.record(
+        "api",
+        "lab_clear_emergency_stop",
+        "coordinator",
+        true,
+        "cleared",
+    );
+    Ok(Json(
+        serde_json::json!({ "cleared": rem.is_empty(), "remaining_sentinels": rem }),
+    ))
 }
 
 async fn restart_instance_handler(
@@ -3595,6 +3792,21 @@ async fn main() -> anyhow::Result<()> {
 
     let args = Args::parse();
     validate_loopback_bind(&args.bind, args.allow_remote)?;
+
+    let coordinator = LabCoordinator::open_default();
+    let manifest = coordinator.load_manifest()?;
+    let self_exe = std::env::current_exe()?;
+    let daemon_sha256 = verify_binary_not_quarantined(&self_exe, &manifest)?;
+    let graphics_policy = match args.graphics_policy.as_deref() {
+        Some(raw) => GraphicsPolicyMode::parse_str(raw)?,
+        None => GraphicsPolicyMode::resolve_from_env(None)?,
+    };
+    info!(
+        "Aether Lab Coordinator active at {} | graphics_policy={} | daemon_sha256={}",
+        coordinator.root_dir().display(),
+        graphics_policy.as_str(),
+        &daemon_sha256[..16.min(daemon_sha256.len())]
+    );
 
     let data_dir = args.data_dir.unwrap_or_else(|| {
         directories::ProjectDirs::from("dev", "aetherdroid", "AetherDroid")
@@ -3630,6 +3842,9 @@ async fn main() -> anyhow::Result<()> {
         audit,
         storage,
         link: AetherLinkService::new(LinkConfig::default()),
+        coordinator,
+        graphics_policy,
+        daemon_sha256,
         instances: RwLock::new(loaded_instances),
         persist_lock: parking_lot::Mutex::new(()),
         runtimes: RwLock::new(BTreeMap::new()),
@@ -3664,6 +3879,15 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/v1/plugins/validate", post(validate_plugin_handler))
         .route("/api/v1/audit", get(audit_tail_handler))
         .route("/api/v1/bootstrap/status", get(bootstrap_status_handler))
+        .route("/api/v1/lab/status", get(lab_status_handler))
+        .route(
+            "/api/v1/lab/emergency-stop",
+            post(lab_emergency_stop_handler),
+        )
+        .route(
+            "/api/v1/lab/clear-emergency-stop",
+            post(lab_clear_emergency_stop_handler),
+        )
         .route("/api/v1/whpx/selftest", post(whpx_selftest))
         .route(
             "/api/v1/instances",
@@ -3889,6 +4113,19 @@ mod tests {
         assert!(
             check_link_device_http_auth(&admin, &Method::POST, "/api/v1/link/desktop/input")
                 .is_err()
+        );
+        // Paired remote devices must NEVER access or tamper with host Aether Lab Coordinator safety gates.
+        assert_eq!(
+            check_link_device_http_auth(&admin, &Method::GET, "/api/v1/lab/status")
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            check_link_device_http_auth(&admin, &Method::POST, "/api/v1/lab/clear-emergency-stop")
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN
         );
     }
 

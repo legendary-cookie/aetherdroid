@@ -47,31 +47,43 @@ impl DaemonClient {
 
         if TcpStream::connect_timeout(&addr.parse().unwrap(), Duration::from_millis(200)).is_err() {
             if let Some(bin) = find_daemon_binary() {
-                let mut cmd = Command::new(bin);
-                cmd.args([
-                    "--data-dir",
-                    &data_dir.to_string_lossy(),
-                    "--bind",
-                    "127.0.0.1",
-                    "--port",
-                    &port.to_string(),
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-                #[cfg(windows)]
-                cmd.creation_flags(CREATE_NO_WINDOW);
-                let _ = cmd.spawn();
-                for _ in 0..25 {
-                    if TcpStream::connect_timeout(
-                        &addr.parse().unwrap(),
-                        Duration::from_millis(150),
-                    )
-                    .is_ok()
-                    {
-                        break;
+                let not_quarantined = aetherdroid_lab::LabCoordinator::open_default()
+                    .load_manifest()
+                    .and_then(|m| aetherdroid_lab::verify_binary_not_quarantined(&bin, &m))
+                    .is_ok();
+                if not_quarantined {
+                    let policy_arg = std::env::var("AETHER_GRAPHICS_POLICY")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "normal_consumer_gaming".into());
+                    let mut cmd = Command::new(bin);
+                    cmd.args([
+                        "--data-dir",
+                        &data_dir.to_string_lossy(),
+                        "--bind",
+                        "127.0.0.1",
+                        "--port",
+                        &port.to_string(),
+                        "--graphics-policy",
+                        &policy_arg,
+                    ])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                    #[cfg(windows)]
+                    cmd.creation_flags(CREATE_NO_WINDOW);
+                    let _ = cmd.spawn();
+                    for _ in 0..25 {
+                        if TcpStream::connect_timeout(
+                            &addr.parse().unwrap(),
+                            Duration::from_millis(150),
+                        )
+                        .is_ok()
+                        {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(150));
                     }
-                    std::thread::sleep(Duration::from_millis(150));
                 }
             }
         }

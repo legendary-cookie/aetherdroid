@@ -144,6 +144,7 @@ struct SharedState {
     daemon_online: bool,
     instances: Vec<InstanceView>,
     host: Option<Value>,
+    lab_status: Option<Value>,
     link_cfg: Option<Value>,
     link_devices: Vec<Value>,
     audit_logs: Vec<Value>,
@@ -164,6 +165,7 @@ impl Default for SharedState {
             daemon_online: false,
             instances: Vec::new(),
             host: None,
+            lab_status: None,
             link_cfg: None,
             link_devices: Vec::new(),
             audit_logs: Vec::new(),
@@ -325,6 +327,9 @@ impl AetherApp {
                             if tick.is_multiple_of(4) {
                                 if let Ok(h) = c.get_json("/api/v1/host") {
                                     s.lock().host = Some(h);
+                                }
+                                if let Ok(ls) = c.get_json("/api/v1/lab/status") {
+                                    s.lock().lab_status = Some(ls);
                                 }
                                 if let Ok(p) = c.get_json("/api/v1/ping") {
                                     if let Some(enc) = p.get("hw_encoder").and_then(|v| v.as_str())
@@ -591,6 +596,7 @@ impl eframe::App for AetherApp {
             daemon_online,
             instances,
             host,
+            lab_status,
             link_cfg,
             link_devices,
             audit_logs,
@@ -639,6 +645,7 @@ impl eframe::App for AetherApp {
                 g.daemon_online,
                 g.instances.clone(),
                 g.host.clone(),
+                g.lab_status.clone(),
                 g.link_cfg.clone(),
                 g.link_devices.clone(),
                 g.audit_logs.clone(),
@@ -816,6 +823,37 @@ impl eframe::App for AetherApp {
                     if !daemon_online {
                         ui.add_space(6.0);
                         ui.label(RichText::new("Connecting…").size(12.0).color(p.warn));
+                    } else if let Some(ref ls) = lab_status {
+                        let estop = ls
+                            .pointer("/coordinator/emergency_stop_active")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let dhold = ls
+                            .pointer("/coordinator/state/driver_health_hold/active")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let pol = ls
+                            .get("daemon_graphics_policy")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if estop {
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new("Emergency Stop Active")
+                                    .size(11.5)
+                                    .color(p.danger),
+                            );
+                        } else if pol == "safe_software_qa" {
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new("Safe Software QA Mode")
+                                    .size(11.5)
+                                    .color(p.warn),
+                            );
+                        } else if dhold {
+                            ui.add_space(8.0);
+                            ui.label(RichText::new("GPU Driver Hold").size(11.5).color(p.warn));
+                        }
                     }
 
                     // Native frameless drag-to-move & double-click maximize spacer
