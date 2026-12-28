@@ -18,6 +18,8 @@ param(
     [string]$WorkRoot = "$env:TEMP\aetherdroid-v090-live-e2e",
     [int]$Port = 47492,
     [int]$ConsolePortMin = 5610,
+    [ValidateSet("safe_software_qa", "single_hw")]
+    [string]$GraphicsPolicy = "safe_software_qa",
     [string]$RuntimeRoot = $env:AETHERDROID_RUNTIME_ROOT,
     [string]$OsImagesDir = $env:AETHERDROID_OS_IMAGES_DIR,
     [string]$AdbBin = "C:\Android\Sdk\platform-tools\adb.exe",
@@ -25,6 +27,17 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+
+# Fail-closed machine-wide Aether Lab Coordinator safety pre-check
+$coordDir = if ($env:AETHERDROID_LAB_COORDINATOR_DIR) { $env:AETHERDROID_LAB_COORDINATOR_DIR } else { Join-Path $env:LOCALAPPDATA "AetherDroid\lab-coordinator" }
+$stopFlag = Join-Path $coordDir "emergency_stop.flag"
+if (Test-Path $stopFlag) {
+    throw "Aether Lab Coordinator EMERGENCY STOP active ($stopFlag): $((Get-Content $stopFlag -Raw).Trim())"
+}
+if ($GraphicsPolicy -eq "single_hw" -and $env:AETHERDROID_ALLOW_HW_VULKAN -ne "1") {
+    throw "single_hw requires explicit AETHERDROID_ALLOW_HW_VULKAN=1; default automated QA must use safe_software_qa"
+}
+$qaStartTime = Get-Date
 
 $DaemonBin = Join-Path $BinDir "aetherdroidd.exe"
 $CliBin = Join-Path $BinDir "aetherdroid-cli.exe"
@@ -49,6 +62,8 @@ $env:AETHERDROID_OS_IMAGES_DIR = $OsImagesDir
 $env:ANDROID_AVD_HOME = $AvdDir
 $env:AETHERDROID_CONSOLE_PORT_MIN = "$ConsolePortMin"
 $env:AETHERDROID_CONSOLE_PORT_MAX = "$($ConsolePortMin + 20)"
+$env:AETHERDROID_QA_MODE = "1"
+$env:AETHERDROID_GRAPHICS_POLICY = $GraphicsPolicy
 
 function Invoke-Api {
     param([string]$Method, [string]$Path, [object]$Body = $null, [string]$Token)
@@ -112,7 +127,8 @@ try {
     try { Invoke-Api POST "/api/v1/link/quality" @{ instance_id = "00000000-0000-0000-0000-000000000000"; rtt_ms = 50; packet_loss = 0.0 } $apiToken | Out-Null } catch { $unknownBlocked = $true }
     if (-not $unknownBlocked) { throw "Unknown instance AIMD guard failed!" }
 
-    Write-Host "=== 3. Boot Real AetherOS 16 Instance ==="
+    Write-Host "=== 3. Boot Real AetherOS 16 Instance (policy=$GraphicsPolicy) ==="
+    $gfxReq = if ($GraphicsPolicy -eq "safe_software_qa") { "swift_shader" } else { "auto" }
     $inst = Invoke-Api POST "/api/v1/instances" @{
         name = "AetherOS-LiveE2E"
         backend = "aether_runtime"
@@ -123,7 +139,7 @@ try {
         height = 720
         dpi = 240
         fps_limit = 60
-        graphics = "auto"
+        graphics = $gfxReq
         mode = "balanced"
     } $apiToken
     $instanceId = $inst.id
@@ -131,6 +147,15 @@ try {
 
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $startRes = Invoke-Api POST "/api/v1/instances/$instanceId/start" $null $apiToken
+    $vmPid = $startRes.pid
+    if ($GraphicsPolicy -eq "safe_software_qa" -and $vmPid) {
+        Start-Sleep -Seconds 3
+        $mods = (Get-Process -Id $vmPid -ErrorAction SilentlyContinue).Modules | Select-Object -ExpandProperty ModuleName
+        if ($mods -contains "amdvlk64.dll") {
+            throw "SAFETY VIOLATION: SafeSoftwareQa VM pid=$vmPid loaded host amdvlk64.dll!"
+        }
+        Write-Host "Software Vulkan isolation VERIFIED: pid=$vmPid has NO amdvlk64.dll loaded"
+    }
     $booted = $false
     for ($i = 0; $i -lt 90; $i++) {
         Start-Sleep -Seconds 2
@@ -247,5 +272,14 @@ finally {
     }
     if ($null -ne $daemonProc -and -not $daemonProc.HasExited) {
         Stop-Process -Id $daemonProc.Id -Force -ErrorAction SilentlyContinue
+    }
+    # Post-run Windows GPU/Display driver TDR check: trip emergency_stop.flag fail-closed if seen
+    $tdr = Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = $qaStartTime } -ErrorAction SilentlyContinue |
+        Where-Object { $_.ProviderName -match 'Display|amdwddmg|amdkmdag|DxgKrnl' -and $_.Id -in @(4101, 141, 117) } |
+        Select-Object -First 1
+    if ($tdr) {
+        New-Item -ItemType Directory -Force -Path $coordDir | Out-Null
+        Set-Content -Path $stopFlag -Value "emergency_stop_utc=$((Get-Date).ToUniversalTime().ToString('o'))`nreason=Display/TDR driver error detected during QA: $($tdr.ProviderName) id=$($tdr.Id)" -Encoding UTF8
+        Write-Warning "GPU DRIVER ERROR DETECTED: tripped emergency stop at $stopFlag"
     }
 }

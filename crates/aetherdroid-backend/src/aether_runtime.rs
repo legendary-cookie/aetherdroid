@@ -16,7 +16,7 @@
 
 use crate::shm_fb::{required_shm_slot_size, shm_event_name, shm_mapping_name};
 use crate::{BackendError, Result};
-use aetherdroid_core::{GraphicsBackend, InstanceConfig, OperatingMode};
+use aetherdroid_core::{InstanceConfig, OperatingMode};
 use aetherdroid_security::validate_adb_policy;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -688,6 +688,8 @@ pub struct RunningAetherInstance {
     pub child: Child,
     #[cfg(windows)]
     job: win_job::ProcessJobObject,
+    #[allow(dead_code)]
+    lab_lease: crate::lab_safety::LabLease,
     pub console_port: u16,
     pub grpc_port: u16,
     pub adb_serial: String,
@@ -855,21 +857,28 @@ impl RunningAetherInstance {
         );
         fs::write(avd_dir.join("config.ini"), config_ini)?;
 
-        let gpu_mode = match cfg.graphics {
-            GraphicsBackend::SwiftShader => "swiftshader_indirect",
-            GraphicsBackend::Angle => "angle_indirect",
-            GraphicsBackend::Vulkan
-            | GraphicsBackend::Direct3d11
-            | GraphicsBackend::Auto
-            | GraphicsBackend::OpenGlEs => "host",
-        };
-
-        let encrypt_feat = if image_encrypt_userdata(image_dir) {
-            "EncryptUserData"
-        } else {
-            "-EncryptUserData"
-        };
-        let features = format!("GuestAngle,VulkanBatchedDescriptorSetUpdate,{encrypt_feat}");
+        let encrypt_userdata = image_encrypt_userdata(image_dir);
+        let policy_mode = crate::lab_safety::GraphicsPolicyMode::resolve(cfg.graphics)?;
+        let gfx_launch = crate::lab_safety::resolve_graphics_launch(
+            policy_mode,
+            cfg.graphics,
+            &rt.root_dir,
+            encrypt_userdata,
+        )?;
+        let coordinator = crate::lab_safety::LabCoordinator::default_machine_wide();
+        let integrity = coordinator.verify_runtime_integrity(rt)?;
+        let workspace_label = std::env::current_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "unknown".into());
+        let lab_lease = coordinator.acquire_lease(&crate::lab_safety::LabReservationRequest {
+            policy_mode: gfx_launch.policy_mode,
+            uses_host_vulkan: gfx_launch.uses_host_vulkan,
+            console_port,
+            vcpus: cfg.vcpus.clamp(1, 16),
+            ram_mb: cfg.ram_mb.clamp(1024, 16384),
+            workspace: workspace_label,
+            integrity,
+        })?;
 
         let mut args: Vec<String> = vec![
             "-avd".into(),
@@ -881,7 +890,7 @@ impl RunningAetherInstance {
             "-grpc".into(),
             grpc_port.to_string(),
             "-gpu".into(),
-            gpu_mode.into(),
+            gfx_launch.gpu_flag.clone(),
             "-cores".into(),
             cfg.vcpus.clamp(1, 16).to_string(),
             "-memory".into(),
@@ -892,7 +901,7 @@ impl RunningAetherInstance {
             "-crash-report-mode".into(),
             "never".into(),
             "-feature".into(),
-            features,
+            gfx_launch.features.clone(),
         ];
 
         // Android defaults to enforcing SELinux when `-selinux` is omitted; only pass
@@ -940,6 +949,9 @@ impl RunningAetherInstance {
             .stdin(Stdio::null())
             .stdout(Stdio::from(log_file))
             .stderr(Stdio::from(log_err));
+        for (k, v) in &gfx_launch.env_vars {
+            cmd.env(k, v);
+        }
 
         #[cfg(windows)]
         let job = win_job::ProcessJobObject::new().map_err(|e| {
@@ -981,6 +993,7 @@ impl RunningAetherInstance {
             child,
             #[cfg(windows)]
             job,
+            lab_lease,
             console_port,
             grpc_port,
             adb_serial: format!("emulator-{console_port}"),
@@ -1190,6 +1203,7 @@ pub fn create_avd_userdata_snapshot(
     snap_name: &str,
     qemu_img_bin: Option<&Path>,
 ) -> Result<SnapshotRecord> {
+    crate::lab_safety::LabCoordinator::default_machine_wide().check_snapshot_allowed()?;
     let qimg = qemu_img_bin.filter(|p| p.is_file()).ok_or_else(|| {
         BackendError::Unavailable(
             "source-built aether-qemu-img.exe is required for verified QCOW2 snapshots".into(),
@@ -1282,6 +1296,7 @@ pub fn restore_avd_userdata_snapshot(
     snapshot_id_or_name: &str,
     qemu_img_bin: Option<&Path>,
 ) -> Result<SnapshotRecord> {
+    crate::lab_safety::LabCoordinator::default_machine_wide().check_snapshot_allowed()?;
     let qimg = qemu_img_bin.filter(|p| p.is_file()).ok_or_else(|| {
         BackendError::Unavailable(
             "source-built aether-qemu-img.exe is required for verified snapshot restoration".into(),

@@ -5,6 +5,7 @@
 
 pub mod aether_runtime;
 pub mod grpc;
+pub mod lab_safety;
 pub use aether_runtime::{
     aether_os_image_catalog, clone_avd_userdata, create_avd_userdata_snapshot, find_aether_runtime,
     list_avd_snapshots, recover_interrupted_userdata_restore, resolve_aether_os_image,
