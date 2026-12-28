@@ -235,20 +235,26 @@ private fun queryLaunchableApps(pm: PackageManager, selfPkg: String): List<Launc
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun AetherTabletHome(
+internal fun AetherTabletHome(
     drawerTrigger: MutableState<Boolean>,
     folderTrigger: MutableState<Boolean>,
     customizeTrigger: MutableState<Boolean>,
+    initialAppsOverride: List<LaunchableApp>? = null,
+    initialWallpaperOverride: WallpaperStyle? = null,
 ) {
     val ctx = LocalContext.current
     val pm = ctx.packageManager
     val prefs = remember { ctx.getSharedPreferences("aether_home_v6", Context.MODE_PRIVATE) }
 
-    var apps by remember { mutableStateOf(queryLaunchableApps(pm, ctx.packageName)) }
+    var apps by remember { mutableStateOf(initialAppsOverride ?: queryLaunchableApps(pm, ctx.packageName)) }
     var showHiddenLegacy by remember { mutableStateOf(prefs.getBoolean("show_hidden_legacy", false)) }
     var wallpaper by remember {
         val saved = prefs.getString("wallpaper", WallpaperStyle.AetherHorizon.id)
-        mutableStateOf(WallpaperStyle.entries.find { it.id == saved } ?: WallpaperStyle.AetherHorizon)
+        mutableStateOf(
+            initialWallpaperOverride
+                ?: WallpaperStyle.entries.find { it.id == saved }
+                ?: WallpaperStyle.AetherHorizon,
+        )
     }
     var iconShape by remember {
         val saved = prefs.getString("icon_shape", IconShape.Squircle.id)
