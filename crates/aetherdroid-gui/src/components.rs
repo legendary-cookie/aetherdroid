@@ -14,7 +14,7 @@ use egui::{
     Sense, Shape, Stroke, StrokeKind, Ui, Vec2,
 };
 
-pub const CTRL_H: f32 = 32.0;
+pub const CTRL_H: f32 = 30.0;
 pub const RADIUS_SM: u8 = 5;
 pub const RADIUS_MD: u8 = 6;
 pub const RADIUS_LG: u8 = 8;
@@ -781,7 +781,7 @@ pub fn fluent_text_field(
     out_resp.unwrap()
 }
 
-/// Compact Fluent search bar with magnifying-glass icon and inline clear button.
+/// Compact Fluent search bar with magnifying-glass icon on the LEFT and inline clear button.
 pub fn fluent_search_field(
     ui: &mut Ui,
     p: &Palette,
@@ -796,7 +796,7 @@ pub fn fluent_search_field(
         .inner_margin(Margin::symmetric(8, 5))
         .show(ui, |ui| {
             ui.set_width((width - 16.0).max(110.0));
-            ui.horizontal(|ui| {
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 let (ir, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
                 paint_icon(ui.painter(), ir, Icon::Search, p.muted);
                 let clear_pad = if query.is_empty() { 2.0 } else { 20.0 };
@@ -1002,6 +1002,7 @@ pub fn settings_group(ui: &mut Ui, p: &Palette, content: impl FnOnce(&mut Ui)) {
 }
 
 /// Single clean row inside `settings_group` with optional subtitle and right-aligned control.
+/// Reserves explicit horizontal space so long subtitles never collide with right-aligned controls.
 pub fn settings_group_row(
     ui: &mut Ui,
     p: &Palette,
@@ -1011,11 +1012,14 @@ pub fn settings_group_row(
     right: impl FnOnce(&mut Ui),
 ) {
     egui::Frame::new()
-        .inner_margin(Margin::symmetric(14, 10))
+        .inner_margin(Margin::symmetric(14, 9))
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
+            let total_w = ui.available_width();
+            ui.set_width(total_w);
             ui.horizontal(|ui| {
+                let left_max = (total_w * 0.56).max(160.0);
                 ui.vertical(|ui| {
+                    ui.set_max_width(left_max);
                     ui.label(RichText::new(title).size(13.0).color(p.text));
                     if let Some(sub) = subtitle {
                         ui.label(RichText::new(sub).size(11.5).color(p.muted));
@@ -1226,7 +1230,7 @@ pub fn empty_state(
     clicked
 }
 
-/// Quiet inline error / info banner.
+/// Quiet inline error / warning / info banner.
 pub fn error_banner(ui: &mut Ui, p: &Palette, is_error: bool, message: &str) {
     let (bg, fg, ic) = if is_error {
         (p.danger_soft, p.danger, Icon::AlertTriangle)
@@ -1245,6 +1249,78 @@ pub fn error_banner(ui: &mut Ui, p: &Palette, is_error: bool, message: &str) {
                 ui.label(RichText::new(message).size(12.5).color(p.text));
             });
         });
+}
+
+/// Refined Windows 11 InfoBar-style amber banner for restart-required hardware changes.
+pub fn warn_banner(ui: &mut Ui, p: &Palette, message: &str) {
+    let fill = if p.is_light {
+        Color32::from_rgb(254, 248, 232)
+    } else {
+        Color32::from_rgb(44, 37, 25)
+    };
+    let stroke = if p.is_light {
+        Color32::from_rgb(235, 206, 138)
+    } else {
+        Color32::from_rgb(98, 78, 38)
+    };
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0, stroke))
+        .corner_radius(CornerRadius::same(RADIUS_MD))
+        .inner_margin(Margin::symmetric(12, 7))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (ir, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                paint_icon(ui.painter(), ir, Icon::Restart, p.warn);
+                ui.label(RichText::new(message).size(12.0).color(p.text));
+            });
+        });
+}
+
+/// Quiet selectable filter pill (used for device groups & image source filters).
+pub fn filter_pill(ui: &mut Ui, p: &Palette, label: &str, active: bool) -> Response {
+    let font = if active {
+        semibold_font(12.0)
+    } else {
+        FontId::proportional(12.0)
+    };
+    let tw = measure_text(ui, label, font.clone());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(tw + 18.0, 26.0), Sense::click());
+    let bg = if active {
+        p.accent_soft
+    } else if resp.hovered() {
+        p.surface_hover
+    } else {
+        Color32::TRANSPARENT
+    };
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(RADIUS_MD), bg);
+    if active {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(RADIUS_MD),
+            Stroke::new(
+                1.0,
+                Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 90),
+            ),
+            StrokeKind::Inside,
+        );
+    }
+    let fg = if active {
+        if p.is_light {
+            p.accent
+        } else {
+            Color32::from_rgb(138, 208, 255)
+        }
+    } else if resp.hovered() {
+        p.text
+    } else {
+        p.muted
+    };
+    ui.painter()
+        .text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
+    resp
 }
 
 /// Consistent modal dialog header with Semibold title + vector close icon + hairline.
@@ -1467,11 +1543,89 @@ pub fn render_component_showcase(ui: &mut Ui, p: &Palette, st: &mut ShowcaseStat
             }
         }
         ui.add_space(8.0);
+        section_label(ui, p, "Complete 8-State Verification Matrix");
+        settings_group(ui, p, |ui| {
+            settings_group_row(
+                ui,
+                p,
+                "Normal · Selected · Disabled · Loading",
+                Some("Interactive states verified for keyboard focus, contrast, and feedback"),
+                false,
+                |ui| {
+                    loading_spinner(ui, p, 16.0);
+                    ui.label(RichText::new("Loading…").size(12.0).color(p.accent));
+                    ui.add_space(6.0);
+                    primary_button(ui, p, None, "Disabled", false);
+                    filter_pill(ui, p, "Selected", true);
+                    filter_pill(ui, p, "Normal", false);
+                },
+            );
+            settings_group_row(
+                ui,
+                p,
+                "Focus Ring & Status Feedback",
+                Some("2px high-contrast keyboard focus outline + amber/danger semantic banners"),
+                true,
+                |ui| {
+                    let (fr, _) = ui.allocate_exact_size(Vec2::new(92.0, 28.0), Sense::hover());
+                    ui.painter()
+                        .rect_filled(fr, CornerRadius::same(RADIUS_MD), p.accent);
+                    ui.painter().rect_stroke(
+                        fr.expand(2.0),
+                        CornerRadius::same(RADIUS_LG),
+                        Stroke::new(2.0, p.text),
+                        StrokeKind::Outside,
+                    );
+                    ui.painter().text(
+                        fr.center(),
+                        Align2::CENTER_CENTER,
+                        "Focused",
+                        semibold_font(12.5),
+                        p.accent_fg,
+                    );
+                    ui.add_space(8.0);
+                    let (pr, _) = ui.allocate_exact_size(Vec2::new(82.0, 28.0), Sense::hover());
+                    ui.painter()
+                        .rect_filled(pr, CornerRadius::same(RADIUS_MD), p.accent_pressed);
+                    ui.painter().text(
+                        pr.center(),
+                        Align2::CENTER_CENTER,
+                        "Pressed",
+                        semibold_font(12.5),
+                        p.accent_fg,
+                    );
+                    ui.add_space(8.0);
+                    let (hr, _) = ui.allocate_exact_size(Vec2::new(76.0, 28.0), Sense::hover());
+                    ui.painter()
+                        .rect_filled(hr, CornerRadius::same(RADIUS_MD), p.accent_hover);
+                    ui.painter().text(
+                        hr.center(),
+                        Align2::CENTER_CENTER,
+                        "Hover",
+                        semibold_font(12.5),
+                        p.accent_fg,
+                    );
+                },
+            );
+        });
+        warn_banner(
+            ui,
+            p,
+            "Restart device to apply CPU, memory, or graphics renderer changes.",
+        );
+        ui.add_space(6.0);
+        error_banner(
+            ui,
+            p,
+            true,
+            "Error state: Unable to reach daemon on 127.0.0.1:47290. Click Retry or check logs.",
+        );
+        ui.add_space(6.0);
         error_banner(
             ui,
             p,
             false,
-            "Info banner: Google Play Gaming Edition image is ready.",
+            "Info state: AetherOS 16 image with Digitalis ARM64 is installed and ready.",
         );
     });
 }

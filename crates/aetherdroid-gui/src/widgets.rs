@@ -1,5 +1,5 @@
-//! Compatibility adapter delegating legacy widget helpers directly to the v0.8.0 Fluent Component System (`components.rs`)
-//! plus frameless Windows resize & title-bar controls.
+//! Compatibility adapter delegating widget helpers to the v1.0 Fluent Component System (`components.rs`)
+//! plus native Windows 11 caption controls and frameless resize handles.
 
 use crate::components::{
     circle_action_button, fluent_checkbox, icon_button, primary_button, secondary_button,
@@ -37,7 +37,7 @@ pub fn icon_ghost_btn(
     icon_button(ui, p, icon, active, tooltip)
 }
 
-/// Native-style Windows 11 Fluent title-bar control button (Minimize / Maximize / Close).
+/// Authentic Windows 11 caption control button (42x32 hit target, crisp 10px optical glyph).
 pub fn win_control_btn(
     ui: &mut Ui,
     p: &Palette,
@@ -45,7 +45,7 @@ pub fn win_control_btn(
     is_close: bool,
     tooltip: &str,
 ) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(40.0, 32.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(42.0, 32.0), Sense::click());
     if resp.hovered() {
         let bg = if is_close {
             Color32::from_rgb(196, 43, 28)
@@ -59,9 +59,10 @@ pub fn win_control_btn(
     } else if resp.hovered() {
         p.text
     } else {
-        p.muted
+        p.text_sec
     };
-    paint_icon(ui.painter(), rect.shrink2(Vec2::new(13.0, 9.0)), icon, fg);
+    let icon_rect = egui::Rect::from_center_size(rect.center(), Vec2::splat(14.0));
+    paint_icon(ui.painter(), icon_rect, icon, fg);
     resp.on_hover_text(tooltip)
 }
 
