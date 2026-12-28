@@ -15,9 +15,10 @@ use aetherdroid_backend::{
     adb_vulkan_vkjson, aether_os_image_catalog, begin_quickboot_mode_transition_with_policy,
     capture_windows_desktop_png, clone_avd_userdata, create_avd_userdata_snapshot_with_policy,
     install_android_package, install_sdk_image, list_avd_snapshots, official_sdk_image_catalog,
-    provision_aether_home, resolve_aether_os_image, restore_avd_userdata_snapshot_with_policy,
-    uninstall_sdk_image, BackendProbe, EmulatorGrpcClient, GrpcTouch, RunningAetherInstance,
-    RunningAospInstance, RunningQemuInstance, CONSOLE_PORT_MAX, CONSOLE_PORT_MIN,
+    provision_aether_home, reset_quickboot_snapshots_with_policy, resolve_aether_os_image,
+    restore_avd_userdata_snapshot_with_policy, uninstall_sdk_image, BackendProbe,
+    EmulatorGrpcClient, GrpcTouch, RunningAetherInstance, RunningAospInstance, RunningQemuInstance,
+    CONSOLE_PORT_MAX, CONSOLE_PORT_MIN,
 };
 use aetherdroid_core::{
     BackendKind, GlobalConfig, GraphicsBackend, InstanceConfig, InstanceMetrics, InstanceState,
@@ -476,7 +477,8 @@ fn check_link_device_http_auth(
             || rest.ends_with("/install-apk")
             || rest.ends_with("/files")
             || rest.ends_with("/snapshot")
-            || rest.ends_with("/restore");
+            || rest.ends_with("/restore")
+            || rest.ends_with("/quickboot/reset");
 
         if is_admin_only_route && dev.role != LinkRole::Admin {
             return Err((
@@ -1041,7 +1043,17 @@ async fn start_instance_with_policy(
     effective_policy: GraphicsPolicyMode,
     hw_reservation_token: Option<Uuid>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let _guard = state.try_lock_instance(id)?;
+    let guard = state.try_lock_instance(id)?;
+    start_instance_holding_guard(state, id, effective_policy, hw_reservation_token, &guard).await
+}
+
+async fn start_instance_holding_guard(
+    state: Arc<DaemonState>,
+    id: Uuid,
+    effective_policy: GraphicsPolicyMode,
+    hw_reservation_token: Option<Uuid>,
+    _guard: &LifecycleGuard,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     state.reconcile_dead_runtimes();
 
     let cfg = state.instances.read().get(&id).cloned().ok_or_else(|| {
@@ -1537,19 +1549,30 @@ async fn stop_instance(
     AxumPath(id): AxumPath<Uuid>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let guard = state.try_lock_instance(id)?;
+    stop_instance_with_guard(state, id, guard).await?;
+    Ok(Json(serde_json::json!({ "status": "stopped", "id": id })))
+}
+
+/// Stop an instance while holding an owned `LifecycleGuard`, returning the guard back to the caller
+/// so multi-step operations like `restart_instance_handler` NEVER release the per-instance lock
+/// between policy capture, stop, and restart (R3-P1-10).
+async fn stop_instance_with_guard(
+    state: Arc<DaemonState>,
+    id: Uuid,
+    guard: LifecycleGuard,
+) -> Result<LifecycleGuard, (StatusCode, Json<serde_json::Value>)> {
     state.drop_grpc_client(id).await;
     let rt = state.runtimes.write().remove(&id);
     if let Some(mut rt) = rt {
         let st = state.clone();
         // Move owned LifecycleGuard into spawn_blocking so HTTP cancellation cannot release
-        // the reservation while the VM is still terminating (resolves P1-04).
-        let res = tokio::task::spawn_blocking(move || {
-            let _guard = guard;
+        // the reservation while the VM is still terminating (resolves P1-04 / R3-P1-10).
+        let (guard, res) = tokio::task::spawn_blocking(move || {
             let stop_res = rt.stop();
             if stop_res.is_err() && rt.is_alive() {
                 st.runtimes.write().insert(id, rt);
             }
-            stop_res
+            (guard, stop_res)
         })
         .await
         .map_err(|e| {
@@ -1564,8 +1587,9 @@ async fn stop_instance(
                 Json(serde_json::json!({ "error": format!("failed to stop VM cleanly: {e}") })),
             ));
         }
+        return Ok(guard);
     }
-    Ok(Json(serde_json::json!({ "status": "stopped", "id": id })))
+    Ok(guard)
 }
 
 async fn screen_png(
@@ -4045,10 +4069,178 @@ async fn lab_clear_emergency_stop_handler(
     ))
 }
 
-/// Restart an instance while strictly preserving its prior effective QA policy (NEW-P1-02):
-/// - If the caller supplies an explicit `graphics_policy`, validate it via `resolve_effective_start_policy`
-///   and NEVER escalate a running QA instance to `normal_consumer_gaming`.
-/// - If no policy is supplied, preserve the stopped runtime's `effective_policy` (or `state.graphics_policy`).
+#[derive(Deserialize)]
+struct AdoptInstanceReq {
+    expected_policy: String,
+    expected_serial: Option<String>,
+}
+
+/// Daemon-backed atomic existing-VM adoption verifier (`POST /api/v1/lab/instances/{id}/adopt`, R3-P0-01):
+/// verifies daemon runtime liveness, effective policy, exact ADB serial, coordinator Committed lease,
+/// daemon owner PID, and live OS process identity (`pid`, `creation_filetime`, `image_path`).
+async fn lab_adopt_instance_handler(
+    State(state): State<Arc<DaemonState>>,
+    AxumPath(id): AxumPath<Uuid>,
+    Json(req): Json<AdoptInstanceReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let expected_policy = GraphicsPolicyMode::parse_str(&req.expected_policy).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
+
+    let (vm_pid, lease_id, effective_policy, adb_serial) = {
+        let mut runtimes = state.runtimes.write();
+        let Some(rt) = runtimes.get_mut(&id) else {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({ "adopted": false, "error": "instance is not running" })),
+            ));
+        };
+        if !rt.is_alive() {
+            runtimes.remove(&id);
+            return Err((
+                StatusCode::CONFLICT,
+                Json(
+                    serde_json::json!({ "adopted": false, "error": "instance process has exited" }),
+                ),
+            ));
+        }
+        let Some(pid) = rt.pid() else {
+            return Err((
+                StatusCode::LOCKED,
+                Json(
+                    serde_json::json!({ "adopted": false, "error": "runtime has no tracked VM PID" }),
+                ),
+            ));
+        };
+        let Some(lid) = rt.lease_id() else {
+            return Err((
+                StatusCode::LOCKED,
+                Json(
+                    serde_json::json!({ "adopted": false, "error": "runtime has no active coordinator lease" }),
+                ),
+            ));
+        };
+        let serial = rt.adb_pair().map(|(_, s)| s).unwrap_or_default();
+        (pid, lid, rt.effective_policy, serial)
+    };
+
+    if effective_policy != expected_policy {
+        return Err((
+            StatusCode::LOCKED,
+            Json(serde_json::json!({
+                "adopted": false,
+                "error": format!(
+                    "running instance policy `{}` != requested `{}`",
+                    effective_policy.as_str(),
+                    expected_policy.as_str()
+                )
+            })),
+        ));
+    }
+    if let Some(ref exp_serial) = req.expected_serial {
+        if !exp_serial.is_empty() && adb_serial != *exp_serial {
+            return Err((
+                StatusCode::LOCKED,
+                Json(serde_json::json!({
+                    "adopted": false,
+                    "error": format!(
+                        "running instance ADB serial `{adb_serial}` != expected `{exp_serial}`"
+                    )
+                })),
+            ));
+        }
+    }
+
+    let coord = state.coordinator.clone();
+    let inst_str = id.to_string();
+    let daemon_pid = std::process::id();
+    let adopted = tokio::task::spawn_blocking(move || {
+        coord.verify_committed_vm_lease(lease_id, &inst_str, vm_pid, expected_policy, daemon_pid)
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "adopted": false, "error": e.to_string() })),
+        )
+    })?
+    .map_err(|e| {
+        (
+            StatusCode::LOCKED,
+            Json(serde_json::json!({ "adopted": false, "error": e.to_string() })),
+        )
+    })?;
+
+    Ok(Json(serde_json::json!({
+        "adopted": true,
+        "instance_id": id,
+        "lease_id": adopted.lease_id,
+        "vm_pid": adopted.vm_pid,
+        "vm_creation_filetime": adopted.vm_creation_filetime,
+        "vm_image_path": adopted.vm_image_path,
+        "adb_serial": adb_serial,
+        "graphics_policy": adopted.mode.as_str(),
+        "daemon_pid": daemon_pid,
+        "daemon_sha256": state.daemon_sha256,
+    })))
+}
+
+/// Protected offline Quickboot snapshot reset (`POST /api/v1/instances/{id}/quickboot/reset`, R3-P1-05).
+async fn reset_quickboot_handler(
+    State(state): State<Arc<DaemonState>>,
+    AxumPath(id): AxumPath<Uuid>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let guard = state.try_lock_instance(id)?;
+    state.reconcile_dead_runtimes();
+    if state.runtimes.read().contains_key(&id) {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(
+                serde_json::json!({ "error": "stop the instance before resetting Quickboot snapshots" }),
+            ),
+        ));
+    }
+    if !state.instances.read().contains_key(&id) {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "instance not found" })),
+        ));
+    }
+    let inst_dir = state.storage.instance_dir(id);
+    let policy = state.graphics_policy;
+    let removed = tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        reset_quickboot_snapshots_with_policy(&inst_dir, policy)
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?
+    .map_err(|e| {
+        let code = match e {
+            aetherdroid_backend::BackendError::Lab(_) => StatusCode::LOCKED,
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        (code, Json(serde_json::json!({ "error": e.to_string() })))
+    })?;
+    state.audit.record(
+        "api",
+        "quickboot_reset",
+        &id.to_string(),
+        true,
+        &format!("removed={removed}"),
+    );
+    Ok(Json(serde_json::json!({ "ok": true, "removed": removed })))
+}
+
+/// Restart an instance while strictly holding ONE lifecycle guard across policy capture -> stop -> start,
+/// preserving its prior effective QA policy AND propagating any stop failure (NEW-P1-02 / R3-P1-10).
 async fn restart_instance_handler(
     State(state): State<Arc<DaemonState>>,
     AxumPath(id): AxumPath<Uuid>,
@@ -4064,13 +4256,21 @@ async fn restart_instance_handler(
             )
         })?
     };
+    let guard = state.try_lock_instance(id)?;
     let prev_policy = state.runtimes.read().get(&id).map(|r| r.effective_policy);
     let baseline_policy = prev_policy.unwrap_or(state.graphics_policy);
     let effective_policy =
         resolve_effective_start_policy(baseline_policy, req.graphics_policy.as_deref())?;
-    let _ = stop_instance(State(state.clone()), AxumPath(id)).await;
+    let guard = stop_instance_with_guard(state.clone(), id, guard).await?;
     tokio::time::sleep(std::time::Duration::from_millis(700)).await;
-    start_instance_with_policy(state, id, effective_policy, req.hw_reservation_token).await
+    start_instance_holding_guard(
+        state,
+        id,
+        effective_policy,
+        req.hw_reservation_token,
+        &guard,
+    )
+    .await
 }
 
 #[tokio::main]
@@ -4176,6 +4376,10 @@ async fn main() -> anyhow::Result<()> {
             post(lab_start_instance_handler),
         )
         .route(
+            "/api/v1/lab/instances/{id}/adopt",
+            post(lab_adopt_instance_handler),
+        )
+        .route(
             "/api/v1/lab/emergency-stop",
             post(lab_emergency_stop_handler),
         )
@@ -4211,6 +4415,10 @@ async fn main() -> anyhow::Result<()> {
         .route(
             "/api/v1/instances/{id}/snapshot/restore",
             post(restore_snapshot_instance),
+        )
+        .route(
+            "/api/v1/instances/{id}/quickboot/reset",
+            post(reset_quickboot_handler),
         )
         .route(
             "/api/v1/instances/{id}/display-transport",

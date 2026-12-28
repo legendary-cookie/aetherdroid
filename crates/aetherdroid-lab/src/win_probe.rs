@@ -614,17 +614,58 @@ pub fn resume_suspended_process(pid: u32) -> Result<()> {
         tp_delta_pri: 0,
         dw_flags: 0,
     };
-    let mut resumed = 0u32;
+    let mut transitioned = 0u32;
+    let mut matched_threads = 0u32;
     let mut ok = unsafe { Thread32First(snap, &mut entry) };
     while ok != 0 {
         if entry.th32_owner_process_id == pid {
+            matched_threads += 1;
             let th = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32_thread_id) };
-            if !th.is_null() {
+            if th.is_null() {
+                let os_err = std::io::Error::last_os_error();
                 unsafe {
-                    ResumeThread(th);
-                    CloseHandle(th);
+                    CloseHandle(snap);
                 }
-                resumed += 1;
+                return Err(LabError::InvalidState(format!(
+                    "OpenThread failed for suspended PID {pid} TID {}: {os_err}",
+                    entry.th32_thread_id
+                )));
+            }
+            let mut prev;
+            let mut attempts = 0u32;
+            loop {
+                let r = unsafe { ResumeThread(th) };
+                if r == u32::MAX {
+                    let os_err = std::io::Error::last_os_error();
+                    unsafe {
+                        CloseHandle(th);
+                        CloseHandle(snap);
+                    }
+                    return Err(LabError::InvalidState(format!(
+                        "ResumeThread failed for PID {pid} TID {}: {os_err}",
+                        entry.th32_thread_id
+                    )));
+                }
+                prev = r;
+                attempts += 1;
+                if r <= 1 || attempts >= 8 {
+                    break;
+                }
+            }
+            unsafe {
+                CloseHandle(th);
+            }
+            if prev > 1 {
+                unsafe {
+                    CloseHandle(snap);
+                }
+                return Err(LabError::InvalidState(format!(
+                    "thread TID {} of PID {pid} remained suspended after {attempts} ResumeThread calls (last count={prev})",
+                    entry.th32_thread_id
+                )));
+            }
+            if prev == 1 {
+                transitioned += 1;
             }
         }
         entry.dw_size = std::mem::size_of::<ThreadEntry32>() as u32;
@@ -633,9 +674,14 @@ pub fn resume_suspended_process(pid: u32) -> Result<()> {
     unsafe {
         CloseHandle(snap);
     }
-    if resumed == 0 {
+    if matched_threads == 0 {
         return Err(LabError::InvalidState(format!(
             "no threads found to resume for suspended PID {pid}"
+        )));
+    }
+    if transitioned == 0 {
+        return Err(LabError::InvalidState(format!(
+            "PID {pid} had {matched_threads} thread(s) but none transitioned from suspended to running"
         )));
     }
     Ok(())
@@ -847,6 +893,35 @@ pub fn query_process_parent_pid(_pid: u32) -> Result<u32> {
     Err(LabError::InvalidState(
         "process parent ownership verification is unsupported on this OS".into(),
     ))
+}
+
+/// Authenticate that `candidate_owner_pid` is the EXACT direct live parent of `child_pid`
+/// with monotonic creation-time ordering (`parent_ft <= child_ft`), preventing detached CLI
+/// callers from nominating arbitrary unrelated processes or long-lived shell ancestors like
+/// `explorer.exe` as lease owners (R3-P0-02).
+pub fn verify_direct_parent_process(
+    candidate_owner_pid: u32,
+    child_pid: u32,
+) -> Result<WinProcessIdentity> {
+    if candidate_owner_pid == 0 || child_pid == 0 || candidate_owner_pid == child_pid {
+        return Err(LabError::SafetyBlocked(format!(
+            "invalid parent relationship: owner PID {candidate_owner_pid} for caller PID {child_pid}"
+        )));
+    }
+    let child_ident = query_exact_process_identity(child_pid)?;
+    let actual_parent_pid = query_process_parent_pid(child_pid)?;
+    if actual_parent_pid == 0 || actual_parent_pid != candidate_owner_pid {
+        return Err(LabError::SafetyBlocked(format!(
+            "owner PID {candidate_owner_pid} is not the direct parent of calling process PID {child_pid} (actual direct parent PID={actual_parent_pid})"
+        )));
+    }
+    let parent_ident = query_exact_process_identity(actual_parent_pid)?;
+    if parent_ident.creation_filetime > child_ident.creation_filetime {
+        return Err(LabError::SafetyBlocked(format!(
+            "direct parent PID {actual_parent_pid} creation time postdates child PID {child_pid}"
+        )));
+    }
+    Ok(parent_ident)
 }
 
 #[cfg(windows)]

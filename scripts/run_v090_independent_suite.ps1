@@ -44,9 +44,9 @@ function Run-Adb([string[]]$a, [int]$TimeoutMs = 15000) {
 }
 
 function Ensure-VmReady {
-    $verifiedLease = Assert-AetherLabExistingVmPolicy -InstanceId $InstanceId -PolicyMode $PolicyMode -ErrorAction Stop
+    $adopted = Assert-AetherLabExistingVmPolicy -InstanceId $InstanceId -PolicyMode $PolicyMode -Headers $hdr -ExpectedSerial $Serial -ErrorAction Stop
     $online = $false
-    if ($verifiedLease) {
+    if ($null -ne $adopted -and $adopted.adopted) {
         $bc = Run-Adb @("shell","getprop","sys.boot_completed") 5000
         if ($bc -eq "1") { $online = $true }
     }

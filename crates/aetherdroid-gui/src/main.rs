@@ -235,6 +235,22 @@ struct AetherApp {
     input_tx: std::sync::mpsc::SyncSender<(String, Option<Value>)>,
 }
 
+/// Centralized classification of safety-sensitive daemon endpoints that MUST verify the live
+/// listening daemon's OS `(pid, sha256)` and coordinator handshake before dispatching (P1-16 / R3-P1-08).
+fn is_guarded_lifecycle_endpoint(path: &str) -> bool {
+    path == "/api/v1/whpx/selftest"
+        || path.starts_with("/api/v1/lab/")
+        || path.ends_with("/start")
+        || path.ends_with("/restart")
+        || path.ends_with("/snapshot")
+        || path.ends_with("/snapshot/restore")
+        || path.ends_with("/quickboot/reset")
+        || path.ends_with("/backup")
+        || path.ends_with("/backup/restore")
+        || path.ends_with("/batch/start")
+        || path.ends_with("/batch/restart")
+}
+
 impl AetherApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         install_native_fonts(&cc.egui_ctx);
@@ -583,12 +599,7 @@ impl AetherApp {
     }
 
     fn spawn_post(&self, path: String, body: Option<Value>, ok_msg: String) {
-        let is_guarded_lifecycle = path.ends_with("/start")
-            || path.ends_with("/restart")
-            || path.ends_with("/snapshot")
-            || path.ends_with("/snapshot/restore")
-            || path.ends_with("/batch/start")
-            || path.ends_with("/batch/restart");
+        let is_guarded_lifecycle = is_guarded_lifecycle_endpoint(&path);
         let expected_ident = if is_guarded_lifecycle {
             let (block_reason, ident) = {
                 let g = self.shared.lock();
@@ -2609,4 +2620,39 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|cc| Ok(Box::new(AetherApp::new(cc)))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_guarded_lifecycle_endpoint;
+
+    #[test]
+    fn guarded_lifecycle_endpoint_classifier_covers_whpx_and_vm_routes() {
+        assert!(is_guarded_lifecycle_endpoint("/api/v1/whpx/selftest"));
+        assert!(is_guarded_lifecycle_endpoint(
+            "/api/v1/instances/1234/start"
+        ));
+        assert!(is_guarded_lifecycle_endpoint(
+            "/api/v1/instances/1234/restart"
+        ));
+        assert!(is_guarded_lifecycle_endpoint(
+            "/api/v1/instances/1234/snapshot"
+        ));
+        assert!(is_guarded_lifecycle_endpoint(
+            "/api/v1/instances/1234/snapshot/restore"
+        ));
+        assert!(is_guarded_lifecycle_endpoint(
+            "/api/v1/instances/1234/quickboot/reset"
+        ));
+        assert!(is_guarded_lifecycle_endpoint(
+            "/api/v1/instances/batch/start"
+        ));
+        assert!(is_guarded_lifecycle_endpoint(
+            "/api/v1/instances/batch/restart"
+        ));
+        assert!(is_guarded_lifecycle_endpoint("/api/v1/lab/emergency-stop"));
+        assert!(!is_guarded_lifecycle_endpoint(
+            "/api/v1/instances/1234/stop"
+        ));
+    }
 }

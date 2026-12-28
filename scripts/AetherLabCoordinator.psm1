@@ -185,37 +185,58 @@ function Invoke-AetherLabStartInstance {
 function Assert-AetherLabExistingVmPolicy {
     <#
     .SYNOPSIS
-        Verify whether an already-running VM for `$InstanceId` holds an active `Committed`
-        coordinator lease under the exact expected `$PolicyMode` before adopting it (P0-1).
+        Daemon-backed atomic existing-VM adoption verifier (P0-1 / R3-P0-01):
+        calls `POST /api/v1/lab/instances/{id}/adopt` after verifying the listening daemon's
+        OS `(pid, sha256)` and asserts `adopted == true`, exact `lease_id`, `vm_pid`,
+        `vm_creation_filetime`, `adb_serial`, and `graphics_policy`.
+        Returns the verified adoption object if adoptable, `$null` ONLY when the daemon reports
+        HTTP 409 (instance stopped/not running), and throws fail-closed on any policy/identity mismatch.
     #>
     param(
         [Parameter(Mandatory)][string]$InstanceId,
         [Parameter(Mandatory)]
         [ValidateSet("safe_software_qa", "single_instance_hardware_test", "approved_multi_instance_hardware_test")]
         [string]$PolicyMode,
+        [Parameter(Mandatory)][hashtable]$Headers,
+        [string]$ExpectedSerial = "",
+        [int]$DaemonPort = 47290,
+        [string]$TokenPath = "",
         [string]$RepoRoot = (Split-Path $PSScriptRoot -Parent)
     )
-    $cli = Resolve-AetherLabCli -RepoRoot $RepoRoot
-    $raw = & $cli status --json 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        throw "[AetherLab FAIL-CLOSED] Coordinator status check failed while verifying existing VM: $($raw -join "`n")"
+    $session = Invoke-AetherLabDaemonHandshake -PolicyMode $PolicyMode -DaemonPort $DaemonPort -TokenPath $TokenPath
+    $payload = @{ expected_policy = $PolicyMode }
+    if (-not [string]::IsNullOrWhiteSpace($ExpectedSerial)) {
+        $payload["expected_serial"] = $ExpectedSerial
     }
-    $st = $raw -join "`n" | ConvertFrom-Json
-    if ($st.emergency_stop_active) {
-        throw "[AetherLab FAIL-CLOSED] EMERGENCY_STOP is active."
-    }
-    if ($st.untracked_aether_vms -and $st.untracked_aether_vms.Count -gt 0) {
-        throw "[AetherLab FAIL-CLOSED] Untracked Aether VM process detected; refusing to adopt unverified VM."
-    }
-    $leasesProp = $st.state.vm_leases
-    if ($null -eq $leasesProp) { return $false }
-    foreach ($p in $leasesProp.PSObject.Properties) {
-        $l = $p.Value
-        if ([string]$l.instance_id -eq $InstanceId -and [string]$l.phase -eq "committed" -and [string]$l.mode -eq $PolicyMode) {
-            return $true
+    $body = $payload | ConvertTo-Json -Compress
+    try {
+        $res = Invoke-RestMethod -Uri "http://127.0.0.1:$DaemonPort/api/v1/lab/instances/$InstanceId/adopt" -Method Post -Headers $Headers -ContentType "application/json" -Body $body -TimeoutSec 10 -ErrorAction Stop
+    } catch {
+        $statusCode = $null
+        if ($_.Exception.Response -and $_.Exception.Response.StatusCode) {
+            $statusCode = [int]$_.Exception.Response.StatusCode
         }
+        if ($statusCode -eq 409) {
+            return $null
+        }
+        throw "[AetherLab FAIL-CLOSED] Existing-VM adoption rejected for $InstanceId (HTTP $statusCode): $($_.Exception.Message)"
     }
-    return $false
+    if (-not $res.adopted) {
+        throw "[AetherLab FAIL-CLOSED] Existing-VM adoption returned adopted=false for $InstanceId."
+    }
+    if ([int]$res.daemon_pid -ne $session.Pid -or [string]$res.daemon_sha256 -ne $session.Sha256) {
+        throw "[AetherLab FAIL-CLOSED] Existing-VM adoption daemon identity mismatch."
+    }
+    if ([string]$res.graphics_policy -ne $PolicyMode) {
+        throw "[AetherLab FAIL-CLOSED] Existing-VM adoption policy '$($res.graphics_policy)' != expected '$PolicyMode'."
+    }
+    if ([string]::IsNullOrWhiteSpace([string]$res.lease_id) -or [int]$res.vm_pid -le 0 -or [uint64]$res.vm_creation_filetime -eq 0) {
+        throw "[AetherLab FAIL-CLOSED] Existing-VM adoption missing verified lease/PID/creation_filetime."
+    }
+    if (-not [string]::IsNullOrWhiteSpace($ExpectedSerial) -and [string]$res.adb_serial -ne $ExpectedSerial) {
+        throw "[AetherLab FAIL-CLOSED] Existing-VM adoption serial '$($res.adb_serial)' != expected '$ExpectedSerial'."
+    }
+    return $res
 }
 
 function Assert-AetherLabStillSafe {

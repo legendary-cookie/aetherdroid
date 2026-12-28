@@ -157,6 +157,10 @@ pub struct VmLease {
     pub mode: GraphicsPolicyMode,
     pub uses_host_gpu: bool,
     pub uses_snapshots: bool,
+    #[serde(default)]
+    pub quickboot_enabled: bool,
+    #[serde(default)]
+    pub hw_reservation_token_sha256: Option<String>,
     pub vcpus: u32,
     pub ram_mb: u32,
     pub owner_pid: u32,
@@ -583,11 +587,25 @@ impl Drop for VmLeaseGuard {
     }
 }
 
+/// Verified live runtime identity returned by `LabCoordinator::verify_committed_vm_lease` (R3-P0-01).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdoptedVmIdentity {
+    pub lease_id: Uuid,
+    pub instance_id: String,
+    pub mode: GraphicsPolicyMode,
+    pub owner_pid: u32,
+    pub vm_pid: u32,
+    pub vm_creation_filetime: u64,
+    pub vm_image_path: String,
+}
+
 /// Handle to the single machine-wide Aether Lab Coordinator directory.
 #[derive(Debug, Clone)]
 pub struct LabCoordinator {
     root_dir: PathBuf,
     check_global_sentinels: bool,
+    #[cfg(test)]
+    fail_local_appdata_probe: bool,
 }
 
 impl LabCoordinator {
@@ -628,6 +646,8 @@ impl LabCoordinator {
         Ok(Self {
             root_dir,
             check_global_sentinels: true,
+            #[cfg(test)]
+            fail_local_appdata_probe: false,
         })
     }
 
@@ -637,6 +657,7 @@ impl LabCoordinator {
         Self {
             root_dir,
             check_global_sentinels: false,
+            fail_local_appdata_probe: false,
         }
     }
 
@@ -664,10 +685,20 @@ impl LabCoordinator {
         let mut paths = vec![self.root_dir.join("EMERGENCY_STOP")];
         if self.check_global_sentinels {
             let prog = resolve_windows_program_data_dir()?;
-            paths.push(prog.join("aetherdroid").join("EMERGENCY_STOP"));
-            if let Ok(local) = resolve_windows_local_app_data_dir() {
-                paths.push(local.join("aetherdroid").join("EMERGENCY_STOP"));
+            let prog_aether = prog.join("aetherdroid");
+            ensure_not_reparse_if_exists(&prog_aether)?;
+            paths.push(prog_aether.join("EMERGENCY_STOP"));
+
+            #[cfg(test)]
+            if self.fail_local_appdata_probe {
+                return Err(LabError::LockFailed(
+                    "simulated FOLDERID_LocalAppData resolution failure".into(),
+                ));
             }
+            let local = resolve_windows_local_app_data_dir()?;
+            let local_aether = local.join("aetherdroid");
+            ensure_not_reparse_if_exists(&local_aether)?;
+            paths.push(local_aether.join("EMERGENCY_STOP"));
         }
         Ok(paths)
     }
@@ -940,6 +971,195 @@ impl LabCoordinator {
         Ok(state.emergency_stop)
     }
 
+    /// Atomically verify that `lease_id` is STILL `Committed` with the exact expected VM
+    /// `(pid, creation_filetime)` and arm `EMERGENCY_STOP` within ONE `coordinator.lock`
+    /// critical section — eliminates stale-watchdog emergency-stop races (R3-P2-01).
+    pub fn trigger_emergency_stop_if_committed_lease(
+        &self,
+        lease_id: Uuid,
+        expected_vm_pid: u32,
+        expected_vm_filetime: u64,
+        reason: &str,
+        triggered_by: &str,
+    ) -> Result<Option<EmergencyStopState>> {
+        fs::create_dir_all(&self.root_dir)?;
+        let _lock = ExclusiveFileLock::acquire(&self.lock_path(), LOCK_TIMEOUT)?;
+        let mut state = self.load_state_locked()?;
+        let still_matches = state.vm_leases.get(&lease_id).is_some_and(|l| {
+            l.phase == VmLeasePhase::Committed
+                && l.vm_pid == Some(expected_vm_pid)
+                && l.vm_creation_filetime == Some(expected_vm_filetime)
+        });
+        if !still_matches {
+            return Ok(None);
+        }
+        let now = Utc::now().to_rfc3339();
+        state.emergency_stop = EmergencyStopState {
+            active: true,
+            reason: Some(reason.to_string()),
+            triggered_by: Some(triggered_by.to_string()),
+            triggered_utc: Some(now.clone()),
+        };
+        self.save_state_locked(&mut state)?;
+        let sentinel_body = format!("reason={reason}\ntriggered_by={triggered_by}\nutc={now}\n");
+        let _ = fs::write(self.root_dir.join("EMERGENCY_STOP"), &sentinel_body);
+        if self.check_global_sentinels {
+            if let Ok(prog) = resolve_windows_program_data_dir() {
+                let p = prog.join("aetherdroid").join("EMERGENCY_STOP");
+                if let Some(parent) = p.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let _ = fs::write(p, &sentinel_body);
+            }
+            if let Ok(local) = resolve_windows_local_app_data_dir() {
+                let p = local.join("aetherdroid").join("EMERGENCY_STOP");
+                if let Some(parent) = p.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let _ = fs::write(p, &sentinel_body);
+            }
+        }
+        self.append_session_event(
+            "emergency_stop_armed_for_lease",
+            serde_json::json!({
+                "lease_id": lease_id,
+                "vm_pid": expected_vm_pid,
+                "reason": reason,
+                "triggered_by": triggered_by,
+            }),
+        );
+        Ok(Some(state.emergency_stop))
+    }
+
+    /// Atomically verify an existing VM lease before a QA harness adopts it (R3-P0-01):
+    /// requires zero EMERGENCY_STOP, zero untracked Aether VMs, exact `Committed` lease UUID,
+    /// canonical `instance_id`, `mode == expected_policy`, `owner_pid == expected_owner_pid`,
+    /// `vm_pid == expected_vm_pid`, and live OS `AliveExactMatch` on `(pid, filetime, image_path)`.
+    pub fn verify_committed_vm_lease(
+        &self,
+        lease_id: Uuid,
+        instance_id: &str,
+        expected_vm_pid: u32,
+        expected_policy: GraphicsPolicyMode,
+        expected_owner_pid: u32,
+    ) -> Result<AdoptedVmIdentity> {
+        self.verify_committed_vm_lease_inner(
+            lease_id,
+            instance_id,
+            expected_vm_pid,
+            expected_policy,
+            expected_owner_pid,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn verify_committed_vm_lease_inner(
+        &self,
+        lease_id: Uuid,
+        instance_id: &str,
+        expected_vm_pid: u32,
+        expected_policy: GraphicsPolicyMode,
+        expected_owner_pid: u32,
+        #[cfg(test)] synthetic_alive: Option<bool>,
+    ) -> Result<AdoptedVmIdentity> {
+        fs::create_dir_all(&self.root_dir)?;
+        let _lock = ExclusiveFileLock::acquire(&self.lock_path(), LOCK_TIMEOUT)?;
+        let mut state = self.load_state_locked()?;
+        self.reconcile_dead_leases_locked(&mut state);
+        self.check_emergency_stop_locked(&state)?;
+
+        #[cfg(test)]
+        let check_untracked = synthetic_alive.is_none();
+        #[cfg(not(test))]
+        let check_untracked = true;
+        if check_untracked {
+            let (running_aether, _) = detect_running_emulator_vms();
+            let tracked_pids: Vec<u32> =
+                state.vm_leases.values().filter_map(|l| l.vm_pid).collect();
+            if running_aether
+                .iter()
+                .any(|p| !tracked_pids.contains(&p.pid))
+            {
+                return Err(LabError::ReservationConflict(
+                    "untracked Aether VM process detected; refusing existing-VM adoption".into(),
+                ));
+            }
+        }
+
+        let lease = state.vm_leases.get(&lease_id).ok_or_else(|| {
+            LabError::SafetyBlocked(format!(
+                "cannot adopt instance `{instance_id}`: lease {lease_id} is not active"
+            ))
+        })?;
+        if lease.phase != VmLeasePhase::Committed {
+            return Err(LabError::SafetyBlocked(format!(
+                "cannot adopt lease {lease_id}: phase is {:?} (Committed required)",
+                lease.phase
+            )));
+        }
+        if lease.instance_id != instance_id {
+            return Err(LabError::SafetyBlocked(format!(
+                "cannot adopt lease {lease_id}: instance_id `{}` != `{instance_id}`",
+                lease.instance_id
+            )));
+        }
+        if lease.mode != expected_policy {
+            return Err(LabError::SafetyBlocked(format!(
+                "cannot adopt lease {lease_id}: policy `{}` != expected `{}`",
+                lease.mode.as_str(),
+                expected_policy.as_str()
+            )));
+        }
+        if lease.owner_pid != expected_owner_pid {
+            return Err(LabError::SafetyBlocked(format!(
+                "cannot adopt lease {lease_id}: owner PID {} != verified daemon PID {expected_owner_pid}",
+                lease.owner_pid
+            )));
+        }
+        let (Some(pid), Some(ft), Some(ref img)) = (
+            lease.vm_pid,
+            lease.vm_creation_filetime,
+            &lease.vm_image_path,
+        ) else {
+            return Err(LabError::SafetyBlocked(format!(
+                "cannot adopt lease {lease_id}: incomplete VM process identity"
+            )));
+        };
+        if pid != expected_vm_pid {
+            return Err(LabError::SafetyBlocked(format!(
+                "cannot adopt lease {lease_id}: lease VM PID {pid} != daemon runtime PID {expected_vm_pid}"
+            )));
+        }
+        #[cfg(test)]
+        let alive_ok = match synthetic_alive {
+            Some(v) => v,
+            None => matches!(
+                query_process_liveness(pid, ft, img),
+                ProcessLiveness::AliveExactMatch
+            ),
+        };
+        #[cfg(not(test))]
+        let alive_ok = matches!(
+            query_process_liveness(pid, ft, img),
+            ProcessLiveness::AliveExactMatch
+        );
+        if !alive_ok {
+            return Err(LabError::SafetyBlocked(format!(
+                "cannot adopt lease {lease_id}: live OS process identity check failed for PID {pid} ({img})"
+            )));
+        }
+        Ok(AdoptedVmIdentity {
+            lease_id: lease.lease_id,
+            instance_id: lease.instance_id.clone(),
+            mode: lease.mode,
+            owner_pid: lease.owner_pid,
+            vm_pid: pid,
+            vm_creation_filetime: ft,
+            vm_image_path: img.clone(),
+        })
+    }
+
     pub fn clear_emergency_stop(&self, cleared_by: &str) -> Result<Vec<PathBuf>> {
         fs::create_dir_all(&self.root_dir)?;
         let _lock = ExclusiveFileLock::acquire(&self.lock_path(), LOCK_TIMEOUT)?;
@@ -1146,6 +1366,26 @@ impl LabCoordinator {
         ttl_mins: u32,
         owner_pid_override: Option<u32>,
     ) -> Result<(HardwareReservation, Uuid)> {
+        self.reserve_hardware_inner(
+            resource,
+            agent_id,
+            reason,
+            ttl_mins,
+            owner_pid_override,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn reserve_hardware_inner(
+        &self,
+        resource: &str,
+        agent_id: &str,
+        reason: &str,
+        ttl_mins: u32,
+        owner_pid_override: Option<u32>,
+        #[cfg(test)] synthetic_probe: Option<&SyntheticHostProbe>,
+    ) -> Result<(HardwareReservation, Uuid)> {
         let key = resource.trim().to_ascii_lowercase();
         if key.is_empty() {
             return Err(LabError::InvalidState(
@@ -1190,8 +1430,17 @@ impl LabCoordinator {
                 true,
                 false,
                 #[cfg(test)]
-                None,
+                synthetic_probe,
             )?;
+            #[cfg(test)]
+            let (running_aether, running_third_party) = match synthetic_probe {
+                Some(p) => (
+                    p.running_aether_vms.clone(),
+                    p.third_party_emulators.clone(),
+                ),
+                None => detect_running_emulator_vms(),
+            };
+            #[cfg(not(test))]
             let (running_aether, running_third_party) = detect_running_emulator_vms();
             if !running_aether.is_empty() || !running_third_party.is_empty() {
                 return Err(LabError::ReservationConflict(format!(
@@ -1249,12 +1498,28 @@ impl LabCoordinator {
     }
 
     /// Revalidate an existing hardware reservation token plus full host GPU readiness immediately
-    /// before launching each competitor benchmark step (P1-15).
+    /// before launching each competitor benchmark step (P1-15 / R3-P1-07).
     pub fn verify_hardware_reservation_and_hw_ready(
         &self,
         resource: &str,
         reservation_token: Uuid,
         mode: GraphicsPolicyMode,
+    ) -> Result<()> {
+        self.verify_hardware_reservation_and_hw_ready_inner(
+            resource,
+            reservation_token,
+            mode,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn verify_hardware_reservation_and_hw_ready_inner(
+        &self,
+        resource: &str,
+        reservation_token: Uuid,
+        mode: GraphicsPolicyMode,
+        #[cfg(test)] synthetic_probe: Option<&SyntheticHostProbe>,
     ) -> Result<()> {
         let key = resource.trim().to_ascii_lowercase();
         let expected_hash = sha256_bytes_hex(reservation_token.as_bytes());
@@ -1283,6 +1548,18 @@ impl LabCoordinator {
         }
 
         if key == PRIMARY_GPU_RESOURCE {
+            // Restrict primary GPU readiness verification strictly to permitted HW QA modes (R3-P1-07):
+            // callers cannot pass `normal_consumer_gaming` or `safe_software_qa` to bypass QA holds/windows.
+            if !matches!(
+                mode,
+                GraphicsPolicyMode::SingleInstanceHardwareTest
+                    | GraphicsPolicyMode::ApprovedMultiInstanceHardwareTest
+            ) {
+                return Err(LabError::SafetyBlocked(format!(
+                    "primary GPU reservation readiness verification requires a hardware QA policy (`single_instance_hardware_test` or `approved_multi_instance_hardware_test`), got `{}`",
+                    mode.as_str()
+                )));
+            }
             if !state.vm_leases.is_empty() {
                 return Err(LabError::ReservationConflict(format!(
                     "{} AetherDroid VM lease(s) remain active; refusing competitor launch",
@@ -1301,8 +1578,17 @@ impl LabCoordinator {
                 true,
                 false,
                 #[cfg(test)]
-                None,
+                synthetic_probe,
             )?;
+            #[cfg(test)]
+            let (running_aether, running_third_party) = match synthetic_probe {
+                Some(p) => (
+                    p.running_aether_vms.clone(),
+                    p.third_party_emulators.clone(),
+                ),
+                None => detect_running_emulator_vms(),
+            };
+            #[cfg(not(test))]
             let (running_aether, running_third_party) = detect_running_emulator_vms();
             if !running_aether.is_empty() {
                 return Err(LabError::ReservationConflict(format!(
@@ -1385,6 +1671,13 @@ impl LabCoordinator {
 
         let qimg_sha = if req.is_quickboot_save {
             "quickboot_internal".to_string()
+        } else if req.qemu_img_path.is_none()
+            && matches!(
+                req.operation.as_str(),
+                "quickboot_metadata_transition" | "quickboot_reset"
+            )
+        {
+            "metadata_only".to_string()
         } else if skip_qimg_check {
             "0".repeat(64)
         } else {
@@ -1439,12 +1732,15 @@ impl LabCoordinator {
             }
         }
 
-        // Bidirectional exclusion against active VM leases (P1-12):
-        // - Quickboot shutdown saves MUST authenticate against the exact owning VM lease (`owning_vm_lease_id` + `owning_vm_owner_token`)
-        //   and MUST NOT overlap any OTHER VM lease for that instance.
-        // - Non-Quickboot operations with authenticated owning `Pending` VM lease (pre-launch cold-boot QCOW2 flatten)
+        // Bidirectional exclusion against active VM leases & primary GPU reservation (P1-12 / R3-P1-06 / R3-P1-07):
+        // - Quickboot shutdown saves MUST authenticate against an exact `Committed` owning VM lease with
+        //   complete live VM identity, matching `policy_mode`, `quickboot_enabled == true`, matching
+        //   `owner_token` and canonical `instance_id`, and zero OTHER VM leases for that instance.
+        // - Non-Quickboot pre-launch flatten operations with authenticated owning `Pending` VM lease
         //   MUST verify `phase == Pending`, matching token & canonical `instance_id`, and zero OTHER VM leases.
-        // - All other offline snapshot / Quickboot transition operations MUST NOT overlap ANY active VM lease for `instance_id`.
+        // - All other offline snapshot / Quickboot transition operations MUST NOT overlap ANY active VM lease
+        //   for `instance_id` OR any active primary GPU reservation.
+        let mut owning_vm_hw_res_hash: Option<String> = None;
         if req.is_quickboot_save {
             let (own_id, own_tok) = match (req.owning_vm_lease_id, req.owning_vm_owner_token) {
                 (Some(id), Some(tok)) => (id, tok),
@@ -1461,11 +1757,52 @@ impl LabCoordinator {
                     "Quickboot shutdown save owning VM lease {own_id} is not active"
                 ))
             })?;
+            if own_lease.phase != VmLeasePhase::Committed {
+                return Err(LabError::SafetyBlocked(format!(
+                    "Quickboot shutdown save requires Committed owning VM lease (got {:?})",
+                    own_lease.phase
+                )));
+            }
+            if !own_lease.quickboot_enabled {
+                return Err(LabError::SafetyBlocked(format!(
+                    "Quickboot shutdown save denied: owning VM lease {own_id} was not launched with quickboot_enabled"
+                )));
+            }
+            if own_lease.mode != req.policy_mode {
+                return Err(LabError::SafetyBlocked(format!(
+                    "Quickboot shutdown save policy mismatch: lease `{}` != request `{}`",
+                    own_lease.mode.as_str(),
+                    req.policy_mode.as_str()
+                )));
+            }
             if own_lease.owner_token_sha256 != own_hash || own_lease.instance_id != req.instance_id
             {
                 return Err(LabError::SafetyBlocked(format!(
                     "Quickboot shutdown save lease authentication or canonical instance_id mismatch for `{}`",
                     req.instance_id
+                )));
+            }
+            let (Some(vm_pid), Some(vm_ft), Some(ref vm_img)) = (
+                own_lease.vm_pid,
+                own_lease.vm_creation_filetime,
+                &own_lease.vm_image_path,
+            ) else {
+                return Err(LabError::SafetyBlocked(format!(
+                    "Quickboot shutdown save denied: owning Committed lease {own_id} lacks complete VM process identity"
+                )));
+            };
+            #[cfg(test)]
+            let skip_live_check = synthetic_probe.is_some();
+            #[cfg(not(test))]
+            let skip_live_check = false;
+            if !skip_live_check
+                && !matches!(
+                    query_process_liveness(vm_pid, vm_ft, vm_img),
+                    ProcessLiveness::AliveExactMatch
+                )
+            {
+                return Err(LabError::SafetyBlocked(format!(
+                    "Quickboot shutdown save denied: owning VM PID {vm_pid} is not a live exact process match"
                 )));
             }
             if state
@@ -1478,9 +1815,18 @@ impl LabCoordinator {
                     req.instance_id
                 )));
             }
+            owning_vm_hw_res_hash = own_lease.hw_reservation_token_sha256.clone();
         } else if let (Some(own_id), Some(own_tok)) =
             (req.owning_vm_lease_id, req.owning_vm_owner_token)
         {
+            if req.operation != "quickboot_flatten_qcow2"
+                && req.operation != "quickboot_metadata_transition"
+            {
+                return Err(LabError::SafetyBlocked(format!(
+                    "Pending-lease authentication is restricted strictly to pre-launch Quickboot flatten/transition (got `{}`)",
+                    req.operation
+                )));
+            }
             let own_hash = sha256_bytes_hex(own_tok.as_bytes());
             let own_lease = state.vm_leases.get(&own_id).ok_or_else(|| {
                 LabError::SafetyBlocked(format!(
@@ -1506,6 +1852,7 @@ impl LabCoordinator {
                     req.instance_id
                 )));
             }
+            owning_vm_hw_res_hash = own_lease.hw_reservation_token_sha256.clone();
         } else if state
             .vm_leases
             .values()
@@ -1515,6 +1862,20 @@ impl LabCoordinator {
                 "cannot run snapshot/storage operation `{}` while an active VM lease holds instance `{}`",
                 req.operation, req.instance_id
             )));
+        }
+
+        // Reciprocal primary GPU reservation exclusion for snapshot operations (R3-P1-07):
+        // blocks ALL unauthenticated snapshot ops while `primary-rx9070xt` is exclusively reserved.
+        if let Some(res) = state.hardware_reservations.get(PRIMARY_GPU_RESOURCE) {
+            let authorized = owning_vm_hw_res_hash
+                .as_deref()
+                .is_some_and(|h| h == res.reservation_token_sha256);
+            if !authorized {
+                return Err(LabError::ReservationConflict(format!(
+                    "primary GPU `{PRIMARY_GPU_RESOURCE}` is exclusively reserved by `{}` until {}; refusing concurrent snapshot operation `{}`",
+                    res.agent_id, res.expires_utc, req.operation
+                )));
+            }
         }
 
         // Prevent concurrent conflicting snapshot ops on the same instance.
@@ -1618,18 +1979,17 @@ impl LabCoordinator {
             )));
         }
 
-        // Primary GPU reservation requires EXACT cryptographic token authentication — never `agent_id` string matching (P1-15).
-        if candidate_uses_gpu {
-            if let Some(res) = state.hardware_reservations.get(PRIMARY_GPU_RESOURCE) {
-                let authorized = hw_reservation_token.is_some_and(|tok| {
-                    sha256_bytes_hex(tok.as_bytes()) == res.reservation_token_sha256
-                });
-                if !authorized {
-                    return Err(LabError::ReservationConflict(format!(
-                        "primary GPU `{PRIMARY_GPU_RESOURCE}` is exclusively reserved by `{}` until {} (valid reservation token required)",
-                        res.agent_id, res.expires_utc
-                    )));
-                }
+        // Reciprocal primary GPU reservation exclusion across ALL VM modes (hardware AND software, R3-P1-07):
+        // requires EXACT cryptographic token authentication — never `agent_id` string matching (P1-15).
+        if let Some(res) = state.hardware_reservations.get(PRIMARY_GPU_RESOURCE) {
+            let authorized = hw_reservation_token.is_some_and(|tok| {
+                sha256_bytes_hex(tok.as_bytes()) == res.reservation_token_sha256
+            });
+            if !authorized {
+                return Err(LabError::ReservationConflict(format!(
+                    "primary GPU `{PRIMARY_GPU_RESOURCE}` is exclusively reserved by `{}` until {} (valid reservation token required for all concurrent VMs)",
+                    res.agent_id, res.expires_utc
+                )));
             }
         }
 
@@ -2083,6 +2443,10 @@ impl LabCoordinator {
             mode: req.mode,
             uses_host_gpu: plan.uses_host_gpu,
             uses_snapshots: effective_uses_snapshots,
+            quickboot_enabled: req.quickboot_enabled,
+            hw_reservation_token_sha256: req
+                .hw_reservation_token
+                .map(|t| sha256_bytes_hex(t.as_bytes())),
             vcpus: req.vcpus,
             ram_mb: req.ram_mb,
             owner_pid: owner_ident.pid,
@@ -2123,7 +2487,7 @@ impl LabCoordinator {
     }
 
     /// Phase-2 authenticated, immutable VM attachment, full pre-resume gate revalidation, AND
-    /// optional thread resume within ONE `coordinator.lock` critical section (P0-2 / P1-4).
+    /// optional thread resume within ONE `coordinator.lock` critical section (P0-2 / P1-4 / R3-P1-02 / R3-P1-03).
     pub fn commit_attach_and_resume_vm_pid(
         &self,
         lease_id: Uuid,
@@ -2132,19 +2496,57 @@ impl LabCoordinator {
         hw_reservation_token: Option<Uuid>,
         resume_now: bool,
     ) -> Result<VmLease> {
-        if vm_pid == 0 || vm_pid == std::process::id() {
-            return Err(LabError::SafetyBlocked(format!(
-                "refusing to attach invalid/self PID {vm_pid}"
-            )));
-        }
-        let vm_ident = query_exact_process_identity(vm_pid)?;
+        self.commit_attach_and_resume_vm_pid_inner(
+            lease_id,
+            owner_token,
+            vm_pid,
+            hw_reservation_token,
+            resume_now,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn commit_attach_and_resume_vm_pid_inner(
+        &self,
+        lease_id: Uuid,
+        owner_token: Uuid,
+        vm_pid: u32,
+        hw_reservation_token: Option<Uuid>,
+        resume_now: bool,
+        #[cfg(test)] test_hooks: Option<CommitTestHooks>,
+    ) -> Result<VmLease> {
+        #[cfg(test)]
+        let (vm_ident, actual_parent_pid) = if let Some(ref h) = test_hooks {
+            (h.vm_ident.clone(), h.actual_parent_pid)
+        } else {
+            if vm_pid == 0 || vm_pid == std::process::id() {
+                return Err(LabError::SafetyBlocked(format!(
+                    "refusing to attach invalid/self PID {vm_pid}"
+                )));
+            }
+            let ident = query_exact_process_identity(vm_pid)?;
+            let ppid = query_process_parent_pid(vm_pid)?;
+            (ident, ppid)
+        };
+        #[cfg(not(test))]
+        let (vm_ident, actual_parent_pid) = {
+            if vm_pid == 0 || vm_pid == std::process::id() {
+                return Err(LabError::SafetyBlocked(format!(
+                    "refusing to attach invalid/self PID {vm_pid}"
+                )));
+            }
+            let ident = query_exact_process_identity(vm_pid)?;
+            let ppid = query_process_parent_pid(vm_pid)?;
+            (ident, ppid)
+        };
+
         if !is_approved_vm_executable_name(&vm_ident.executable_name) {
             return Err(LabError::SafetyBlocked(format!(
                 "refusing to attach non-VM executable `{}` (PID {vm_pid})",
                 vm_ident.executable_name
             )));
         }
-        let actual_parent_pid = query_process_parent_pid(vm_pid)?;
 
         let token_hash = sha256_bytes_hex(owner_token.as_bytes());
         fs::create_dir_all(&self.root_dir)?;
@@ -2209,14 +2611,16 @@ impl LabCoordinator {
             }
         }
 
-        // Synchronized final revalidation of ALL mutable gates under coordinator lock BEFORE resume (P1-4).
+        // Synchronized final revalidation of ALL mutable gates under coordinator lock BEFORE resume (P1-4 / R3-P1-03).
+        #[cfg(test)]
+        let syn_probe = test_hooks.as_ref().and_then(|h| h.synthetic_probe.as_ref());
         self.validate_policy_gates_locked(
             &mut state,
             lease_snapshot.mode,
             lease_snapshot.uses_host_gpu,
             lease_snapshot.uses_snapshots,
             #[cfg(test)]
-            None,
+            syn_probe,
         )?;
         Self::check_symmetric_lease_compatibility(
             &state,
@@ -2227,14 +2631,40 @@ impl LabCoordinator {
             1,
             Some(lease_id),
         )?;
-        if lease_snapshot.uses_host_gpu && lease_snapshot.mode.is_qa_mode() {
-            let (_, running_third_party) = detect_running_emulator_vms();
-            if !running_third_party.is_empty() {
-                return Err(LabError::ReservationConflict(format!(
-                    "third-party emulator(s) started before commit ({} active); refusing resume",
-                    running_third_party.len()
-                )));
-            }
+
+        // Re-check BOTH untracked live Aether VMs (excluding ONLY this exact suspended candidate &
+        // already-tracked leases) AND third-party emulators under the commit lock (R3-P1-03).
+        #[cfg(test)]
+        let (running_aether, running_third_party) = match syn_probe {
+            Some(p) => (
+                p.running_aether_vms.clone(),
+                p.third_party_emulators.clone(),
+            ),
+            None => detect_running_emulator_vms(),
+        };
+        #[cfg(not(test))]
+        let (running_aether, running_third_party) = detect_running_emulator_vms();
+
+        let tracked_pids: Vec<u32> = state.vm_leases.values().filter_map(|l| l.vm_pid).collect();
+        let untracked_aether: Vec<String> = running_aether
+            .iter()
+            .filter(|p| p.pid != vm_ident.pid && !tracked_pids.contains(&p.pid))
+            .map(|p| format!("{}(PID {})", p.name, p.pid))
+            .collect();
+        if !untracked_aether.is_empty() {
+            return Err(LabError::ReservationConflict(format!(
+                "untracked live emulator VM process(es) appeared before commit ({}); refusing resume",
+                untracked_aether.join(", ")
+            )));
+        }
+        if lease_snapshot.uses_host_gpu
+            && lease_snapshot.mode.is_qa_mode()
+            && !running_third_party.is_empty()
+        {
+            return Err(LabError::ReservationConflict(format!(
+                "third-party emulator(s) started before commit ({} active); refusing resume",
+                running_third_party.len()
+            )));
         }
 
         let lease = state.vm_leases.get_mut(&lease_id).unwrap();
@@ -2247,13 +2677,26 @@ impl LabCoordinator {
         self.save_state_locked(&mut state)?;
 
         if resume_now {
-            if let Err(e) = resume_suspended_process(vm_pid) {
+            #[cfg(test)]
+            let resume_res = match test_hooks.as_ref().and_then(|h| h.resume_result.as_ref()) {
+                Some(Ok(())) => Ok(()),
+                Some(Err(msg)) => Err(LabError::InvalidState(msg.clone())),
+                None => resume_suspended_process(vm_pid),
+            };
+            #[cfg(not(test))]
+            let resume_res = resume_suspended_process(vm_pid);
+
+            if let Err(e) = resume_res {
                 if let Some(l) = state.vm_leases.get_mut(&lease_id) {
                     l.phase = VmLeasePhase::CleanupRequired;
-                    let _ = self.save_state_locked(&mut state);
+                }
+                if let Err(persist_err) = self.save_state_locked(&mut state) {
+                    return Err(LabError::SafetyBlocked(format!(
+                        "failed resuming suspended VM PID {vm_pid} ({e}) AND failed persisting CleanupRequired state ({persist_err})"
+                    )));
                 }
                 return Err(LabError::SafetyBlocked(format!(
-                    "failed resuming suspended VM PID {vm_pid} under coordinator lock: {e}"
+                    "failed resuming suspended VM PID {vm_pid} under coordinator lock (marked CleanupRequired): {e}"
                 )));
             }
         }
@@ -2399,6 +2842,42 @@ impl LabCoordinator {
     }
 }
 
+/// Validate that an existing intermediate directory is NOT a symlink or Windows reparse point (R3-P1-01).
+fn ensure_not_reparse_if_exists(dir: &Path) -> Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            #[cfg(windows)]
+            let is_reparse = {
+                use std::os::windows::fs::MetadataExt;
+                (meta.file_attributes() & 0x0400) != 0
+            };
+            #[cfg(not(windows))]
+            let is_reparse = false;
+            if !meta.is_dir() || meta.file_type().is_symlink() || is_reparse {
+                return Err(LabError::LockFailed(format!(
+                    "sentinel directory {} is a symlink/reparse point or non-directory (failing closed)",
+                    dir.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(LabError::LockFailed(format!(
+            "cannot inspect sentinel directory {} (failing closed): {e}",
+            dir.display()
+        ))),
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone)]
+struct CommitTestHooks {
+    vm_ident: crate::win_probe::WinProcessIdentity,
+    actual_parent_pid: u32,
+    synthetic_probe: Option<SyntheticHostProbe>,
+    resume_result: Option<std::result::Result<(), String>>,
+}
+
 /// Atomic JSON persistence via temp file + Win32 `ReplaceFileW` (never silently masks replacement errors, P2-19).
 fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     if let Some(parent) = path.parent() {
@@ -2468,6 +2947,7 @@ fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::win_probe::WinProcessIdentity;
     use tempfile::TempDir;
 
     fn make_fake_runtime(dir: &Path) {
@@ -2578,6 +3058,78 @@ mod tests {
             assert!(matches!(err2, LabError::ReservationConflict(_)));
             g2.release().unwrap();
         }
+
+        // Verify ALL permitted pairs in the 4x4 matrix explicitly (R3-P2-02):
+        // - ApprovedMultiInstanceHardwareTest + ApprovedMultiInstanceHardwareTest (under max_vms=4)
+        let m1 = coord
+            .preflight_and_acquire_vm(&base_req(
+                &rt,
+                GraphicsPolicyMode::ApprovedMultiInstanceHardwareTest,
+                hw_probe.clone(),
+            ))
+            .unwrap();
+        let mut req_m2 = base_req(
+            &rt,
+            GraphicsPolicyMode::ApprovedMultiInstanceHardwareTest,
+            hw_probe.clone(),
+        );
+        req_m2.instance_id = "inst-2".into();
+        let m2 = coord.preflight_and_acquire_vm(&req_m2).unwrap();
+        m2.release().unwrap();
+        m1.release().unwrap();
+
+        // - NormalConsumerGaming + NormalConsumerGaming enforces `max_concurrent_hw_vms_default` (default 1 -> blocks 2nd; cap=2 -> permits 2nd)
+        let c1 = coord
+            .preflight_and_acquire_vm(&base_req(
+                &rt,
+                GraphicsPolicyMode::NormalConsumerGaming,
+                hw_probe.clone(),
+            ))
+            .unwrap();
+        let mut req_c2 = base_req(
+            &rt,
+            GraphicsPolicyMode::NormalConsumerGaming,
+            hw_probe.clone(),
+        );
+        req_c2.instance_id = "inst-2".into();
+        assert!(matches!(
+            coord.preflight_and_acquire_vm(&req_c2).err().unwrap(),
+            LabError::ReservationConflict(_)
+        ));
+        c1.release().unwrap();
+
+        // Raise caps to 2 in isolated test state and confirm BOTH NormalConsumerGaming+NormalConsumerGaming
+        // AND SafeSoftwareQa+SafeSoftwareQa are permitted when capacity allows!
+        {
+            let _lock = ExclusiveFileLock::acquire(&coord.lock_path(), LOCK_TIMEOUT).unwrap();
+            let mut st = coord.load_state_locked().unwrap();
+            st.max_concurrent_hw_vms_default = 2;
+            st.max_concurrent_software_vms = 2;
+            coord.save_state_locked(&mut st).unwrap();
+        }
+        let c1_ok = coord
+            .preflight_and_acquire_vm(&base_req(
+                &rt,
+                GraphicsPolicyMode::NormalConsumerGaming,
+                hw_probe.clone(),
+            ))
+            .unwrap();
+        let c2_ok = coord.preflight_and_acquire_vm(&req_c2).unwrap();
+        c2_ok.release().unwrap();
+        c1_ok.release().unwrap();
+
+        let sw1 = coord
+            .preflight_and_acquire_vm(&base_req(
+                &rt,
+                GraphicsPolicyMode::SafeSoftwareQa,
+                hw_probe.clone(),
+            ))
+            .unwrap();
+        let mut req_sw2 = base_req(&rt, GraphicsPolicyMode::SafeSoftwareQa, hw_probe);
+        req_sw2.instance_id = "inst-2".into();
+        let sw2 = coord.preflight_and_acquire_vm(&req_sw2).unwrap();
+        sw2.release().unwrap();
+        sw1.release().unwrap();
     }
 
     #[test]
@@ -2700,8 +3252,25 @@ mod tests {
     #[test]
     fn hardware_reservation_tokens_prevent_clobbering_and_authenticate_gpu_reuse() {
         let tmp = TempDir::new().unwrap();
+        let rt = tmp.path().join("rt");
+        make_fake_runtime(&rt);
         let coord = LabCoordinator::open_isolated(tmp.path().join("coord"));
+        let hw_probe = SyntheticHostProbe {
+            hw_vulkan_env_approved: true,
+            ..Default::default()
+        };
+        coord
+            .grant_hw_approval_window(
+                GraphicsPolicyMode::SingleInstanceHardwareTest,
+                1,
+                30,
+                "user",
+                "primary gpu reservation matrix",
+                true,
+            )
+            .unwrap();
 
+        // Non-GPU named resource reservation & token ownership
         let (_rec, tok1) = coord
             .reserve_hardware("s22-ultra", "agent-1", "script A", 15, None)
             .unwrap();
@@ -2709,17 +3278,124 @@ mod tests {
             .reserve_hardware("s22-ultra", "agent-1", "script B", 15, None)
             .unwrap_err();
         assert!(matches!(err, LabError::ReservationConflict(_)));
-
         let bad = coord
             .release_hardware("s22-ultra", Uuid::new_v4())
             .unwrap_err();
         assert!(matches!(bad, LabError::ReservationConflict(_)));
-
         assert!(coord.release_hardware("s22-ultra", tok1).unwrap());
+
+        // Primary GPU reservation (`primary-rx9070xt`): reciprocal exclusion + token auth (R3-P1-07 / R3-P2-02)
+        let (_gpu_rec, gpu_tok) = coord
+            .reserve_hardware_inner(
+                PRIMARY_GPU_RESOURCE,
+                "agent-1",
+                "competitor bench",
+                15,
+                None,
+                Some(&hw_probe),
+            )
+            .unwrap();
+
+        // 1. Readiness verification MUST reject NormalConsumerGaming & SafeSoftwareQa (R3-P1-07)
+        assert!(matches!(
+            coord.verify_hardware_reservation_and_hw_ready_inner(
+                PRIMARY_GPU_RESOURCE,
+                gpu_tok,
+                GraphicsPolicyMode::NormalConsumerGaming,
+                Some(&hw_probe),
+            ),
+            Err(LabError::SafetyBlocked(_))
+        ));
+        assert!(matches!(
+            coord.verify_hardware_reservation_and_hw_ready_inner(
+                PRIMARY_GPU_RESOURCE,
+                gpu_tok,
+                GraphicsPolicyMode::SafeSoftwareQa,
+                Some(&hw_probe),
+            ),
+            Err(LabError::SafetyBlocked(_))
+        ));
+        // Valid HW QA mode passes
+        assert!(coord
+            .verify_hardware_reservation_and_hw_ready_inner(
+                PRIMARY_GPU_RESOURCE,
+                gpu_tok,
+                GraphicsPolicyMode::SingleInstanceHardwareTest,
+                Some(&hw_probe),
+            )
+            .is_ok());
+
+        // 2. Unauthenticated HW VM, wrong-token HW VM, unauthenticated SW VM, and unauthenticated snapshot ALL blocked!
+        assert!(matches!(
+            coord
+                .preflight_and_acquire_vm(&base_req(
+                    &rt,
+                    GraphicsPolicyMode::SingleInstanceHardwareTest,
+                    hw_probe.clone()
+                ))
+                .err()
+                .unwrap(),
+            LabError::ReservationConflict(_)
+        ));
+        let mut wrong_tok_req = base_req(
+            &rt,
+            GraphicsPolicyMode::SingleInstanceHardwareTest,
+            hw_probe.clone(),
+        );
+        wrong_tok_req.hw_reservation_token = Some(Uuid::new_v4());
+        assert!(matches!(
+            coord
+                .preflight_and_acquire_vm(&wrong_tok_req)
+                .err()
+                .unwrap(),
+            LabError::ReservationConflict(_)
+        ));
+        assert!(matches!(
+            coord
+                .preflight_and_acquire_vm(&base_req(
+                    &rt,
+                    GraphicsPolicyMode::SafeSoftwareQa,
+                    hw_probe.clone()
+                ))
+                .err()
+                .unwrap(),
+            LabError::ReservationConflict(_)
+        ));
+        let unauth_snap = SnapshotPreflightRequest {
+            agent_id: "agent-2".into(),
+            instance_id: "inst-1".into(),
+            policy_mode: GraphicsPolicyMode::SafeSoftwareQa,
+            operation: "create".into(),
+            qemu_img_path: None,
+            is_quickboot_save: false,
+            owning_vm_lease_id: None,
+            owning_vm_owner_token: None,
+        };
+        assert!(matches!(
+            coord
+                .acquire_snapshot_lease_inner(&unauth_snap, Some(&hw_probe))
+                .err()
+                .unwrap(),
+            LabError::ReservationConflict(_)
+        ));
+
+        // 3. Exact matching `hw_reservation_token` authorizes primary GPU VM reuse!
+        let mut auth_req = base_req(
+            &rt,
+            GraphicsPolicyMode::SingleInstanceHardwareTest,
+            hw_probe.clone(),
+        );
+        auth_req.hw_reservation_token = Some(gpu_tok);
+        let gpu_vm = coord.preflight_and_acquire_vm(&auth_req).unwrap();
+        gpu_vm.release().unwrap();
+
+        assert!(coord
+            .release_hardware(PRIMARY_GPU_RESOURCE, gpu_tok)
+            .unwrap());
     }
 
     #[test]
-    fn bidirectional_vm_and_snapshot_exclusion_enforces_authenticated_quickboot_only() {
+    fn bidirectional_vm_and_snapshot_exclusion_enforces_committed_quickboot_only() {
         let tmp = TempDir::new().unwrap();
         let rt = tmp.path().join("rt");
         make_fake_runtime(&rt);
@@ -2736,14 +3412,12 @@ mod tests {
             .unwrap();
         let probe = SyntheticHostProbe::default();
 
-        // 1. Active VM blocks non-Quickboot snapshot on same instance AND unauthenticated Quickboot save
-        let vm = coord
-            .preflight_and_acquire_vm(&base_req(
-                &rt,
-                GraphicsPolicyMode::SafeSoftwareQa,
-                probe.clone(),
-            ))
-            .unwrap();
+        // 1. Acquire Pending VM with quickboot_enabled=true
+        let mut req = base_req(&rt, GraphicsPolicyMode::SafeSoftwareQa, probe.clone());
+        req.quickboot_enabled = true;
+        req.uses_snapshots = true;
+        let vm = coord.preflight_and_acquire_vm(&req).unwrap();
+
         let disk_snap = SnapshotPreflightRequest {
             agent_id: "agent-1".into(),
             instance_id: "inst-1".into(),
@@ -2754,6 +3428,7 @@ mod tests {
             owning_vm_lease_id: None,
             owning_vm_owner_token: None,
         };
+        // Non-Quickboot disk snapshot blocked by active VM
         assert!(matches!(
             coord
                 .acquire_snapshot_lease_inner(&disk_snap, Some(&probe))
@@ -2761,8 +3436,25 @@ mod tests {
                 .unwrap(),
             LabError::ReservationConflict(_)
         ));
-
-        // Authenticated Quickboot shutdown save for owning VM succeeds!
+        // Unauthenticated Quickboot shutdown save (missing token) blocked
+        let unauth_qb = SnapshotPreflightRequest {
+            agent_id: "agent-1".into(),
+            instance_id: "inst-1".into(),
+            policy_mode: GraphicsPolicyMode::SafeSoftwareQa,
+            operation: "quickboot_shutdown_save".into(),
+            qemu_img_path: None,
+            is_quickboot_save: true,
+            owning_vm_lease_id: None,
+            owning_vm_owner_token: None,
+        };
+        assert!(matches!(
+            coord
+                .acquire_snapshot_lease_inner(&unauth_qb, Some(&probe))
+                .err()
+                .unwrap(),
+            LabError::SafetyBlocked(_)
+        ));
+        // Quickboot shutdown save against a PENDING lease MUST BE REJECTED (R3-P1-06)!
         let qb_snap = SnapshotPreflightRequest {
             agent_id: "agent-1".into(),
             instance_id: "inst-1".into(),
@@ -2773,11 +3465,168 @@ mod tests {
             owning_vm_lease_id: Some(vm.lease.lease_id),
             owning_vm_owner_token: Some(vm.owner_token),
         };
+        assert!(matches!(
+            coord
+                .acquire_snapshot_lease_inner(&qb_snap, Some(&probe))
+                .err()
+                .unwrap(),
+            LabError::SafetyBlocked(_)
+        ));
+        // Pre-launch flatten IS permitted on Pending lease with matching token!
+        let flatten_snap = SnapshotPreflightRequest {
+            agent_id: "agent-1".into(),
+            instance_id: "inst-1".into(),
+            policy_mode: GraphicsPolicyMode::SafeSoftwareQa,
+            operation: "quickboot_flatten_qcow2".into(),
+            qemu_img_path: None,
+            is_quickboot_save: false,
+            owning_vm_lease_id: Some(vm.lease.lease_id),
+            owning_vm_owner_token: Some(vm.owner_token),
+        };
+        let fl_guard = coord
+            .acquire_snapshot_lease_inner(&flatten_snap, Some(&probe))
+            .unwrap();
+        fl_guard.release().unwrap();
+
+        // Commit the VM lease via synthetic hooks -> NOW Committed Quickboot shutdown save succeeds!
+        let vm_pid = 42424u32;
+        let vm_ft = vm.lease.owner_creation_filetime.saturating_add(10);
+        let committed = coord
+            .commit_attach_and_resume_vm_pid_inner(
+                vm.lease.lease_id,
+                vm.owner_token,
+                vm_pid,
+                None,
+                true,
+                Some(CommitTestHooks {
+                    vm_ident: WinProcessIdentity {
+                        pid: vm_pid,
+                        creation_filetime: vm_ft,
+                        image_path: r"C:\test\aether-vm-x86_64.exe".into(),
+                        executable_name: "aether-vm-x86_64.exe".into(),
+                    },
+                    actual_parent_pid: vm.lease.owner_pid,
+                    synthetic_probe: Some(probe.clone()),
+                    resume_result: Some(Ok(())),
+                }),
+            )
+            .unwrap();
+        assert_eq!(committed.phase, VmLeasePhase::Committed);
+
+        // Wrong token / wrong instance / wrong policy MUST fail
+        let mut bad_tok = qb_snap.clone();
+        bad_tok.owning_vm_owner_token = Some(Uuid::new_v4());
+        assert!(matches!(
+            coord
+                .acquire_snapshot_lease_inner(&bad_tok, Some(&probe))
+                .err()
+                .unwrap(),
+            LabError::SafetyBlocked(_)
+        ));
+        let mut bad_inst = qb_snap.clone();
+        bad_inst.instance_id = "other-inst".into();
+        assert!(matches!(
+            coord
+                .acquire_snapshot_lease_inner(&bad_inst, Some(&probe))
+                .err()
+                .unwrap(),
+            LabError::SafetyBlocked(_)
+        ));
+        let mut bad_pol = qb_snap.clone();
+        bad_pol.policy_mode = GraphicsPolicyMode::SingleInstanceHardwareTest;
+        assert!(matches!(
+            coord
+                .acquire_snapshot_lease_inner(&bad_pol, Some(&probe))
+                .err()
+                .unwrap(),
+            LabError::SafetyBlocked(_)
+        ));
+        // Pre-launch flatten is REJECTED once Committed!
+        assert!(matches!(
+            coord
+                .acquire_snapshot_lease_inner(&flatten_snap, Some(&probe))
+                .err()
+                .unwrap(),
+            LabError::SafetyBlocked(_)
+        ));
+
+        // Exact matching Committed lease succeeds!
         let qb_guard = coord
             .acquire_snapshot_lease_inner(&qb_snap, Some(&probe))
             .unwrap();
         qb_guard.release().unwrap();
+
+        // Also verify adoption check + atomic conditional emergency stop on Committed lease (R3-P0-01 / R3-P2-01)
+        let adopted = coord
+            .verify_committed_vm_lease_inner(
+                vm.lease.lease_id,
+                "inst-1",
+                vm_pid,
+                GraphicsPolicyMode::SafeSoftwareQa,
+                vm.lease.owner_pid,
+                Some(true),
+            )
+            .unwrap();
+        assert_eq!(adopted.vm_pid, vm_pid);
+        // Dead / mismatched PID adoption MUST fail
+        assert!(coord
+            .verify_committed_vm_lease_inner(
+                vm.lease.lease_id,
+                "inst-1",
+                vm_pid,
+                GraphicsPolicyMode::SafeSoftwareQa,
+                vm.lease.owner_pid,
+                Some(false),
+            )
+            .is_err());
+        assert!(coord
+            .verify_committed_vm_lease_inner(
+                vm.lease.lease_id,
+                "inst-1",
+                99999,
+                GraphicsPolicyMode::SafeSoftwareQa,
+                vm.lease.owner_pid,
+                Some(true),
+            )
+            .is_err());
+
+        // Atomic conditional EStop with wrong PID is a no-op; with exact Committed PID arms EStop
+        assert!(coord
+            .trigger_emergency_stop_if_committed_lease(
+                vm.lease.lease_id,
+                99999,
+                vm_ft,
+                "stale",
+                "test"
+            )
+            .unwrap()
+            .is_none());
+        assert!(coord
+            .trigger_emergency_stop_if_committed_lease(
+                vm.lease.lease_id,
+                vm_pid,
+                vm_ft,
+                "real violation",
+                "test"
+            )
+            .unwrap()
+            .is_some());
+        coord.clear_emergency_stop("test").unwrap();
+
+        // Clean up committed synthetic lease (non-existent PID 42424 is ConfirmedDead)
         vm.release().unwrap();
+
+        // Stale watchdog after lease release is a no-op (R3-P2-01)!
+        assert!(coord
+            .trigger_emergency_stop_if_committed_lease(
+                committed.lease_id,
+                vm_pid,
+                vm_ft,
+                "post-release stale",
+                "test"
+            )
+            .unwrap()
+            .is_none());
 
         // 2. Active disk snapshot blocks incoming VM launch on same instance!
         let snap_guard = coord
@@ -2791,6 +3640,101 @@ mod tests {
             LabError::ReservationConflict(_)
         ));
         snap_guard.release().unwrap();
+    }
+
+    #[test]
+    fn commit_rejects_untracked_aether_vm_and_marks_cleanup_on_resume_failure() {
+        let tmp = TempDir::new().unwrap();
+        let rt = tmp.path().join("rt");
+        make_fake_runtime(&rt);
+        let coord = LabCoordinator::open_isolated(tmp.path().join("coord"));
+        let probe = SyntheticHostProbe::default();
+
+        // 1. Untracked Aether VM appearing between Pending & Commit MUST block resume (R3-P1-03)
+        let vm1 = coord
+            .preflight_and_acquire_vm(&base_req(
+                &rt,
+                GraphicsPolicyMode::SafeSoftwareQa,
+                probe.clone(),
+            ))
+            .unwrap();
+        let mut rogue_probe = probe.clone();
+        rogue_probe.running_aether_vms.push(ObservedProcess {
+            pid: 77777,
+            name: "aether-vm-x86_64.exe".into(),
+            memory_mb: 512,
+            start_time_unix: 1,
+        });
+        let err = coord
+            .commit_attach_and_resume_vm_pid_inner(
+                vm1.lease.lease_id,
+                vm1.owner_token,
+                41001,
+                None,
+                true,
+                Some(CommitTestHooks {
+                    vm_ident: WinProcessIdentity {
+                        pid: 41001,
+                        creation_filetime: vm1.lease.owner_creation_filetime.saturating_add(5),
+                        image_path: r"C:\test\aether-vm-x86_64.exe".into(),
+                        executable_name: "aether-vm-x86_64.exe".into(),
+                    },
+                    actual_parent_pid: vm1.lease.owner_pid,
+                    synthetic_probe: Some(rogue_probe),
+                    resume_result: Some(Ok(())),
+                }),
+            )
+            .unwrap_err();
+        assert!(matches!(err, LabError::ReservationConflict(_)));
+        vm1.release().unwrap();
+
+        // 2. Simulated ResumeThread failure MUST return Err AND persist CleanupRequired (R3-P1-02)
+        let vm2 = coord
+            .preflight_and_acquire_vm(&base_req(
+                &rt,
+                GraphicsPolicyMode::SafeSoftwareQa,
+                probe.clone(),
+            ))
+            .unwrap();
+        let err2 = coord
+            .commit_attach_and_resume_vm_pid_inner(
+                vm2.lease.lease_id,
+                vm2.owner_token,
+                41002,
+                None,
+                true,
+                Some(CommitTestHooks {
+                    vm_ident: WinProcessIdentity {
+                        pid: 41002,
+                        creation_filetime: vm2.lease.owner_creation_filetime.saturating_add(5),
+                        image_path: r"C:\test\aether-vm-x86_64.exe".into(),
+                        executable_name: "aether-vm-x86_64.exe".into(),
+                    },
+                    actual_parent_pid: vm2.lease.owner_pid,
+                    synthetic_probe: Some(probe),
+                    resume_result: Some(Err("simulated ResumeThread DWORD(-1)".into())),
+                }),
+            )
+            .unwrap_err();
+        assert!(matches!(err2, LabError::SafetyBlocked(_)));
+        let st = coord.status().unwrap();
+        assert_eq!(
+            st.state.vm_leases.get(&vm2.lease.lease_id).unwrap().phase,
+            VmLeasePhase::CleanupRequired
+        );
+        vm2.release().unwrap();
+    }
+
+    #[test]
+    fn local_appdata_sentinel_resolution_failure_fails_closed() {
+        let tmp = TempDir::new().unwrap();
+        let mut coord = LabCoordinator::open_isolated(tmp.path().join("coord"));
+        coord.check_global_sentinels = true;
+        coord.fail_local_appdata_probe = true;
+        assert!(matches!(
+            coord.check_emergency_stop_and_whpx_gate(),
+            Err(LabError::LockFailed(_))
+        ));
     }
 
     #[test]
@@ -2847,6 +3791,8 @@ mod tests {
                 mode: GraphicsPolicyMode::SafeSoftwareQa,
                 uses_host_gpu: false,
                 uses_snapshots: false,
+                quickboot_enabled: false,
+                hw_reservation_token_sha256: None,
                 vcpus: 2,
                 ram_mb: 2048,
                 owner_pid: 1234,

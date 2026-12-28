@@ -6,21 +6,69 @@ param(
 
 $ErrorActionPreference = "Stop"
 Import-Module (Join-Path $PSScriptRoot "AetherLabCoordinator.psm1") -Force
-# Launches hardware-accelerated competitor/AetherDroid comparisons: requires explicit single-instance HW approval window
-# AND holds an exclusive machine-wide `primary-rx9070xt` hardware reservation for the full duration (P1-15 / P2-23).
-$gpuRes = Enter-AetherLabHwReservation -Resource "primary-rx9070xt" -AgentId "agent-1" -Reason "Competitor GPU benchmark" -TtlMins 30
-$gpuToken = [string]$gpuRes.reservation_token
-$null = Assert-AetherLabQaPreflight -AgentId "agent-1" -PolicyMode $PolicyMode -MaxVms 1 -RamMbPerVm 3072 -HwReservationToken $gpuToken
-$ownedMumuPids = @()
+
+# Initialize all cleanup state BEFORE acquiring the exclusive GPU reservation (R3-P2-03).
+$gpuToken = ""
+$ownedMumuIdent = @()
 $mumuMgr = "C:\Program Files\Netease\MuMuPlayer\nx_main\MuMuManager.exe"
 $mumuPort = 16384
-$ownedLdPids = @()
+$ownedLdIdent = @()
 $ldCon = "C:\LDPlayer\LDPlayer14\ldconsole.exe"
-$ErrorActionPreference = "Continue"
 $adb = "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\runtime\platform-tools\adb.exe"
+$aetherId = "4e92409e-366c-4ac3-b20d-379a01412f95"
+
+function Get-ExactProcessIdentity([int]$PidVal) {
+    if ($PidVal -le 0) { return $null }
+    $p = Get-CimInstance Win32_Process -Filter "ProcessId=$PidVal" -ErrorAction SilentlyContinue
+    if ($null -eq $p -or -not $p.CreationDate -or -not $p.ExecutablePath) { return $null }
+    return [pscustomobject]@{
+        Pid            = [int]$p.ProcessId
+        CreationDate   = $p.CreationDate.ToUniversalTime().ToString("o")
+        ExecutablePath = [string]$p.ExecutablePath
+    }
+}
+
+function Test-OwnedIdentitiesStillLive([object[]]$Idents) {
+    if ($null -eq $Idents -or $Idents.Count -eq 0) { return $false }
+    $matched = 0
+    foreach ($id in $Idents) {
+        $live = Get-ExactProcessIdentity -PidVal ([int]$id.Pid)
+        if ($null -ne $live -and $live.CreationDate -eq $id.CreationDate -and $live.ExecutablePath.Equals($id.ExecutablePath, [StringComparison]::OrdinalIgnoreCase)) {
+            $matched++
+        }
+    }
+    return ($matched -eq $Idents.Count)
+}
+
+function Wait-OwnedIdentitiesExit([object[]]$Idents, [int]$TimeoutSec = 15) {
+    if ($null -eq $Idents -or $Idents.Count -eq 0) { return $true }
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    while ((Get-Date) -lt $deadline) {
+        $anyAlive = $false
+        foreach ($id in $Idents) {
+            $live = Get-ExactProcessIdentity -PidVal ([int]$id.Pid)
+            if ($null -ne $live -and $live.CreationDate -eq $id.CreationDate -and $live.ExecutablePath.Equals($id.ExecutablePath, [StringComparison]::OrdinalIgnoreCase)) {
+                $anyAlive = $true
+                break
+            }
+        }
+        if (-not $anyAlive) { return $true }
+        Start-Sleep -Milliseconds 400
+    }
+    return $false
+}
+
+# Launches hardware-accelerated competitor/AetherDroid comparisons: requires explicit single-instance HW approval window
+# AND holds an exclusive machine-wide `primary-rx9070xt` hardware reservation for the full duration (P1-15 / R3-P2-03).
+# Begin try/finally IMMEDIATELY after reservation acquisition so preflight failures NEVER leak the reservation!
+$gpuRes = Enter-AetherLabHwReservation -Resource "primary-rx9070xt" -AgentId "agent-1" -Reason "Competitor GPU benchmark" -TtlMins 30
+$gpuToken = [string]$gpuRes.reservation_token
+
+try {
+$null = Assert-AetherLabQaPreflight -AgentId "agent-1" -PolicyMode $PolicyMode -MaxVms 1 -RamMbPerVm 3072 -HwReservationToken $gpuToken
+$ErrorActionPreference = "Continue"
 $tok = (Get-Content "$env:LOCALAPPDATA\aetherdroid\AetherDroid\data\api.token" -Raw).Trim()
 $hdr = @{ Authorization = "Bearer $tok" }
-$aetherId = "4e92409e-366c-4ac3-b20d-379a01412f95"
 
 function Measure-DirMb([string[]]$Paths) {
     $sum = 0L
@@ -98,7 +146,6 @@ $report = [ordered]@{
     ldplayer14 = [ordered]@{}
 }
 
-try {
 Write-Host "=== Complete Disk Footprints (MB) ==="
 $report.disk_footprint_mb | ConvertTo-Json | Out-Host
 
@@ -201,14 +248,36 @@ if (Test-Path $mumuMgr) {
     if ($mumuObj.is_process_started -ne $false) {
         throw "[AetherLab FAIL-CLOSED] MuMuPlayer index 0 is not positively confirmed stopped (is_process_started=$($mumuObj.is_process_started)); refusing to touch user instance."
     }
-    $preMumuPids = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "MuMu*" -or $_.Name -like "Nemu*" } | Select-Object -ExpandProperty Id)
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     & $mumuMgr control -v 0 launch 2>&1 | Out-Null
     if ($LASTEXITCODE -ne 0) {
         throw "[AetherLab FAIL-CLOSED] MuMuManager launch failed (exit=$LASTEXITCODE)."
     }
-    Start-Sleep -Seconds 2
-    $ownedMumuPids = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { ($_.Name -like "MuMu*" -or $_.Name -like "Nemu*") -and ($preMumuPids -notcontains $_.Id) } | Select-Object -ExpandProperty Id)
+    # Bind ownership strictly to instance-0 manager-reported PIDs with exact (Pid, CreationDate, ExecutablePath) (R3-P1-09)
+    $ownedMumuIdent = @()
+    for ($k = 0; $k -lt 15; $k++) {
+        Start-Sleep -Milliseconds 500
+        $postInfoRaw = (& $mumuMgr info -v 0 2>&1 | Out-String).Trim()
+        if ($LASTEXITCODE -eq 0) {
+            try {
+                $postObj = $postInfoRaw | ConvertFrom-Json -ErrorAction Stop
+                $candPids = @()
+                foreach ($prop in @("pid", "headless_pid", "main_pid")) {
+                    if ($postObj.PSObject.Properties[$prop] -and [int]$postObj.$prop -gt 0) {
+                        $candPids += [int]$postObj.$prop
+                    }
+                }
+                $candPids = @($candPids | Select-Object -Unique)
+                if ($candPids.Count -gt 0) {
+                    $idents = @($candPids | ForEach-Object { Get-ExactProcessIdentity -PidVal $_ } | Where-Object { $null -ne $_ })
+                    if ($idents.Count -gt 0) {
+                        $ownedMumuIdent = $idents
+                        break
+                    }
+                }
+            } catch {}
+        }
+    }
     if ($mumuObj.adb_port) { $mumuPort = [int]$mumuObj.adb_port }
     $mumuBooted = $false
     for ($i = 0; $i -lt 90; $i++) {
@@ -232,13 +301,18 @@ if (Test-Path $mumuMgr) {
         idle_metrics = $mumuSample
         guest_meminfo = $mumuMem
     }
-    if ($ownedMumuPids.Count -gt 0 -and @(Get-Process -Id $ownedMumuPids -ErrorAction SilentlyContinue).Count -gt 0) {
+    if (Test-OwnedIdentitiesStillLive $ownedMumuIdent) {
         & $mumuMgr control -v 0 shutdown 2>&1 | Out-Null
-        $ownedMumuPids = @()
-        Start-Sleep -Seconds 3
+        if ($LASTEXITCODE -ne 0) {
+            throw "[AetherLab FAIL-CLOSED] MuMuManager shutdown failed (exit=$LASTEXITCODE)."
+        }
+        if (-not (Wait-OwnedIdentitiesExit $ownedMumuIdent 15)) {
+            throw "[AetherLab FAIL-CLOSED] Owned MuMuPlayer index 0 processes did not exit within 15s after shutdown."
+        }
+        $ownedMumuIdent = @()
         & $adb disconnect "127.0.0.1:$mumuPort" 2>&1 | Out-Null
     } else {
-        Write-Warning "[AetherLab] Skipping MuMuPlayer shutdown because owned launch PIDs could not be positively matched."
+        Write-Warning "[AetherLab] Skipping MuMuPlayer shutdown because exact owned instance-0 process identity could not be confirmed."
     }
 } else {
     $report.mumuplayer = [ordered]@{ installed = $false }
@@ -258,7 +332,6 @@ if (Test-Path $ldCon) {
     if ($LASTEXITCODE -ne 0 -or $ldPreRunning -ne "stop" -or (-not ($ldRow0Pre -match '^0,[^,]*,\d+,\d+,0,'))) {
         throw "[AetherLab FAIL-CLOSED] LDPlayer index 0 is not positively confirmed stopped (isrunning='$ldPreRunning', row='$ldRow0Pre'); refusing to touch user instance."
     }
-    $preLdPids = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "dnplayer*" -or $_.Name -like "Ld9Box*" -or $_.Name -like "LdVBox*" } | Select-Object -ExpandProperty Id)
     # Snapshot pre-existing ADB serials BEFORE launch (requiring exit code 0) so LDPlayer cannot claim an unrelated guest (R3-P2-03).
     $preAdbLines = @(& $adb devices 2>&1)
     $preAdbOk = ($LASTEXITCODE -eq 0 -and ($preAdbLines -join "`n") -match 'List of devices attached')
@@ -270,8 +343,30 @@ if (Test-Path $ldCon) {
     if ($LASTEXITCODE -ne 0) {
         throw "[AetherLab FAIL-CLOSED] ldconsole launch failed (exit=$LASTEXITCODE)."
     }
-    Start-Sleep -Seconds 2
-    $ownedLdPids = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { ($_.Name -like "dnplayer*" -or $_.Name -like "Ld9Box*" -or $_.Name -like "LdVBox*") -and ($preLdPids -notcontains $_.Id) } | Select-Object -ExpandProperty Id)
+    # Bind ownership strictly to `ldconsole list2` index-0 PIDs (cols 5 & 6: pid, vbox_pid) with exact CreationDate & ExecutablePath (R3-P1-09)
+    $ownedLdIdent = @()
+    for ($k = 0; $k -lt 20; $k++) {
+        Start-Sleep -Milliseconds 500
+        $ldRow0Now = (@(& $ldCon list2 2>&1) | Where-Object { $_ -match '^0,' } | Select-Object -First 1)
+        if ($LASTEXITCODE -eq 0 -and $ldRow0Now) {
+            $cols = $ldRow0Now -split ','
+            if ($cols.Count -ge 7 -and $cols[4] -eq '1') {
+                $candPids = @()
+                foreach ($idxCol in @(5, 6)) {
+                    $pv = 0
+                    if ([int]::TryParse($cols[$idxCol], [ref]$pv) -and $pv -gt 0) { $candPids += $pv }
+                }
+                $candPids = @($candPids | Select-Object -Unique)
+                if ($candPids.Count -gt 0) {
+                    $idents = @($candPids | ForEach-Object { Get-ExactProcessIdentity -PidVal $_ } | Where-Object { $null -ne $_ })
+                    if ($idents.Count -gt 0) {
+                        $ownedLdIdent = $idents
+                        break
+                    }
+                }
+            }
+        }
+    }
     $ldBooted = $false
     $ldSerial = $null
     for ($i = 0; $i -lt 90; $i++) {
@@ -306,12 +401,17 @@ if (Test-Path $ldCon) {
         idle_metrics = $ldSample
         guest_meminfo = $ldMem
     }
-    if ($ownedLdPids.Count -gt 0 -and @(Get-Process -Id $ownedLdPids -ErrorAction SilentlyContinue).Count -gt 0) {
+    if (Test-OwnedIdentitiesStillLive $ownedLdIdent) {
         & $ldCon quit --index 0 2>&1 | Out-Null
-        $ownedLdPids = @()
-        Start-Sleep -Seconds 3
+        if ($LASTEXITCODE -ne 0) {
+            throw "[AetherLab FAIL-CLOSED] ldconsole quit --index 0 failed (exit=$LASTEXITCODE)."
+        }
+        if (-not (Wait-OwnedIdentitiesExit $ownedLdIdent 15)) {
+            throw "[AetherLab FAIL-CLOSED] Owned LDPlayer index 0 processes did not exit within 15s after quit."
+        }
+        $ownedLdIdent = @()
     } else {
-        Write-Warning "[AetherLab] Skipping LDPlayer shutdown because owned launch PIDs could not be positively matched."
+        Write-Warning "[AetherLab] Skipping LDPlayer shutdown because exact owned instance-0 process identity could not be confirmed."
     }
 } else {
     $report.ldplayer14 = [ordered]@{ installed = $false }
@@ -320,12 +420,26 @@ if (Test-Path $ldCon) {
 $report | ConvertTo-Json -Depth 6 | Set-Content -Path $OutJson -Encoding UTF8
 Write-Host "`nSaved fair competitor benchmark to $OutJson"
 } finally {
-    if ($ownedMumuPids.Count -gt 0 -and @(Get-Process -Id $ownedMumuPids -ErrorAction SilentlyContinue).Count -gt 0 -and (Test-Path $mumuMgr)) {
-        try { & $mumuMgr control -v 0 shutdown 2>&1 | Out-Null } catch {}
-        try { & $adb disconnect "127.0.0.1:$mumuPort" 2>&1 | Out-Null } catch {}
+    if ((Test-OwnedIdentitiesStillLive $ownedMumuIdent) -and (Test-Path $mumuMgr)) {
+        try {
+            & $mumuMgr control -v 0 shutdown 2>&1 | Out-Null
+            if ($LASTEXITCODE -ne 0 -or -not (Wait-OwnedIdentitiesExit $ownedMumuIdent 10)) {
+                Write-Warning "[AetherLab WARNING] MuMuPlayer cleanup shutdown returned exit=$LASTEXITCODE or timed out."
+            }
+            & $adb disconnect "127.0.0.1:$mumuPort" 2>&1 | Out-Null
+        } catch {
+            Write-Warning "[AetherLab WARNING] Exception during MuMuPlayer cleanup: $($_.Exception.Message)"
+        }
     }
-    if ($ownedLdPids.Count -gt 0 -and @(Get-Process -Id $ownedLdPids -ErrorAction SilentlyContinue).Count -gt 0 -and (Test-Path $ldCon)) {
-        try { & $ldCon quit --index 0 2>&1 | Out-Null } catch {}
+    if ((Test-OwnedIdentitiesStillLive $ownedLdIdent) -and (Test-Path $ldCon)) {
+        try {
+            & $ldCon quit --index 0 2>&1 | Out-Null
+            if ($LASTEXITCODE -ne 0 -or -not (Wait-OwnedIdentitiesExit $ownedLdIdent 10)) {
+                Write-Warning "[AetherLab WARNING] LDPlayer cleanup quit returned exit=$LASTEXITCODE or timed out."
+            }
+        } catch {
+            Write-Warning "[AetherLab WARNING] Exception during LDPlayer cleanup: $($_.Exception.Message)"
+        }
     }
     if ($gpuToken) {
         Exit-AetherLabHwReservation -Resource "primary-rx9070xt" -Token $gpuToken

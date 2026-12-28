@@ -163,8 +163,8 @@ function Get-PackagePresence([string]$PkgName) {
 }
 
 function Ensure-VmRunning {
-    $verifiedLease = Assert-AetherLabExistingVmPolicy -InstanceId $InstanceId -PolicyMode $PolicyMode -ErrorAction Stop
-    if ($verifiedLease) {
+    $adopted = Assert-AetherLabExistingVmPolicy -InstanceId $InstanceId -PolicyMode $PolicyMode -Headers $hdr -ExpectedSerial $Serial -ErrorAction Stop
+    if ($null -ne $adopted -and $adopted.adopted) {
         $chk = Invoke-AdbBounded -ArgList @("-s",$Serial,"shell","getprop","sys.boot_completed") -TimeoutSec 6
         if (-not $chk.TimedOut -and $chk.ExitCode -eq 0 -and $chk.Stdout.Trim() -eq "1") { return $true }
     }

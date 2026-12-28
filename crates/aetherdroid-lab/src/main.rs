@@ -80,9 +80,9 @@ enum Cmd {
         quickboot: bool,
         #[arg(long, default_value_t = false)]
         uses_snapshots: bool,
-        /// Persistent calling script PID (required for detached CLI leases, P1-13).
+        /// Optional direct parent PID owning the detached lease (defaults to direct parent; MUST equal exact direct parent, R3-P0-02).
         #[arg(long)]
-        owner_pid: u32,
+        owner_pid: Option<u32>,
         /// Optional hardware reservation token authorizing GPU reuse (P1-15).
         #[arg(long)]
         hw_reservation_token: Option<Uuid>,
@@ -119,7 +119,8 @@ enum Cmd {
         /// Resume suspended child threads inside the same coordinator-locked critical section (P1-4).
         #[arg(long, default_value_t = false)]
         resume: bool,
-        #[arg(long, default_value_t = false)]
+        /// Run process-tree SW DLL audit after commit (mandatory automatically for safe_software_qa leases, R3-P1-04).
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         verify_software_dlls: bool,
         /// Allow immediate pre-init audit without requiring software ICD loaded yet (default: require SW ICD!).
         #[arg(long, default_value_t = false)]
@@ -157,7 +158,7 @@ enum Cmd {
         #[arg(long)]
         owning_vm_owner_token: Option<Uuid>,
     },
-    /// Reserve a named shared hardware target with an authenticated token (requires persistent --owner-pid).
+    /// Reserve a named shared hardware target with an authenticated token (bound strictly to direct parent PID, R3-P0-02).
     ReserveHw {
         #[arg(long)]
         resource: String,
@@ -168,7 +169,7 @@ enum Cmd {
         #[arg(long, default_value_t = 30)]
         ttl_mins: u32,
         #[arg(long)]
-        owner_pid: u32,
+        owner_pid: Option<u32>,
     },
     /// Revalidate an existing hardware reservation token + host GPU readiness before launching a competitor step (P1-15).
     VerifyHwReservation {
@@ -410,12 +411,14 @@ fn run(cli: Cli) -> aetherdroid_lab::Result<ExitCode> {
             owner_pid,
             hw_reservation_token,
         } => {
-            if owner_pid == std::process::id() || owner_pid == 0 {
-                return Err(aetherdroid_lab::LabError::InvalidState(
-                    "--owner-pid must be the persistent calling process PID (not 0 or aether-lab self PID)"
-                        .into(),
-                ));
-            }
+            let self_pid = std::process::id();
+            let resolved_owner_pid = match owner_pid {
+                Some(p) => p,
+                None => aetherdroid_lab::query_process_parent_pid(self_pid)?,
+            };
+            // Authenticate that owner_pid is a genuine live ancestor of this CLI process (R3-P0-02).
+            let verified_owner =
+                aetherdroid_lab::verify_direct_parent_process(resolved_owner_pid, self_pid)?;
             let parsed = GraphicsPolicyMode::parse_str(&mode)?;
             let guard = coord.preflight_and_acquire_vm(&VmLeaseRequest {
                 backend: BackendRuntimeKind::AetherRuntime,
@@ -433,7 +436,7 @@ fn run(cli: Cli) -> aetherdroid_lab::Result<ExitCode> {
                 runtime_root,
                 executable_override: None,
                 daemon_exe,
-                owner_pid_override: Some(owner_pid),
+                owner_pid_override: Some(verified_owner.pid),
                 hw_reservation_token,
             })?;
             let lease = guard.lease.clone();
@@ -532,7 +535,10 @@ fn run(cli: Cli) -> aetherdroid_lab::Result<ExitCode> {
                 hw_reservation_token,
                 resume,
             )?;
-            if verify_software_dlls {
+            // Mandatory process-tree software DLL auditing for ALL safe_software_qa leases (R3-P1-04).
+            let must_audit_sw =
+                verify_software_dlls || committed.mode == GraphicsPolicyMode::SafeSoftwareQa;
+            if must_audit_sw && committed.mode == GraphicsPolicyMode::SafeSoftwareQa {
                 let manifest = coord.load_manifest()?;
                 let audit = verify_process_tree_no_hw_vulkan(
                     pid,
@@ -633,13 +639,20 @@ fn run(cli: Cli) -> aetherdroid_lab::Result<ExitCode> {
             ttl_mins,
             owner_pid,
         } => {
-            if owner_pid == std::process::id() || owner_pid == 0 {
-                return Err(aetherdroid_lab::LabError::InvalidState(
-                    "--owner-pid must be the persistent calling process PID".into(),
-                ));
-            }
-            let (res, token) =
-                coord.reserve_hardware(&resource, &agent, &reason, ttl_mins, Some(owner_pid))?;
+            let self_pid = std::process::id();
+            let resolved_owner_pid = match owner_pid {
+                Some(p) => p,
+                None => aetherdroid_lab::query_process_parent_pid(self_pid)?,
+            };
+            let verified_owner =
+                aetherdroid_lab::verify_direct_parent_process(resolved_owner_pid, self_pid)?;
+            let (res, token) = coord.reserve_hardware(
+                &resource,
+                &agent,
+                &reason,
+                ttl_mins,
+                Some(verified_owner.pid),
+            )?;
             let payload = serde_json::json!({
                 "reservation": res,
                 "reservation_token": token,

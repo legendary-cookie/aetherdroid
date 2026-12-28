@@ -18,7 +18,7 @@ use crate::shm_fb::{required_shm_slot_size, shm_event_name, shm_mapping_name};
 use crate::{BackendError, Result};
 use aetherdroid_core::{InstanceConfig, OperatingMode};
 use aetherdroid_lab::{
-    BackendRuntimeKind, GraphicsPolicyMode, LabCoordinator, ProcessDllAudit,
+    BackendRuntimeKind, GraphicsPolicyMode, LabCoordinator, ProcessDllAudit, SnapshotLeaseGuard,
     SnapshotPreflightRequest, VmLeaseGuard, VmLeaseRequest,
 };
 use aetherdroid_security::validate_adb_policy;
@@ -788,6 +788,9 @@ pub struct QuickbootTransitionTxn {
     prev_userdata_gen: Option<String>,
     gen_modified: bool,
     finalized: bool,
+    /// Persistent coordinator snapshot operation lease held from BEFORE the first
+    /// mutating rename/recovery until AFTER `commit()` or `rollback()`/`Drop` completes (R3-P1-05).
+    snapshot_lease: Option<SnapshotLeaseGuard>,
 }
 
 impl QuickbootTransitionTxn {
@@ -808,10 +811,12 @@ impl QuickbootTransitionTxn {
             prev_userdata_gen: None,
             gen_modified: false,
             finalized: true,
+            snapshot_lease: None,
         }
     }
 
-    /// Finalize the transition after config persistence succeeds by deleting temporary backup files.
+    /// Finalize the transition after config persistence succeeds by deleting temporary backup files,
+    /// releasing the coordinator snapshot lease ONLY AFTER all disk cleanup completes (R3-P1-05).
     pub fn commit(mut self) {
         self.finalized = true;
         if let Some(ref bak) = self.bak_raw {
@@ -829,13 +834,24 @@ impl QuickbootTransitionTxn {
         if let Some(ref ret) = self.retiring_sentinel {
             let _ = fs::remove_file(ret);
         }
+        if let Some(lease) = self.snapshot_lease.take() {
+            if let Err(e) = lease.release() {
+                tracing::warn!(error = %e, "failed releasing Quickboot transition snapshot lease after commit");
+            }
+        }
     }
 
     /// Roll back disk replacement, overlay retirement, snapshot staging, and userdata generation
-    /// on persistence failure. Returns an explicit error if ANY disk restoration step fails (P2-04).
+    /// on persistence failure. Releases the coordinator snapshot lease ONLY AFTER rollback completes (R3-P1-05).
     pub fn rollback(mut self) -> Result<()> {
         self.finalized = true;
-        self.rollback_inner()
+        let res = self.rollback_inner();
+        if let Some(lease) = self.snapshot_lease.take() {
+            if let Err(e) = lease.release() {
+                tracing::warn!(error = %e, "failed releasing Quickboot transition snapshot lease after rollback");
+            }
+        }
+        res
     }
 
     fn rollback_inner(&mut self) -> Result<()> {
@@ -1007,6 +1023,11 @@ impl Drop for QuickbootTransitionTxn {
                 tracing::error!(error = %e, "uncommitted QuickbootTransitionTxn drop rollback failed");
             }
         }
+        if let Some(lease) = self.snapshot_lease.take() {
+            if let Err(e) = lease.release() {
+                tracing::warn!(error = %e, "failed releasing Quickboot transition snapshot lease in Drop");
+            }
+        }
     }
 }
 
@@ -1036,10 +1057,75 @@ pub fn begin_quickboot_mode_transition_with_policy(
     policy_mode: GraphicsPolicyMode,
     owning_pending_lease: Option<(Uuid, Uuid)>,
 ) -> Result<QuickbootTransitionTxn> {
+    begin_quickboot_mode_transition_inner(
+        instance_dir,
+        enable_quickboot,
+        qemu_img,
+        policy_mode,
+        owning_pending_lease,
+        true,
+    )
+}
+
+fn begin_quickboot_mode_transition_inner(
+    instance_dir: &Path,
+    enable_quickboot: bool,
+    qemu_img: Option<&Path>,
+    policy_mode: GraphicsPolicyMode,
+    owning_pending_lease: Option<(Uuid, Uuid)>,
+    acquire_coordinator_lease: bool,
+) -> Result<QuickbootTransitionTxn> {
     let avd_root = instance_dir.join("avd");
     let Some(avd_dir) = find_avd_dir(&avd_root) else {
         return Ok(QuickbootTransitionTxn::noop());
     };
+
+    // Determine whether QCOW2 flattening is required BEFORE performing any mutating recovery or rename,
+    // and acquire the coordinator snapshot lease FIRST so the ENTIRE transaction (recovery, renames,
+    // conversion, generation update, commit, and rollback) executes inside one protected lease (R3-P1-05).
+    let qcow2_overlay_check = avd_dir.join("userdata-qemu.img.qcow2");
+    let raw_target_check = avd_dir.join("userdata-qemu.img");
+    let needs_qcow2_flatten = !enable_quickboot
+        && (qcow2_overlay_check.is_file()
+            || (raw_target_check.is_file() && file_has_qcow2_magic(&raw_target_check)));
+
+    let validated_qimg = if needs_qcow2_flatten {
+        Some(qemu_img.filter(|p| p.is_file()).ok_or_else(|| {
+            BackendError::Unavailable(
+                "cannot disable Quickboot while QCOW2 userdata exists without aether-qemu-img to flatten the backing chain".into(),
+            )
+        })?)
+    } else {
+        qemu_img.filter(|p| p.is_file())
+    };
+
+    let snapshot_lease = if acquire_coordinator_lease {
+        let canonical_inst_id = instance_dir
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "unknown".into());
+        let op_name = if needs_qcow2_flatten {
+            "quickboot_flatten_qcow2"
+        } else {
+            "quickboot_metadata_transition"
+        };
+        Some(
+            LabCoordinator::open_default()?.acquire_snapshot_lease(&SnapshotPreflightRequest {
+                agent_id: std::env::var("AETHER_AGENT_ID")
+                    .unwrap_or_else(|_| "aetherdroid-backend".into()),
+                instance_id: canonical_inst_id,
+                policy_mode,
+                operation: op_name.into(),
+                qemu_img_path: validated_qimg.map(|p| p.to_path_buf()),
+                is_quickboot_save: false,
+                owning_vm_lease_id: owning_pending_lease.map(|(id, _)| id),
+                owning_vm_owner_token: owning_pending_lease.map(|(_, tok)| tok),
+            })?,
+        )
+    } else {
+        None
+    };
+
     recover_interrupted_userdata_restore(&avd_dir)?;
     // Distinguish absent generation file from real I/O read errors (R4-P1-03).
     let gen_path = avd_dir.join(USERDATA_GEN_FILE);
@@ -1065,6 +1151,7 @@ pub fn begin_quickboot_mode_transition_with_policy(
         prev_userdata_gen: prev_gen,
         gen_modified: false,
         finalized: false,
+        snapshot_lease,
     };
 
     // Reversibly retire prior RAM snapshots & eligibility markers (deleted ONLY on commit(), P2-04).
@@ -1111,29 +1198,11 @@ pub fn begin_quickboot_mode_transition_with_policy(
         };
 
         if let Some(src_qcow2) = src_qcow2 {
-            let qimg = qemu_img.filter(|p| p.is_file()).ok_or_else(|| {
+            let qimg = validated_qimg.ok_or_else(|| {
                 BackendError::Unavailable(
                     "cannot disable Quickboot while QCOW2 userdata exists without aether-qemu-img to flatten the backing chain".into(),
                 )
             })?;
-            // Gate QCOW2 flattening through the coordinator snapshot lease + pinned aether-qemu-img.exe SHA-256 (P1-11).
-            let canonical_inst_id = instance_dir
-                .file_name()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "unknown".into());
-            let _snap_lease = LabCoordinator::open_default()?.acquire_snapshot_lease(
-                &SnapshotPreflightRequest {
-                    agent_id: std::env::var("AETHER_AGENT_ID")
-                        .unwrap_or_else(|_| "aetherdroid-backend".into()),
-                    instance_id: canonical_inst_id,
-                    policy_mode,
-                    operation: "quickboot_flatten_qcow2".into(),
-                    qemu_img_path: Some(qimg.to_path_buf()),
-                    is_quickboot_save: false,
-                    owning_vm_lease_id: owning_pending_lease.map(|(id, _)| id),
-                    owning_vm_owner_token: owning_pending_lease.map(|(_, tok)| tok),
-                },
-            )?;
 
             let src_str = src_qcow2.to_string_lossy();
             let src_clean = src_str.strip_prefix(r"\\?\").unwrap_or(&src_str);
@@ -1266,6 +1335,54 @@ pub fn transition_quickboot_mode(
     let txn = begin_quickboot_mode_transition(instance_dir, enable_quickboot, qemu_img)?;
     txn.commit();
     Ok(())
+}
+
+/// Protected Quickboot snapshot reset (clears `snapshots/default_boot` and eligibility markers
+/// strictly inside a coordinator snapshot operation lease, R3-P1-05).
+pub fn reset_quickboot_snapshots_with_policy(
+    instance_dir: &Path,
+    policy_mode: GraphicsPolicyMode,
+) -> Result<bool> {
+    let avd_root = instance_dir.join("avd");
+    let Some(avd_dir) = find_avd_dir(&avd_root) else {
+        return Ok(false);
+    };
+    let canonical_inst_id = instance_dir
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "unknown".into());
+    let lease =
+        LabCoordinator::open_default()?.acquire_snapshot_lease(&SnapshotPreflightRequest {
+            agent_id: std::env::var("AETHER_AGENT_ID")
+                .unwrap_or_else(|_| "aetherdroid-backend".into()),
+            instance_id: canonical_inst_id,
+            policy_mode,
+            operation: "quickboot_reset".into(),
+            qemu_img_path: None,
+            is_quickboot_save: false,
+            owning_vm_lease_id: None,
+            owning_vm_owner_token: None,
+        })?;
+    let res = (|| -> Result<bool> {
+        let mut removed_any = false;
+        let default_boot = avd_dir.join("snapshots").join("default_boot");
+        if default_boot.exists() {
+            remove_or_quarantine_dir(&default_boot)?;
+            removed_any = true;
+        }
+        for marker in [QUICKBOOT_FINGERPRINT_FILE, QUICKBOOT_SENTINEL_FILE] {
+            let p = avd_dir.join(marker);
+            if p.is_file() {
+                fs::remove_file(&p)?;
+                removed_any = true;
+            }
+        }
+        Ok(removed_any)
+    })();
+    if let Err(e) = lease.release() {
+        tracing::warn!(error = %e, "failed releasing quickboot_reset snapshot lease");
+    }
+    res
 }
 
 /// Cryptographic compatibility fingerprint (v2) for opt-in RAM-state Quickboot snapshots (P1-02).
@@ -1450,7 +1567,7 @@ pub fn finalize_quickboot_on_stop(
 pub struct RunningAetherInstance {
     pub child: Child,
     #[cfg(windows)]
-    job: win_job::ProcessJobObject,
+    job: Arc<win_job::ProcessJobObject>,
     pub lease_guard: Option<VmLeaseGuard>,
     pub instance_id: String,
     watchdog_stop: Arc<AtomicBool>,
@@ -1845,9 +1962,9 @@ impl RunningAetherInstance {
         }
 
         #[cfg(windows)]
-        let job = win_job::ProcessJobObject::new().map_err(|e| {
+        let job = Arc::new(win_job::ProcessJobObject::new().map_err(|e| {
             BackendError::Unavailable(format!("failed to create Windows Job Object: {e}"))
-        })?;
+        })?);
 
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
@@ -1875,6 +1992,9 @@ impl RunningAetherInstance {
             return Err(BackendError::Lab(e));
         }
 
+        // Establish the absolute 45-second watchdog deadline IMMEDIATELY at resume (BEFORE sleep/audit, R3-P1-04).
+        let watchdog_deadline = Instant::now() + Duration::from_secs(45);
+
         // Early post-spawn process-tree DLL check: verifies >0 modules inspected and zero blocked
         // hardware GPU ICDs loaded.
         if graphics_plan.requires_post_spawn_dll_audit {
@@ -1888,11 +2008,13 @@ impl RunningAetherInstance {
             }
         }
 
-        // Independent hard 45-second backend-owned software-isolation watchdog (P1-8 / P2-21A):
-        // runs for EVERY SafeSoftwareQa caller (daemon, CLI, direct backend) with an absolute
-        // wall-clock deadline checked BEFORE and AFTER each poll, terminating the exact verified
-        // process via same-handle verification if a blocked HW ICD loads or positive SW ICD is
-        // never confirmed within 45 seconds.
+        // Independent hard 45-second backend-owned software-isolation watchdog (P1-8 / R3-P1-04 / R3-P2-01):
+        // - Absolute deadline anchored at resume (never shifted by sleep/audit latency).
+        // - Retains an independently usable `Arc<ProcessJobObject>` handle so coordinator lock failures
+        //   or uncertainty NEVER suppress termination of the owned VM tree.
+        // - Uses atomic `trigger_emergency_stop_if_committed_lease` so stale watchdogs can NEVER arm
+        //   global EMERGENCY_STOP after the original lease is released.
+        // - `watchdog_stop` is set ONLY AFTER confirmed process exit (never before stop succeeds).
         let watchdog_stop = Arc::new(AtomicBool::new(false));
         if graphics_plan.requires_post_spawn_dll_audit {
             let stop_flag = watchdog_stop.clone();
@@ -1900,23 +2022,29 @@ impl RunningAetherInstance {
             let lease_id = lease_guard.lease.lease_id;
             let expected_ft = lease_guard.lease.vm_creation_filetime.unwrap_or(0);
             let expected_img = lease_guard.lease.vm_image_path.clone().unwrap_or_default();
+            #[cfg(windows)]
+            let job_bg = Arc::clone(&job);
             std::thread::spawn(move || {
-                let deadline = Instant::now() + Duration::from_secs(45);
+                let terminate_owned = || {
+                    #[cfg(windows)]
+                    let _ = job_bg.terminate();
+                    let _ = aetherdroid_lab::terminate_verified_process_handle(
+                        pid,
+                        expected_ft,
+                        &expected_img,
+                    );
+                };
+                let arm_estop_atomically = |reason: &str| {
+                    let _ = coord_bg.trigger_emergency_stop_if_committed_lease(
+                        lease_id,
+                        pid,
+                        expected_ft,
+                        reason,
+                        "aether-backend-sw-watchdog",
+                    );
+                };
                 loop {
                     if stop_flag.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    let now_pre = Instant::now();
-                    if now_pre >= deadline {
-                        if !stop_flag.load(Ordering::SeqCst)
-                            && coord_bg.is_lease_still_active(lease_id).unwrap_or(false)
-                        {
-                            let _ = aetherdroid_lab::terminate_verified_process_handle(
-                                pid,
-                                expected_ft,
-                                &expected_img,
-                            );
-                        }
                         return;
                     }
                     if matches!(
@@ -1925,21 +2053,24 @@ impl RunningAetherInstance {
                     ) {
                         return;
                     }
+                    if Instant::now() >= watchdog_deadline {
+                        if !stop_flag.load(Ordering::SeqCst) {
+                            terminate_owned();
+                            arm_estop_atomically(&format!(
+                                "SafeSoftwareQa watchdog deadline exceeded without confirmed SW ICD for PID {pid}"
+                            ));
+                        }
+                        return;
+                    }
                     let manifest = match coord_bg.load_manifest() {
                         Ok(m) => m,
                         Err(e) => {
-                            if !stop_flag.load(Ordering::SeqCst)
-                                && coord_bg.is_lease_still_active(lease_id).unwrap_or(false)
-                            {
-                                let _ = aetherdroid_lab::terminate_verified_process_handle(
-                                    pid,
-                                    expected_ft,
-                                    &expected_img,
-                                );
-                                let _ = coord_bg.trigger_emergency_stop(
-                                    &format!("SafeSoftwareQa watchdog manifest failure for PID {pid}: {e}"),
-                                    "aether-backend-sw-watchdog",
-                                );
+                            // Fail closed on coordinator/manifest uncertainty (R3-P1-04): NEVER swallow as false!
+                            if !stop_flag.load(Ordering::SeqCst) {
+                                terminate_owned();
+                                arm_estop_atomically(&format!(
+                                    "SafeSoftwareQa watchdog manifest failure for PID {pid}: {e}"
+                                ));
                             }
                             return;
                         }
@@ -1950,34 +2081,22 @@ impl RunningAetherInstance {
                         true,
                     );
                     if !audit.blocked_hw_vulkan_dlls_loaded.is_empty() {
-                        if !stop_flag.load(Ordering::SeqCst)
-                            && coord_bg.is_lease_still_active(lease_id).unwrap_or(false)
-                        {
-                            let _ = aetherdroid_lab::terminate_verified_process_handle(
-                                pid,
-                                expected_ft,
-                                &expected_img,
-                            );
-                            let _ = coord_bg.trigger_emergency_stop(
-                                &format!(
-                                    "SafeSoftwareQa VM PID {pid} loaded blocked HW GPU DLLs: {:?}",
-                                    audit.blocked_hw_vulkan_dlls_loaded
-                                ),
-                                "aether-backend-sw-watchdog",
-                            );
+                        if !stop_flag.load(Ordering::SeqCst) {
+                            terminate_owned();
+                            arm_estop_atomically(&format!(
+                                "SafeSoftwareQa VM PID {pid} loaded blocked HW GPU DLLs: {:?}",
+                                audit.blocked_hw_vulkan_dlls_loaded
+                            ));
                         }
                         return;
                     }
                     // Strictly reject post-deadline passes: deadline MUST be checked BEFORE accepting pass (P1-8)!
-                    if Instant::now() >= deadline {
-                        if !stop_flag.load(Ordering::SeqCst)
-                            && coord_bg.is_lease_still_active(lease_id).unwrap_or(false)
-                        {
-                            let _ = aetherdroid_lab::terminate_verified_process_handle(
-                                pid,
-                                expected_ft,
-                                &expected_img,
-                            );
+                    if Instant::now() >= watchdog_deadline {
+                        if !stop_flag.load(Ordering::SeqCst) {
+                            terminate_owned();
+                            arm_estop_atomically(&format!(
+                                "SafeSoftwareQa watchdog audit completed after deadline for PID {pid}"
+                            ));
                         }
                         return;
                     }
@@ -2056,10 +2175,11 @@ impl RunningAetherInstance {
     /// Bounded graceful shutdown (3s ADB emu kill -> wait up to 4s/14s -> hard Job Object / kill termination).
     /// Requires confirmed ADB shutdown success, `status.success()`, fresh `snapshot.pb`, and readable clean
     /// VM log before committing Quickboot eligibility; abnormal/ambiguous stops fail closed (P1-01).
+    /// Keeps the software-isolation watchdog active until process exit is positively confirmed (R3-P1-04).
     pub fn stop(&mut self) -> Result<()> {
-        self.watchdog_stop.store(true, Ordering::SeqCst);
         // Check whether VM already exited/crashed BEFORE graceful shutdown was even requested (P1-01).
         if let Ok(Some(pre_status)) = self.child.try_wait() {
+            self.watchdog_stop.store(true, Ordering::SeqCst);
             if let Some(g) = self.lease_guard.take() {
                 g.release()?;
             }
@@ -2102,6 +2222,7 @@ impl RunningAetherInstance {
                     let term_deadline = Instant::now() + Duration::from_secs(5);
                     while Instant::now() < term_deadline {
                         if let Ok(Some(_)) = self.child.try_wait() {
+                            self.watchdog_stop.store(true, Ordering::SeqCst);
                             if let Some(g) = self.lease_guard.take() {
                                 g.release()?;
                             }
@@ -2154,6 +2275,7 @@ impl RunningAetherInstance {
         let wait_deadline = Instant::now() + Duration::from_secs(graceful_secs);
         while Instant::now() < wait_deadline {
             if let Ok(Some(status)) = self.child.try_wait() {
+                self.watchdog_stop.store(true, Ordering::SeqCst);
                 if let Some(g) = self.lease_guard.take() {
                     g.release()?;
                 }
@@ -2174,10 +2296,11 @@ impl RunningAetherInstance {
         let job_term_err = self.job.terminate().err();
         let kill_err = self.child.kill().err();
 
-        // Confirm child process actually exited before reporting stopped (P1-03 / P1-14).
+        // Confirm child process actually exited before disarming watchdog or reporting stopped (P1-03 / P1-14 / R3-P1-04).
         let term_deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < term_deadline {
             if let Ok(Some(_)) = self.child.try_wait() {
+                self.watchdog_stop.store(true, Ordering::SeqCst);
                 if let Some(g) = self.lease_guard.take() {
                     g.release()?;
                 }
@@ -2196,6 +2319,7 @@ impl RunningAetherInstance {
 
         match self.child.try_wait() {
             Ok(Some(_)) => {
+                self.watchdog_stop.store(true, Ordering::SeqCst);
                 if let Some(g) = self.lease_guard.take() {
                     g.release()?;
                 }
@@ -2232,6 +2356,12 @@ impl RunningAetherInstance {
 
 impl Drop for RunningAetherInstance {
     fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            #[cfg(windows)]
+            let _ = self.job.terminate();
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
         self.watchdog_stop.store(true, Ordering::SeqCst);
     }
 }
@@ -3300,7 +3430,15 @@ mod tests {
         fs::write(avd.join(QUICKBOOT_FINGERPRINT_FILE), "v2:fp1").unwrap();
         fs::write(avd.join(QUICKBOOT_SENTINEL_FILE), "armed").unwrap();
         fs::write(avd.join("userdata-qemu.img.qcow2"), b"QFI\xfbplaceholder").unwrap();
-        assert!(transition_quickboot_mode(&tmp, false, None).is_err());
+        assert!(begin_quickboot_mode_transition_inner(
+            &tmp,
+            false,
+            None,
+            GraphicsPolicyMode::SafeSoftwareQa,
+            None,
+            false
+        )
+        .is_err());
         // Failed transition rolled back via Drop: snapshot, fingerprint, sentinel & QCOW2 must all remain intact!
         assert!(snap.join("snapshot.pb").is_file());
         assert!(avd.join(QUICKBOOT_FINGERPRINT_FILE).is_file());
@@ -3311,7 +3449,15 @@ mod tests {
         fs::remove_file(avd.join("userdata-qemu.img.qcow2")).unwrap();
         let _ = fs::remove_file(avd.join(USERDATA_GEN_FILE));
         {
-            let txn = begin_quickboot_mode_transition(&tmp, false, None).unwrap();
+            let txn = begin_quickboot_mode_transition_inner(
+                &tmp,
+                false,
+                None,
+                GraphicsPolicyMode::SafeSoftwareQa,
+                None,
+                false,
+            )
+            .unwrap();
             assert!(!snap.exists());
             assert!(avd.join(USERDATA_GEN_FILE).is_file());
             // Explicit rollback restores snapshot, fingerprint, sentinel, and deletes newly created generation file
@@ -3326,7 +3472,15 @@ mod tests {
         let new_raw = avd.join("userdata-qemu.img");
         let _ = fs::remove_file(&new_raw);
         {
-            let mut txn = begin_quickboot_mode_transition(&tmp, false, None).unwrap();
+            let mut txn = begin_quickboot_mode_transition_inner(
+                &tmp,
+                false,
+                None,
+                GraphicsPolicyMode::SafeSoftwareQa,
+                None,
+                false,
+            )
+            .unwrap();
             fs::write(&new_raw, b"newly-created-raw").unwrap();
             txn.raw_target = Some(new_raw.clone());
             txn.created_raw_target = true;
@@ -3338,7 +3492,15 @@ mod tests {
         // Verify rollback surfaces errors instead of silently succeeding when restoration is obstructed (P2-04),
         // AND verify recover_interrupted_userdata_restore refuses startup & preserves retained backups while recovery marker exists (R4-P1-02)!
         {
-            let txn = begin_quickboot_mode_transition(&tmp, false, None).unwrap();
+            let txn = begin_quickboot_mode_transition_inner(
+                &tmp,
+                false,
+                None,
+                GraphicsPolicyMode::SafeSoftwareQa,
+                None,
+                false,
+            )
+            .unwrap();
             // Place a non-empty directory at the fingerprint file path so rename back fails!
             fs::create_dir_all(avd.join(QUICKBOOT_FINGERPRINT_FILE)).unwrap();
             fs::write(avd.join(QUICKBOOT_FINGERPRINT_FILE).join("blocker"), b"x").unwrap();
@@ -3367,7 +3529,15 @@ mod tests {
 
         // Verify rollback reports error when a retired snapshot artifact goes missing before rollback (R4-P1-03)
         {
-            let txn = begin_quickboot_mode_transition(&tmp, false, None).unwrap();
+            let txn = begin_quickboot_mode_transition_inner(
+                &tmp,
+                false,
+                None,
+                GraphicsPolicyMode::SafeSoftwareQa,
+                None,
+                false,
+            )
+            .unwrap();
             if let Some(ref ret) = txn.retiring_default_boot {
                 fs::remove_dir_all(ret).unwrap();
             }
@@ -3403,6 +3573,7 @@ mod tests {
                 prev_userdata_gen: None,
                 gen_modified: false,
                 finalized: false,
+                snapshot_lease: None,
             };
             txn.rollback().unwrap();
             assert_eq!(fs::read(&orig_raw).unwrap(), b"original-raw-contents");
@@ -3416,7 +3587,16 @@ mod tests {
         }
 
         // Finally verify clean commit removes retiring backups and snapshots
-        transition_quickboot_mode(&tmp, false, None).unwrap();
+        let final_txn = begin_quickboot_mode_transition_inner(
+            &tmp,
+            false,
+            None,
+            GraphicsPolicyMode::SafeSoftwareQa,
+            None,
+            false,
+        )
+        .unwrap();
+        final_txn.commit();
         assert!(!snap.exists());
         assert!(!avd.join(QUICKBOOT_SENTINEL_FILE).exists());
         assert!(!avd.join(QUICKBOOT_FINGERPRINT_FILE).exists());

@@ -71,7 +71,7 @@ try {
 import json, os, subprocess
 AETHER_LAB = r"C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\target\release\aether-lab.exe"
 
-# Direct VM launch lease (`--owner-pid` is REQUIRED so lease binds to the live caller and returns `owner_token`)
+# Direct VM launch lease (`--owner-pid` defaults to direct parent and MUST equal the exact verified direct parent process)
 proc = subprocess.run(
     [AETHER_LAB, "acquire-vm", "--agent", "agent-4", "--workspace", os.getcwd(),
      "--instance", instance_id, "--mode", "safe_software_qa",
@@ -86,9 +86,10 @@ lease_id = granted["lease"]["lease_id"]
 owner_token = granted["owner_token"]
 try:
     # Spawn VM suspended, commit, verify parent-child provenance, and resume under ONE coordinator lock!
+    # For `safe_software_qa` leases, process-tree software DLL auditing is enforced automatically.
     subprocess.run(
         [AETHER_LAB, "attach-vm-pid", "--lease-id", lease_id, "--owner-token", owner_token,
-         "--pid", str(vm_pid), "--resume", "--verify-software-dlls", "--allow-uninitialized"],
+         "--pid", str(vm_pid), "--resume", "--allow-uninitialized"],
         check=True,
     )
 finally:
@@ -127,7 +128,7 @@ aether-lab grant-hw-window --mode single_instance_hardware_test --max-vms 1 --tt
 
 ## 5. Owned-Process Cleanup & Process Identity Verification
 
-Attachment (`attach-vm-pid` / `commit_attach_and_resume_vm`) requires exact parent-child ownership (`query_process_parent_pid(vm_pid) == lease.owner_pid` and `vm_creation_filetime >= owner_creation_filetime`) and rejects any PID already attached to another lease.
+Attachment (`attach-vm-pid` / `commit_attach_and_resume_vm`) requires exact parent-child ownership (`query_process_parent_pid(vm_pid) == lease.owner_pid` and `vm_creation_filetime >= owner_creation_filetime`), revalidates zero untracked Aether VMs under `coordinator.lock`, rejects duplicate PID attachment across leases, and checks actual Win32 `ResumeThread` return value and suspension count (marking `CleanupRequired` on failure). External CLI `acquire-vm` and `reserve-hw` restrict `--owner-pid` strictly to the exact verified direct parent of the calling CLI process (`verify_direct_parent_process`). Existing-VM adoption in QA harnesses uses daemon-backed `POST /api/v1/lab/instances/{id}/adopt` to atomically verify exact `Committed` lease UUID, canonical instance ID, policy, daemon owner PID, live `(vm_pid, vm_creation_filetime, vm_image_path)`, and ADB serial.
 
 `aether-lab cleanup-owned --lease-id <uuid> --owner-token <hex>` requires the lease's unguessable `owner_token` (matched against `owner_token_sha256` in `state.json`), opens a single Win32 process handle (`OpenProcess`), and verifies on **that exact same handle** before `TerminateProcess` + `WaitForSingleObject(5000)`:
 1. Exact 64-bit Win32 `FILETIME` creation timestamp matches `vm_creation_filetime`.

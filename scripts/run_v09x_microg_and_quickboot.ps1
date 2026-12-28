@@ -61,8 +61,9 @@ $report = [ordered]@{
 }
 
 Write-Host "================ PART 1: LIVE microG EVALUATION ON AetherOS 16 ================"
-# Only adopt an already-running VM if coordinator confirms an active Committed lease under $PolicyMode (P0-1)
-if (-not (Assert-AetherLabExistingVmPolicy -InstanceId $InstanceId -PolicyMode $PolicyMode -ErrorAction Stop)) {
+# Only adopt an already-running VM after daemon-backed atomic identity & policy verification (P0-1 / R3-P0-01)
+$adoptedVm = Assert-AetherLabExistingVmPolicy -InstanceId $InstanceId -PolicyMode $PolicyMode -Headers $hdr -ExpectedSerial $Serial -ErrorAction Stop
+if ($null -eq $adoptedVm -or -not $adoptedVm.adopted) {
     $null = Assert-AetherLabStillSafe -ErrorAction Stop
     $null = Stop-Clean
     $null = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/config" -Method Post -Headers $hdr -ContentType "application/json" -Body '{"graphics":"auto","ram_mb":3072,"vcpus":4,"quickboot_enabled":false}' -ErrorAction Stop
@@ -177,9 +178,8 @@ Write-Host "`n================ PART 2: SAFE RAM-STATE QUICKBOOT BENCHMARK ======
 $null = Stop-Clean
 Start-Sleep -Seconds 1
 
-# Enable Quickboot + clear any prior default_boot so we measure clean cold -> save -> warm1 -> warm2 -> crash-fallback!
-Remove-Item (Join-Path $instAvdDir "snapshots\default_boot") -Recurse -Force -ErrorAction SilentlyContinue
-Remove-Item (Join-Path $instAvdDir "aether-quickboot-fingerprint.txt"), (Join-Path $instAvdDir ".aether-quickboot-in-progress") -Force -ErrorAction SilentlyContinue
+# Clear any prior default_boot strictly through the coordinator-protected daemon endpoint (R3-P1-05)
+$null = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/quickboot/reset" -Method Post -Headers $hdr -TimeoutSec 20 -ErrorAction Stop
 
 $null = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/config" -Method Post -Headers $hdr -ContentType "application/json" -Body '{"graphics":"auto","ram_mb":3072,"vcpus":4,"quickboot_enabled":true}'
 
