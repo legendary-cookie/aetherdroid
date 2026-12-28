@@ -44,11 +44,25 @@ function Sample-ProcTree([string[]]$Patterns) {
     }
 }
 
-$aetherBinPaths = @(
+# Measure exact canonical deduplicated native Rust workspace binaries (never double-count case-insensitive paths, R3-P2-02)
+$aetherBinCandidates = @(
     "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\target\release\aetherdroidd.exe",
     "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\target\release\AetherDroid.exe",
-    "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\target\release\aetherdroid.exe"
+    "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\target\release\aetherdroid-cli.exe",
+    "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\target\release\AetherDroid-Setup.exe"
 )
+$seenBinPaths = New-Object System.Collections.Generic.HashSet[string] ([StringComparer]::OrdinalIgnoreCase)
+$aetherBinPaths = @()
+$aetherBinBreakdown = [ordered]@{}
+foreach ($bp in $aetherBinCandidates) {
+    if (Test-Path -LiteralPath $bp) {
+        $canon = [IO.Path]::GetFullPath($bp)
+        if ($seenBinPaths.Add($canon)) {
+            $aetherBinPaths += $canon
+            $aetherBinBreakdown[(Split-Path $canon -Leaf)] = [math]::Round((Get-Item -LiteralPath $canon).Length / 1MB, 2)
+        }
+    }
+}
 $aetherBinsMb = Measure-DirMb $aetherBinPaths
 $aetherRtMb   = Measure-DirMb @("C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\runtime\aether-runtime")
 $aetherOsMb   = Measure-DirMb @("C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\runtime\aether-os\aetheros-16")
@@ -59,6 +73,7 @@ $report = [ordered]@{
     disk_footprint_mb = [ordered]@{
         aetherdroid_complete = [math]::Round($aetherBinsMb + $aetherRtMb + $aetherOsMb, 1)
         aetherdroid_binaries = $aetherBinsMb
+        aetherdroid_binary_breakdown_mb = $aetherBinBreakdown
         aetherdroid_runtime = $aetherRtMb
         aetherdroid_os_image = $aetherOsMb
         ldplayer14_complete = Measure-DirMb @("C:\LDPlayer\LDPlayer14", "C:\LDPlayer\ldmutiplayer")
@@ -78,6 +93,8 @@ $myDaemonPid = (Get-NetTCPConnection -LocalPort 47290 -State Listen -ErrorAction
 try { Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$aetherId/stop" -Method Post -Headers $hdr -TimeoutSec 12 | Out-Null } catch {}
 Start-Sleep -Seconds 2
 
+# Record ALL AetherDroid boot trials (never discard failed trials, R3-P2-03)
+$aetherTrials = @()
 $aetherBoots = @()
 $aetherIdle3g = $null
 for ($trial = 1; $trial -le 2; $trial++) {
@@ -93,9 +110,10 @@ for ($trial = 1; $trial -le 2; $trial++) {
     }
     $sw.Stop()
     $sec = if ($aetherBooted) { [math]::Round($sw.Elapsed.TotalSeconds, 2) } else { $null }
+    $aetherTrials += [ordered]@{ trial = $trial; booted = $aetherBooted; cold_boot_sec = $sec; vm_pid = $vmPidA }
     if ($null -ne $sec) { $aetherBoots += $sec }
     Write-Host "  AetherDroid 3GB Trial ${trial}: booted=$aetherBooted cold_boot=${sec}s (pid=$vmPidA)"
-    if ($trial -eq 2) {
+    if ($trial -eq 2 -and $aetherBooted) {
         Start-Sleep -Seconds 6
         $pList = @($vmPidA)
         if ($myDaemonPid) { $pList += $myDaemonPid }
@@ -134,8 +152,11 @@ for ($trial = 1; $trial -le 2; $trial++) {
 }
 $report.aetherdroid = [ordered]@{
     android_version = "Android 16 (AetherOS 16, Linux 6.12.38 source-built)"
+    total_trials = $aetherTrials.Count
+    booted_trials = $aetherBoots.Count
+    cold_boot_trials = $aetherTrials
     cold_boot_trials_sec = $aetherBoots
-    cold_boot_avg_sec = [math]::Round(($aetherBoots | Measure-Object -Average).Average, 2)
+    cold_boot_avg_sec = if ($aetherBoots.Count -gt 0) { [math]::Round(($aetherBoots | Measure-Object -Average).Average, 2) } else { $null }
     idle_3gb_profile = $aetherIdle3g
 }
 
@@ -189,17 +210,22 @@ if (Test-Path $ldCon) {
     Write-Host "  LDPlayer list2: $ldList"
     & $ldCon quit --index 0 2>&1 | Out-Null
     Start-Sleep -Seconds 3
+    # Snapshot pre-existing ADB serials BEFORE launch so LDPlayer cannot claim an unrelated running guest (R3-P2-03).
+    $preLdSerials = @((& $adb devices 2>&1) | ForEach-Object { if ($_ -match '^(\S+)\s+device\b') { $Matches[1] } })
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     & $ldCon launch --index 0 2>&1 | Out-Null
     $ldBooted = $false
-    $ldSerial = "emulator-5554"
+    $ldSerial = $null
     for ($i = 0; $i -lt 90; $i++) {
         $running = (& $ldCon isrunning --index 0 2>&1 | Out-String).Trim()
-        $devs = (& $adb devices 2>&1 | Out-String)
-        if ($devs -match "(emulator-5554|127\.0\.0\.1:5555)\s+device") {
-            $ldSerial = $Matches[1]
-            $bc = (& $adb -s $ldSerial shell getprop sys.boot_completed 2>$null | Out-String).Trim()
-            if ($bc -eq "1") { $ldBooted = $true; break }
+        if ($running -eq "running") {
+            $curSerials = @((& $adb devices 2>&1) | ForEach-Object { if ($_ -match '^(\S+)\s+device\b') { $Matches[1] } })
+            $newCandidates = @($curSerials | Where-Object { $preLdSerials -notcontains $_ -and $_ -match '^(emulator-5554|127\.0\.0\.1:5555)$' })
+            if ($newCandidates.Count -gt 0) {
+                $cand = $newCandidates[0]
+                $bc = (& $adb -s $cand shell getprop sys.boot_completed 2>$null | Out-String).Trim()
+                if ($bc -eq "1") { $ldSerial = $cand; $ldBooted = $true; break }
+            }
         }
         Start-Sleep -Seconds 1
     }

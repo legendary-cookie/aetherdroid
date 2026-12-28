@@ -825,18 +825,29 @@ fn file_has_qcow2_magic(path: &Path) -> bool {
     f.read_exact(&mut magic).is_ok() && magic == *b"QFI\xfb"
 }
 
+const QUICKBOOT_RECOVERY_MARKER: &str = ".aether-quickboot-recovery-needed";
+
 /// Transactional guard for offline Quickboot mode transitions (P1-03 / P2-04).
-/// Retains the raw userdata backup, retiring QCOW2 overlay, and previous generation token until
-/// `commit()` is called AFTER daemon config persistence succeeds; on `rollback()` or uncommitted
-/// `Drop`, restores all prior disk artifacts cleanly.
+/// Preserves ALL prior disk artifacts (raw userdata backup, retiring QCOW2 overlay, retiring
+/// snapshot dir, fingerprint, sentinel, and previous userdata generation) via reversible renames
+/// until `commit()` is called AFTER daemon config persistence succeeds; on `rollback()` or
+/// uncommitted `Drop`, restores all prior disk artifacts and reports any restoration errors.
 pub struct QuickbootTransitionTxn {
     avd_dir: Option<PathBuf>,
     raw_target: Option<PathBuf>,
     bak_raw: Option<PathBuf>,
+    created_raw_target: bool,
     qcow2_overlay: Option<PathBuf>,
     retiring_qcow2: Option<PathBuf>,
+    default_boot_dir: Option<PathBuf>,
+    retiring_default_boot: Option<PathBuf>,
+    fp_file: Option<PathBuf>,
+    retiring_fp: Option<PathBuf>,
+    sentinel_file: Option<PathBuf>,
+    retiring_sentinel: Option<PathBuf>,
     prev_userdata_gen: Option<String>,
-    committed: bool,
+    gen_modified: bool,
+    finalized: bool,
 }
 
 impl QuickbootTransitionTxn {
@@ -845,72 +856,207 @@ impl QuickbootTransitionTxn {
             avd_dir: None,
             raw_target: None,
             bak_raw: None,
+            created_raw_target: false,
             qcow2_overlay: None,
             retiring_qcow2: None,
+            default_boot_dir: None,
+            retiring_default_boot: None,
+            fp_file: None,
+            retiring_fp: None,
+            sentinel_file: None,
+            retiring_sentinel: None,
             prev_userdata_gen: None,
-            committed: true,
+            gen_modified: false,
+            finalized: true,
         }
     }
 
     /// Finalize the transition after config persistence succeeds by deleting temporary backup files.
     pub fn commit(mut self) {
-        self.committed = true;
+        self.finalized = true;
         if let Some(ref bak) = self.bak_raw {
             let _ = fs::remove_file(bak);
         }
         if let Some(ref ret) = self.retiring_qcow2 {
             let _ = fs::remove_file(ret);
         }
+        if let Some(ref ret) = self.retiring_default_boot {
+            let _ = remove_or_quarantine_dir(ret);
+        }
+        if let Some(ref ret) = self.retiring_fp {
+            let _ = fs::remove_file(ret);
+        }
+        if let Some(ref ret) = self.retiring_sentinel {
+            let _ = fs::remove_file(ret);
+        }
     }
 
-    /// Roll back disk replacement, overlay retirement, and userdata generation on persistence failure.
-    pub fn rollback(mut self) {
-        self.rollback_inner();
-        self.committed = true;
+    /// Roll back disk replacement, overlay retirement, snapshot staging, and userdata generation
+    /// on persistence failure. Returns an explicit error if ANY disk restoration step fails (P2-04).
+    pub fn rollback(mut self) -> Result<()> {
+        self.finalized = true;
+        self.rollback_inner()
     }
 
-    fn rollback_inner(&mut self) {
-        if let (Some(ref raw_target), Some(ref bak)) = (&self.raw_target, &self.bak_raw) {
-            if bak.is_file() {
-                if raw_target.is_file() {
-                    #[cfg(windows)]
-                    {
-                        let scratch = raw_target.with_extension("rollback_discard");
-                        if win_job::replace_file_atomic(raw_target, bak, &scratch).is_ok() {
-                            let _ = fs::remove_file(&scratch);
+    fn rollback_inner(&mut self) -> Result<()> {
+        let mut errs: Vec<String> = Vec::new();
+
+        if let Some(ref raw_target) = self.raw_target {
+            if let Some(ref bak) = self.bak_raw {
+                if bak.is_file() {
+                    if raw_target.is_file() {
+                        #[cfg(windows)]
+                        {
+                            let scratch = raw_target.with_extension("rollback_discard");
+                            match win_job::replace_file_atomic(raw_target, bak, &scratch) {
+                                Ok(()) => {
+                                    let _ = fs::remove_file(&scratch);
+                                }
+                                Err(e) => errs.push(format!(
+                                    "restore raw userdata {} from {}: {e}",
+                                    raw_target.display(),
+                                    bak.display()
+                                )),
+                            }
                         }
-                    }
-                    #[cfg(not(windows))]
-                    {
-                        let _ = fs::rename(bak, raw_target);
+                        #[cfg(not(windows))]
+                        {
+                            if let Err(e) = fs::rename(bak, raw_target) {
+                                errs.push(format!(
+                                    "restore raw userdata {} from {}: {e}",
+                                    raw_target.display(),
+                                    bak.display()
+                                ));
+                            }
+                        }
+                    } else if let Err(e) = fs::rename(bak, raw_target) {
+                        errs.push(format!(
+                            "rename raw backup {} -> {}: {e}",
+                            bak.display(),
+                            raw_target.display()
+                        ));
                     }
                 } else {
-                    let _ = fs::rename(bak, raw_target);
+                    errs.push(format!(
+                        "expected raw userdata backup missing: {}",
+                        bak.display()
+                    ));
+                }
+            } else if self.created_raw_target && raw_target.is_file() {
+                if let Err(e) = fs::remove_file(raw_target) {
+                    errs.push(format!(
+                        "remove newly created raw userdata {}: {e}",
+                        raw_target.display()
+                    ));
                 }
             }
         }
+
         if let (Some(ref qcow2), Some(ref ret)) = (&self.qcow2_overlay, &self.retiring_qcow2) {
-            if ret.is_file() && !qcow2.exists() {
-                let _ = fs::rename(ret, qcow2);
+            if ret.is_file() {
+                if let Err(e) = fs::rename(ret, qcow2) {
+                    errs.push(format!(
+                        "restore retired QCOW2 {} -> {}: {e}",
+                        ret.display(),
+                        qcow2.display()
+                    ));
+                }
+            } else if !qcow2.is_file() {
+                errs.push(format!("retired QCOW2 overlay missing: {}", ret.display()));
             }
         }
-        if let (Some(ref avd_dir), Some(ref prev_gen)) = (&self.avd_dir, &self.prev_userdata_gen) {
-            let _ = fs::write(avd_dir.join(USERDATA_GEN_FILE), prev_gen);
+
+        if let (Some(ref snap), Some(ref ret)) =
+            (&self.default_boot_dir, &self.retiring_default_boot)
+        {
+            if ret.exists() {
+                if let Err(e) = fs::rename(ret, snap) {
+                    errs.push(format!(
+                        "restore retired default_boot {} -> {}: {e}",
+                        ret.display(),
+                        snap.display()
+                    ));
+                }
+            }
+        }
+
+        if let (Some(ref fp), Some(ref ret)) = (&self.fp_file, &self.retiring_fp) {
+            if ret.is_file() {
+                if let Err(e) = fs::rename(ret, fp) {
+                    errs.push(format!(
+                        "restore retired fingerprint {} -> {}: {e}",
+                        ret.display(),
+                        fp.display()
+                    ));
+                }
+            }
+        }
+
+        if let (Some(ref sent), Some(ref ret)) = (&self.sentinel_file, &self.retiring_sentinel) {
+            if ret.is_file() {
+                if let Err(e) = fs::rename(ret, sent) {
+                    errs.push(format!(
+                        "restore retired sentinel {} -> {}: {e}",
+                        ret.display(),
+                        sent.display()
+                    ));
+                }
+            }
+        }
+
+        if self.gen_modified {
+            if let Some(ref avd_dir) = self.avd_dir {
+                let gen_path = avd_dir.join(USERDATA_GEN_FILE);
+                match &self.prev_userdata_gen {
+                    Some(prev_gen) => {
+                        if let Err(e) = fs::write(&gen_path, prev_gen) {
+                            errs.push(format!(
+                                "restore previous userdata generation {}: {e}",
+                                gen_path.display()
+                            ));
+                        }
+                    }
+                    None => {
+                        if gen_path.exists() {
+                            if let Err(e) = fs::remove_file(&gen_path) {
+                                errs.push(format!(
+                                    "remove newly created userdata generation {}: {e}",
+                                    gen_path.display()
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            let msg = format!("Quickboot rollback incomplete: {}", errs.join("; "));
+            if let Some(ref avd_dir) = self.avd_dir {
+                let _ = fs::write(avd_dir.join(QUICKBOOT_RECOVERY_MARKER), &msg);
+            }
+            Err(BackendError::Unavailable(msg))
         }
     }
 }
 
 impl Drop for QuickbootTransitionTxn {
     fn drop(&mut self) {
-        if !self.committed {
-            self.rollback_inner();
+        if !self.finalized {
+            self.finalized = true;
+            if let Err(e) = self.rollback_inner() {
+                tracing::error!(error = %e, "uncommitted QuickbootTransitionTxn drop rollback failed");
+            }
         }
     }
 }
 
 /// Begin a recoverable offline Quickboot mode transition (P1-03 / P2-04).
-/// Invalidates any existing RAM snapshots, prepares atomic QCOW2 -> sparse raw flattening when
-/// disabling Quickboot (retaining backups until `commit()`), and advances userdata generation.
+/// Stages existing RAM snapshots/eligibility files via reversible renames, prepares atomic
+/// QCOW2 -> sparse raw flattening when disabling Quickboot (retaining backups until `commit()`),
+/// and advances userdata generation.
 pub fn begin_quickboot_mode_transition(
     instance_dir: &Path,
     enable_quickboot: bool,
@@ -923,26 +1069,55 @@ pub fn begin_quickboot_mode_transition(
     recover_interrupted_userdata_restore(&avd_dir)?;
     let prev_gen = fs::read_to_string(avd_dir.join(USERDATA_GEN_FILE)).ok();
 
-    // Always invalidate prior RAM snapshots before modifying userdata format or generation.
-    remove_or_quarantine_dir(&avd_dir.join("snapshots").join("default_boot"))?;
-    let fp_path = avd_dir.join(QUICKBOOT_FINGERPRINT_FILE);
-    if fp_path.exists() {
-        fs::remove_file(&fp_path)?;
-    }
-    let sentinel_path = avd_dir.join(QUICKBOOT_SENTINEL_FILE);
-    if sentinel_path.exists() {
-        fs::remove_file(&sentinel_path)?;
-    }
-
     let mut txn = QuickbootTransitionTxn {
         avd_dir: Some(avd_dir.clone()),
         raw_target: None,
         bak_raw: None,
+        created_raw_target: false,
         qcow2_overlay: None,
         retiring_qcow2: None,
+        default_boot_dir: None,
+        retiring_default_boot: None,
+        fp_file: None,
+        retiring_fp: None,
+        sentinel_file: None,
+        retiring_sentinel: None,
         prev_userdata_gen: prev_gen,
-        committed: false,
+        gen_modified: false,
+        finalized: false,
     };
+
+    // Reversibly retire prior RAM snapshots & eligibility markers (deleted ONLY on commit(), P2-04).
+    let default_boot = avd_dir.join("snapshots").join("default_boot");
+    if default_boot.exists() {
+        let ret = avd_dir.join("snapshots").join(format!(
+            ".default_boot.retiring.{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::rename(&default_boot, &ret)?;
+        txn.default_boot_dir = Some(default_boot);
+        txn.retiring_default_boot = Some(ret);
+    }
+    let fp_path = avd_dir.join(QUICKBOOT_FINGERPRINT_FILE);
+    if fp_path.is_file() {
+        let ret = avd_dir.join(format!(
+            ".quickboot-fp.retiring.{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::rename(&fp_path, &ret)?;
+        txn.fp_file = Some(fp_path);
+        txn.retiring_fp = Some(ret);
+    }
+    let sentinel_path = avd_dir.join(QUICKBOOT_SENTINEL_FILE);
+    if sentinel_path.is_file() {
+        let ret = avd_dir.join(format!(
+            ".quickboot-sentinel.retiring.{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::rename(&sentinel_path, &ret)?;
+        txn.sentinel_file = Some(sentinel_path);
+        txn.retiring_sentinel = Some(ret);
+    }
 
     if !enable_quickboot {
         let qcow2_overlay = avd_dir.join("userdata-qemu.img.qcow2");
@@ -1048,6 +1223,7 @@ pub fn begin_quickboot_mode_transition(
             } else {
                 fs::rename(&tmp_raw, &raw_target)?;
                 txn.raw_target = Some(raw_target.clone());
+                txn.created_raw_target = true;
             }
 
             // Retire QCOW2 overlay via reversible rename rather than immediate delete!
@@ -1064,6 +1240,7 @@ pub fn begin_quickboot_mode_transition(
     }
 
     let _ = bump_userdata_generation(&avd_dir)?;
+    txn.gen_modified = true;
     Ok(txn)
 }
 
@@ -1159,6 +1336,39 @@ pub fn prepare_quickboot_state(avd_dir: &Path, expected_fp: &str) -> Result<bool
 
     fs::write(&sentinel_path, expected_fp)?;
     Ok(preserved)
+}
+
+/// Capture the pre-launch SHA-256 of a preserved `snapshots/default_boot/snapshot.pb` (P1-01).
+/// Never downgrades hashing failures to `None` while keeping `preserved == true`: on missing,
+/// empty, or unreadable `snapshot.pb`, invalidates `default_boot` and forces a clean cold boot.
+fn capture_prelaunch_quickboot_digest(
+    avd_dir: &Path,
+    preserved: bool,
+) -> Result<(bool, Option<String>)> {
+    if !preserved {
+        return Ok((false, None));
+    }
+    let default_snap_dir = avd_dir.join("snapshots").join("default_boot");
+    let snap_pb = default_snap_dir.join("snapshot.pb");
+    let non_empty = snap_pb.is_file() && fs::metadata(&snap_pb).is_ok_and(|m| m.len() > 0);
+    if non_empty {
+        match sha256_file_hex(&snap_pb) {
+            Ok(sha) => return Ok((true, Some(sha))),
+            Err(e) => {
+                tracing::warn!(
+                    path = %snap_pb.display(),
+                    error = %e,
+                    "pre-launch Quickboot snapshot.pb hashing failed; invalidating snapshot and forcing cold boot"
+                );
+            }
+        }
+    }
+    remove_or_quarantine_dir(&default_snap_dir)?;
+    let fp_path = avd_dir.join(QUICKBOOT_FINGERPRINT_FILE);
+    if fp_path.exists() {
+        fs::remove_file(&fp_path)?;
+    }
+    Ok((false, None))
 }
 
 /// Evaluate shutdown evidence and either commit Quickboot snapshot eligibility or invalidate/clean
@@ -1447,16 +1657,9 @@ impl RunningAetherInstance {
                     encrypt_userdata,
                     &features,
                 )?;
-                let preserved = prepare_quickboot_state(&avd_dir, &fp)?;
-                let snap_pb = avd_dir
-                    .join("snapshots")
-                    .join("default_boot")
-                    .join("snapshot.pb");
-                let pre_pb_sha = if preserved && snap_pb.is_file() {
-                    sha256_file_hex(&snap_pb).ok()
-                } else {
-                    None
-                };
+                let preserved_raw = prepare_quickboot_state(&avd_dir, &fp)?;
+                let (preserved, pre_pb_sha) =
+                    capture_prelaunch_quickboot_digest(&avd_dir, preserved_raw)?;
                 (preserved, Some(fp), pre_pb_sha)
             } else {
                 // Cold-boot mode: invalidate any prior Quickboot RAM snapshots and transactionally
@@ -2681,24 +2884,71 @@ mod tests {
         assert!(!avd.join(QUICKBOOT_FINGERPRINT_FILE).exists());
         assert!(avd.join(QUICKBOOT_SENTINEL_FILE).is_file());
 
+        // Pre-launch snapshot digest capture fails closed if snapshot.pb cannot be read (P1-01)
+        fs::remove_file(snap.join("snapshot.pb")).unwrap();
+        let (still_preserved, pre_sha) = capture_prelaunch_quickboot_digest(&avd, true).unwrap();
+        assert!(!still_preserved);
+        assert!(pre_sha.is_none());
+        assert!(!snap.exists());
+
         // Mode toggle off with QCOW2 overlay present and no qemu-img MUST fail closed (P1-03)
+        fs::create_dir_all(&snap).unwrap();
+        fs::write(snap.join("snapshot.pb"), b"preserved-snap-bytes").unwrap();
+        fs::write(avd.join(QUICKBOOT_FINGERPRINT_FILE), "v2:fp1").unwrap();
+        fs::write(avd.join(QUICKBOOT_SENTINEL_FILE), "armed").unwrap();
         fs::write(avd.join("userdata-qemu.img.qcow2"), b"QFI\xfbplaceholder").unwrap();
         assert!(transition_quickboot_mode(&tmp, false, None).is_err());
-        // Removing QCOW2 overlay lets transactional mode toggle succeed and supports rollback on persistence error
+        // Failed transition rolled back via Drop: snapshot, fingerprint, sentinel & QCOW2 must all remain intact!
+        assert!(snap.join("snapshot.pb").is_file());
+        assert!(avd.join(QUICKBOOT_FINGERPRINT_FILE).is_file());
+        assert!(avd.join(QUICKBOOT_SENTINEL_FILE).is_file());
+        assert!(avd.join("userdata-qemu.img.qcow2").is_file());
+
+        // Exercise transactional rollback with NO prior userdata generation, real retired artifacts, and uncommitted Drop (P2-04)
         fs::remove_file(avd.join("userdata-qemu.img.qcow2")).unwrap();
-        let gen_before = read_or_init_userdata_generation(&avd).unwrap();
-        let txn = begin_quickboot_mode_transition(&tmp, false, None).unwrap();
-        let gen_during = read_or_init_userdata_generation(&avd).unwrap();
-        assert_ne!(gen_before, gen_during);
-        txn.rollback();
-        assert_eq!(
-            read_or_init_userdata_generation(&avd).unwrap(),
-            gen_before,
-            "rollback must restore prior userdata generation"
-        );
+        let _ = fs::remove_file(avd.join(USERDATA_GEN_FILE));
+        {
+            let txn = begin_quickboot_mode_transition(&tmp, false, None).unwrap();
+            assert!(!snap.exists());
+            assert!(avd.join(USERDATA_GEN_FILE).is_file());
+            // Explicit rollback restores snapshot, fingerprint, sentinel, and deletes newly created generation file
+            txn.rollback().unwrap();
+        }
+        assert!(snap.join("snapshot.pb").is_file());
+        assert!(avd.join(QUICKBOOT_FINGERPRINT_FILE).is_file());
+        assert!(avd.join(QUICKBOOT_SENTINEL_FILE).is_file());
+        assert!(!avd.join(USERDATA_GEN_FILE).exists());
+
+        // Exercise uncommitted Drop rollback of simulated raw-target creation without prior backup + observable rollback failure (P2-04)
+        let new_raw = avd.join("userdata-qemu.img");
+        let _ = fs::remove_file(&new_raw);
+        {
+            let mut txn = begin_quickboot_mode_transition(&tmp, false, None).unwrap();
+            fs::write(&new_raw, b"newly-created-raw").unwrap();
+            txn.raw_target = Some(new_raw.clone());
+            txn.created_raw_target = true;
+            // Drop without commit() must remove newly created raw target & restore staged artifacts
+        }
+        assert!(!new_raw.exists());
+        assert!(snap.join("snapshot.pb").is_file());
+
+        // Verify rollback surfaces errors instead of silently succeeding when restoration is obstructed (P2-04)
+        {
+            let txn = begin_quickboot_mode_transition(&tmp, false, None).unwrap();
+            // Place a non-empty directory at the fingerprint file path so rename back fails!
+            fs::create_dir_all(avd.join(QUICKBOOT_FINGERPRINT_FILE)).unwrap();
+            fs::write(avd.join(QUICKBOOT_FINGERPRINT_FILE).join("blocker"), b"x").unwrap();
+            assert!(txn.rollback().is_err());
+            assert!(avd.join(QUICKBOOT_RECOVERY_MARKER).is_file());
+            fs::remove_dir_all(avd.join(QUICKBOOT_FINGERPRINT_FILE)).unwrap();
+            let _ = fs::remove_file(avd.join(QUICKBOOT_RECOVERY_MARKER));
+        }
+
+        // Finally verify clean commit removes retiring backups and snapshots
         transition_quickboot_mode(&tmp, false, None).unwrap();
         assert!(!snap.exists());
         assert!(!avd.join(QUICKBOOT_SENTINEL_FILE).exists());
+        assert!(!avd.join(QUICKBOOT_FINGERPRINT_FILE).exists());
 
         let _ = fs::remove_dir_all(&tmp);
     }

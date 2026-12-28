@@ -237,7 +237,8 @@ fn has_annexb_start_code(data: &[u8]) -> bool {
 }
 
 /// Run a short probe command with an explicit wall-clock timeout, 64 KiB stdout cap, and
-/// guaranteed child kill+reap without blocking indefinitely on timed-out reader threads (P2-03).
+/// guaranteed child kill+reap without blocking indefinitely on reader threads even if a
+/// descendant retains the stdout pipe after the immediate child exits (P2-03 / R3-P2-01).
 fn run_probe_bounded(mut cmd: Command, timeout: Duration) -> Option<(bool, Vec<u8>)> {
     const MAX_PROBE_BYTES: u64 = 64 * 1024;
     cmd.stdin(Stdio::null())
@@ -250,13 +251,14 @@ fn run_probe_bounded(mut cmd: Command, timeout: Duration) -> Option<(bool, Vec<u
     }
     let mut child = cmd.spawn().ok()?;
     let stdout_handle = child.stdout.take();
-    let reader = std::thread::spawn(move || {
+    let (out_tx, out_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
+    std::thread::spawn(move || {
         let mut data = Vec::new();
         if let Some(out) = stdout_handle {
             let mut limited = std::io::Read::take(out, MAX_PROBE_BYTES);
             let _ = std::io::Read::read_to_end(&mut limited, &mut data);
         }
-        data
+        let _ = out_tx.send(data);
     });
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -278,7 +280,8 @@ fn run_probe_bounded(mut cmd: Command, timeout: Duration) -> Option<(bool, Vec<u
         }
     };
     let st = status?;
-    let bytes = reader.join().unwrap_or_default();
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let bytes = out_rx.recv_timeout(remaining).ok()?;
     Some((st.success(), bytes))
 }
 
@@ -937,13 +940,26 @@ async fn stream_android_h264_from_shm_with_options(
     };
 
     let _ = stop_feed_tx.send(());
-    let recovered_stdin = tokio::time::timeout(Duration::from_millis(500), feed_task)
-        .await
-        .ok()
-        .and_then(|r| r.ok())
-        .flatten();
+    let mut feed_task = feed_task;
+    let recovered_stdin = if startup_ok {
+        match tokio::time::timeout(Duration::from_millis(500), &mut feed_task).await {
+            Ok(Ok(opt)) => opt,
+            _ => {
+                // Explicitly abort feeder, kill child to unblock pipe, and await termination (P1-07).
+                feed_task.abort();
+                let _ = child.kill().await;
+                let _ = tokio::time::timeout(Duration::from_millis(500), &mut feed_task).await;
+                None
+            }
+        }
+    } else {
+        feed_task.abort();
+        let _ = child.kill().await;
+        let _ = tokio::time::timeout(Duration::from_millis(500), &mut feed_task).await;
+        None
+    };
 
-    let Some(stdin) = recovered_stdin.filter(|_| startup_ok) else {
+    let Some(stdin) = recovered_stdin else {
         let _ = child.kill().await;
         let _ = child.wait().await;
         return Ok(None);
@@ -1338,38 +1354,95 @@ pub async fn stream_android_h264_from_grpc(
         return Ok(None);
     };
 
-    if !matches!(
-        tokio::time::timeout(deadlines.stdin_write, stdin.write_all(&last_rgba)).await,
-        Ok(Ok(()))
-    ) {
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-        return Ok(None);
-    }
+    let (stop_feed_tx, mut stop_feed_rx) = oneshot::channel::<()>();
+    let (feed_err_tx, mut feed_err_rx) = oneshot::channel::<()>();
+    let init_copy = last_rgba.clone();
+    let stdin_to = deadlines.stdin_write;
+    let mut feed_task = tokio::spawn(async move {
+        let mut err_tx = Some(feed_err_tx);
+        if !matches!(
+            tokio::time::timeout(stdin_to, stdin.write_all(&init_copy)).await,
+            Ok(Ok(()))
+        ) {
+            if let Some(t) = err_tx.take() {
+                let _ = t.send(());
+            }
+            return None;
+        }
+        let mut kick = tokio::time::interval(Duration::from_millis(25));
+        kick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        kick.tick().await;
+        loop {
+            tokio::select! {
+                _ = &mut stop_feed_rx => return Some(stdin),
+                _ = kick.tick() => {
+                    if !matches!(
+                        tokio::time::timeout(stdin_to, stdin.write_all(&init_copy)).await,
+                        Ok(Ok(()))
+                    ) {
+                        if let Some(t) = err_tx.take() {
+                            let _ = t.send(());
+                        }
+                        return None;
+                    }
+                }
+            }
+        }
+    });
 
     let mut first_buf = vec![0u8; 32 * 1024];
     let mut startup_accum = Vec::with_capacity(32 * 1024);
     let read_deadline = tokio::time::Instant::now() + deadlines.startup;
-    let first_chunk = loop {
-        match tokio::time::timeout_at(read_deadline, stdout.read(&mut first_buf)).await {
-            Ok(Ok(n)) if n > 0 => {
-                startup_accum.extend_from_slice(&first_buf[..n]);
-                if has_annexb_start_code(&startup_accum) {
-                    break Bytes::from(startup_accum);
-                }
-                if startup_accum.len() >= 256 * 1024 {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    return Ok(None);
+    let startup_ok = loop {
+        if !is_still_authorized() {
+            break false;
+        }
+        tokio::select! {
+            res = stdout.read(&mut first_buf) => {
+                match res {
+                    Ok(n) if n > 0 => {
+                        startup_accum.extend_from_slice(&first_buf[..n]);
+                        if has_annexb_start_code(&startup_accum) {
+                            break true;
+                        }
+                        if startup_accum.len() >= 256 * 1024 {
+                            break false;
+                        }
+                    }
+                    _ => break false,
                 }
             }
-            _ => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                return Ok(None);
+            _ = &mut feed_err_rx => {
+                break false;
             }
+            _ = tokio::time::sleep_until(read_deadline) => break false,
         }
     };
+
+    let _ = stop_feed_tx.send(());
+    let recovered_stdin = if startup_ok {
+        match tokio::time::timeout(Duration::from_millis(500), &mut feed_task).await {
+            Ok(Ok(opt)) => opt,
+            _ => {
+                feed_task.abort();
+                let _ = child.kill().await;
+                let _ = tokio::time::timeout(Duration::from_millis(500), &mut feed_task).await;
+                None
+            }
+        }
+    } else {
+        feed_task.abort();
+        let _ = child.kill().await;
+        let _ = tokio::time::timeout(Duration::from_millis(500), &mut feed_task).await;
+        None
+    };
+
+    let Some(mut stdin) = recovered_stdin else {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        return Ok(None);
+    };
+    let first_chunk = Bytes::from(startup_accum);
 
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(16);
     if tx.try_send(Ok(first_chunk)).is_err() {

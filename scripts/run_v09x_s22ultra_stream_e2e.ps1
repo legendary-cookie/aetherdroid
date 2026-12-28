@@ -18,20 +18,28 @@ function Count-DaemonFfmpegChildren([int]$DaemonPid) {
     return @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$DaemonPid AND Name='ffmpeg.exe'" -ErrorAction SilentlyContinue).Count
 }
 
-function Count-AnnexBNals([byte[]]$Buf, [int]$Len) {
+# Stateful Annex-B NAL scanner preserving a 4-byte rolling carry across HTTP read boundaries (R3-P2-04).
+function Count-AnnexBNals([byte[]]$Buf, [int]$Len, [byte[]]$CarryIn) {
+    $carryLen = if ($CarryIn) { $CarryIn.Length } else { 0 }
+    $combinedLen = $carryLen + $Len
+    $combined = New-Object byte[] $combinedLen
+    if ($carryLen -gt 0) { [Array]::Copy($CarryIn, 0, $combined, 0, $carryLen) }
+    if ($Len -gt 0) { [Array]::Copy($Buf, 0, $combined, $carryLen, $Len) }
+
     $starts = 0; $sps = 0; $idr = 0
     $i = 0
-    while ($i -lt ($Len - 4)) {
-        if ($Buf[$i] -eq 0 -and $Buf[$i+1] -eq 0) {
-            if ($Buf[$i+2] -eq 0 -and $Buf[$i+3] -eq 1) {
+    $limit = $combinedLen - 4
+    while ($i -lt $limit) {
+        if ($combined[$i] -eq 0 -and $combined[$i+1] -eq 0) {
+            if ($combined[$i+2] -eq 0 -and $combined[$i+3] -eq 1) {
                 $starts++
-                $nt = $Buf[$i+4] -band 0x1F
+                $nt = $combined[$i+4] -band 0x1F
                 if ($nt -eq 7) { $sps++ } elseif ($nt -eq 5) { $idr++ }
                 $i += 4
                 continue
-            } elseif ($Buf[$i+2] -eq 1) {
+            } elseif ($combined[$i+2] -eq 1) {
                 $starts++
-                $nt = $Buf[$i+3] -band 0x1F
+                $nt = $combined[$i+3] -band 0x1F
                 if ($nt -eq 7) { $sps++ } elseif ($nt -eq 5) { $idr++ }
                 $i += 3
                 continue
@@ -39,7 +47,19 @@ function Count-AnnexBNals([byte[]]$Buf, [int]$Len) {
         }
         $i++
     }
-    return @{ start_codes = $starts; sps = $sps; idr = $idr }
+    $remLen = $combinedLen - $i
+    $carryOut = New-Object byte[] $remLen
+    if ($remLen -gt 0) { [Array]::Copy($combined, $i, $carryOut, 0, $remLen) }
+    return @{ start_codes = $starts; sps = $sps; idr = $idr; carry = $carryOut }
+}
+
+function Test-HasAnnexBStartCode([byte[]]$Buf, [int]$Len) {
+    for ($i = 0; $i -lt ($Len - 3); $i++) {
+        if ($Buf[$i] -eq 0 -and $Buf[$i+1] -eq 0) {
+            if (($Buf[$i+2] -eq 1) -or ($Buf[$i+2] -eq 0 -and $Buf[$i+3] -eq 1)) { return $true }
+        }
+    }
+    return $false
 }
 
 Write-Host "=== 1. Boot dedicated AetherOS 16 test instance on daemon PID $myDaemonPid ==="
@@ -122,6 +142,7 @@ $buf = New-Object byte[] 65536
 $swS = [System.Diagnostics.Stopwatch]::StartNew()
 $totalBytes = 0L
 $totalStarts = 0; $totalSps = 0; $totalIdr = 0
+[byte[]]$nalCarry = New-Object byte[] 0
 $intervals = New-Object System.Collections.ArrayList
 $bucketBytes = 0L
 $nextBucketSec = 15
@@ -140,7 +161,8 @@ while ($swS.Elapsed.TotalSeconds -lt $StreamDurationSec) {
     }
     $totalBytes += $n
     $bucketBytes += $n
-    $nals = Count-AnnexBNals -Buf $buf -Len $n
+    $nals = Count-AnnexBNals -Buf $buf -Len $n -CarryIn $nalCarry
+    $nalCarry = $nals.carry
     $totalStarts += $nals.start_codes
     $totalSps += $nals.sps
     $totalIdr += $nals.idr
@@ -194,6 +216,10 @@ Write-Host "`n=== 4. Live paired-device session revocation & stream teardown che
 $origLinkCfg = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/link/config" -Headers $hdr
 $revocationTeardownMs = $null
 $revocationStreamClosed = $false
+$revocationHttpStatus = 0
+$revocationTransport = ""
+$revocationEncoder = ""
+$revocationAnnexBVerified = $false
 $ffmpegAfterRevoke = -1
 try {
     $enableBody = @{ enabled = $true; full_desktop_mode_authorized = $false; port = $origLinkCfg.port; max_bitrate_mbps = $origLinkCfg.max_bitrate_mbps; lan_bind = $origLinkCfg.lan_bind } | ConvertTo-Json
@@ -207,12 +233,26 @@ try {
     $c2.Timeout = [TimeSpan]::FromSeconds(15)
     $c2.DefaultRequestHeaders.Authorization = New-Object System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", $devTok)
     $r2 = $c2.SendAsync((New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Get, $streamUrl)), [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+    # Strictly verify HTTP 200, H.264 content type, transport/encoder headers, and Annex-B start code BEFORE measuring revocation (R3-P1-06).
+    $revocationHttpStatus = [int]$r2.StatusCode
+    if ($revocationHttpStatus -ne 200) { throw "Paired device stream returned HTTP $revocationHttpStatus instead of 200" }
+    $ct2 = if ($r2.Content.Headers.ContentType) { $r2.Content.Headers.ContentType.MediaType } else { "" }
+    if ($ct2 -notmatch '^(video/h264|application/octet-stream)$') { throw "Unexpected paired stream Content-Type: '$ct2'" }
+    $tVals = $null; $eVals = $null
+    if ($r2.Headers.TryGetValues("X-Aether-Stream-Transport", [ref]$tVals)) { $revocationTransport = ($tVals | Select-Object -First 1) }
+    if ($r2.Headers.TryGetValues("X-Aether-Stream-Encoder", [ref]$eVals)) { $revocationEncoder = ($eVals | Select-Object -First 1) }
+    if ([string]::IsNullOrWhiteSpace($revocationTransport) -or [string]::IsNullOrWhiteSpace($revocationEncoder)) {
+        throw "Paired stream missing X-Aether-Stream-Transport/Encoder headers (transport='$revocationTransport' encoder='$revocationEncoder')"
+    }
+
     $s2 = $r2.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
     $b2 = New-Object byte[] 16384
     $firstN = $s2.Read($b2, 0, $b2.Length)
     if ($firstN -le 0) { throw "Paired device stream did not emit initial bytes" }
+    $revocationAnnexBVerified = Test-HasAnnexBStartCode -Buf $b2 -Len $firstN
+    if (-not $revocationAnnexBVerified) { throw "Paired device initial payload lacked H.264 Annex-B start code ($firstN bytes)" }
 
-    # Revoke paired device WHILE stream is open and time teardown!
+    # Revoke paired device WHILE verified H.264 stream is open and time EOF teardown!
     $swRev = [System.Diagnostics.Stopwatch]::StartNew()
     $null = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/link/devices/$devId/revoke" -Method Post -Headers $hdr
     # Drain until EOF (must close promptly after revocation!)
@@ -226,7 +266,7 @@ try {
     $s2.Dispose(); $r2.Dispose(); $c2.Dispose()
     Start-Sleep -Milliseconds 500
     $ffmpegAfterRevoke = Count-DaemonFfmpegChildren -DaemonPid $myDaemonPid
-    Write-Host "  Revocation teardown: closed=$revocationStreamClosed in ${revocationTeardownMs}ms | residual ffmpeg children=$ffmpegAfterRevoke"
+    Write-Host "  Revocation teardown: http=$revocationHttpStatus transport=$revocationTransport encoder=$revocationEncoder closed=$revocationStreamClosed in ${revocationTeardownMs}ms | ffmpeg children (at EOF+500ms)=$ffmpegAfterRevoke"
 } finally {
     $restoreBody = @{ enabled = [bool]$origLinkCfg.enabled; full_desktop_mode_authorized = [bool]$origLinkCfg.full_desktop_mode_authorized; port = $origLinkCfg.port; max_bitrate_mbps = $origLinkCfg.max_bitrate_mbps; lan_bind = [bool]$origLinkCfg.lan_bind } | ConvertTo-Json
     try { Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/link/config" -Method Post -Headers $hdr -ContentType "application/json" -Body $restoreBody | Out-Null } catch {}
@@ -281,9 +321,13 @@ $report = [ordered]@{
         interval_samples = $intervals
     }
     live_auth_revocation_check = [ordered]@{
+        http_status = $revocationHttpStatus
+        header_transport = $revocationTransport
+        header_encoder = $revocationEncoder
+        initial_annexb_verified = $revocationAnnexBVerified
         stream_closed_on_revoke = $revocationStreamClosed
-        teardown_ms = $revocationTeardownMs
-        ffmpeg_children_after_revoke = $ffmpegAfterRevoke
+        teardown_eof_ms = $revocationTeardownMs
+        ffmpeg_children_after_revoke_500ms = $ffmpegAfterRevoke
     }
 }
 

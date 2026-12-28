@@ -1,7 +1,8 @@
 param(
     [string]$InstanceId = "4e92409e-366c-4ac3-b20d-379a01412f95",
     [string]$Serial = "emulator-5562",
-    [string]$OutJson = "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\benchmarks\v09x_microg_quickboot.json"
+    [string]$OutJson = "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\benchmarks\v09x_microg_quickboot.json",
+    [switch]$AllowOverwriteExisting
 )
 
 $ErrorActionPreference = "Continue"
@@ -56,30 +57,65 @@ if (-not (Get-Process aether-vm-x86_64 -ErrorAction SilentlyContinue)) {
 $gmsApk = "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\test-apks\microg\microg-GmsCore.apk"
 $fakeApk = "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\test-apks\microg\microg-FakeStore.apk"
 
+# Inventory pre-existing packages BEFORE installing so we never overwrite or uninstall existing user packages (R3-P1-04).
+$adbState = (& $adb -s $Serial get-state 2>&1 | Out-String).Trim()
+if ($LASTEXITCODE -ne 0 -or $adbState -ne "device") {
+    throw "ADB target $Serial unavailable before microG inventory (state='$adbState')"
+}
+$preGmsOut = (& $adb -s $Serial shell pm path com.google.android.gms 2>&1 | Out-String).Trim()
+$preGmsExit = $LASTEXITCODE
+$preFakeOut = (& $adb -s $Serial shell pm path com.android.vending 2>&1 | Out-String).Trim()
+$preFakeExit = $LASTEXITCODE
+$preGmsExists = ($preGmsExit -eq 0 -and $preGmsOut -match "package:")
+$preFakeExists = ($preFakeExit -eq 0 -and $preFakeOut -match "package:")
+if (($preGmsExists -or $preFakeExists) -and -not $AllowOverwriteExisting) {
+    throw "Refusing to overwrite/uninstall pre-existing com.google.android.gms ($preGmsExists) or com.android.vending ($preFakeExists) without -AllowOverwriteExisting"
+}
+
 $rGms = (& $adb -s $Serial install -r -g $gmsApk 2>&1 | Out-String).Trim()
+$rGmsExit = $LASTEXITCODE
+$rGmsOk = ($rGmsExit -eq 0 -and $rGms -match "Success")
 $rFake = (& $adb -s $Serial install -r -g $fakeApk 2>&1 | Out-String).Trim()
-Write-Host "Install microG GmsCore: $rGms"
-Write-Host "Install microG FakeStore: $rFake"
+$rFakeExit = $LASTEXITCODE
+$rFakeOk = ($rFakeExit -eq 0 -and $rFake -match "Success")
+Write-Host "Install microG GmsCore (ok=$rGmsOk): $rGms"
+Write-Host "Install microG FakeStore (ok=$rFakeOk): $rFake"
 
 $spoofPerm = (& $adb -s $Serial shell "pm list permissions | grep -i FAKE_PACKAGE_SIGNATURE" 2>&1 | Out-String).Trim()
 $gmsLaunch = (& $adb -s $Serial shell am start -n "com.google.android.gms/org.microg.gms.ui.SettingsActivity" 2>&1 | Out-String).Trim()
 Start-Sleep -Seconds 3
-$gmsPid = (& $adb -s $Serial shell pidof com.google.android.gms 2>$null | Out-String).Trim()
+$gmsPid = (& $adb -s $Serial shell pidof com.google.android.gms 2>&1 | Out-String).Trim()
 $gmsInfo = (& $adb -s $Serial shell "dumpsys package com.google.android.gms | grep -E 'versionName|signing|FAKE_PACKAGE_SIGNATURE|granted=' | head -n 15" 2>&1 | Out-String).Trim()
 
 $ssPath = "C:\Users\Zhen Li\.gemini\antigravity\brain\fc340eb5-fbe9-4227-af91-eff391db5b2c\screenshots\v09x_microg_settings.jpg"
 try { Invoke-WebRequest -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/screen.jpg" -Headers $hdr -OutFile $ssPath -TimeoutSec 6 } catch {}
 
-# Clean uninstall and verify post-uninstall package absence (never hardcode $true, P1-10)
-$uFakeOut = (& $adb -s $Serial uninstall com.android.vending 2>&1 | Out-String).Trim()
-$uFakeExit = $LASTEXITCODE
-$uGmsOut = (& $adb -s $Serial uninstall com.google.android.gms 2>&1 | Out-String).Trim()
-$uGmsExit = $LASTEXITCODE
-$postGmsPath = (& $adb -s $Serial shell pm path com.google.android.gms 2>$null | Out-String).Trim()
-$postVendPath = (& $adb -s $Serial shell pm path com.android.vending 2>$null | Out-String).Trim()
-$cleanUninstalled = ($uFakeExit -eq 0 -and $uGmsExit -eq 0 -and [string]::IsNullOrWhiteSpace($postGmsPath) -and [string]::IsNullOrWhiteSpace($postVendPath))
+# Only uninstall packages that THIS script installed (never remove pre-existing user packages, R3-P1-04),
+# and verify BOTH uninstall exit codes AND post-uninstall `pm path` exit codes + device state (P1-10).
+$uFakeOut = "skipped_not_installed_by_benchmark"; $uFakeExit = 0
+if (-not $preFakeExists -and $rFakeOk) {
+    $uFakeOut = (& $adb -s $Serial uninstall com.android.vending 2>&1 | Out-String).Trim()
+    $uFakeExit = $LASTEXITCODE
+}
+$uGmsOut = "skipped_not_installed_by_benchmark"; $uGmsExit = 0
+if (-not $preGmsExists -and $rGmsOk) {
+    $uGmsOut = (& $adb -s $Serial uninstall com.google.android.gms 2>&1 | Out-String).Trim()
+    $uGmsExit = $LASTEXITCODE
+}
+$postState = (& $adb -s $Serial get-state 2>&1 | Out-String).Trim()
+$postStateOk = ($LASTEXITCODE -eq 0 -and $postState -eq "device")
+$postGmsPath = (& $adb -s $Serial shell pm path com.google.android.gms 2>&1 | Out-String).Trim()
+$postGmsExit = $LASTEXITCODE
+$postVendPath = (& $adb -s $Serial shell pm path com.android.vending 2>&1 | Out-String).Trim()
+$postVendExit = $LASTEXITCODE
+# On Android, `pm path <absent-pkg>` exits non-zero (1) with empty stdout (no `package:` line and no ADB error).
+$gmsAbsent  = ($postStateOk -and $postGmsExit -ne 0 -and $postGmsPath -notmatch "package:|error:|offline|not found")
+$vendAbsent = ($postStateOk -and $postVendExit -ne 0 -and $postVendPath -notmatch "package:|error:|offline|not found")
+$cleanUninstalled = ($rGmsOk -and $rFakeOk -and $uFakeExit -eq 0 -and $uGmsExit -eq 0 -and $gmsAbsent -and $vendAbsent)
 
 $report.microg = [ordered]@{
+    preexisting_gmscore = $preGmsExists
+    preexisting_fakestore = $preFakeExists
     gmscore_install = $rGms
     fakestore_install = $rFake
     signature_spoofing_permission_present = [bool]($spoofPerm -match "FAKE_PACKAGE_SIGNATURE")
@@ -87,8 +123,13 @@ $report.microg = [ordered]@{
     gmscore_running_pid = $gmsPid
     gmscore_package_excerpt = $gmsInfo
     screenshot = $ssPath
+    uninstall_fakestore_exit = $uFakeExit
     uninstall_fakestore_output = $uFakeOut
+    uninstall_gmscore_exit = $uGmsExit
     uninstall_gmscore_output = $uGmsOut
+    post_uninstall_adb_state = $postState
+    post_uninstall_gms_pm_path_exit = $postGmsExit
+    post_uninstall_vending_pm_path_exit = $postVendExit
     cleanly_uninstalled = $cleanUninstalled
 }
 

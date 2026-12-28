@@ -99,21 +99,41 @@ function Invoke-AdbBounded {
     }
 }
 
-function Ensure-VmRunning {
-    $vm = Get-Process aether-vm-x86_64 -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($vm) {
-        $chk = Invoke-AdbBounded -ArgList @("-s",$Serial,"shell","getprop","sys.boot_completed") -TimeoutSec 6
-        if (-not $chk.TimedOut -and $chk.Stdout.Trim() -eq "1") { return $true }
+$script:TargetVmPid = 0
+
+function Stop-TargetInstanceOnly {
+    # Stop ONLY the designated test instance via daemon API + targeted ADB serial (never kill global aether-vm-x86_64 processes, R3-P1-02).
+    try { Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/stop" -Method Post -Headers $hdr -TimeoutSec 12 | Out-Null } catch {}
+    Invoke-AdbBounded -ArgList @("-s",$Serial,"emu","kill") -TimeoutSec 6 | Out-Null
+    Start-Sleep -Seconds 1
+    if ($script:TargetVmPid -gt 0) {
+        $p = Get-Process -Id $script:TargetVmPid -ErrorAction SilentlyContinue
+        if ($p -and $p.Name -eq "aether-vm-x86_64") {
+            Stop-Process -Id $script:TargetVmPid -Force -ErrorAction SilentlyContinue
+        }
+        $script:TargetVmPid = 0
     }
-    Write-Host "[Harness] (Re)starting AetherOS-16-Live..."
-    try { Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/stop" -Method Post -Headers $hdr -TimeoutSec 10 | Out-Null } catch {}
-    Get-Process aether-vm-x86_64 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    # Last-resort targeted cleanup ONLY for a VM process whose command line explicitly owns $InstanceId
+    $ownedProcs = Get-CimInstance Win32_Process -Filter "Name='aether-vm-x86_64.exe'" -ErrorAction SilentlyContinue | Where-Object {
+        $_.CommandLine -and $_.CommandLine.IndexOf($InstanceId, [StringComparison]::OrdinalIgnoreCase) -ge 0
+    }
+    foreach ($op in $ownedProcs) {
+        Stop-Process -Id ([int]$op.ProcessId) -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Ensure-VmRunning {
+    $chk = Invoke-AdbBounded -ArgList @("-s",$Serial,"shell","getprop","sys.boot_completed") -TimeoutSec 6
+    if (-not $chk.TimedOut -and $chk.ExitCode -eq 0 -and $chk.Stdout.Trim() -eq "1") { return $true }
+    Write-Host "[Harness] (Re)starting target test instance $InstanceId ($Serial)..."
+    Stop-TargetInstanceOnly
     Start-Sleep -Seconds 1
     $null = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/config" -Method Post -Headers $hdr -ContentType "application/json" -Body '{"graphics":"auto","ram_mb":3072,"vcpus":4,"quickboot_enabled":false}'
-    $null = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/start" -Method Post -Headers $hdr
+    $st = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/start" -Method Post -Headers $hdr
+    if ($st -and $st.pid) { $script:TargetVmPid = [int]$st.pid }
     for ($i = 0; $i -lt 55; $i++) {
         $chk = Invoke-AdbBounded -ArgList @("-s",$Serial,"shell","getprop","sys.boot_completed") -TimeoutSec 5
-        if (-not $chk.TimedOut -and $chk.Stdout.Trim() -eq "1") {
+        if (-not $chk.TimedOut -and $chk.ExitCode -eq 0 -and $chk.Stdout.Trim() -eq "1") {
             Invoke-AdbBounded -ArgList @("-s",$Serial,"shell","wm","dismiss-keyguard") -TimeoutSec 5 | Out-Null
             Start-Sleep -Seconds 2
             return $true
@@ -134,9 +154,7 @@ $berb = (Invoke-AdbBounded -ArgList @("-s",$Serial,"shell","getprop","ro.berberi
 $selinux = (Invoke-AdbBounded -ArgList @("-s",$Serial,"shell","getenforce") -TimeoutSec 5).Stdout.Trim()
 Write-Host "=== Baseline: kernel=$uname | ro.berberis.flags=[$berb] | selinux=$selinux ==="
 
-# Clear legacy GitHub Termux if present so F-Droid Termux + TermuxAPI install cleanly with matching signatures
-Invoke-AdbBounded -ArgList @("-s",$Serial,"uninstall","com.termux") -TimeoutSec 10 | Out-Null
-Invoke-AdbBounded -ArgList @("-s",$Serial,"uninstall","com.termux.api") -TimeoutSec 10 | Out-Null
+# Never unconditionally uninstall pre-existing user packages (such as com.termux / com.termux.api) before inventory (R3-P1-03).
 
 $apkFiles = Get-ChildItem $ApkDir -Filter "*.apk" | Where-Object { $skipNames -notcontains $_.Name } | Sort-Object Name
 if ($MaxApps -gt 0 -and $apkFiles.Count -gt $MaxApps) {
@@ -193,11 +211,26 @@ foreach ($apk in $ordered) {
         continue
     }
 
-    # Check if already installed
-    $already = $false
+    # Check if already installed (fail closed on timeout/ADB error so pre-existing packages are NEVER destructively removed, R3-P1-03)
+    $already = $true
+    $safeToUninstall = $false
     if ($pkg) {
+        $chkState = Invoke-AdbBounded -ArgList @("-s",$Serial,"get-state") -TimeoutSec 5
         $chkPkg = Invoke-AdbBounded -ArgList @("-s",$Serial,"shell","pm","path",$pkg) -TimeoutSec 6
-        if (-not $chkPkg.TimedOut -and $chkPkg.Stdout -match "package:") { $already = $true }
+        if ($chkState.TimedOut -or $chkState.ExitCode -ne 0 -or $chkState.Stdout.Trim() -ne "device" -or $chkPkg.TimedOut) {
+            $rec.status = "PROBE_FAILED"
+            $rec.reason = "Package preinstall check timed out or ADB unavailable; preserving existing device state"
+            Write-Host ("[{0}/{1}] {2} ({3}) -> PROBE_FAILED" -f $idx, $total, $appName, $meta.AbiClass)
+            [void]$results.Add([pscustomobject]$rec)
+            continue
+        }
+        if ($chkPkg.Stdout -match "package:") {
+            $already = $true
+            $safeToUninstall = $false
+        } else {
+            $already = $false
+            $safeToUninstall = $true
+        }
     }
 
     if ($already) {
@@ -248,7 +281,7 @@ foreach ($apk in $ordered) {
         $rec.status = "INSTALLED_NO_LAUNCHER_ACTIVITY"
         $rec.reason = "No launcher activity (install verified only; background service not exercised)"
         Write-Host ("[{0}/{1}] {2} ({3}) -> INSTALLED_NO_LAUNCHER_ACTIVITY" -f $idx, $total, $appName, $meta.AbiClass)
-        if (-not $already -and $keepInstalled -notcontains $pkg -and $pkg -ne "com.termux" -and $pkg -ne "com.termux.api") {
+        if ($safeToUninstall -and -not $already -and $keepInstalled -notcontains $pkg -and $pkg -ne "com.termux" -and $pkg -ne "com.termux.api") {
             Invoke-AdbBounded -ArgList @("-s",$Serial,"uninstall",$pkg) -TimeoutSec 12 | Out-Null
         }
         [void]$results.Add([pscustomobject]$rec)
@@ -315,7 +348,7 @@ foreach ($apk in $ordered) {
 
     # Force-stop & uninstall non-core newly-installed apps to keep userdata clean
     Invoke-AdbBounded -ArgList @("-s",$Serial,"shell","am","force-stop",$pkg) -TimeoutSec 6 | Out-Null
-    if (-not $already -and $keepInstalled -notcontains $pkg -and $pkg -ne "com.termux" -and $pkg -ne "com.termux.api") {
+    if ($safeToUninstall -and -not $already -and $keepInstalled -notcontains $pkg -and $pkg -ne "com.termux" -and $pkg -ne "com.termux.api") {
         Invoke-AdbBounded -ArgList @("-s",$Serial,"uninstall",$pkg) -TimeoutSec 12 | Out-Null
     }
     [void]$results.Add([pscustomobject]$rec)

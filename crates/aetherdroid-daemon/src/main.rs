@@ -189,6 +189,7 @@ struct DaemonState {
     storage: StorageManager,
     link: AetherLinkService,
     instances: RwLock<BTreeMap<Uuid, InstanceConfig>>,
+    persist_lock: parking_lot::Mutex<()>,
     runtimes: RwLock<BTreeMap<Uuid, LiveRuntime>>,
     mutating: Arc<parking_lot::Mutex<HashSet<Uuid>>>,
     grpc_clients: tokio::sync::RwLock<BTreeMap<Uuid, EmulatorGrpcClient>>,
@@ -260,6 +261,7 @@ impl DaemonState {
     }
 
     fn save_instances(&self) -> anyhow::Result<()> {
+        let _persist = self.persist_lock.lock();
         let map = self.instances.read();
         let list: Vec<&InstanceConfig> = map.values().collect();
         save_instances_list(&self.instances_file(), &list)
@@ -880,6 +882,8 @@ async fn clone_instance(
             }
 
             let cloned = {
+                // Global lock order: ALWAYS `persist_lock` -> `instances` to prevent AB-BA deadlocks (R3-P1-05).
+                let _persist = st.persist_lock.lock();
                 let mut map = st.instances.write();
                 let port = match allocate_console_port_locked(&map) {
                     Ok(p) => p,
@@ -895,7 +899,7 @@ async fn clone_instance(
                 c.created_at = chrono::Utc::now();
                 c.updated_at = c.created_at;
 
-                // Persist candidate map while STILL holding the write lock BEFORE inserting `c` (P1-05).
+                // Persist candidate map while STILL holding persist_lock + write lock BEFORE inserting `c` (P1-05 / R3-P1-05).
                 let mut candidate_list: Vec<&InstanceConfig> = map.values().collect();
                 candidate_list.push(&c);
                 if let Err(e) = save_instances_list(&st.instances_file(), &candidate_list) {
@@ -2590,73 +2594,97 @@ async fn update_instance_config(
         }
     }
 
-    let mut instances = state.instances.write();
-    let cfg = instances.get_mut(&id).ok_or(StatusCode::NOT_FOUND)?;
+    // Build candidate updated config WITHOUT mutating live `state.instances` yet so no concurrent
+    // reader or sibling-instance save can ever observe or persist a tentative config (R3-P1-05).
+    let mut updated = prev_cfg.clone();
     if let Some(n) = req.name {
         if !n.trim().is_empty() {
-            cfg.name = n.trim().to_string();
+            updated.name = n.trim().to_string();
         }
     }
     if let Some(b) = req.backend {
-        cfg.backend = b;
+        updated.backend = b;
     }
     if let Some(v) = req.vcpus {
-        cfg.vcpus = v.clamp(1, 16);
+        updated.vcpus = v.clamp(1, 16);
     }
     if let Some(r) = req.ram_mb {
-        cfg.ram_mb = r.clamp(1024, 16384);
+        updated.ram_mb = r.clamp(1024, 16384);
     }
     if let Some(d) = req.disk_size_gb {
-        cfg.disk_size_gb = d.clamp(2, 128);
+        updated.disk_size_gb = d.clamp(2, 128);
     }
     if let Some(g) = req.graphics {
-        cfg.graphics = g;
+        updated.graphics = g;
     }
     if let Some(a) = req.audio_enabled {
-        cfg.audio_enabled = a;
+        updated.audio_enabled = a;
     }
     if let Some(rt) = req.root_enabled {
-        cfg.root_enabled = rt;
+        updated.root_enabled = rt;
     }
     if let Some(w) = req.width {
-        cfg.display.width = w.clamp(480, 3840);
+        updated.display.width = w.clamp(480, 3840);
     }
     if let Some(h) = req.height {
-        cfg.display.height = h.clamp(480, 3840);
+        updated.display.height = h.clamp(480, 3840);
     }
     if let Some(dpi) = req.dpi {
-        cfg.display.dpi = dpi.clamp(120, 640);
+        updated.display.dpi = dpi.clamp(120, 640);
     }
     if let Some(fps) = req.fps_limit {
-        cfg.display.fps_limit = fps.clamp(5, 240);
+        updated.display.fps_limit = fps.clamp(5, 240);
     }
     if let Some(hl) = req.headless {
-        cfg.display.headless = hl;
+        updated.display.headless = hl;
     }
     if let Some(qb) = req.quickboot_enabled {
-        cfg.quickboot_enabled = qb;
+        updated.quickboot_enabled = qb;
     }
     if let Some(mfg) = req.manufacturer {
-        cfg.device.manufacturer = mfg;
+        updated.device.manufacturer = mfg;
     }
     if let Some(mdl) = req.model {
-        cfg.device.model = mdl;
+        updated.device.model = mdl;
     }
-    let updated = cfg.clone();
-    drop(instances);
-    if let Err(e) = state.save_instances() {
-        // Roll back BOTH in-memory config and any disk transition while still holding lifecycle guard (P1-03 / P2-04).
-        if let Some(txn) = qb_txn {
-            txn.rollback();
+
+    // Serialize instances.json persistence across all instances and persist the candidate snapshot
+    // BEFORE mutating `state.instances` in memory (R3-P1-05 / P2-04).
+    let persist_res = {
+        let _persist = state.persist_lock.lock();
+        let mut instances = state.instances.write();
+        if !instances.contains_key(&id) {
+            Err(anyhow::anyhow!("instance not found"))
+        } else {
+            let candidate_list: Vec<&InstanceConfig> = instances
+                .iter()
+                .map(|(k, v)| if *k == id { &updated } else { v })
+                .collect();
+            let res = save_instances_list(&state.instances_file(), &candidate_list);
+            if res.is_ok() {
+                instances.insert(id, updated.clone());
+            }
+            res
         }
-        state.instances.write().insert(id, prev_cfg);
+    };
+
+    if let Err(e) = persist_res {
+        // Live `state.instances` was never mutated; explicitly roll back any staged disk transition
+        // and surface rollback errors loudly in logs and audit records (P1-03 / P2-04 / R3-P1-05).
+        let mut audit_detail = format!("persist failed: {e}");
+        if let Some(txn) = qb_txn {
+            if let Err(rb_err) = txn.rollback() {
+                tracing::error!(instance = %id, error = %rb_err, "disk rollback failed after config persistence error");
+                audit_detail = format!("persist failed: {e}; disk rollback ALSO failed: {rb_err}");
+            }
+        }
         tracing::error!(instance = %id, error = %e, "failed to persist instance config update");
         state.audit.record(
             "api",
             "update_config",
             &id.to_string(),
             false,
-            &format!("persist failed: {e}"),
+            &audit_detail,
         );
         return Err(StatusCode::INTERNAL_SERVER_ERROR);
     }
@@ -3576,6 +3604,7 @@ async fn main() -> anyhow::Result<()> {
         storage,
         link: AetherLinkService::new(LinkConfig::default()),
         instances: RwLock::new(loaded_instances),
+        persist_lock: parking_lot::Mutex::new(()),
         runtimes: RwLock::new(BTreeMap::new()),
         mutating: Arc::new(parking_lot::Mutex::new(HashSet::new())),
         grpc_clients: tokio::sync::RwLock::new(BTreeMap::new()),

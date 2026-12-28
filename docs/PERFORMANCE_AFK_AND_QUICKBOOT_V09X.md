@@ -35,8 +35,8 @@ We explicitly distinguish **physical host RAM consumption** from **virtual commi
    - `~512 MB` `goldfish_address_space` PCI BAR & gfxstream staging buffers, and QEMU/gRPC/netsim runtime overhead.
    - Under `-gpu angle_indirect` (headless Lavapipe, verified earlier), `1024 MB -lowram` dropped per-process WS to **`1,556 MB`** and Private Commit to **`2,191 MB`** (eliminating the `~1.0 GB` AMD driver overhead), proving the remaining `~1 GB` delta is host GPU driver per-process allocation.
 3. **Maximum Sustainable Density on 32 GB DDR5:**
-   - **Recommended continuous production AFK density:** **4–6 simultaneous instances** (`~6–9.5 GB` net physical RAM, `< 15 GB` headroom preserved for host OS + games, zero pagefile thrash).
-   - **Maximum verified peak density:** **8 simultaneous instances** (`8/8` booted and responsive, `366 MB` free physical RAM / `53.8 GB` system commit — short-duration peak-density test establishing boot feasibility, not multi-hour operating stability; requires pagefile headroom and leaves minimal margin for foreground apps).
+   - **Estimated continuous production AFK density (engineering inference):** **4–6 simultaneous instances** *(interpolated from the measured 4× tier `+6.06 GB` net physical RAM and 8× tier `+12.83 GB`; neither a 6× tier nor multi-hour paging stability was directly measured)*.
+   - **Maximum verified short-duration peak density:** **8 simultaneous instances** (`8/8` booted and responsive, `365.9 MB` free physical RAM / `53.8 GB` system commit — short-duration peak-density test establishing boot feasibility, not multi-hour operating stability; requires pagefile headroom and leaves minimal margin for foreground apps).
 
 ## 3. Opt-In Safe RAM-State Quickboot Audit (`benchmarks/v09x_microg_quickboot.json`)
 
