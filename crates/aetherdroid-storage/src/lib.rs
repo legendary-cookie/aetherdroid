@@ -235,6 +235,7 @@ impl StorageManager {
                 cur: &Path,
                 zip: &mut zip::ZipWriter<File>,
                 options: zip::write::SimpleFileOptions,
+                manifest_hashes: &mut std::collections::BTreeMap<String, String>,
             ) -> Result<()> {
                 for entry in fs::read_dir(cur)? {
                     let entry = entry?;
@@ -244,22 +245,43 @@ impl StorageManager {
                     }
                     let path = entry.path();
                     if meta.is_dir() {
-                        add_dir_recursive(root, &path, zip, options)?;
+                        add_dir_recursive(root, &path, zip, options, manifest_hashes)?;
                     } else if meta.is_file() {
                         let rel = path
                             .strip_prefix(root)
                             .unwrap_or(&path)
                             .to_string_lossy()
                             .replace('\\', "/");
-                        zip.start_file(rel, options)?;
+                        if rel == ".aetherdroid-backup.json" {
+                            continue;
+                        }
+                        zip.start_file(&rel, options)?;
                         let mut f = File::open(&path)?;
-                        std::io::copy(&mut f, zip)?;
+                        let mut hasher = Sha256::new();
+                        let mut buf = [0u8; 64 * 1024];
+                        loop {
+                            let n = std::io::Read::read(&mut f, &mut buf)?;
+                            if n == 0 {
+                                break;
+                            }
+                            hasher.update(&buf[..n]);
+                            zip.write_all(&buf[..n])?;
+                        }
+                        manifest_hashes.insert(rel, hex::encode(hasher.finalize()));
                     }
                 }
                 Ok(())
             }
 
-            add_dir_recursive(&dir, &dir, &mut zip, options)?;
+            let mut manifest_hashes = std::collections::BTreeMap::new();
+            add_dir_recursive(&dir, &dir, &mut zip, options, &mut manifest_hashes)?;
+            let manifest = BackupManifest {
+                format: BACKUP_MANIFEST_FORMAT.into(),
+                instance_id,
+                files: manifest_hashes,
+            };
+            zip.start_file(".aetherdroid-backup.json", options)?;
+            zip.write_all(&serde_json::to_vec_pretty(&manifest)?)?;
             let finished = zip.finish()?;
             finished.sync_all()?;
             drop(finished);
@@ -330,13 +352,15 @@ impl StorageManager {
                     restored += 1;
                 }
             }
-            // P1-06: Reject empty or unrelated archives before swapping out live instance userdata.
-            if restored == 0 || !has_valid_instance_artifact(&stage) {
+            // P1-06: Verify backup manifest format, per-file SHA-256 digests, and recognized
+            // non-empty disk artifact BEFORE touching the live instance directory.
+            if restored == 0 || !verify_staged_backup(&stage) {
                 return Err(StorageError::Io(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
-                    "backup archive is empty or missing recognized AetherDroid instance artifacts",
+                    "backup archive failed manifest, integrity, or instance-artifact verification",
                 )));
             }
+            let _ = fs::remove_file(stage.join(".aetherdroid-backup.json"));
             Ok(restored)
         })();
 
@@ -380,9 +404,52 @@ impl StorageManager {
     }
 }
 
-/// P1-06: Require at least one non-empty recognized instance disk/userdata image so empty or
-/// unrelated archives can never replace and wipe live instance userdata.
-fn has_valid_instance_artifact(stage_dir: &Path) -> bool {
+const BACKUP_MANIFEST_FORMAT: &str = "aetherdroid-backup-v1";
+
+fn sha256_file(path: &Path) -> std::io::Result<String> {
+    let mut f = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = std::io::Read::read(&mut f, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct BackupManifest {
+    format: String,
+    instance_id: Uuid,
+    files: std::collections::BTreeMap<String, String>,
+}
+
+/// P1-06: Require a valid `.aetherdroid-backup.json` manifest with matching SHA-256 checksums for
+/// every restored file AND at least one non-empty recognized instance disk/userdata image so
+/// tampered, empty, or arbitrary archives can never overwrite live instance userdata.
+fn verify_staged_backup(stage_dir: &Path) -> bool {
+    let manifest_path = stage_dir.join(".aetherdroid-backup.json");
+    let Ok(raw) = fs::read_to_string(&manifest_path) else {
+        return false;
+    };
+    let Ok(manifest) = serde_json::from_str::<BackupManifest>(&raw) else {
+        return false;
+    };
+    if manifest.format != BACKUP_MANIFEST_FORMAT || manifest.files.is_empty() {
+        return false;
+    }
+    for (rel, expected_sha) in &manifest.files {
+        let p = stage_dir.join(rel);
+        let Ok(actual_sha) = sha256_file(&p) else {
+            return false;
+        };
+        if actual_sha != *expected_sha {
+            return false;
+        }
+    }
     let disk_candidates = [
         stage_dir.join("overlay.qcow2"),
         stage_dir.join("userdata-qemu.img"),
@@ -588,6 +655,17 @@ mod tests {
             z.finish().unwrap();
         }
         assert!(mgr.restore_instance_backup(id3, &empty_zip).is_err());
+        // Forged non-empty overlay without valid backup manifest must also be rejected (P1-06)
+        let forged_zip = tmp.path().join("forged.zip");
+        {
+            let f = File::create(&forged_zip).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            z.start_file("overlay.qcow2", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            z.write_all(b"arbitrary-unrelated-bytes").unwrap();
+            z.finish().unwrap();
+        }
+        assert!(mgr.restore_instance_backup(id3, &forged_zip).is_err());
         assert_eq!(
             fs::read(mgr.instance_dir(id3).join("avd").join("userdata-qemu.img")).unwrap(),
             b"android-userdata-payload"

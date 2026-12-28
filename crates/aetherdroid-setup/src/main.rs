@@ -314,10 +314,16 @@ pub fn install_from_payload_checked(
         }
     };
 
-    // P1-09: Transactional commit — track newly introduced files so any failure during copy,
-    // portable-marker creation, or manifest write cleanly removes orphans AND rolls back to
-    // `.rollback/` (propagating rollback errors if restoration fails).
+    // P1-09: Transactional commit with immediate pre-commit preservation for EVERY overwritten
+    // file (including repair paths where `.rollback/` was not refreshed) + atomic manifest replace.
+    let precommit_dir = dest_dir.join(format!(".precommit-{}", std::process::id()));
+    if precommit_dir.exists() {
+        let _ = fs::remove_dir_all(&precommit_dir);
+    }
+    fs::create_dir_all(&precommit_dir)?;
+
     let mut newly_created: Vec<PathBuf> = Vec::new();
+    let mut backed_up: Vec<(PathBuf, PathBuf)> = Vec::new();
     let manifest = InstallManifest {
         app: APP_NAME.into(),
         version: APP_VERSION.into(),
@@ -334,14 +340,26 @@ pub fn install_from_payload_checked(
             if let Some(parent) = dst.parent() {
                 fs::create_dir_all(parent)?;
             }
-            if !dst.exists() {
+            if dst.exists() {
+                let bak = precommit_dir.join(rel);
+                if let Some(bp) = bak.parent() {
+                    fs::create_dir_all(bp)?;
+                }
+                fs::copy(&dst, &bak)
+                    .with_context(|| format!("preserve pre-commit backup for {rel}"))?;
+                backed_up.push((bak, dst.clone()));
+            } else {
                 newly_created.push(dst.clone());
             }
             fs::copy(&src, &dst).with_context(|| format!("commit staged payload {rel}"))?;
         }
         if portable {
             let marker_path = dest_dir.join(".portable");
-            if !marker_path.exists() {
+            if marker_path.exists() {
+                let bak = precommit_dir.join(".portable");
+                fs::copy(&marker_path, &bak)?;
+                backed_up.push((bak, marker_path.clone()));
+            } else {
                 newly_created.push(marker_path.clone());
             }
             let mut marker = File::create(&marker_path)?;
@@ -350,30 +368,70 @@ pub fn install_from_payload_checked(
         let manifest_tmp = dest_dir.join(format!(".install_manifest.{}.tmp", std::process::id()));
         fs::write(&manifest_tmp, &manifest_json)?;
         let manifest_dst = dest_dir.join("install_manifest.json");
-        if manifest_dst.exists() {
-            let _ = fs::remove_file(&manifest_dst);
-        }
-        fs::rename(&manifest_tmp, &manifest_dst)?;
+        replace_file_atomic(&manifest_tmp, &manifest_dst)?;
         Ok(())
     })();
 
     let _ = fs::remove_dir_all(&stage_dir);
     if let Err(commit_err) = commit_res {
+        let mut restore_errs = Vec::new();
+        for (bak, dst) in backed_up.iter().rev() {
+            if let Err(e) = fs::copy(bak, dst) {
+                restore_errs.push(format!("{}: {e}", dst.display()));
+            }
+        }
         for orphan in &newly_created {
             let _ = fs::remove_file(orphan);
         }
-        if dest_dir
-            .join(".rollback")
-            .join("install_manifest.json")
-            .is_file()
-        {
-            if let Err(rb_err) = rollback_installation(dest_dir) {
-                bail!("Install commit failed ({commit_err}); rollback also failed ({rb_err})");
-            }
+        let _ = fs::remove_dir_all(&precommit_dir);
+        if !restore_errs.is_empty() {
+            bail!(
+                "Install commit failed ({commit_err}); pre-commit restore failed ({})",
+                restore_errs.join("; ")
+            );
         }
         return Err(commit_err);
     }
+    let _ = fs::remove_dir_all(&precommit_dir);
     Ok(manifest)
+}
+
+fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32;
+        }
+        let s: Vec<u16> = src
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let d: Vec<u16> = dst
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let ok = unsafe {
+            MoveFileExW(
+                s.as_ptr(),
+                d.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(src, dst)
+    }
 }
 
 fn ensure_confined_non_symlink(root_canon: &Path, candidate: &Path, label: &str) -> Result<()> {

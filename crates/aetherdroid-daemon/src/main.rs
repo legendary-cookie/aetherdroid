@@ -2412,8 +2412,33 @@ async fn link_start_pair(
 
 async fn link_complete_pair(
     State(state): State<Arc<DaemonState>>,
-    Json(req): Json<LinkCompleteReq>,
+    body: axum::body::Body,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    // P1-10: Bound unauthenticated pairing request body size (4 KiB) and read deadline (5 s)
+    // so slow-POST clients cannot hold TLS connection permits indefinitely.
+    let bytes = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        axum::body::to_bytes(body, 4096),
+    )
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::REQUEST_TIMEOUT,
+            Json(serde_json::json!({ "error": "pairing request body timed out" })),
+        )
+    })?
+    .map_err(|e| {
+        (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({ "error": format!("invalid pairing body: {e}") })),
+        )
+    })?;
+    let req: LinkCompleteReq = serde_json::from_slice(&bytes).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": format!("invalid pairing json: {e}") })),
+        )
+    })?;
     let (dev, session_token) = state
         .link
         .complete_pairing(&req.code, req.device_name, req.platform)
