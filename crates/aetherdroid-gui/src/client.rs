@@ -1,4 +1,7 @@
 //! Native Rust HTTP client & auto-daemon launcher for AetherDroid GUI.
+//! Supports isolated port/data-dir/binary overrides (`AETHERDROID_DAEMON_PORT`,
+//! `AETHERDROID_DATA_DIR`, `AETHERDROID_DAEMON_BIN`, `AETHERDROID_NO_AUTOSTART`)
+//! for conflict-free parallel development and QA sessions.
 
 use aetherdroid_core::{InstanceConfig, InstanceMetrics};
 use serde::{Deserialize, Serialize};
@@ -36,42 +39,62 @@ pub struct DaemonClient {
     pub base_url: String,
     pub token: String,
     pub data_dir: PathBuf,
+    pub autostart_block_reason: Option<String>,
     http: reqwest::blocking::Client,
 }
 
 impl DaemonClient {
     pub fn connect_or_autostart() -> Self {
-        let port: u16 = 47290;
+        let port: u16 = std::env::var("AETHERDROID_DAEMON_PORT")
+            .ok()
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(47290);
+        let no_autostart = std::env::var("AETHERDROID_NO_AUTOSTART")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
         let addr = format!("127.0.0.1:{port}");
         let data_dir = default_data_dir();
+        let mut autostart_block_reason = None;
 
-        if TcpStream::connect_timeout(&addr.parse().unwrap(), Duration::from_millis(200)).is_err() {
-            if let Some(bin) = find_daemon_binary() {
-                let mut cmd = Command::new(bin);
-                cmd.args([
-                    "--data-dir",
-                    &data_dir.to_string_lossy(),
-                    "--bind",
-                    "127.0.0.1",
-                    "--port",
-                    &port.to_string(),
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-                #[cfg(windows)]
-                cmd.creation_flags(CREATE_NO_WINDOW);
-                let _ = cmd.spawn();
-                for _ in 0..25 {
-                    if TcpStream::connect_timeout(
-                        &addr.parse().unwrap(),
-                        Duration::from_millis(150),
-                    )
-                    .is_ok()
-                    {
-                        break;
+        if !no_autostart
+            && TcpStream::connect_timeout(&addr.parse().unwrap(), Duration::from_millis(200))
+                .is_err()
+        {
+            let daemon_bin = find_daemon_binary();
+            let safety = crate::lab_safety::LabSafetySnapshot::inspect(daemon_bin.as_deref());
+            match safety.evaluate_autostart_gate() {
+                Err(reason) => {
+                    autostart_block_reason = Some(reason);
+                }
+                Ok(()) => {
+                    if let Some(bin) = daemon_bin {
+                        let mut cmd = Command::new(bin);
+                        cmd.args([
+                            "--data-dir",
+                            &data_dir.to_string_lossy(),
+                            "--bind",
+                            "127.0.0.1",
+                            "--port",
+                            &port.to_string(),
+                        ])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null());
+                        #[cfg(windows)]
+                        cmd.creation_flags(CREATE_NO_WINDOW);
+                        let _ = cmd.spawn();
+                        for _ in 0..25 {
+                            if TcpStream::connect_timeout(
+                                &addr.parse().unwrap(),
+                                Duration::from_millis(150),
+                            )
+                            .is_ok()
+                            {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(150));
+                        }
                     }
-                    std::thread::sleep(Duration::from_millis(150));
                 }
             }
         }
@@ -89,6 +112,7 @@ impl DaemonClient {
             base_url: format!("http://{addr}"),
             token,
             data_dir,
+            autostart_block_reason,
             http,
         }
     }
@@ -215,6 +239,11 @@ impl DaemonClient {
 }
 
 pub fn default_data_dir() -> PathBuf {
+    if let Ok(override_dir) = std::env::var("AETHERDROID_DATA_DIR") {
+        if !override_dir.trim().is_empty() {
+            return PathBuf::from(override_dir);
+        }
+    }
     directories::ProjectDirs::from("dev", "aetherdroid", "AetherDroid")
         .map(|d| d.data_local_dir().to_path_buf())
         .unwrap_or_else(|| PathBuf::from(".aetherdroid-data"))
@@ -222,6 +251,11 @@ pub fn default_data_dir() -> PathBuf {
 
 pub fn find_daemon_binary() -> Option<PathBuf> {
     let mut candidates = Vec::new();
+    if let Ok(explicit) = std::env::var("AETHERDROID_DAEMON_BIN") {
+        if !explicit.trim().is_empty() {
+            candidates.push(PathBuf::from(explicit));
+        }
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             candidates.push(dir.join("aetherdroidd.exe"));
@@ -230,17 +264,11 @@ pub fn find_daemon_binary() -> Option<PathBuf> {
             }
         }
     }
-    candidates.push(PathBuf::from(
-        r"C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\target\release\aetherdroidd.exe",
-    ));
     candidates.into_iter().find(|p| p.exists())
 }
 
 pub fn list_local_apks() -> Vec<LocalApk> {
-    let mut dirs = vec![
-        PathBuf::from(r"C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\test-apks"),
-        default_data_dir().join("apks"),
-    ];
+    let mut dirs = vec![default_data_dir().join("apks")];
     if let Ok(exe) = std::env::current_exe() {
         if let Some(d) = exe.parent() {
             dirs.push(d.join("companion"));
