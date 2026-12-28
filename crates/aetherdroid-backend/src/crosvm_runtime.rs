@@ -113,11 +113,10 @@ impl CrosvmLaunchSpec {
             format!("cid={}", 3 + (self.adb_port % 1000)),
         ];
 
-        if self.enable_balloon {
-            args.push("--balloon".to_string());
-            if self.enable_free_page_reporting {
-                args.push("--balloon-page-reporting".to_string());
-            }
+        if !self.enable_balloon {
+            args.push("--no-balloon".to_string());
+        } else if self.enable_free_page_reporting {
+            args.push("--balloon-page-reporting".to_string());
         }
 
         if let Some(initrd) = &self.initrd_path {
@@ -203,7 +202,7 @@ mod tests {
     fn builds_whpx_balloon_and_software_virgl_args() {
         let args = sample_spec(CrosvmGpuMode::SoftwareVirgl).build_args();
         assert!(args.windows(2).any(|w| w == ["--hypervisor", "whpx"]));
-        assert!(args.contains(&"--balloon".to_string()));
+        assert!(!args.contains(&"--no-balloon".to_string()));
         assert!(args.contains(&"--balloon-page-reporting".to_string()));
         assert!(args
             .iter()

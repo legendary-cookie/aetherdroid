@@ -5,7 +5,7 @@ This document summarizes the third-party software components, licenses, and prov
 ## 1. Host Rust Workspace (`aetherdroid`)
 - **Workspace License:** Apache-2.0 (`Cargo.toml`)
 - **Machine-Readable SBOM:** [aetherdroid-rust-sbom.cdx.json](docs/sbom/aetherdroid-rust-sbom.cdx.json) (531 crates, CycloneDX 1.5, generated from `Cargo.lock`).
-- **License Posture:** 100% permissive (Apache-2.0, MIT, BSD-2-Clause, BSD-3-Clause, ISC, MPL-2.0, Unicode-3.0). Zero GPL static linkage.
+- **License Posture:** Permissive + weak file-level copyleft (`Apache-2.0`, `MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `MPL-2.0` via `option-ext 0.2.0`, `Unicode-3.0`). Zero GPL static linkage.
 
 ## 2. Android Companion & Guest Launcher (`aetherlink-android`, `aether-home`)
 - **License:** Apache-2.0 (Kotlin, Jetpack Compose, AndroidX, Material3).

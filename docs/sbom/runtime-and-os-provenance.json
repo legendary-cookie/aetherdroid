@@ -12,13 +12,13 @@
       "name": "aetherlink-android",
       "license": "Apache-2.0",
       "language": "Kotlin / Jetpack Compose",
-      "public_binary_redistribution": "ALLOWED (APK)"
+      "public_binary_redistribution": "PENDING (awaiting Gradle license/SBOM manifest)"
     },
     {
       "name": "aether-home",
       "license": "Apache-2.0",
       "language": "Kotlin / Jetpack Compose",
-      "public_binary_redistribution": "ALLOWED (APK)"
+      "public_binary_redistribution": "PENDING (awaiting Gradle license/SBOM manifest)"
     },
     {
       "name": "aether-runtime-qemu",
@@ -29,7 +29,7 @@
       "name": "kernel-ranchu-6.12.38",
       "license": "GPL-2.0-only",
       "corresponding_source": "https://github.com/legendary-cookie/aether-os/releases/tag/kernel-v6.12.38-aetheros-r1",
-      "public_binary_redistribution": "HELD pending clean-repro verification & legal sign-off"
+      "public_binary_redistribution": "HELD pending usbip-vudc.ko inventory reconciliation & legal sign-off"
     },
     {
       "name": "crosvm-whpx-experimental",
