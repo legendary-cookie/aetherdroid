@@ -1,0 +1,449 @@
+{
+  "apks": [
+    {
+      "filename": "2048-OpenSource.apk",
+      "size_bytes": 878975,
+      "sha256": "7c66ccdf3d1fb9fd18d2a088f34bde4069c1107e4fc4b787b18012d7021df17f"
+    },
+    {
+      "filename": "2048-PrivacyFriendly.apk",
+      "size_bytes": 9294779,
+      "sha256": "02c799d3d582669daf2acf920093c68d2933f60aa937bb72fa2a805557233fe8"
+    },
+    {
+      "filename": "Aegis-2FA.apk",
+      "size_bytes": 6869856,
+      "sha256": "0eecec45de0da3ff1358004b51e2960d9178551643a6ed44f6496ea9ec999c19"
+    },
+    {
+      "filename": "AetherHome.apk",
+      "size_bytes": 16329022,
+      "sha256": "f131bb21a5c54f65c7d351d2dbc73ba4a192720ee3b68bbb3f6d28fa22d8f5de"
+    },
+    {
+      "filename": "AetherLink-debug.apk",
+      "size_bytes": 15768944,
+      "sha256": "1d7ecbfe03577f9085cf434d4064b879db202621b271c28fd5e06eac4030c19c"
+    },
+    {
+      "filename": "AmazeFileManager.apk",
+      "size_bytes": 12743698,
+      "sha256": "f1a3e09ac929d5818c24a4096b955422e99a91f066c65a9f22026234471bfb6a"
+    },
+    {
+      "filename": "AndFTP-Check.apk",
+      "size_bytes": 4992191,
+      "sha256": "12f87284e23e096ba1d46514c975c89698716d7d9da91d2bd0747edce17d7b68"
+    },
+    {
+      "filename": "AndorsTrail-RPG.apk",
+      "size_bytes": 115260092,
+      "sha256": "a8c755d2851fb617cd9b82d46864b1c75f9a4f443fa098a4b34124ae61577543"
+    },
+    {
+      "filename": "AnkiDroid.apk",
+      "size_bytes": 37708790,
+      "sha256": "dbbd64950ed4f15beb9b61ed5392c4ecfa1aec8a8e6179236fbc4915708592ec"
+    },
+    {
+      "filename": "AntennaPod-Streaming.apk",
+      "size_bytes": 16592245,
+      "sha256": "61ebc5e7fba80c671e227363dd43b62ee0a1b572a5dcb66593877a9131765b95"
+    },
+    {
+      "filename": "Antimatter-Check.apk",
+      "size_bytes": 5100016,
+      "sha256": "8e11b3136977e9f5dc897de85c26add9a219ea61884feabcbcd4e33566d5d2ca"
+    },
+    {
+      "filename": "Anuto-TD.apk",
+      "size_bytes": 6297049,
+      "sha256": "3b57a70201d631d081ff480e8b958a6a7dd6fdc116d611bd1b66e76e3f06ccd9"
+    },
+    {
+      "filename": "AppManager-Dev.apk",
+      "size_bytes": 28145654,
+      "sha256": "e1f6ba10812c74016ad626e11e27a1ae450aec2c0964a11466abb9e7a9c8ef84"
+    },
+    {
+      "filename": "AuroraStore.apk",
+      "size_bytes": 9360088,
+      "sha256": "fd9c75d90d0f4a7c132b9b4a5a2cf1992a45e03b8d8ff988b7dcfbc0db2c4d11"
+    },
+    {
+      "filename": "BinaryEye-ZXing.apk",
+      "size_bytes": 7603865,
+      "sha256": "70869c78dc91580790b2e838a6efd8e13a24b0fbdc0378905757f0f71d787d9f"
+    },
+    {
+      "filename": "Chess-DroidFish.apk",
+      "size_bytes": 65756441,
+      "sha256": "7c07233fe461a56dbfa6bc83b2c0d0d7cd3cd45a285db6563829d3ceecaa5aa9"
+    },
+    {
+      "filename": "ConnectBot-SSH.apk",
+      "size_bytes": 15972445,
+      "sha256": "5e468f4bf6619758e376b72896c43da04a0623df66126761a624eaaa2d1bfc95"
+    },
+    {
+      "filename": "Droidify.apk",
+      "size_bytes": 5997579,
+      "sha256": "bb23d12e8b82a5cba906e61def49dc39c11468d2333633a72e107ca422e8f879"
+    },
+    {
+      "filename": "DuckDuckGo.apk",
+      "size_bytes": 86012891,
+      "sha256": "f628fe6df5e412b545e991a7d3424b778931ebb60be5ec2c6121eaa98213ed7d"
+    },
+    {
+      "filename": "F-Droid.apk",
+      "size_bytes": 12774751,
+      "sha256": "dac55a0d17b1edf7e7286b48cfbd70c7c52fbb32a00af062c68830a437c47959"
+    },
+    {
+      "filename": "Feeder-RSS.apk",
+      "size_bytes": 65057689,
+      "sha256": "56524056e4888c3bdb8baca4933d241bd3a96b090c7fd712f9d71d34a89ed5b7"
+    },
+    {
+      "filename": "Fennec-Browser.apk",
+      "size_bytes": 133514124,
+      "sha256": "5d1bdc02b568f6532473331f21c4f7a7a0d0902fbdf8057fd2237fb9e1c02d51"
+    },
+    {
+      "filename": "FossifyCalendar.apk",
+      "size_bytes": 8228441,
+      "sha256": "2825816d0a972bd85eb289e556221293fadecfd3179a4a2531bde6f89c6f0238"
+    },
+    {
+      "filename": "FossifyCamera.apk",
+      "size_bytes": 10268021,
+      "sha256": "116004fd8743f9e47bf25eb9c6049eb77d3f19d59506c3f47513f584c6138435"
+    },
+    {
+      "filename": "FossifyClock.apk",
+      "size_bytes": 9110265,
+      "sha256": "43cf9f0ec45f1f1ff2df47286622e5b8f3acedaeb07b7f7641b5243dbedca079"
+    },
+    {
+      "filename": "FossifyFileManager.apk",
+      "size_bytes": 10033818,
+      "sha256": "ba653eade09420992b7d0168febf2bf2b7c0b5392c0c1199a5c2a752d20dc9f4"
+    },
+    {
+      "filename": "FossifyGallery.apk",
+      "size_bytes": 38543199,
+      "sha256": "2d330eda61579d2ae499bc2accab6e4d6bb77de96d2877ff90e481fac96e1b76"
+    },
+    {
+      "filename": "FossifyMusicPlayer.apk",
+      "size_bytes": 11115855,
+      "sha256": "bdc2adc4e75399838eebda71b53906902ab7db2df8674d9f8700bb85b17c7b92"
+    },
+    {
+      "filename": "FossifyNotes.apk",
+      "size_bytes": 9528948,
+      "sha256": "5a56e0e39cc488e1f3b947d3801006d3b7450ec73c67f03195c64c5fd3b6bced"
+    },
+    {
+      "filename": "FossifyPaint.apk",
+      "size_bytes": 7608967,
+      "sha256": "b949ad0a1eafce616e9e6c6f5fa5b265e4b8ad426303a245be921a6e0c0def5e"
+    },
+    {
+      "filename": "FossifyVoiceRecorder.apk",
+      "size_bytes": 7309028,
+      "sha256": "4327681aa24a272d85b900344009ea9f4c04f2414e18eb2686c7ebf332a22d78"
+    },
+    {
+      "filename": "Godot4-Vulkan-3D.apk",
+      "size_bytes": 165687190,
+      "sha256": "1458a57a3fae0ed94e9d756024ed14edc560a00235aab1ad8400454ba9f53f9b"
+    },
+    {
+      "filename": "GPSLogger.apk",
+      "size_bytes": 8050208,
+      "sha256": "1d92fd8639dfc0ec210b013a81cc7dc85fc8c73ef521f71b2a08ffa165d4e265"
+    },
+    {
+      "filename": "Gramophone-Audio.apk",
+      "size_bytes": 12542978,
+      "sha256": "fe36158a4ba3829f74aa43c50f3048c26f0a9e15635460b9d823cf01dbff034c"
+    },
+    {
+      "filename": "HeliBoard.apk",
+      "size_bytes": 27241608,
+      "sha256": "bc3fe1fc96b3814f043770454a3db1417b1512abf32b1fcb20af810fee3c361a"
+    },
+    {
+      "filename": "K9Mail.apk",
+      "size_bytes": 10828498,
+      "sha256": "3b6646a8d3e16b5b954cd3593a93d6cfe138935779db26b3578195c7407437cc"
+    },
+    {
+      "filename": "KeePassDX.apk",
+      "size_bytes": 16381366,
+      "sha256": "57910c13233b90b298aaa2b688bf266a22c2a0b7f4c5f28b379a6f9dfc4647b4"
+    },
+    {
+      "filename": "KeyMapper.apk",
+      "size_bytes": 15210821,
+      "sha256": "40c76386f792e4a2b21935cecda490053debb8f4eddbd32bdbb73480fab5733a"
+    },
+    {
+      "filename": "Kodi-Media.apk",
+      "size_bytes": 181782325,
+      "sha256": "2ced80c56809f73a21726cefc406233cc143566333cea6882af67576a0852407"
+    },
+    {
+      "filename": "KOReader-ARM64.apk",
+      "size_bytes": 30084751,
+      "sha256": "89cecbe06eacd2ff7d91e37152d6beeb52809f2ca38060b6515ed8b00d152412"
+    },
+    {
+      "filename": "Lemuroid-Libretro.apk",
+      "size_bytes": 11970354,
+      "sha256": "f83912a5c276f3616833fcf1b44a8e40c61d5a20f76db3f4297d6c1f63805c42"
+    },
+    {
+      "filename": "Lexica-WordGame.apk",
+      "size_bytes": 14282556,
+      "sha256": "255d26352ab1247c42736402af15e3ad4ec33951ac385817666a67dcc5c0f858"
+    },
+    {
+      "filename": "LibreOffice-Viewer.apk",
+      "size_bytes": 90852479,
+      "sha256": "17f989dca2296b7293829e37062a28ba84203fa1ad7d3ff8dee60b57d486434c"
+    },
+    {
+      "filename": "Librera-MuPDF.apk",
+      "size_bytes": 128894427,
+      "sha256": "f2736c673fbea0692dda75c4d8dcd234cedef8989e8d23955b2d15d09ad7c65c"
+    },
+    {
+      "filename": "LibreTorrent-Native.apk",
+      "size_bytes": 23776176,
+      "sha256": "5276cc6abd6bb28f7fb22b81b8db8c6ad459b08380c97ddd252f4662f848b774"
+    },
+    {
+      "filename": "LibreTube.apk",
+      "size_bytes": 9253519,
+      "sha256": "437dbb55540ac573f864938fc3595f69fc13df5d568b237aded9935559fe1353"
+    },
+    {
+      "filename": "LoopHabits.apk",
+      "size_bytes": 10757869,
+      "sha256": "8a702f85afe83385d5fb61cbcf40536411376f64bbb1712910d4ed00182b8303"
+    },
+    {
+      "filename": "Luanti-Minetest-3D.apk",
+      "size_bytes": 43564723,
+      "sha256": "6244e68e0d40caec7864b852aea1a15b8b43d650a6ea21d2e76b925b4d89dfac"
+    },
+    {
+      "filename": "Markor.apk",
+      "size_bytes": 11861047,
+      "sha256": "c105bf5cc9530f7486b984323a185c17086b459a56ec936a5990ceb8da3d8440"
+    },
+    {
+      "filename": "MaterialFiles.apk",
+      "size_bytes": 10944578,
+      "sha256": "2fe900bf43d725b655008d438f5ca46d0da0f301e3784403b5b96c3fc2df6e8a"
+    },
+    {
+      "filename": "MicroMathPlus.apk",
+      "size_bytes": 8664691,
+      "sha256": "07fdb9f23f8ecc1f9ad1726a1491ffd08bd92750fdb9db94b841d02168dc4c08"
+    },
+    {
+      "filename": "Mindustry-TD-Strategy.apk",
+      "size_bytes": 78190876,
+      "sha256": "fca4c9d9d2218eb6f9d0a810abb0f8bf66863abcc5362319882e5a7c3cee0290"
+    },
+    {
+      "filename": "Minesweeper.apk",
+      "size_bytes": 6238865,
+      "sha256": "cfd5aa57b5dafdf688a6ff2ef2e580b0ab636a47d71bd0e51db2ca21ce7cadff"
+    },
+    {
+      "filename": "Minetest-Classic.apk",
+      "size_bytes": 138920538,
+      "sha256": "b4ec77255b26cb483d3093eb75e344c89638a40ab98a16ce67bad70a2a767a0f"
+    },
+    {
+      "filename": "MuPDF-Native.apk",
+      "size_bytes": 17128961,
+      "sha256": "18c1f0b47d89870ddbf3b93d4f4d444e479c686377c696ef54dbe0e73a7b0a0e"
+    },
+    {
+      "filename": "NetGuard-Native.apk",
+      "size_bytes": 2852296,
+      "sha256": "158b4308da0006298d22ed557adbff24b282fddeb1bc0b3468829a60f405a8c4"
+    },
+    {
+      "filename": "NewPipe.apk",
+      "size_bytes": 11833333,
+      "sha256": "d196fe395a9e487271b737d4de3696cb683284f3bcff5baaffbb71bba1aa53c8"
+    },
+    {
+      "filename": "OpenCamera.apk",
+      "size_bytes": 5195258,
+      "sha256": "79bbd9019ffd54be883841447e46ceea916e4e4ece982add5ddb81b4fb34cb56"
+    },
+    {
+      "filename": "OpenSudoku.apk",
+      "size_bytes": 4591271,
+      "sha256": "81b955b123af211dd8be910288b20bd2c9c62eb26a14a0a3c0881fb2e61a5c13"
+    },
+    {
+      "filename": "OpenVPN-Native.apk",
+      "size_bytes": 39458110,
+      "sha256": "6d2d6dc8b84bd3c6628427d8dee5139eb48bd729d4a97442b441187e9899f698"
+    },
+    {
+      "filename": "OsmAnd-Maps-GLES.apk",
+      "size_bytes": 161859709,
+      "sha256": "c61ea6c3caf89e866249812fd72b52fc22dabc46f4addf1d76c96fb097b7f037"
+    },
+    {
+      "filename": "Phyphox-Sensors.apk",
+      "size_bytes": 7991171,
+      "sha256": "715e4c6536796825587d3f96c4d723733e3cf1bffc128946d68c1b8e1bfccf15"
+    },
+    {
+      "filename": "PixelWheels.apk",
+      "size_bytes": 29444553,
+      "sha256": "78fe17b60412358cb3b0b9e0052df3c9a8e2b42359bdca6d56a05982eb5a9a12"
+    },
+    {
+      "filename": "PPSSPP-Vulkan-3D.apk",
+      "size_bytes": 47254431,
+      "sha256": "69210436f30480bc4cf53f80ef177163f2f6efb4601db59341bd18081be69f7d"
+    },
+    {
+      "filename": "PrimitiveFTPd.apk",
+      "size_bytes": 11236956,
+      "sha256": "d36566e774e2d0446dcbb41438d22e62d198688aac2711ba7afaa6ea2fdd577d"
+    },
+    {
+      "filename": "Puzzles-SimonTatham.apk",
+      "size_bytes": 10576188,
+      "sha256": "6b36d5537984523c57984a784156eb853a92c940fded286483687484f3d652e4"
+    },
+    {
+      "filename": "RadioDroid-Audio.apk",
+      "size_bytes": 10386877,
+      "sha256": "b13088ef0c3a9f12953f82b2a75e5c9d2fdb497dd69c6952240217f7315a779a"
+    },
+    {
+      "filename": "RedReader.apk",
+      "size_bytes": 9548608,
+      "sha256": "94ae92ce67a90aee4fdb05dbe2847f5eae6a312ce5fc4a1f7799e2772b797093"
+    },
+    {
+      "filename": "RethinkDNS-Go.apk",
+      "size_bytes": 32270073,
+      "sha256": "0e8e5d70496b506038ca4afaef868fadaac6e0b5416b80aa6e139174fa181004"
+    },
+    {
+      "filename": "Seal-Ytdlp.apk",
+      "size_bytes": 45207932,
+      "sha256": "095c2275152653155219d0f276f7a8e09be6436b3196cf1d1b56ebb5a39bf488"
+    },
+    {
+      "filename": "ShaderEditor-GLES.apk",
+      "size_bytes": 3680583,
+      "sha256": "84d735ffb3db71fae52e5bec33f9c558ced92ce7ced5ed6360e76ca8bf68013a"
+    },
+    {
+      "filename": "ShatteredPixelDungeon.apk",
+      "size_bytes": 29016945,
+      "sha256": "1ed072f7ad8d41cb57eba0cddef0af132706115e404d0b2cf9c92d39f2017dae"
+    },
+    {
+      "filename": "SigGen-Audio.apk",
+      "size_bytes": 93505,
+      "sha256": "e2cad1884047d80856141432169baaf9313722188ef5881e9c2a15d78b1d3601"
+    },
+    {
+      "filename": "SimpleCalculator.apk",
+      "size_bytes": 7574025,
+      "sha256": "8657b26e93e572d2ef8b8b83c46ec2c43521befc71a5d037767677414112dab3"
+    },
+    {
+      "filename": "Sudoku.apk",
+      "size_bytes": 5192839,
+      "sha256": "1aff917f4ac9952bd956f2b19589787b015decc23b4c13268d19f1437c68b5b3"
+    },
+    {
+      "filename": "SuperTuxKart-3D-GLES-Vulkan.apk",
+      "size_bytes": 165323629,
+      "sha256": "b6469d2888970b0c87df0c9eb472ea7d12f331f57f7623c6769986209e830a2f"
+    },
+    {
+      "filename": "Termux-FDroid.apk",
+      "size_bytes": 113880067,
+      "sha256": "e6265a57eb5ca363808488e3b01955958bed93bc0c8a0d281849b363b11027ec"
+    },
+    {
+      "filename": "Termux.apk",
+      "size_bytes": 33198131,
+      "sha256": "cc63b1cda554adf84a152f99703847871790943fb0ce492ec6d200bd0bec2dc6"
+    },
+    {
+      "filename": "TermuxAPI-Dev.apk",
+      "size_bytes": 3960292,
+      "sha256": "db1c0f87fa09453566ed3298a505a6dbac4817b0606351a68964ab921c03baf4"
+    },
+    {
+      "filename": "TermuxAPI-FDroid.apk",
+      "size_bytes": 3960292,
+      "sha256": "db1c0f87fa09453566ed3298a505a6dbac4817b0606351a68964ab921c03baf4"
+    },
+    {
+      "filename": "Transistor-Audio.apk",
+      "size_bytes": 3459359,
+      "sha256": "569b2b701722485b88ac798e05ea9c27512f439a29ca96a98f273280567e92c6"
+    },
+    {
+      "filename": "Tuner-DSP.apk",
+      "size_bytes": 181149,
+      "sha256": "7fbfaee87f3402f7c4b269ac42a36a2ff2c91b382655647efad23d631caff944"
+    },
+    {
+      "filename": "Tusky-Social.apk",
+      "size_bytes": 22491280,
+      "sha256": "8154cabe67374f2e1f477fc4de8a44bbefe3cafdfa1b05495a6a9f762c6efd7d"
+    },
+    {
+      "filename": "TuxPaint-SDL2.apk",
+      "size_bytes": 153343277,
+      "sha256": "0834a371444b62be6d7c776a43994f7ab603367eb7d5b55d2847b2de7896ce3f"
+    },
+    {
+      "filename": "Unciv.apk",
+      "size_bytes": 23857141,
+      "sha256": "4dd06d87fe64f0125700c59e789b2bbaa88b9e0c9fb5871354ece72cb03e95e9"
+    },
+    {
+      "filename": "VectorPinball.apk",
+      "size_bytes": 3233743,
+      "sha256": "ffda0d9cb0b1b2aa58be9559dda891c4fa24391bc481d297a8e3d96c31f62721"
+    },
+    {
+      "filename": "VLC-Android.apk",
+      "size_bytes": 38387336,
+      "sha256": "3fe17cbd8b7f507436eccc217f9168846a65cadff2f7d87490f5740b243170dc"
+    },
+    {
+      "filename": "WiFiAnalyzer.apk",
+      "size_bytes": 2119103,
+      "sha256": "282a06fcc5ce5d889799113a1c6edf5e408b0902acc542308ad21051a2a7cc2b"
+    },
+    {
+      "filename": "Wikipedia-Productivity.apk",
+      "size_bytes": 108973522,
+      "sha256": "6a616834514bd524392398f6bc10439307bae4a5698ee6fb16034e5562e6f596"
+    }
+  ]
+}

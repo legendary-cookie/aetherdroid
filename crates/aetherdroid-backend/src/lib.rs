@@ -4,6 +4,7 @@
 //! GPU verification, and APK/XAPK/Split-APK installer.
 
 pub mod aether_runtime;
+pub mod crosvm_runtime;
 pub mod grpc;
 pub use aether_runtime::{
     aether_os_image_catalog, begin_quickboot_mode_transition,

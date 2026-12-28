@@ -1,0 +1,41 @@
+{
+  "schema_version": "1.0",
+  "generated_at": "2026-12-28T15:30:00Z",
+  "components": [
+    {
+      "name": "aetherdroid-host-rust",
+      "license": "Apache-2.0",
+      "sbom": "docs/sbom/aetherdroid-rust-sbom.cdx.json",
+      "public_binary_redistribution": "ALLOWED (zero GPL linkage)"
+    },
+    {
+      "name": "aetherlink-android",
+      "license": "Apache-2.0",
+      "language": "Kotlin / Jetpack Compose",
+      "public_binary_redistribution": "ALLOWED (APK)"
+    },
+    {
+      "name": "aether-home",
+      "license": "Apache-2.0",
+      "language": "Kotlin / Jetpack Compose",
+      "public_binary_redistribution": "ALLOWED (APK)"
+    },
+    {
+      "name": "aether-runtime-qemu",
+      "license": "GPL-2.0-only + Apache-2.0 (static link conflict)",
+      "public_binary_redistribution": "HELD (source-build only; DEF-LIC-001)"
+    },
+    {
+      "name": "kernel-ranchu-6.12.38",
+      "license": "GPL-2.0-only",
+      "corresponding_source": "https://github.com/legendary-cookie/aether-os/releases/tag/kernel-v6.12.38-aetheros-r1",
+      "public_binary_redistribution": "HELD pending clean-repro verification & legal sign-off"
+    },
+    {
+      "name": "crosvm-whpx-experimental",
+      "license": "BSD-3-Clause",
+      "status": "Experimental opt-in backend (CrosvmWhpxBackend)",
+      "public_binary_redistribution": "TARGET_PUBLIC_VMM"
+    }
+  ]
+}

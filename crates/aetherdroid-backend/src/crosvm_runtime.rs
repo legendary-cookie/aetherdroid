@@ -1,0 +1,229 @@
+//! Experimental opt-in `crosvm` (BSD-3-Clause) Windows WHPX runtime backend.
+//!
+//! This module implements the target permissive VMM architecture selected in
+//! `docs/V1_LICENSING_ARCHITECTURE_DECISION.md` (Option C: `crosvm` WHPX +
+//! FFMPEG-free `gfxstream` + `ANGLE` + `virtio-balloon` free-page reporting).
+//!
+//! **Status:** Experimental / opt-in only. It MUST NOT become the default
+//! backend until live AetherOS VirtIO boot is demonstrated end-to-end.
+
+use crate::{BackendError, Result};
+use aetherdroid_core::{GraphicsBackend, InstanceConfig};
+use aetherdroid_lab::LabCoordinator;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+/// Graphics mode selection for `crosvm` (`rutabaga_gfx`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CrosvmGpuMode {
+    /// Software QA mode (`virglrenderer` / `llvmpipe` — zero host Vulkan).
+    SoftwareVirgl,
+    /// Hardware-accelerated `gfxstream` (FFMPEG-free build).
+    GfxstreamVulkan,
+}
+
+impl CrosvmGpuMode {
+    pub fn from_graphics_backend(backend: GraphicsBackend) -> Self {
+        match backend {
+            GraphicsBackend::SwiftShader => Self::SoftwareVirgl,
+            GraphicsBackend::Auto
+            | GraphicsBackend::Vulkan
+            | GraphicsBackend::Direct3d11
+            | GraphicsBackend::Angle
+            | GraphicsBackend::OpenGlEs => Self::GfxstreamVulkan,
+        }
+    }
+
+    pub fn as_crosvm_gpu_arg(self, width: u32, height: u32) -> String {
+        match self {
+            Self::SoftwareVirgl => {
+                format!("backend=virglrenderer,width={width},height={height},egl=true,gles=true")
+            }
+            Self::GfxstreamVulkan => {
+                format!("backend=gfxstream,width={width},height={height},vulkan=true,gles=true")
+            }
+        }
+    }
+}
+
+/// Configuration for launching an Android guest under `crosvm` WHPX.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CrosvmLaunchSpec {
+    pub crosvm_bin: PathBuf,
+    pub kernel_path: PathBuf,
+    pub initrd_path: Option<PathBuf>,
+    pub rootfs_img: PathBuf,
+    pub userdata_img: PathBuf,
+    pub cpus: u32,
+    pub mem_mb: u32,
+    pub width: u32,
+    pub height: u32,
+    pub gpu_mode: CrosvmGpuMode,
+    pub enable_balloon: bool,
+    pub enable_free_page_reporting: bool,
+    pub adb_port: u16,
+    pub shm_fb_name: Option<String>,
+}
+
+impl CrosvmLaunchSpec {
+    pub fn from_instance(
+        crosvm_bin: PathBuf,
+        kernel_path: PathBuf,
+        initrd_path: Option<PathBuf>,
+        rootfs_img: PathBuf,
+        userdata_img: PathBuf,
+        config: &InstanceConfig,
+        adb_port: u16,
+    ) -> Self {
+        Self {
+            crosvm_bin,
+            kernel_path,
+            initrd_path,
+            rootfs_img,
+            userdata_img,
+            cpus: config.vcpus.max(1),
+            mem_mb: config.ram_mb.max(512),
+            width: config.display.width.max(320),
+            height: config.display.height.max(240),
+            gpu_mode: CrosvmGpuMode::from_graphics_backend(config.graphics),
+            enable_balloon: true,
+            enable_free_page_reporting: true,
+            adb_port,
+            shm_fb_name: Some(format!("aether_crosvm_fb_{}", config.id)),
+        }
+    }
+
+    /// Build deterministic `crosvm run` CLI arguments for Windows WHPX.
+    pub fn build_args(&self) -> Vec<String> {
+        let mut args = vec![
+            "run".to_string(),
+            "--hypervisor".to_string(),
+            "whpx".to_string(),
+            "--cpus".to_string(),
+            self.cpus.to_string(),
+            "--mem".to_string(),
+            self.mem_mb.to_string(),
+            "--gpu".to_string(),
+            self.gpu_mode.as_crosvm_gpu_arg(self.width, self.height),
+            "--block".to_string(),
+            format!("path={},ro=true", self.rootfs_img.display()),
+            "--block".to_string(),
+            format!("path={},ro=false", self.userdata_img.display()),
+            "--vsock".to_string(),
+            format!("cid={}", 3 + (self.adb_port % 1000)),
+        ];
+
+        if self.enable_balloon {
+            args.push("--balloon".to_string());
+            if self.enable_free_page_reporting {
+                args.push("--balloon-page-reporting".to_string());
+            }
+        }
+
+        if let Some(initrd) = &self.initrd_path {
+            args.push("--initrd".to_string());
+            args.push(initrd.display().to_string());
+        }
+
+        args.push("--params".to_string());
+        args.push("androidboot.hardware=ranchu androidboot.selinux=enforcing".to_string());
+        args.push(self.kernel_path.display().to_string());
+        args
+    }
+}
+
+/// Fail-closed preflight check before any `crosvm` launch:
+/// 1. Verifies `crosvm.exe` and `kernel_path` exist on disk.
+/// 2. Enforces `LabCoordinator` safety policy (Driver Hold / Active Games).
+pub fn preflight_crosvm_launch(spec: &CrosvmLaunchSpec, _instance_id: &str) -> Result<()> {
+    if !spec.crosvm_bin.exists() {
+        return Err(BackendError::Unavailable(format!(
+            "experimental crosvm binary not found at {}",
+            spec.crosvm_bin.display()
+        )));
+    }
+    if !spec.kernel_path.exists() {
+        return Err(BackendError::Unavailable(format!(
+            "crosvm guest kernel not found at {}",
+            spec.kernel_path.display()
+        )));
+    }
+
+    let coordinator = LabCoordinator::open_default()?;
+    let uses_host_gpu = matches!(spec.gpu_mode, CrosvmGpuMode::GfxstreamVulkan);
+    if uses_host_gpu {
+        let status = coordinator.status()?;
+        if status.driver_hold_blocks_hw_qa || status.emergency_stop_active {
+            return Err(BackendError::Unavailable(
+                "LabCoordinator blocked host-GPU crosvm launch (Driver Hold or Active Game)"
+                    .to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Locate an optional user-provided `crosvm.exe` binary if present.
+pub fn find_crosvm_binary(custom_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(dir) = custom_dir {
+        let candidate = dir.join("crosvm.exe");
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    std::env::var_os("AETHERDROID_CROSVM_BIN")
+        .map(PathBuf::from)
+        .filter(|p| p.exists())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_spec(gpu_mode: CrosvmGpuMode) -> CrosvmLaunchSpec {
+        CrosvmLaunchSpec {
+            crosvm_bin: PathBuf::from(r"C:\nonexistent\crosvm.exe"),
+            kernel_path: PathBuf::from(r"C:\nonexistent\kernel-ranchu"),
+            initrd_path: Some(PathBuf::from(r"C:\nonexistent\ramdisk.img")),
+            rootfs_img: PathBuf::from(r"C:\nonexistent\system.img"),
+            userdata_img: PathBuf::from(r"C:\nonexistent\userdata.img"),
+            cpus: 4,
+            mem_mb: 2048,
+            width: 1280,
+            height: 720,
+            gpu_mode,
+            enable_balloon: true,
+            enable_free_page_reporting: true,
+            adb_port: 5555,
+            shm_fb_name: Some("aether_crosvm_fb_test".to_string()),
+        }
+    }
+
+    #[test]
+    fn builds_whpx_balloon_and_software_virgl_args() {
+        let args = sample_spec(CrosvmGpuMode::SoftwareVirgl).build_args();
+        assert!(args.windows(2).any(|w| w == ["--hypervisor", "whpx"]));
+        assert!(args.contains(&"--balloon".to_string()));
+        assert!(args.contains(&"--balloon-page-reporting".to_string()));
+        assert!(args
+            .iter()
+            .any(|a| a.contains("backend=virglrenderer,width=1280,height=720")));
+    }
+
+    #[test]
+    fn builds_gfxstream_vulkan_args_when_requested() {
+        let args = sample_spec(CrosvmGpuMode::GfxstreamVulkan).build_args();
+        assert!(args
+            .iter()
+            .any(|a| a.contains("backend=gfxstream,width=1280,height=720,vulkan=true")));
+    }
+
+    #[test]
+    fn preflight_fails_closed_when_crosvm_binary_missing() {
+        let spec = sample_spec(CrosvmGpuMode::SoftwareVirgl);
+        let err = preflight_crosvm_launch(&spec, "test-inst").unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("experimental crosvm binary not found"));
+    }
+}
