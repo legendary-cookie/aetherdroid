@@ -210,21 +210,30 @@ if (Test-Path $ldCon) {
     Write-Host "  LDPlayer list2: $ldList"
     & $ldCon quit --index 0 2>&1 | Out-Null
     Start-Sleep -Seconds 3
-    # Snapshot pre-existing ADB serials BEFORE launch so LDPlayer cannot claim an unrelated running guest (R3-P2-03).
-    $preLdSerials = @((& $adb devices 2>&1) | ForEach-Object { if ($_ -match '^(\S+)\s+device\b') { $Matches[1] } })
+    # Snapshot pre-existing ADB serials BEFORE launch (requiring exit code 0) so LDPlayer cannot claim an unrelated guest (R3-P2-03).
+    $preAdbLines = @(& $adb devices 2>&1)
+    $preAdbOk = ($LASTEXITCODE -eq 0 -and ($preAdbLines -join "`n") -match 'List of devices attached')
+    $preLdSerials = if ($preAdbOk) {
+        @($preAdbLines | ForEach-Object { if ($_ -match '^(\S+)\s+(device|offline|unauthorized)\b') { $Matches[1] } })
+    } else { @() }
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     & $ldCon launch --index 0 2>&1 | Out-Null
     $ldBooted = $false
     $ldSerial = $null
     for ($i = 0; $i -lt 90; $i++) {
+        if (-not $preAdbOk) { break }
         $running = (& $ldCon isrunning --index 0 2>&1 | Out-String).Trim()
-        if ($running -eq "running") {
-            $curSerials = @((& $adb devices 2>&1) | ForEach-Object { if ($_ -match '^(\S+)\s+device\b') { $Matches[1] } })
-            $newCandidates = @($curSerials | Where-Object { $preLdSerials -notcontains $_ -and $_ -match '^(emulator-5554|127\.0\.0\.1:5555)$' })
-            if ($newCandidates.Count -gt 0) {
-                $cand = $newCandidates[0]
-                $bc = (& $adb -s $cand shell getprop sys.boot_completed 2>$null | Out-String).Trim()
-                if ($bc -eq "1") { $ldSerial = $cand; $ldBooted = $true; break }
+        $ldRow0 = (@(& $ldCon list2 2>&1) | Where-Object { $_ -match '^0,' } | Select-Object -First 1)
+        if ($running -eq "running" -and $ldRow0 -match '^0,[^,]*,\d+,\d+,1,') {
+            $curAdbLines = @(& $adb devices 2>&1)
+            if ($LASTEXITCODE -eq 0) {
+                $curSerials = @($curAdbLines | ForEach-Object { if ($_ -match '^(\S+)\s+device\b') { $Matches[1] } })
+                $newCandidates = @($curSerials | Where-Object { $preLdSerials -notcontains $_ -and $_ -match '^(emulator-5554|127\.0\.0\.1:5555)$' })
+                if ($newCandidates.Count -gt 0) {
+                    $cand = $newCandidates[0]
+                    $bc = (& $adb -s $cand shell getprop sys.boot_completed 2>$null | Out-String).Trim()
+                    if ($LASTEXITCODE -eq 0 -and $bc -eq "1") { $ldSerial = $cand; $ldBooted = $true; break }
+                }
             }
         }
         Start-Sleep -Seconds 1

@@ -977,6 +977,11 @@ impl QuickbootTransitionTxn {
                         snap.display()
                     ));
                 }
+            } else if !snap.exists() {
+                errs.push(format!(
+                    "retired default_boot snapshot missing during rollback: {}",
+                    ret.display()
+                ));
             }
         }
 
@@ -989,6 +994,11 @@ impl QuickbootTransitionTxn {
                         fp.display()
                     ));
                 }
+            } else if !fp.is_file() {
+                errs.push(format!(
+                    "retired fingerprint file missing during rollback: {}",
+                    ret.display()
+                ));
             }
         }
 
@@ -1001,6 +1011,11 @@ impl QuickbootTransitionTxn {
                         sent.display()
                     ));
                 }
+            } else if !sent.is_file() {
+                errs.push(format!(
+                    "retired sentinel file missing during rollback: {}",
+                    ret.display()
+                ));
             }
         }
 
@@ -1033,9 +1048,11 @@ impl QuickbootTransitionTxn {
         if errs.is_empty() {
             Ok(())
         } else {
-            let msg = format!("Quickboot rollback incomplete: {}", errs.join("; "));
+            let mut msg = format!("Quickboot rollback incomplete: {}", errs.join("; "));
             if let Some(ref avd_dir) = self.avd_dir {
-                let _ = fs::write(avd_dir.join(QUICKBOOT_RECOVERY_MARKER), &msg);
+                if let Err(me) = fs::write(avd_dir.join(QUICKBOOT_RECOVERY_MARKER), &msg) {
+                    msg.push_str(&format!("; ALSO failed to write recovery marker: {me}"));
+                }
             }
             Err(BackendError::Unavailable(msg))
         }
@@ -1067,7 +1084,13 @@ pub fn begin_quickboot_mode_transition(
         return Ok(QuickbootTransitionTxn::noop());
     };
     recover_interrupted_userdata_restore(&avd_dir)?;
-    let prev_gen = fs::read_to_string(avd_dir.join(USERDATA_GEN_FILE)).ok();
+    // Distinguish absent generation file from real I/O read errors (R4-P1-03).
+    let gen_path = avd_dir.join(USERDATA_GEN_FILE);
+    let prev_gen = match fs::read_to_string(&gen_path) {
+        Ok(s) => Some(s),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(BackendError::Io(e)),
+    };
 
     let mut txn = QuickbootTransitionTxn {
         avd_dir: Some(avd_dir.clone()),
@@ -1200,22 +1223,36 @@ pub fn begin_quickboot_mode_transition(
                 #[cfg(windows)]
                 {
                     if let Err(e) = win_job::replace_file_atomic(&raw_target, &tmp_raw, &bak_raw) {
+                        let mut detail = format!(
+                            "atomic ReplaceFileW failed while flattening QCOW2 userdata: {e}"
+                        );
                         if !raw_target.is_file() && bak_raw.is_file() {
-                            let _ = fs::rename(&bak_raw, &raw_target);
+                            if let Err(re) = fs::rename(&bak_raw, &raw_target) {
+                                detail.push_str(&format!(
+                                    "; ALSO failed to restore {} from {}: {re}",
+                                    raw_target.display(),
+                                    bak_raw.display()
+                                ));
+                            }
                         }
                         let _ = fs::remove_file(&tmp_raw);
-                        return Err(BackendError::Unavailable(format!(
-                            "atomic ReplaceFileW failed while flattening QCOW2 userdata: {e}"
-                        )));
+                        return Err(BackendError::Unavailable(detail));
                     }
                 }
                 #[cfg(not(windows))]
                 {
                     fs::rename(&raw_target, &bak_raw)?;
                     if let Err(e) = fs::rename(&tmp_raw, &raw_target) {
-                        let _ = fs::rename(&bak_raw, &raw_target);
+                        let mut detail = format!("rename flattened raw userdata failed: {e}");
+                        if let Err(re) = fs::rename(&bak_raw, &raw_target) {
+                            detail.push_str(&format!(
+                                "; ALSO failed to restore {} from {}: {re}",
+                                raw_target.display(),
+                                bak_raw.display()
+                            ));
+                        }
                         let _ = fs::remove_file(&tmp_raw);
-                        return Err(BackendError::Io(e));
+                        return Err(BackendError::Unavailable(detail));
                     }
                 }
                 txn.raw_target = Some(raw_target.clone());
@@ -1239,8 +1276,9 @@ pub fn begin_quickboot_mode_transition(
         }
     }
 
-    let _ = bump_userdata_generation(&avd_dir)?;
+    // Mark gen_modified BEFORE writing so partial-write failures still trigger rollback cleanup (R4-P1-03).
     txn.gen_modified = true;
+    let _ = bump_userdata_generation(&avd_dir)?;
     Ok(txn)
 }
 
@@ -1952,9 +1990,20 @@ impl RunningAetherInstance {
 /// Recover from an interrupted userdata snapshot restore before any VM launch or snapshot op (P0-01).
 /// Tracks QCOW2 (`.qcow2.bak`) and raw (`.bak`) backups independently so a surviving raw base image
 /// NEVER causes a stranded QCOW2 overlay backup to be deleted!
+/// Fails closed if `.aether-quickboot-recovery-needed` is present so retained Quickboot rollback
+/// backups are NEVER deleted automatically before explicit operator recovery (R4-P1-02).
 pub fn recover_interrupted_userdata_restore(avd_dir: &Path) -> Result<()> {
     if !avd_dir.is_dir() {
         return Ok(());
+    }
+    let recovery_marker = avd_dir.join(QUICKBOOT_RECOVERY_MARKER);
+    if recovery_marker.exists() {
+        let detail = fs::read_to_string(&recovery_marker)
+            .unwrap_or_else(|_| "incomplete Quickboot rollback marker present".into());
+        return Err(BackendError::Unavailable(format!(
+            "AVD at {} requires explicit Quickboot recovery before startup or backup cleanup ({detail})",
+            avd_dir.display()
+        )));
     }
     let qcow2_live = avd_dir.join("userdata-qemu.img.qcow2");
     let raw_live = avd_dir.join("userdata-qemu.img");
@@ -2932,16 +2981,75 @@ mod tests {
         assert!(!new_raw.exists());
         assert!(snap.join("snapshot.pb").is_file());
 
-        // Verify rollback surfaces errors instead of silently succeeding when restoration is obstructed (P2-04)
+        // Verify rollback surfaces errors instead of silently succeeding when restoration is obstructed (P2-04),
+        // AND verify recover_interrupted_userdata_restore refuses startup & preserves retained backups while recovery marker exists (R4-P1-02)!
         {
             let txn = begin_quickboot_mode_transition(&tmp, false, None).unwrap();
             // Place a non-empty directory at the fingerprint file path so rename back fails!
             fs::create_dir_all(avd.join(QUICKBOOT_FINGERPRINT_FILE)).unwrap();
             fs::write(avd.join(QUICKBOOT_FINGERPRINT_FILE).join("blocker"), b"x").unwrap();
+            let retained_bak = avd.join(".userdata.backup.retained.bak");
+            fs::write(&retained_bak, b"original-userdata-backup").unwrap();
+            fs::write(&new_raw, b"replacement-raw").unwrap();
             assert!(txn.rollback().is_err());
             assert!(avd.join(QUICKBOOT_RECOVERY_MARKER).is_file());
+            // Startup recovery MUST fail closed and NEVER delete retained raw backup while recovery marker exists (R4-P1-02)!
+            assert!(recover_interrupted_userdata_restore(&avd).is_err());
+            assert!(retained_bak.is_file());
             fs::remove_dir_all(avd.join(QUICKBOOT_FINGERPRINT_FILE)).unwrap();
+            let _ = fs::remove_file(&retained_bak);
+            let _ = fs::remove_file(&new_raw);
             let _ = fs::remove_file(avd.join(QUICKBOOT_RECOVERY_MARKER));
+        }
+
+        // Verify rollback reports error when a retired snapshot artifact goes missing before rollback (R4-P1-03)
+        {
+            let txn = begin_quickboot_mode_transition(&tmp, false, None).unwrap();
+            if let Some(ref ret) = txn.retiring_default_boot {
+                fs::remove_dir_all(ret).unwrap();
+            }
+            assert!(txn.rollback().is_err());
+            let _ = fs::remove_file(avd.join(QUICKBOOT_RECOVERY_MARKER));
+            // Restore snapshot dir for clean final commit check
+            fs::create_dir_all(&snap).unwrap();
+            fs::write(snap.join("snapshot.pb"), b"preserved-snap-bytes").unwrap();
+        }
+
+        // Verify rollback of real raw-backup replacement + retired QCOW2 overlay restores original disk contents (P2-04 / R4-P1-03)
+        {
+            let orig_raw = avd.join("userdata-qemu.img");
+            let orig_qcow2 = avd.join("userdata-qemu.img.qcow2");
+            let bak_file = avd.join(".userdata.backup.txtest.bak");
+            let ret_qcow2 = avd.join(".userdata.qcow2.retiring.txtest");
+            fs::write(&orig_raw, b"flattened-replacement-raw").unwrap();
+            fs::write(&bak_file, b"original-raw-contents").unwrap();
+            fs::write(&ret_qcow2, b"QFI\xfboriginal-qcow2-overlay").unwrap();
+            let txn = QuickbootTransitionTxn {
+                avd_dir: Some(avd.clone()),
+                raw_target: Some(orig_raw.clone()),
+                bak_raw: Some(bak_file.clone()),
+                created_raw_target: false,
+                qcow2_overlay: Some(orig_qcow2.clone()),
+                retiring_qcow2: Some(ret_qcow2.clone()),
+                default_boot_dir: None,
+                retiring_default_boot: None,
+                fp_file: None,
+                retiring_fp: None,
+                sentinel_file: None,
+                retiring_sentinel: None,
+                prev_userdata_gen: None,
+                gen_modified: false,
+                finalized: false,
+            };
+            txn.rollback().unwrap();
+            assert_eq!(fs::read(&orig_raw).unwrap(), b"original-raw-contents");
+            assert_eq!(
+                fs::read(&orig_qcow2).unwrap(),
+                b"QFI\xfboriginal-qcow2-overlay"
+            );
+            assert!(!bak_file.exists());
+            assert!(!ret_qcow2.exists());
+            let _ = fs::remove_file(&orig_qcow2);
         }
 
         // Finally verify clean commit removes retiring backups and snapshots

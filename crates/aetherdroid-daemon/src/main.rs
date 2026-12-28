@@ -1548,18 +1548,29 @@ async fn set_mode(
     AxumPath(id): AxumPath<Uuid>,
     Json(req): Json<ModeReq>,
 ) -> Result<Json<InstanceConfig>, StatusCode> {
-    let mut instances = state.instances.write();
-    let cfg = instances.get_mut(&id).ok_or(StatusCode::NOT_FOUND)?;
-    cfg.apply_mode_preset(req.mode);
-    let updated = cfg.clone();
-    drop(instances);
+    // Serialize with update_instance_config / set_instance_group via per-instance LifecycleGuard
+    // and candidate-first persist_lock -> instances write lock to prevent lost updates (R4-P1-01).
+    let _lifecycle_guard = state.try_lock_instance(id).map_err(|(st, _)| st)?;
+    let updated = {
+        let _persist = state.persist_lock.lock();
+        let mut instances = state.instances.write();
+        let mut candidate = instances.get(&id).cloned().ok_or(StatusCode::NOT_FOUND)?;
+        candidate.apply_mode_preset(req.mode);
+        let candidate_list: Vec<&InstanceConfig> = instances
+            .iter()
+            .map(|(k, v)| if *k == id { &candidate } else { v })
+            .collect();
+        save_instances_list(&state.instances_file(), &candidate_list)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        instances.insert(id, candidate.clone());
+        candidate
+    };
 
     if let Some(pid) = state.runtimes.read().get(&id).and_then(|r| r.pid()) {
         let trim = matches!(req.mode, OperatingMode::Eco | OperatingMode::Afk);
         let _ =
             aetherdroid_governor::apply_to_process(pid, updated.mode, updated.cpu_affinity, trim);
     }
-    let _ = state.save_instances();
     Ok(Json(updated))
 }
 
@@ -2594,100 +2605,108 @@ async fn update_instance_config(
         }
     }
 
-    // Build candidate updated config WITHOUT mutating live `state.instances` yet so no concurrent
-    // reader or sibling-instance save can ever observe or persist a tentative config (R3-P1-05).
-    let mut updated = prev_cfg.clone();
-    if let Some(n) = req.name {
-        if !n.trim().is_empty() {
-            updated.name = n.trim().to_string();
-        }
-    }
-    if let Some(b) = req.backend {
-        updated.backend = b;
-    }
-    if let Some(v) = req.vcpus {
-        updated.vcpus = v.clamp(1, 16);
-    }
-    if let Some(r) = req.ram_mb {
-        updated.ram_mb = r.clamp(1024, 16384);
-    }
-    if let Some(d) = req.disk_size_gb {
-        updated.disk_size_gb = d.clamp(2, 128);
-    }
-    if let Some(g) = req.graphics {
-        updated.graphics = g;
-    }
-    if let Some(a) = req.audio_enabled {
-        updated.audio_enabled = a;
-    }
-    if let Some(rt) = req.root_enabled {
-        updated.root_enabled = rt;
-    }
-    if let Some(w) = req.width {
-        updated.display.width = w.clamp(480, 3840);
-    }
-    if let Some(h) = req.height {
-        updated.display.height = h.clamp(480, 3840);
-    }
-    if let Some(dpi) = req.dpi {
-        updated.display.dpi = dpi.clamp(120, 640);
-    }
-    if let Some(fps) = req.fps_limit {
-        updated.display.fps_limit = fps.clamp(5, 240);
-    }
-    if let Some(hl) = req.headless {
-        updated.display.headless = hl;
-    }
-    if let Some(qb) = req.quickboot_enabled {
-        updated.quickboot_enabled = qb;
-    }
-    if let Some(mfg) = req.manufacturer {
-        updated.device.manufacturer = mfg;
-    }
-    if let Some(mdl) = req.model {
-        updated.device.model = mdl;
-    }
-
-    // Serialize instances.json persistence across all instances and persist the candidate snapshot
-    // BEFORE mutating `state.instances` in memory (R3-P1-05 / P2-04).
-    let persist_res = {
+    // Serialize instances.json persistence across all instances, merge requested fields against the
+    // latest live config under persist_lock -> instances write lock (verifying no concurrent Quickboot
+    // mode conflict), and persist the candidate snapshot BEFORE mutating memory (R3-P1-05 / R4-P1-01).
+    let persist_res: Result<InstanceConfig, (StatusCode, String)> = {
         let _persist = state.persist_lock.lock();
         let mut instances = state.instances.write();
-        if !instances.contains_key(&id) {
-            Err(anyhow::anyhow!("instance not found"))
-        } else {
-            let candidate_list: Vec<&InstanceConfig> = instances
-                .iter()
-                .map(|(k, v)| if *k == id { &updated } else { v })
-                .collect();
-            let res = save_instances_list(&state.instances_file(), &candidate_list);
-            if res.is_ok() {
-                instances.insert(id, updated.clone());
+        match instances.get(&id).cloned() {
+            None => Err((StatusCode::NOT_FOUND, "instance not found".into())),
+            Some(cur) if cur.quickboot_enabled != prev_cfg.quickboot_enabled => Err((
+                StatusCode::CONFLICT,
+                "quickboot_enabled changed concurrently during transition".into(),
+            )),
+            Some(mut merged) => {
+                if let Some(n) = req.name {
+                    if !n.trim().is_empty() {
+                        merged.name = n.trim().to_string();
+                    }
+                }
+                if let Some(b) = req.backend {
+                    merged.backend = b;
+                }
+                if let Some(v) = req.vcpus {
+                    merged.vcpus = v.clamp(1, 16);
+                }
+                if let Some(r) = req.ram_mb {
+                    merged.ram_mb = r.clamp(1024, 16384);
+                }
+                if let Some(d) = req.disk_size_gb {
+                    merged.disk_size_gb = d.clamp(2, 128);
+                }
+                if let Some(g) = req.graphics {
+                    merged.graphics = g;
+                }
+                if let Some(a) = req.audio_enabled {
+                    merged.audio_enabled = a;
+                }
+                if let Some(rt) = req.root_enabled {
+                    merged.root_enabled = rt;
+                }
+                if let Some(w) = req.width {
+                    merged.display.width = w.clamp(480, 3840);
+                }
+                if let Some(h) = req.height {
+                    merged.display.height = h.clamp(480, 3840);
+                }
+                if let Some(dpi) = req.dpi {
+                    merged.display.dpi = dpi.clamp(120, 640);
+                }
+                if let Some(fps) = req.fps_limit {
+                    merged.display.fps_limit = fps.clamp(5, 240);
+                }
+                if let Some(hl) = req.headless {
+                    merged.display.headless = hl;
+                }
+                if let Some(qb) = req.quickboot_enabled {
+                    merged.quickboot_enabled = qb;
+                }
+                if let Some(mfg) = req.manufacturer {
+                    merged.device.manufacturer = mfg;
+                }
+                if let Some(mdl) = req.model {
+                    merged.device.model = mdl;
+                }
+                let candidate_list: Vec<&InstanceConfig> = instances
+                    .iter()
+                    .map(|(k, v)| if *k == id { &merged } else { v })
+                    .collect();
+                match save_instances_list(&state.instances_file(), &candidate_list) {
+                    Ok(()) => {
+                        instances.insert(id, merged.clone());
+                        Ok(merged)
+                    }
+                    Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+                }
             }
-            res
         }
     };
 
-    if let Err(e) = persist_res {
-        // Live `state.instances` was never mutated; explicitly roll back any staged disk transition
-        // and surface rollback errors loudly in logs and audit records (P1-03 / P2-04 / R3-P1-05).
-        let mut audit_detail = format!("persist failed: {e}");
-        if let Some(txn) = qb_txn {
-            if let Err(rb_err) = txn.rollback() {
-                tracing::error!(instance = %id, error = %rb_err, "disk rollback failed after config persistence error");
-                audit_detail = format!("persist failed: {e}; disk rollback ALSO failed: {rb_err}");
+    let updated = match persist_res {
+        Ok(u) => u,
+        Err((status, e)) => {
+            // Live `state.instances` was never mutated; explicitly roll back any staged disk transition
+            // and surface rollback errors loudly in logs and audit records (P1-03 / P2-04 / R3-P1-05).
+            let mut audit_detail = format!("persist failed: {e}");
+            if let Some(txn) = qb_txn {
+                if let Err(rb_err) = txn.rollback() {
+                    tracing::error!(instance = %id, error = %rb_err, "disk rollback failed after config persistence error");
+                    audit_detail =
+                        format!("persist failed: {e}; disk rollback ALSO failed: {rb_err}");
+                }
             }
+            tracing::error!(instance = %id, error = %e, "failed to persist instance config update");
+            state.audit.record(
+                "api",
+                "update_config",
+                &id.to_string(),
+                false,
+                &audit_detail,
+            );
+            return Err(status);
         }
-        tracing::error!(instance = %id, error = %e, "failed to persist instance config update");
-        state.audit.record(
-            "api",
-            "update_config",
-            &id.to_string(),
-            false,
-            &audit_detail,
-        );
-        return Err(StatusCode::INTERNAL_SERVER_ERROR);
-    }
+    };
     if let Some(txn) = qb_txn {
         txn.commit();
     }
@@ -3511,16 +3530,24 @@ async fn set_instance_group(
     AxumPath(id): AxumPath<Uuid>,
     Json(req): Json<GroupReq>,
 ) -> Result<Json<InstanceConfig>, StatusCode> {
+    // Serialize with update_instance_config / set_mode via per-instance LifecycleGuard
+    // and candidate-first persist_lock -> instances write lock to prevent lost updates (R4-P1-01).
+    let _lifecycle_guard = state.try_lock_instance(id).map_err(|(st, _)| st)?;
+    let _persist = state.persist_lock.lock();
     let mut instances = state.instances.write();
-    let cfg = instances.get_mut(&id).ok_or(StatusCode::NOT_FOUND)?;
-    cfg.group = req
+    let mut candidate = instances.get(&id).cloned().ok_or(StatusCode::NOT_FOUND)?;
+    candidate.group = req
         .group
         .map(|g| g.trim().to_string())
         .filter(|g| !g.is_empty());
-    let updated = cfg.clone();
-    drop(instances);
-    let _ = state.save_instances();
-    Ok(Json(updated))
+    let candidate_list: Vec<&InstanceConfig> = instances
+        .iter()
+        .map(|(k, v)| if *k == id { &candidate } else { v })
+        .collect();
+    save_instances_list(&state.instances_file(), &candidate_list)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    instances.insert(id, candidate.clone());
+    Ok(Json(candidate))
 }
 
 #[derive(Deserialize)]

@@ -15,6 +15,20 @@ $aapt = Get-ChildItem "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\
 $tok = (Get-Content "$env:LOCALAPPDATA\aetherdroid\AetherDroid\data\api.token" -Raw).Trim()
 $hdr = @{ Authorization = "Bearer $tok" }
 
+# Authoritatively bind `$Serial` and `$TargetAdbPort` from daemon configuration for `$InstanceId`
+# so caller-supplied `$Serial` can never target an unrelated emulator instance (R3-P1-02).
+$allInsts = @(Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances" -Headers $hdr -TimeoutSec 8)
+$targetInst = $allInsts | Where-Object { $_.id -eq $InstanceId } | Select-Object -First 1
+if (-not $targetInst -or -not $targetInst.network -or -not $targetInst.network.adb_host_port) {
+    throw "Instance $InstanceId not found in daemon configuration; refusing to target unverified serial '$Serial'."
+}
+$TargetAdbPort = [int]$targetInst.network.adb_host_port
+$DerivedSerial = "emulator-$TargetAdbPort"
+if ($Serial -and $Serial -ne $DerivedSerial) {
+    throw "Supplied -Serial '$Serial' does not match daemon-configured serial '$DerivedSerial' for instance $InstanceId."
+}
+$Serial = $DerivedSerial
+
 New-Item -ItemType Directory -Force -Path (Split-Path $OutJson), $ShotsDir | Out-Null
 
 # Keep core gaming showcase apps installed; uninstall other test APKs after validation to preserve userdata space
@@ -99,27 +113,37 @@ function Invoke-AdbBounded {
     }
 }
 
-$script:TargetVmPid = 0
-
 function Stop-TargetInstanceOnly {
-    # Stop ONLY the designated test instance via daemon API + targeted ADB serial (never kill global aether-vm-x86_64 processes, R3-P1-02).
-    try { Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/stop" -Method Post -Headers $hdr -TimeoutSec 12 | Out-Null } catch {}
-    Invoke-AdbBounded -ArgList @("-s",$Serial,"emu","kill") -TimeoutSec 6 | Out-Null
+    # Stop ONLY the daemon-owned target instance via daemon HTTP API; as a last resort only match a
+    # VM process whose command line explicitly binds BOTH `$InstanceId` AND `-port $TargetAdbPort`
+    # (no global process kill, no unscoped `emu kill`, no PID-reuse kill, R3-P1-02).
+    try { Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/stop" -Method Post -Headers $hdr -TimeoutSec 15 | Out-Null } catch {}
     Start-Sleep -Seconds 1
-    if ($script:TargetVmPid -gt 0) {
-        $p = Get-Process -Id $script:TargetVmPid -ErrorAction SilentlyContinue
-        if ($p -and $p.Name -eq "aether-vm-x86_64") {
-            Stop-Process -Id $script:TargetVmPid -Force -ErrorAction SilentlyContinue
-        }
-        $script:TargetVmPid = 0
-    }
-    # Last-resort targeted cleanup ONLY for a VM process whose command line explicitly owns $InstanceId
+    $portToken = "-port $TargetAdbPort"
     $ownedProcs = Get-CimInstance Win32_Process -Filter "Name='aether-vm-x86_64.exe'" -ErrorAction SilentlyContinue | Where-Object {
-        $_.CommandLine -and $_.CommandLine.IndexOf($InstanceId, [StringComparison]::OrdinalIgnoreCase) -ge 0
+        $_.CommandLine -and
+        $_.CommandLine.IndexOf($InstanceId, [StringComparison]::OrdinalIgnoreCase) -ge 0 -and
+        ($_.CommandLine -match "(?:^|\s)$([regex]::Escape($portToken))(?:\s|$)")
     }
     foreach ($op in $ownedProcs) {
         Stop-Process -Id ([int]$op.ProcessId) -Force -ErrorAction SilentlyContinue
     }
+}
+
+# Explicit 3-state package inventory helper ("present" | "absent" | "indeterminate") so failed
+# ADB/pm queries NEVER authorize destructive uninstallation (R3-P1-03).
+function Get-PackagePresence([string]$PkgName) {
+    $chkState = Invoke-AdbBounded -ArgList @("-s",$Serial,"get-state") -TimeoutSec 5
+    if ($chkState.TimedOut -or $chkState.ExitCode -ne 0 -or $chkState.Stdout.Trim() -ne "device") {
+        return "indeterminate"
+    }
+    $chkPkg = Invoke-AdbBounded -ArgList @("-s",$Serial,"shell","pm","path",$PkgName) -TimeoutSec 6
+    if ($chkPkg.TimedOut) { return "indeterminate" }
+    $out = $chkPkg.Stdout.Trim()
+    $err = $chkPkg.Stderr.Trim()
+    if ($chkPkg.ExitCode -eq 0 -and $out -match '(?m)^package:') { return "present" }
+    if ($chkPkg.ExitCode -eq 1 -and [string]::IsNullOrWhiteSpace($out) -and [string]::IsNullOrWhiteSpace($err)) { return "absent" }
+    return "indeterminate"
 }
 
 function Ensure-VmRunning {
@@ -129,8 +153,7 @@ function Ensure-VmRunning {
     Stop-TargetInstanceOnly
     Start-Sleep -Seconds 1
     $null = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/config" -Method Post -Headers $hdr -ContentType "application/json" -Body '{"graphics":"auto","ram_mb":3072,"vcpus":4,"quickboot_enabled":false}'
-    $st = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/start" -Method Post -Headers $hdr
-    if ($st -and $st.pid) { $script:TargetVmPid = [int]$st.pid }
+    $null = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/start" -Method Post -Headers $hdr
     for ($i = 0; $i -lt 55; $i++) {
         $chk = Invoke-AdbBounded -ArgList @("-s",$Serial,"shell","getprop","sys.boot_completed") -TimeoutSec 5
         if (-not $chk.TimedOut -and $chk.ExitCode -eq 0 -and $chk.Stdout.Trim() -eq "1") {
@@ -211,20 +234,20 @@ foreach ($apk in $ordered) {
         continue
     }
 
-    # Check if already installed (fail closed on timeout/ADB error so pre-existing packages are NEVER destructively removed, R3-P1-03)
+    # Check if already installed via explicit 3-state probe ("present" | "absent" | "indeterminate"):
+    # fail closed on indeterminate queries so pre-existing packages are NEVER destructively removed (R3-P1-03).
     $already = $true
     $safeToUninstall = $false
     if ($pkg) {
-        $chkState = Invoke-AdbBounded -ArgList @("-s",$Serial,"get-state") -TimeoutSec 5
-        $chkPkg = Invoke-AdbBounded -ArgList @("-s",$Serial,"shell","pm","path",$pkg) -TimeoutSec 6
-        if ($chkState.TimedOut -or $chkState.ExitCode -ne 0 -or $chkState.Stdout.Trim() -ne "device" -or $chkPkg.TimedOut) {
+        $presence = Get-PackagePresence -PkgName $pkg
+        if ($presence -eq "indeterminate") {
             $rec.status = "PROBE_FAILED"
-            $rec.reason = "Package preinstall check timed out or ADB unavailable; preserving existing device state"
+            $rec.reason = "Package preinstall check indeterminate (ADB/pm error or timeout); preserving existing device state"
             Write-Host ("[{0}/{1}] {2} ({3}) -> PROBE_FAILED" -f $idx, $total, $appName, $meta.AbiClass)
             [void]$results.Add([pscustomobject]$rec)
             continue
         }
-        if ($chkPkg.Stdout -match "package:") {
+        if ($presence -eq "present") {
             $already = $true
             $safeToUninstall = $false
         } else {

@@ -13,7 +13,7 @@ All measurements were collected on the same primary workstation (**AMD Ryzen 7 9
 | **Host Working Set (Idle, 1×)** | `3,745.7 MB` (3 GB guest) | `2,557.2 MB` (1×) / **`1,514.9 MB/inst`** net RAM @ 4× | **`1,980.2 MB`** (5 GB guest via Hyper-V dynamic memory) | `2,631.7 MB` *(unconfirmed guest boot / no `meminfo`)* |
 | **Host Private Commit Charge (Idle, 1×)** | **`5,262.1 MB`** | **`3,149.2 MB`** | `6,128.1 MB` | `7,481.8 MB` *(unconfirmed guest boot)* |
 | **Idle Host CPU %** | **`0.72%`** | `4.3%` across 2× parallel | **`0.65%`** | `2.80%` |
-| **Gaming Frame-Time (`Mindustry` `gfxinfo`)** | `p50 = 17 ms` (~60 FPS), `p95 = 105 ms`, `p99 = 150 ms` | — | *(Requires Google/store install inside MuMu)* | *(ADB disabled by default)* |
+| **Gaming Frame-Time (`Mindustry` `gfxinfo`)** | `p50 = 17 ms` (~60 FPS), `p95 = 105 ms`, `p99 = 150 ms` | — | *(Requires Google/store install inside MuMu)* | *(guest boot unconfirmed in JSON: `booted: false`)* |
 | **Ads / Mandatory Account / Mandatory Telemetry** | **None / None / None** | **None / None / None** | In-app ads, trial banners, remote telemetry | In-app ads, bundled store, telemetry |
 
 ### Engineering Takeaways
@@ -34,6 +34,6 @@ Executed via `scripts/run_v09x_stability_soak.ps1 -DurationMinutes 5` on `Aether
 | **Mid-Soak Stop + Restart Cycle** | Exercised at Cycle 6 (`t=91.0 s -> 123.3 s`, followed by 16 subsequent cycles with 0 VM faults and 2 app exits on Cycles 13 & 18). *Honest qualification: the recorded JSON predates per-sample `vm_pid` logging and strict restart assertions (`scripts/run_v09x_stability_soak.ps1` has since been hardened to record `vm_pid` per sample and assert stop HTTP status, PID replacement, and `boot_completed=1`).* |
 | **Daemon `/screen.jpg` HTTP Endpoint Health** | **`22 / 22` (100.0%)** *(HTTP 200 and `> 5 KB` payload per cycle; note: `/screen.jpg` can fall back from SHM v2 to gRPC/ADB and the recorded soak JSON did not capture a transport header, so this confirms endpoint health rather than SHM-exclusivity)* |
 | **VM Crashes / Hangs / ADB Drops** | **`0`** |
-| **App Retention Across Cycles** | **`20 / 22`** (`com.artifex.mupdf.viewer.app` closed its Android document picker on 2 blind-swipe cycles; zero VM impact) |
+| **App Retention Across Cycles** | **`20 / 22`** (`app_alive: true` on 20/22 samples; app exits recorded on Cycles 13 and 18 with zero VM impact; exit cause not logged in JSON) |
 | **VM Working Set Segmented by Process Lifetime** | **Pre-restart (Cycles 1–6):** `4,021.4 MB -> 4,706.4 MB` (`+685.0 MB` peak during Cycle 6 Mindustry); **Post-restart (Cycles 7–22):** `3,786.2 MB -> 3,994.8 MB` (`+208.6 MB` over 16 cycles). *(Overall endpoint delta `-26.6 MB` spans the Cycle 6 restart; a 5.52-minute soak verifies short-duration stability, NOT proof of zero long-term memory leaks.)* |
 | **Daemon Working Set Growth** | `17.4 MB` -> `18.6 MB` (**`+1.2 MB` delta** over 5.52 min; remained well under `< 30 MB` target) |

@@ -53,6 +53,17 @@ function Count-AnnexBNals([byte[]]$Buf, [int]$Len, [byte[]]$CarryIn) {
     return @{ start_codes = $starts; sps = $sps; idr = $idr; carry = $carryOut }
 }
 
+# Terminal flush for any trailing complete 3-byte Annex-B start code (`00 00 01 <nal>`) left in carry at EOF (R4-P2-02).
+function Flush-AnnexBCarry([byte[]]$CarryIn) {
+    $starts = 0; $sps = 0; $idr = 0
+    if ($CarryIn -and $CarryIn.Length -ge 4 -and $CarryIn[0] -eq 0 -and $CarryIn[1] -eq 0 -and $CarryIn[2] -eq 1) {
+        $starts++
+        $nt = $CarryIn[3] -band 0x1F
+        if ($nt -eq 7) { $sps++ } elseif ($nt -eq 5) { $idr++ }
+    }
+    return @{ start_codes = $starts; sps = $sps; idr = $idr }
+}
+
 function Test-HasAnnexBStartCode([byte[]]$Buf, [int]$Len) {
     for ($i = 0; $i -lt ($Len - 3); $i++) {
         if ($Buf[$i] -eq 0 -and $Buf[$i+1] -eq 0) {
@@ -203,6 +214,10 @@ while ($swS.Elapsed.TotalSeconds -lt $StreamDurationSec) {
     }
 }
 $swS.Stop()
+$tailNals = Flush-AnnexBCarry -CarryIn $nalCarry
+$totalStarts += $tailNals.start_codes
+$totalSps += $tailNals.sps
+$totalIdr += $tailNals.idr
 $sustainedSec = [math]::Round($swS.Elapsed.TotalSeconds, 2)
 $netStream.Dispose()
 $respMsg.Dispose()
@@ -216,11 +231,15 @@ Write-Host "`n=== 4. Live paired-device session revocation & stream teardown che
 $origLinkCfg = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/link/config" -Headers $hdr
 $revocationTeardownMs = $null
 $revocationStreamClosed = $false
+$revocationApiConfirmed = $false
 $revocationHttpStatus = 0
 $revocationTransport = ""
 $revocationEncoder = ""
 $revocationAnnexBVerified = $false
 $ffmpegAfterRevoke = -1
+$devId = $null
+$devRevoked = $false
+$c2 = $null; $r2 = $null; $s2 = $null
 try {
     $enableBody = @{ enabled = $true; full_desktop_mode_authorized = $false; port = $origLinkCfg.port; max_bitrate_mbps = $origLinkCfg.max_bitrate_mbps; lan_bind = $origLinkCfg.lan_bind } | ConvertTo-Json
     $null = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/link/config" -Method Post -Headers $hdr -ContentType "application/json" -Body $enableBody
@@ -233,11 +252,11 @@ try {
     $c2.Timeout = [TimeSpan]::FromSeconds(15)
     $c2.DefaultRequestHeaders.Authorization = New-Object System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", $devTok)
     $r2 = $c2.SendAsync((New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Get, $streamUrl)), [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
-    # Strictly verify HTTP 200, H.264 content type, transport/encoder headers, and Annex-B start code BEFORE measuring revocation (R3-P1-06).
+    # Strictly verify HTTP 200, exact video/h264 Content-Type, transport/encoder headers, and bounded-deadline initial Annex-B start code BEFORE revoking (R3-P1-06).
     $revocationHttpStatus = [int]$r2.StatusCode
     if ($revocationHttpStatus -ne 200) { throw "Paired device stream returned HTTP $revocationHttpStatus instead of 200" }
     $ct2 = if ($r2.Content.Headers.ContentType) { $r2.Content.Headers.ContentType.MediaType } else { "" }
-    if ($ct2 -notmatch '^(video/h264|application/octet-stream)$') { throw "Unexpected paired stream Content-Type: '$ct2'" }
+    if ($ct2 -ne "video/h264") { throw "Unexpected paired stream Content-Type: '$ct2' (expected exact 'video/h264')" }
     $tVals = $null; $eVals = $null
     if ($r2.Headers.TryGetValues("X-Aether-Stream-Transport", [ref]$tVals)) { $revocationTransport = ($tVals | Select-Object -First 1) }
     if ($r2.Headers.TryGetValues("X-Aether-Stream-Encoder", [ref]$eVals)) { $revocationEncoder = ($eVals | Select-Object -First 1) }
@@ -247,27 +266,49 @@ try {
 
     $s2 = $r2.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
     $b2 = New-Object byte[] 16384
-    $firstN = $s2.Read($b2, 0, $b2.Length)
+    $initReadTask = $s2.ReadAsync($b2, 0, $b2.Length)
+    if (-not $initReadTask.Wait(5000)) { throw "Paired device stream timed out (>5s) waiting for initial H.264 bytes" }
+    $firstN = $initReadTask.Result
     if ($firstN -le 0) { throw "Paired device stream did not emit initial bytes" }
     $revocationAnnexBVerified = Test-HasAnnexBStartCode -Buf $b2 -Len $firstN
     if (-not $revocationAnnexBVerified) { throw "Paired device initial payload lacked H.264 Annex-B start code ($firstN bytes)" }
 
-    # Revoke paired device WHILE verified H.264 stream is open and time EOF teardown!
+    # Revoke paired device WHILE verified H.264 stream is open, assert API `revoked == true`, and time EOF teardown!
     $swRev = [System.Diagnostics.Stopwatch]::StartNew()
-    $null = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/link/devices/$devId/revoke" -Method Post -Headers $hdr
-    # Drain until EOF (must close promptly after revocation!)
+    $revResp = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/link/devices/$devId/revoke" -Method Post -Headers $hdr
+    $revocationApiConfirmed = [bool]($revResp -and $revResp.revoked)
+    if (-not $revocationApiConfirmed) { throw "Revoke endpoint did not return revoked=true for device $devId" }
+    $devRevoked = $true
+
+    # Drain until server-initiated EOF (must close promptly; timeout produces null EOF timing and fails!)
     while ($swRev.Elapsed.TotalSeconds -lt 5) {
         $rt = $s2.ReadAsync($b2, 0, $b2.Length)
         if (-not $rt.Wait(2000)) { break }
         if ($rt.Result -le 0) { $revocationStreamClosed = $true; break }
     }
     $swRev.Stop()
+    if (-not $revocationStreamClosed) {
+        $revocationTeardownMs = $null
+        throw "Paired device H.264 stream did not close within 5s after confirmed revocation"
+    }
     $revocationTeardownMs = [math]::Round($swRev.Elapsed.TotalMilliseconds, 1)
-    $s2.Dispose(); $r2.Dispose(); $c2.Dispose()
+    # Sample residual FFmpeg children BEFORE disposing client socket so client disconnect cannot confound revocation teardown (R3-P1-06).
     Start-Sleep -Milliseconds 500
     $ffmpegAfterRevoke = Count-DaemonFfmpegChildren -DaemonPid $myDaemonPid
-    Write-Host "  Revocation teardown: http=$revocationHttpStatus transport=$revocationTransport encoder=$revocationEncoder closed=$revocationStreamClosed in ${revocationTeardownMs}ms | ffmpeg children (at EOF+500ms)=$ffmpegAfterRevoke"
+    Write-Host "  Revocation teardown: http=$revocationHttpStatus ct=$ct2 transport=$revocationTransport encoder=$revocationEncoder revoked=$revocationApiConfirmed closed=$revocationStreamClosed in ${revocationTeardownMs}ms | ffmpeg children (pre-dispose EOF+500ms)=$ffmpegAfterRevoke"
 } finally {
+    if ($s2) { try { $s2.Dispose() } catch {} }
+    if ($r2) { try { $r2.Dispose() } catch {} }
+    if ($c2) { try { $c2.Dispose() } catch {} }
+    # Always revoke any paired test controller even if stream prechecks threw early (R4-P1-04).
+    if ($devId -and -not $devRevoked) {
+        try {
+            $finRev = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/link/devices/$devId/revoke" -Method Post -Headers $hdr -TimeoutSec 5
+            if (-not ($finRev -and $finRev.revoked)) { Write-Warning "Cleanup revoke returned revoked=false for $devId" }
+        } catch {
+            Write-Warning "Failed to revoke temporary paired device $devId in finally: $($_.Exception.Message)"
+        }
+    }
     $restoreBody = @{ enabled = [bool]$origLinkCfg.enabled; full_desktop_mode_authorized = [bool]$origLinkCfg.full_desktop_mode_authorized; port = $origLinkCfg.port; max_bitrate_mbps = $origLinkCfg.max_bitrate_mbps; lan_bind = [bool]$origLinkCfg.lan_bind } | ConvertTo-Json
     try { Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/link/config" -Method Post -Headers $hdr -ContentType "application/json" -Body $restoreBody | Out-Null } catch {}
 }
@@ -325,6 +366,7 @@ $report = [ordered]@{
         header_transport = $revocationTransport
         header_encoder = $revocationEncoder
         initial_annexb_verified = $revocationAnnexBVerified
+        revoke_api_confirmed = $revocationApiConfirmed
         stream_closed_on_revoke = $revocationStreamClosed
         teardown_eof_ms = $revocationTeardownMs
         ffmpeg_children_after_revoke_500ms = $ffmpegAfterRevoke

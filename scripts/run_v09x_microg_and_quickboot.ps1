@@ -57,17 +57,47 @@ if (-not (Get-Process aether-vm-x86_64 -ErrorAction SilentlyContinue)) {
 $gmsApk = "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\test-apks\microg\microg-GmsCore.apk"
 $fakeApk = "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\test-apks\microg\microg-FakeStore.apk"
 
-# Inventory pre-existing packages BEFORE installing so we never overwrite or uninstall existing user packages (R3-P1-04).
-$adbState = (& $adb -s $Serial get-state 2>&1 | Out-String).Trim()
-if ($LASTEXITCODE -ne 0 -or $adbState -ne "device") {
-    throw "ADB target $Serial unavailable before microG inventory (state='$adbState')"
+# Explicit 3-state package inventory helper ("present" | "absent" | "indeterminate") so failed
+# ADB/pm queries NEVER masquerade as absence (R3-P1-04 / P1-10).
+function Get-PackagePresence([string]$PkgName) {
+    $stOut = (& $adb -s $Serial get-state 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $stOut -ne "device") {
+        return [ordered]@{ state = "indeterminate"; exit_code = $LASTEXITCODE; output = "adb get-state failed: $stOut" }
+    }
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $adb
+    $psi.Arguments = "-s $Serial shell pm path $PkgName"
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $outT = $p.StandardOutput.ReadToEndAsync()
+    $errT = $p.StandardError.ReadToEndAsync()
+    if (-not $p.WaitForExit(8000)) {
+        try { $p.Kill() } catch {}
+        return [ordered]@{ state = "indeterminate"; exit_code = -1; output = "pm path timed out" }
+    }
+    $stdout = $outT.GetAwaiter().GetResult().Trim()
+    $stderr = $errT.GetAwaiter().GetResult().Trim()
+    $code = $p.ExitCode
+    if ($code -eq 0 -and $stdout -match '(?m)^package:') {
+        return [ordered]@{ state = "present"; exit_code = $code; output = $stdout }
+    }
+    if ($code -eq 1 -and [string]::IsNullOrWhiteSpace($stdout) -and [string]::IsNullOrWhiteSpace($stderr)) {
+        return [ordered]@{ state = "absent"; exit_code = $code; output = "" }
+    }
+    return [ordered]@{ state = "indeterminate"; exit_code = $code; output = ("stdout=$stdout stderr=$stderr").Trim() }
 }
-$preGmsOut = (& $adb -s $Serial shell pm path com.google.android.gms 2>&1 | Out-String).Trim()
-$preGmsExit = $LASTEXITCODE
-$preFakeOut = (& $adb -s $Serial shell pm path com.android.vending 2>&1 | Out-String).Trim()
-$preFakeExit = $LASTEXITCODE
-$preGmsExists = ($preGmsExit -eq 0 -and $preGmsOut -match "package:")
-$preFakeExists = ($preFakeExit -eq 0 -and $preFakeOut -match "package:")
+
+# Inventory pre-existing packages BEFORE installing; abort on indeterminate OR pre-existing (unless -AllowOverwriteExisting) (R3-P1-04).
+$preGms  = Get-PackagePresence "com.google.android.gms"
+$preFake = Get-PackagePresence "com.android.vending"
+if ($preGms.state -eq "indeterminate" -or $preFake.state -eq "indeterminate") {
+    throw "Indeterminate pre-install package inventory (gms=$($preGms.state):$($preGms.output), vending=$($preFake.state):$($preFake.output)); aborting cleanly without modifying device."
+}
+$preGmsExists  = ($preGms.state -eq "present")
+$preFakeExists = ($preFake.state -eq "present")
 if (($preGmsExists -or $preFakeExists) -and -not $AllowOverwriteExisting) {
     throw "Refusing to overwrite/uninstall pre-existing com.google.android.gms ($preGmsExists) or com.android.vending ($preFakeExists) without -AllowOverwriteExisting"
 }
@@ -90,8 +120,8 @@ $gmsInfo = (& $adb -s $Serial shell "dumpsys package com.google.android.gms | gr
 $ssPath = "C:\Users\Zhen Li\.gemini\antigravity\brain\fc340eb5-fbe9-4227-af91-eff391db5b2c\screenshots\v09x_microg_settings.jpg"
 try { Invoke-WebRequest -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/screen.jpg" -Headers $hdr -OutFile $ssPath -TimeoutSec 6 } catch {}
 
-# Only uninstall packages that THIS script installed (never remove pre-existing user packages, R3-P1-04),
-# and verify BOTH uninstall exit codes AND post-uninstall `pm path` exit codes + device state (P1-10).
+# Only uninstall packages that were verified absent before and installed by THIS script (R3-P1-04),
+# and require strict 3-state "absent" (exit 1 + empty stdout + empty stderr + live ADB state) (P1-10).
 $uFakeOut = "skipped_not_installed_by_benchmark"; $uFakeExit = 0
 if (-not $preFakeExists -and $rFakeOk) {
     $uFakeOut = (& $adb -s $Serial uninstall com.android.vending 2>&1 | Out-String).Trim()
@@ -102,20 +132,13 @@ if (-not $preGmsExists -and $rGmsOk) {
     $uGmsOut = (& $adb -s $Serial uninstall com.google.android.gms 2>&1 | Out-String).Trim()
     $uGmsExit = $LASTEXITCODE
 }
-$postState = (& $adb -s $Serial get-state 2>&1 | Out-String).Trim()
-$postStateOk = ($LASTEXITCODE -eq 0 -and $postState -eq "device")
-$postGmsPath = (& $adb -s $Serial shell pm path com.google.android.gms 2>&1 | Out-String).Trim()
-$postGmsExit = $LASTEXITCODE
-$postVendPath = (& $adb -s $Serial shell pm path com.android.vending 2>&1 | Out-String).Trim()
-$postVendExit = $LASTEXITCODE
-# On Android, `pm path <absent-pkg>` exits non-zero (1) with empty stdout (no `package:` line and no ADB error).
-$gmsAbsent  = ($postStateOk -and $postGmsExit -ne 0 -and $postGmsPath -notmatch "package:|error:|offline|not found")
-$vendAbsent = ($postStateOk -and $postVendExit -ne 0 -and $postVendPath -notmatch "package:|error:|offline|not found")
-$cleanUninstalled = ($rGmsOk -and $rFakeOk -and $uFakeExit -eq 0 -and $uGmsExit -eq 0 -and $gmsAbsent -and $vendAbsent)
+$postGms  = Get-PackagePresence "com.google.android.gms"
+$postFake = Get-PackagePresence "com.android.vending"
+$cleanUninstalled = ($rGmsOk -and $rFakeOk -and $uFakeExit -eq 0 -and $uGmsExit -eq 0 -and $postGms.state -eq "absent" -and $postFake.state -eq "absent")
 
 $report.microg = [ordered]@{
-    preexisting_gmscore = $preGmsExists
-    preexisting_fakestore = $preFakeExists
+    preexisting_gmscore_state = $preGms.state
+    preexisting_fakestore_state = $preFake.state
     gmscore_install = $rGms
     fakestore_install = $rFake
     signature_spoofing_permission_present = [bool]($spoofPerm -match "FAKE_PACKAGE_SIGNATURE")
@@ -127,9 +150,10 @@ $report.microg = [ordered]@{
     uninstall_fakestore_output = $uFakeOut
     uninstall_gmscore_exit = $uGmsExit
     uninstall_gmscore_output = $uGmsOut
-    post_uninstall_adb_state = $postState
-    post_uninstall_gms_pm_path_exit = $postGmsExit
-    post_uninstall_vending_pm_path_exit = $postVendExit
+    post_uninstall_gms_state = $postGms.state
+    post_uninstall_gms_pm_path_exit = $postGms.exit_code
+    post_uninstall_vending_state = $postFake.state
+    post_uninstall_vending_pm_path_exit = $postFake.exit_code
     cleanly_uninstalled = $cleanUninstalled
 }
 

@@ -261,20 +261,29 @@ fn run_probe_bounded(mut cmd: Command, timeout: Duration) -> Option<(bool, Vec<u
         let _ = out_tx.send(data);
     });
     let deadline = Instant::now() + timeout;
+    let reap_bounded = |ch: &mut std::process::Child| {
+        let reap_end = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < reap_end {
+            match ch.try_wait() {
+                Ok(Some(_)) | Err(_) => return,
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+    };
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
-                    let _ = child.wait();
+                    reap_bounded(&mut child);
                     break None;
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
             Err(_) => {
                 let _ = child.kill();
-                let _ = child.wait();
+                reap_bounded(&mut child);
                 break None;
             }
         }
@@ -944,8 +953,13 @@ async fn stream_android_h264_from_shm_with_options(
     let recovered_stdin = if startup_ok {
         match tokio::time::timeout(Duration::from_millis(500), &mut feed_task).await {
             Ok(Ok(opt)) => opt,
-            _ => {
-                // Explicitly abort feeder, kill child to unblock pipe, and await termination (P1-07).
+            Ok(Err(_join_err)) => {
+                // Handle already completed with JoinError; NEVER repoll it (R4-P2-01).
+                let _ = child.kill().await;
+                None
+            }
+            Err(_elapsed) => {
+                // Task still running: abort, kill child to unblock pipe, then bounded-await (P1-07).
                 feed_task.abort();
                 let _ = child.kill().await;
                 let _ = tokio::time::timeout(Duration::from_millis(500), &mut feed_task).await;
@@ -1423,7 +1437,12 @@ pub async fn stream_android_h264_from_grpc(
     let recovered_stdin = if startup_ok {
         match tokio::time::timeout(Duration::from_millis(500), &mut feed_task).await {
             Ok(Ok(opt)) => opt,
-            _ => {
+            Ok(Err(_join_err)) => {
+                // Handle already completed with JoinError; NEVER repoll it (R4-P2-01).
+                let _ = child.kill().await;
+                None
+            }
+            Err(_elapsed) => {
                 feed_task.abort();
                 let _ = child.kill().await;
                 let _ = tokio::time::timeout(Duration::from_millis(500), &mut feed_task).await;
