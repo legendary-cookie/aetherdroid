@@ -177,7 +177,8 @@ pub struct LinkAccessLog {
 }
 
 const NONCE_TTL_SECS: i64 = 300;
-const MAX_TRACKED_NONCES_PER_DEVICE: usize = 32_768;
+const MAX_TRACKED_NONCES_PER_DEVICE: usize = 40_960;
+const ESSENTIAL_RELEASE_NONCE_RESERVE: usize = 1_024;
 const MAX_TRACKED_NONCE_DEVICES: usize = 128;
 const MAX_PAIR_ATTEMPTS_PER_MIN: usize = 12;
 
@@ -499,9 +500,10 @@ impl AetherLinkService {
             q.push_back(now);
         }
         // 2. Per-device bounded TTL nonce replay cache (ONLY recorded post-authentication!).
-        // Sized to 32,768 unexpired nonces per device (> 6,000 rpm * 5 min TTL = 30,000) so
-        // sustained interactive traffic never evicts unexpired nonces or degrades other devices;
-        // fails closed with RateLimited if a single device still saturates its full 5-min budget.
+        // Sized to 40,960 unexpired nonces per device (> combined 5-min budget: 30,000 interactive
+        // + 3,000 standard = 33,000) plus an extra 1,024-entry reserve for essential input releases
+        // so `/release-inputs` and `/sync/release-all` can NEVER be rejected with 429 due to
+        // nonce-cache saturation (P2-01).
         if let Some(raw_nonce) = nonce {
             let cutoff = now - Duration::seconds(NONCE_TTL_SECS);
             let mut caches = self.nonce_caches.write();
@@ -510,7 +512,7 @@ impl AetherLinkService {
                     cache.prune_expired(cutoff);
                 }
                 caches.retain(|_, c| !c.order.is_empty());
-                if caches.len() >= MAX_TRACKED_NONCE_DEVICES {
+                if caches.len() >= MAX_TRACKED_NONCE_DEVICES && !is_essential_release {
                     self.log(Some(device_id), action, false, "nonce device table full");
                     return Err(LinkError::RateLimited);
                 }
@@ -523,14 +525,26 @@ impl AetherLinkService {
                 self.log(Some(device_id), action, false, "replay nonce rejected");
                 return Err(LinkError::ReplayDetected(raw_nonce.to_string()));
             }
-            if cache.order.len() >= MAX_TRACKED_NONCES_PER_DEVICE {
-                self.log(
-                    Some(device_id),
-                    action,
-                    false,
-                    "per-device replay nonce cache saturated",
-                );
-                return Err(LinkError::RateLimited);
+            let cap = if is_essential_release {
+                MAX_TRACKED_NONCES_PER_DEVICE + ESSENTIAL_RELEASE_NONCE_RESERVE
+            } else {
+                MAX_TRACKED_NONCES_PER_DEVICE
+            };
+            if cache.order.len() >= cap {
+                if is_essential_release {
+                    // Never 429 an essential release: recycle oldest nonce slot within hard reserve.
+                    if let Some((_, oldest)) = cache.order.pop_front() {
+                        cache.seen.remove(&oldest);
+                    }
+                } else {
+                    self.log(
+                        Some(device_id),
+                        action,
+                        false,
+                        "per-device replay nonce cache saturated",
+                    );
+                    return Err(LinkError::RateLimited);
+                }
             }
             let owned = raw_nonce.to_string();
             cache.seen.insert(owned.clone());

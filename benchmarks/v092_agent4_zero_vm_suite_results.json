@@ -1,9 +1,9 @@
 {
-  "timestamp_utc": "2026-12-28T15:05:20.440187+00:00",
+  "timestamp_utc": "2026-12-28T15:11:36.624728+00:00",
   "suite": "agent4_zero_vm_combined_candidate_regression",
   "vm_launched": false,
   "binaries": {
-    "aetherdroidd.exe": "52666821d1ea2d16",
+    "aetherdroidd.exe": "15c48bc895d4d5ec",
     "AetherDroid-Setup.exe": "d092272a894bbe0d"
   },
   "overall_pass": true,
@@ -83,13 +83,13 @@
         "vector": "zero_dim_instance",
         "http": 201,
         "daemon_alive": true,
-        "snippet": "{\"id\":\"3340e8cc-183d-43bd-9525-e110133b6951\",\"name\":\"z\",\"group\":null,\"tags\":[],\"backend\":\"auto\",\"ima"
+        "snippet": "{\"id\":\"6744355f-155d-4492-b3d8-c2bf4a3050cd\",\"name\":\"z\",\"group\":null,\"tags\":[],\"backend\":\"auto\",\"ima"
       },
       {
         "vector": "huge_ram_overflow",
         "http": 201,
         "daemon_alive": true,
-        "snippet": "{\"id\":\"0e458474-fce9-4d82-a40d-5f4d2369f44c\",\"name\":\"big\",\"group\":null,\"tags\":[],\"backend\":\"auto\",\"i"
+        "snippet": "{\"id\":\"3762328e-cf1c-4b7e-83f6-5ea0b3359b9b\",\"name\":\"big\",\"group\":null,\"tags\":[],\"backend\":\"auto\",\"i"
       },
       {
         "vector": "snapshot_name_traversal",

@@ -423,7 +423,11 @@ impl AetherApp {
         install_native_fonts(&cc.egui_ctx);
         let args: Vec<String> = std::env::args().collect();
         let showcase_mode = args.iter().any(|a| a == "--component-showcase");
-        let is_qa_fixture_launch = args.windows(2).any(|w| w[0] == "--qa-fixture");
+        // P2-03: Fail closed for ANY `--qa-fixture` flag (including trailing/malformed invocations)
+        // so offline QA fixture launches NEVER fall through to `connect_or_autostart()`.
+        let is_qa_fixture_launch = args
+            .iter()
+            .any(|a| a == "--qa-fixture" || a.starts_with("--qa-fixture="));
         let client = if is_qa_fixture_launch || showcase_mode {
             DaemonClient::offline_stub()
         } else {
