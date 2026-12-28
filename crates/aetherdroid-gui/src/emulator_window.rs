@@ -7,6 +7,7 @@
 //!   two-column More Tools flyout, and drag-and-drop Keymapping Editor.
 
 use crate::client::{ApiClient, InstanceView};
+use crate::components::fluent_slider_f32;
 use crate::icons::{paint_icon, Icon};
 use crate::theme::Palette;
 use crate::widgets::{
@@ -111,6 +112,11 @@ pub struct EmulatorWindowState {
     pub sync_all: bool,
     pub muted: bool,
     pub overlay_opacity: f32,
+    pub selected_pin: Option<usize>,
+    pub mouse_sensitivity: f32,
+    pub gamepad_deadzone: f32,
+    pub keymap_status: String,
+    pub sync_followers: Vec<String>,
     pub keymap_layout: KeymapLayout,
     pub keymap_engine: KeymapEngine,
     pub xinput: XInputGamepadPoller,
@@ -186,6 +192,11 @@ impl EmulatorWindowState {
             sync_all: false,
             muted: false,
             overlay_opacity: 0.65,
+            selected_pin: None,
+            mouse_sensitivity: 1.0,
+            gamepad_deadzone: 0.15,
+            keymap_status: String::new(),
+            sync_followers: Vec::new(),
             keymap_layout,
             keymap_engine,
             xinput: XInputGamepadPoller::new(),
@@ -265,6 +276,18 @@ impl EmulatorWindowState {
                     None,
                     "Emergency Stop: all inputs released".into(),
                 ));
+            }
+            if vctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::K)) {
+                self.keymap_active = !self.keymap_active;
+                if !self.keymap_active {
+                    self.aim_locked = false;
+                    let _ = self.keymap_engine.release_all(self.width, self.height);
+                    actions.push(EmulatorAction::ApiPost(
+                        format!("/api/v1/instances/{}/release-inputs", self.instance_id),
+                        None,
+                        "Keymap temporarily disabled (Ctrl+K)".into(),
+                    ));
+                }
             }
             if vctx.input(|i| i.key_pressed(egui::Key::F11)) {
                 self.fullscreen = !self.fullscreen;
@@ -566,16 +589,30 @@ impl EmulatorWindowState {
                                     if self.macro_recorder.is_recording() {
                                         self.macro_recorder.record_tap(x as f32 / gw, y as f32 / gh);
                                     }
-                                    let ep = if self.sync_all {
-                                        "/api/v1/instances/sync/touch".into()
+                                    if self.sync_all && !self.sync_followers.is_empty() {
+                                        actions.push(EmulatorAction::ApiPost(
+                                            "/api/v1/instances/sync/batch".into(),
+                                            Some(json!({
+                                                "leader_id": self.instance_id,
+                                                "follower_ids": self.sync_followers,
+                                                "command": {
+                                                    "kind": "touch_batch",
+                                                    "points": [
+                                                        { "pointer_id": 0, "x": x, "y": y, "pressure": 1024, "phase": "down" },
+                                                        { "pointer_id": 0, "x": x, "y": y, "pressure": 0, "phase": "up" }
+                                                    ]
+                                                }
+                                            })),
+                                            "Synced Tap".into(),
+                                        ));
                                     } else {
-                                        format!("/api/v1/instances/{}/touch", self.instance_id)
-                                    };
-                                    actions.push(EmulatorAction::ApiPost(
-                                        ep,
-                                        Some(json!({ "pointer_id": 0, "x": x, "y": y, "action": "tap" })),
-                                        "Tap".into(),
-                                    ));
+                                        let ep = format!("/api/v1/instances/{}/touch", self.instance_id);
+                                        actions.push(EmulatorAction::ApiPost(
+                                            ep,
+                                            Some(json!({ "pointer_id": 0, "x": x, "y": y, "action": "tap" })),
+                                            "Tap".into(),
+                                        ));
+                                    }
                                 }
                             }
 
@@ -627,7 +664,10 @@ impl EmulatorWindowState {
                                         let delta = i.pointer.delta();
                                         if delta.x.abs() > 0.1 || delta.y.abs() > 0.1 {
                                             if let Some(cmd) = self.keymap_engine.on_mouse_look(
-                                                delta.x, delta.y, w_cur, h_cur,
+                                                delta.x * self.mouse_sensitivity,
+                                                delta.y * self.mouse_sensitivity,
+                                                w_cur,
+                                                h_cur,
                                             ) {
                                                 km_cmds.push(cmd);
                                             }
@@ -670,18 +710,19 @@ impl EmulatorWindowState {
                                 let rt = (gp.right_trigger * 255.0).round().clamp(0.0, 255.0) as u8;
                                 // Always emit when crossing trigger activation threshold (40) or stick deadzone (0.15)
                                 // so subtle release transitions (e.g. 45 -> 35) never leave controls stuck (P1-07).
+                                let dz = self.gamepad_deadzone.clamp(0.05, 0.35);
                                 let prev_l_active = ((self.last_xinput_axes.0 as f32) / 32767.0)
                                     .hypot((self.last_xinput_axes.1 as f32) / 32767.0)
-                                    > 0.15;
+                                    > dz;
                                 let cur_l_active = ((lx as f32) / 32767.0)
                                     .hypot((ly as f32) / 32767.0)
-                                    > 0.15;
+                                    > dz;
                                 let prev_r_active = ((self.last_xinput_axes.2 as f32) / 32767.0)
                                     .hypot((self.last_xinput_axes.3 as f32) / 32767.0)
-                                    > 0.15;
+                                    > dz;
                                 let cur_r_active = ((rx as f32) / 32767.0)
                                     .hypot((ry as f32) / 32767.0)
-                                    > 0.15;
+                                    > dz;
                                 let lt_crossed = (lt >= 40) != (self.last_xinput_triggers.0 >= 40)
                                     || (lt == 0 && self.last_xinput_triggers.0 != 0);
                                 let rt_crossed = (rt >= 40) != (self.last_xinput_triggers.1 >= 40)
@@ -797,7 +838,11 @@ impl EmulatorWindowState {
                                         egui::Id::new(("ekp", idx)),
                                         Sense::click_and_drag(),
                                     );
+                                    if pin_resp.clicked() {
+                                        self.selected_pin = Some(idx);
+                                    }
                                     if pin_resp.dragged() {
+                                        self.selected_pin = Some(idx);
                                         if let Some(ptr) = ui.ctx().pointer_interact_pos() {
                                             ctrl.x = ((ptr.x - draw_rect.left()) / draw_rect.width())
                                                 .clamp(0.04, 0.96);
@@ -808,6 +853,9 @@ impl EmulatorWindowState {
                                     }
                                     if pin_resp.secondary_clicked() {
                                         remove_idx = Some(idx);
+                                        if self.selected_pin == Some(idx) {
+                                            self.selected_pin = None;
+                                        }
                                     }
                                 }
                             }
@@ -831,7 +879,7 @@ impl EmulatorWindowState {
                     }
                 });
 
-            // 5. Keymapping Floating Editor Bar (10-kind controls + Genre Templates + Macro Recording)
+            // 5. Complete Consumer Keymapping & Gamepad Floating Editor Bar
             if self.keymap_mode {
                 egui::Area::new(egui::Id::new(("km_bar", &self.instance_id)))
                     .anchor(egui::Align2::CENTER_TOP, [0.0, 44.0])
@@ -842,50 +890,107 @@ impl EmulatorWindowState {
                             .corner_radius(CornerRadius::same(8))
                             .inner_margin(egui::Margin::symmetric(12, 8))
                             .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new("Keymap").strong());
-                                    if secondary_btn(ui, p, None, "+ Tap").clicked() {
-                                        self.keymap_layout.controls.push(Control::tap(0.5, 0.5, "F"));
-                                        self.keymap_engine.load_controls(self.keymap_layout.controls.clone());
-                                    }
-                                    if secondary_btn(ui, p, None, "+ WASD").clicked() {
-                                        self.keymap_layout.controls.push(Control::joystick(0.18, 0.72, 0.12));
-                                        self.keymap_engine.load_controls(self.keymap_layout.controls.clone());
-                                    }
-                                    if secondary_btn(ui, p, None, "+ Aim").clicked() {
-                                        self.keymap_layout.controls.push(Control::aim(0.58, 0.42, "F1", 1.0));
-                                        self.keymap_engine.load_controls(self.keymap_layout.controls.clone());
-                                    }
-                                    if secondary_btn(ui, p, None, "+ Skill").clicked() {
-                                        self.keymap_layout.controls.push(Control::skill(0.82, 0.62, "Q", 0.10));
-                                        self.keymap_engine.load_controls(self.keymap_layout.controls.clone());
-                                    }
-                                    ui.separator();
-                                    if secondary_btn(ui, p, None, "Shooter").clicked() {
-                                        let mut l = KeymapLayout::from_template(GenreTemplate::Shooter);
-                                        l.name = format!("{} Shooter", self.title);
-                                        self.keymap_engine.load_controls(l.controls.clone());
-                                        self.keymap_layout = l;
-                                    }
-                                    if secondary_btn(ui, p, None, "MOBA").clicked() {
-                                        let mut l = KeymapLayout::from_template(GenreTemplate::Moba);
-                                        l.name = format!("{} MOBA", self.title);
-                                        self.keymap_engine.load_controls(l.controls.clone());
-                                        self.keymap_layout = l;
-                                    }
-                                    ui.separator();
-                                    if accent_btn(ui, p, None, "Save").clicked() {
-                                        let legacy = self.keymap_layout.to_legacy_profile();
-                                        actions.push(EmulatorAction::ApiPost(
-                                            "/api/v1/keymaps".into(),
-                                            Some(serde_json::to_value(legacy).unwrap_or_else(|_| json!({}))),
-                                            "Keymap saved".into(),
-                                        ));
-                                        self.keymap_mode = false;
-                                    }
-                                    if secondary_btn(ui, p, None, "Done").clicked() {
-                                        self.keymap_mode = false;
-                                    }
+                                ui.vertical(|ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new("Keymap").strong());
+                                        if secondary_btn(ui, p, None, "+ Tap").clicked() {
+                                            self.keymap_layout.controls.push(Control::tap(0.5, 0.5, "F"));
+                                            self.keymap_engine.load_controls(self.keymap_layout.controls.clone());
+                                        }
+                                        if secondary_btn(ui, p, None, "+ Repeat").clicked() {
+                                            let mut c = Control::tap(0.68, 0.62, "R");
+                                            c.kind = ControlKind::Turbo;
+                                            c.speed = 6.0;
+                                            self.keymap_layout.controls.push(c);
+                                            self.keymap_engine.load_controls(self.keymap_layout.controls.clone());
+                                        }
+                                        if secondary_btn(ui, p, None, "+ Swipe").clicked() {
+                                            self.keymap_layout.controls.push(Control::swipe(0.5, 0.65, 0.5, 0.35, "Space"));
+                                            self.keymap_engine.load_controls(self.keymap_layout.controls.clone());
+                                        }
+                                        if secondary_btn(ui, p, None, "+ WASD").clicked() {
+                                            self.keymap_layout.controls.push(Control::joystick(0.18, 0.72, 0.12));
+                                            self.keymap_engine.load_controls(self.keymap_layout.controls.clone());
+                                        }
+                                        if secondary_btn(ui, p, None, "+ Aim").clicked() {
+                                            self.keymap_layout.controls.push(Control::aim(0.58, 0.42, "F1", self.mouse_sensitivity));
+                                            self.keymap_engine.load_controls(self.keymap_layout.controls.clone());
+                                        }
+                                        if secondary_btn(ui, p, None, "+ Skill").clicked() {
+                                            self.keymap_layout.controls.push(Control::skill(0.82, 0.62, "Q", 0.10));
+                                            self.keymap_engine.load_controls(self.keymap_layout.controls.clone());
+                                        }
+                                        ui.separator();
+                                        if secondary_btn(ui, p, None, "Shooter").clicked() {
+                                            let mut l = KeymapLayout::from_template(GenreTemplate::Shooter);
+                                            l.name = format!("{} Shooter", self.title);
+                                            self.keymap_engine.load_controls(l.controls.clone());
+                                            self.keymap_layout = l;
+                                            self.selected_pin = None;
+                                        }
+                                        if secondary_btn(ui, p, None, "MOBA").clicked() {
+                                            let mut l = KeymapLayout::from_template(GenreTemplate::Moba);
+                                            l.name = format!("{} MOBA", self.title);
+                                            self.keymap_engine.load_controls(l.controls.clone());
+                                            self.keymap_layout = l;
+                                            self.selected_pin = None;
+                                        }
+                                        if secondary_btn(ui, p, None, "Racing").clicked() {
+                                            let mut l = KeymapLayout::from_template(GenreTemplate::RacingTilt);
+                                            l.name = format!("{} Racing", self.title);
+                                            self.keymap_engine.load_controls(l.controls.clone());
+                                            self.keymap_layout = l;
+                                            self.selected_pin = None;
+                                        }
+                                        ui.separator();
+                                        if accent_btn(ui, p, None, "Save").clicked() {
+                                            let legacy = self.keymap_layout.to_legacy_profile();
+                                            actions.push(EmulatorAction::ApiPost(
+                                                "/api/v1/keymaps".into(),
+                                                Some(serde_json::to_value(legacy).unwrap_or_else(|_| json!({}))),
+                                                "Keymap saved".into(),
+                                            ));
+                                            self.keymap_mode = false;
+                                        }
+                                        if secondary_btn(ui, p, None, "Done").clicked() {
+                                            self.keymap_mode = false;
+                                        }
+                                    });
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        let km_lbl = if self.keymap_active { "Enabled (Ctrl+K)" } else { "Paused (Ctrl+K)" };
+                                        if secondary_btn(ui, p, None, km_lbl).clicked() {
+                                            self.keymap_active = !self.keymap_active;
+                                        }
+                                        ui.label(RichText::new("Overlay").size(11.5).color(p.muted));
+                                        fluent_slider_f32(ui, p, ("km_ov", &self.instance_id), &mut self.overlay_opacity, 0.0..=1.0, 74.0);
+                                        ui.label(RichText::new("Sens").size(11.5).color(p.muted));
+                                        fluent_slider_f32(ui, p, ("km_sens", &self.instance_id), &mut self.mouse_sensitivity, 0.3..=2.5, 74.0);
+                                        ui.label(RichText::new("Deadzone").size(11.5).color(p.muted));
+                                        fluent_slider_f32(ui, p, ("km_dz", &self.instance_id), &mut self.gamepad_deadzone, 0.05..=0.35, 74.0);
+                                        if secondary_btn(ui, p, None, "Export JSON").clicked() {
+                                            if let Ok(txt) = serde_json::to_string_pretty(&self.keymap_layout) {
+                                                vctx.copy_text(txt);
+                                                self.keymap_status = "Copied keymap JSON to clipboard".into();
+                                            }
+                                        }
+                                        if let Some(idx) = self.selected_pin {
+                                            if let Some(ctrl) = self.keymap_layout.controls.get_mut(idx) {
+                                                ui.separator();
+                                                ui.label(RichText::new("Key:").size(11.5).color(p.muted));
+                                                let resp = ui.add(
+                                                    egui::TextEdit::singleline(&mut ctrl.key)
+                                                        .desired_width(48.0),
+                                                );
+                                                if resp.changed() {
+                                                    self.keymap_engine.load_controls(self.keymap_layout.controls.clone());
+                                                }
+                                            }
+                                        }
+                                        if !self.keymap_status.is_empty() {
+                                            ui.label(RichText::new(&self.keymap_status).size(11.0).color(p.accent));
+                                        }
+                                    });
                                 });
                             });
                     });
