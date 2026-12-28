@@ -388,7 +388,7 @@ impl AetherApp {
         let mut grid_view = grid_view;
         let lab_safety = LabSafetySnapshot::inspect(find_daemon_binary().as_deref());
         if lab_safety.graphics_mode == GraphicsExecutionMode::SafeSoftwareQa {
-            create_modal.graphics = "swiftshader".into();
+            create_modal.graphics = "swift_shader".into();
         }
         let mut inline_error: Option<String> = client.autostart_block_reason.clone();
         for w in args.windows(2) {
@@ -3847,6 +3847,8 @@ mod agent4_defect_contract_tests {
         safety.status = CoordinatorStatus::CoordinatorActive;
         safety.graphics_mode = GraphicsExecutionMode::SingleInstanceHwTest;
         safety.policy.emergency_stop = false;
+        safety.policy.driver_fault_detected = false;
+        safety.policy.user_gaming_active = false;
         safety.policy.allow_hw_vulkan = Some(true);
         safety.policy.max_concurrent_vms = Some(2);
         safety.policy.max_concurrent_hw_vms = Some(1);

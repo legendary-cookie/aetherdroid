@@ -258,8 +258,14 @@ impl DeviceSettingsState {
     }
 
     pub fn from_instance(inst: &InstanceView) -> Self {
-        let mode = format!("{:?}", inst.config.mode).to_lowercase();
-        let graphics = format!("{:?}", inst.config.graphics).to_lowercase();
+        let mode = serde_json::to_value(inst.config.mode)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_else(|| "balanced".into());
+        let graphics = serde_json::to_value(inst.config.graphics)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_else(|| "auto".into());
         let w = inst.config.display.width;
         let h = inst.config.display.height;
         let ram_gb = (inst.config.ram_mb / 1024).max(1);
@@ -853,8 +859,8 @@ pub fn show_device_settings_modal(
                                                     ("vulkan".into(), "Vulkan (Host GPU)"),
                                                     ("direct3d11".into(), "Direct3D 11 (Host GPU)"),
                                                     ("angle".into(), "ANGLE (Indirect)"),
-                                                    ("opengles".into(), "OpenGL ES (Host GPU)"),
-                                                    ("swiftshader".into(), "Software (SwiftShader)"),
+                                                    ("open_gl_es".into(), "OpenGL ES (Host GPU)"),
+                                                    ("swift_shader".into(), "Software (SwiftShader)"),
                                                 ],
                                                 205.0,
                                             );
@@ -1667,11 +1673,22 @@ mod tests {
         let st_aether = CreateDeviceState {
             engine: EngineChoice::AetherRuntime,
             edition: AndroidEdition::Lite,
+            graphics: "swift_shader".into(),
             ..Default::default()
         };
         let p2 = create_payload_json(&st_aether, "Aether-Lite".into());
         assert_eq!(p2["backend"], "aether_runtime");
         assert_eq!(p2["image_id"], "aetheros-16-lite");
+        assert_eq!(
+            serde_json::from_value::<aetherdroid_core::GraphicsBackend>(p2["graphics"].clone())
+                .expect("swift_shader must deserialize cleanly on daemon"),
+            aetherdroid_core::GraphicsBackend::SwiftShader
+        );
+        assert_eq!(
+            serde_json::from_value::<aetherdroid_core::GraphicsBackend>(json!("open_gl_es"))
+                .expect("open_gl_es must deserialize cleanly on daemon"),
+            aetherdroid_core::GraphicsBackend::OpenGlEs
+        );
     }
 
     #[test]
@@ -1682,7 +1699,7 @@ mod tests {
             name: "Dev".into(),
             image_id: "google-15-arm64".into(),
             tab: DeviceTab::Performance,
-            graphics: "swiftshader".into(),
+            graphics: "swift_shader".into(),
             gpu_selection: "Integrated GPU".into(),
             mode: "afk".into(),
             vcpus: 1,
@@ -1703,7 +1720,7 @@ mod tests {
             small_disk: false,
             adb_port: 5555,
             root_enabled: true,
-            orig_graphics: "swiftshader".into(),
+            orig_graphics: "swift_shader".into(),
             orig_vcpus: 1,
             orig_ram_gb: 2,
             orig_width: 800,

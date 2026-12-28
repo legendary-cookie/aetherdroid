@@ -102,6 +102,8 @@ pub struct LabCoordinatorPolicy {
     pub expected_daemon_sha256: Option<String>,
     #[serde(default)]
     pub expected_gui_sha256: Option<String>,
+    #[serde(default)]
+    pub quarantined_binaries: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,10 +157,11 @@ impl LabSafetySnapshot {
                 .find(|p| p.exists());
 
             if let Some(pf) = policy_file {
+                let approved_txt = fs::read_to_string(dir.join("approved_runtimes.json")).ok();
                 match fs::read_to_string(&pf)
                     .map_err(|e| format!("Failed reading {}: {e}", pf.display()))
                     .and_then(|txt| {
-                        serde_json::from_str::<LabCoordinatorPolicy>(&txt)
+                        parse_coordinator_policy(&txt, approved_txt.as_deref())
                             .map_err(|e| format!("Invalid coordinator JSON {}: {e}", pf.display()))
                     }) {
                     Ok(parsed) => {
@@ -233,16 +236,25 @@ impl LabSafetySnapshot {
         let gui_sha256 = gui_path.as_deref().and_then(sha256_file_hex);
         let daemon_sha256 = daemon_bin.and_then(sha256_file_hex);
 
-        let daemon_checksum_mismatch = match (&policy.expected_daemon_sha256, &daemon_sha256) {
-            (Some(exp), Some(actual)) => !exp.trim().eq_ignore_ascii_case(actual.trim()),
-            (Some(_), None) => true, // Fail-closed when expected hash cannot be verified
-            (None, _) => false,
-        };
-        let gui_checksum_mismatch = match (&policy.expected_gui_sha256, &gui_sha256) {
-            (Some(exp), Some(actual)) => !exp.trim().eq_ignore_ascii_case(actual.trim()),
-            (Some(_), None) => true,
-            (None, _) => false,
-        };
+        let daemon_quarantined = daemon_sha256
+            .as_deref()
+            .is_some_and(|h| is_quarantined(&policy.quarantined_binaries, h));
+        let gui_quarantined = gui_sha256
+            .as_deref()
+            .is_some_and(|h| is_quarantined(&policy.quarantined_binaries, h));
+
+        let daemon_checksum_mismatch = daemon_quarantined
+            || match (&policy.expected_daemon_sha256, &daemon_sha256) {
+                (Some(exp), Some(actual)) => !exp.trim().eq_ignore_ascii_case(actual.trim()),
+                (Some(_), None) => true, // Fail-closed when expected hash cannot be verified
+                (None, _) => false,
+            };
+        let gui_checksum_mismatch = gui_quarantined
+            || match (&policy.expected_gui_sha256, &gui_sha256) {
+                (Some(exp), Some(actual)) => !exp.trim().eq_ignore_ascii_case(actual.trim()),
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
 
         Self {
             coordinator_dir,
@@ -488,6 +500,152 @@ fn env_bool(name: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn is_quarantined(map: &std::collections::BTreeMap<String, String>, sha_hex: &str) -> bool {
+    let needle = sha_hex.trim();
+    map.keys().any(|k| k.trim().eq_ignore_ascii_case(needle))
+}
+
+/// Parse both Agent 1's live `schema_version: 1` `state.json` (+ companion `approved_runtimes.json`)
+/// and the flat `policy.json` format seamlessly.
+pub fn parse_coordinator_policy(
+    raw_json: &str,
+    approved_runtimes_json: Option<&str>,
+) -> Result<LabCoordinatorPolicy, String> {
+    let v: serde_json::Value = serde_json::from_str(raw_json).map_err(|e| e.to_string())?;
+    let obj = v
+        .as_object()
+        .ok_or_else(|| "Coordinator JSON root must be an object".to_string())?;
+
+    let mut p = LabCoordinatorPolicy::default();
+
+    // Emergency stop: supports flat bool OR Agent 1 nested `{ active, reason }`
+    if let Some(es) = obj.get("emergency_stop") {
+        if let Some(b) = es.as_bool() {
+            p.emergency_stop = b;
+        } else if let Some(eo) = es.as_object() {
+            p.emergency_stop = eo.get("active").and_then(|x| x.as_bool()).unwrap_or(false);
+            p.emergency_reason = eo
+                .get("reason")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string());
+        }
+    }
+    if p.emergency_reason.is_none() {
+        p.emergency_reason = obj
+            .get("emergency_reason")
+            .and_then(|x| x.as_str())
+            .map(|s| s.to_string());
+    }
+
+    // Driver health hold: Agent 1 nested `{ active, reason }` OR flat `driver_fault_detected`
+    if let Some(dh) = obj.get("driver_health_hold").and_then(|x| x.as_object()) {
+        if dh.get("active").and_then(|x| x.as_bool()).unwrap_or(false) {
+            p.driver_fault_detected = true;
+            p.driver_fault_detail = dh
+                .get("reason")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string());
+        }
+    }
+    if obj
+        .get("driver_fault_detected")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false)
+    {
+        p.driver_fault_detected = true;
+    }
+    if p.driver_fault_detail.is_none() {
+        p.driver_fault_detail = obj
+            .get("driver_fault_detail")
+            .and_then(|x| x.as_str())
+            .map(|s| s.to_string());
+    }
+
+    p.user_gaming_active = obj
+        .get("user_gaming_active")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+
+    if let Some(gm) = obj.get("graphics_mode").and_then(|x| x.as_str()) {
+        p.graphics_mode = GraphicsExecutionMode::from_env_str(gm);
+    }
+
+    p.max_concurrent_vms = obj
+        .get("max_concurrent_vms")
+        .or_else(|| obj.get("max_concurrent_software_vms"))
+        .and_then(|x| x.as_u64())
+        .map(|n| n as usize);
+    p.max_concurrent_hw_vms = obj
+        .get("max_concurrent_hw_vms")
+        .or_else(|| obj.get("max_concurrent_hw_vms_default"))
+        .and_then(|x| x.as_u64())
+        .map(|n| n as usize);
+    p.allow_hw_vulkan = obj.get("allow_hw_vulkan").and_then(|x| x.as_bool());
+    p.allow_snapshots = obj.get("allow_snapshots").and_then(|x| x.as_bool());
+    p.gpu_reservation_owner = obj
+        .get("gpu_reservation_owner")
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string());
+    p.runtime_revision = obj
+        .get("runtime_revision")
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string());
+    p.expected_daemon_sha256 = obj
+        .get("expected_daemon_sha256")
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string());
+    p.expected_gui_sha256 = obj
+        .get("expected_gui_sha256")
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string());
+
+    // Merge Agent 1's companion `approved_runtimes.json` (quarantined stale binaries + HW Vulkan hold)
+    let hw_window_active = obj.get("hw_approval_window").is_some_and(|w| !w.is_null());
+    if let Some(ar_raw) = approved_runtimes_json {
+        if let Ok(ar) = serde_json::from_str::<serde_json::Value>(ar_raw) {
+            if ar
+                .get("hw_vulkan_qa_suspended")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false)
+                && !hw_window_active
+            {
+                p.allow_hw_vulkan = Some(false);
+                if p.graphics_mode.is_none() {
+                    p.graphics_mode = Some(GraphicsExecutionMode::SafeSoftwareQa);
+                }
+            }
+            if p.runtime_revision.is_none() {
+                let emu_rev = ar
+                    .get("aether_runtime_emulator_revision")
+                    .and_then(|x| x.as_str());
+                let git_rev = ar
+                    .get("aether_runtime_git_rev")
+                    .and_then(|x| x.as_str())
+                    .map(|s| &s[..s.len().min(8)]);
+                p.runtime_revision = match (emu_rev, git_rev) {
+                    (Some(e), Some(g)) => Some(format!("{e} ({g})")),
+                    (Some(e), None) => Some(e.to_string()),
+                    (None, Some(g)) => Some(g.to_string()),
+                    (None, None) => None,
+                };
+            }
+            if let Some(qmap) = ar
+                .get("quarantined_stale_binaries")
+                .and_then(|x| x.as_object())
+            {
+                for (hash, reason) in qmap {
+                    p.quarantined_binaries.insert(
+                        hash.to_ascii_uppercase(),
+                        reason.as_str().unwrap_or("Quarantined binary").to_string(),
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(p)
+}
+
 fn find_coordinator_dir() -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var("AETHER_LAB_COORDINATOR_DIR") {
         let trimmed = explicit.trim();
@@ -496,13 +654,6 @@ fn find_coordinator_dir() -> Option<PathBuf> {
         }
     }
     let mut candidates = Vec::new();
-    if let Ok(pd) = std::env::var("ProgramData") {
-        candidates.push(
-            PathBuf::from(pd)
-                .join("AetherDroid")
-                .join("lab-coordinator"),
-        );
-    }
     if let Ok(la) = std::env::var("LOCALAPPDATA") {
         candidates.push(
             PathBuf::from(&la)
@@ -515,7 +666,23 @@ fn find_coordinator_dir() -> Option<PathBuf> {
                 .join("lab-coordinator"),
         );
     }
-    candidates.into_iter().find(|p| p.exists())
+    if let Ok(pd) = std::env::var("ProgramData") {
+        candidates.push(
+            PathBuf::from(pd)
+                .join("AetherDroid")
+                .join("lab-coordinator"),
+        );
+    }
+    // Prefer a coordinator directory that actually contains state.json / policy.json
+    candidates
+        .iter()
+        .find(|p| {
+            p.join("state.json").exists()
+                || p.join("policy.json").exists()
+                || p.join("coordinator.json").exists()
+        })
+        .cloned()
+        .or_else(|| candidates.into_iter().find(|p| p.exists()))
 }
 
 /// Compute lowercase-independent uppercase SHA-256 hex digest of a file without external crates.
@@ -756,5 +923,45 @@ mod tests {
         assert!(snap
             .evaluate_start_gate(&[GraphicsBackend::SwiftShader], 0, 0)
             .is_err());
+    }
+
+    #[test]
+    fn parses_agent1_live_schema_v1_state_and_quarantined_binaries() {
+        let state_json = r#"{
+            "schema_version": 1,
+            "emergency_stop": { "active": false, "reason": null },
+            "driver_health_hold": {
+                "active": true,
+                "reason": "Detected 7 host GPU/crash events"
+            },
+            "hw_approval_window": null,
+            "max_concurrent_software_vms": 1,
+            "max_concurrent_hw_vms_default": 1
+        }"#;
+        let approved_json = r#"{
+            "schema_version": 1,
+            "aether_runtime_git_rev": "8164c2113b635f74",
+            "aether_runtime_emulator_revision": "37.2.10",
+            "hw_vulkan_qa_suspended": true,
+            "quarantined_stale_binaries": {
+                "fa9a36c004197d2d2e5b9401f9b6aab1f6d886a25cc65a655252cf625dbea0fe": "Superseded v0.9.1 AetherDroid.exe"
+            }
+        }"#;
+        let policy = parse_coordinator_policy(state_json, Some(approved_json)).unwrap();
+        assert!(!policy.emergency_stop);
+        assert!(policy.driver_fault_detected);
+        assert_eq!(policy.allow_hw_vulkan, Some(false));
+        assert_eq!(
+            policy.graphics_mode,
+            Some(GraphicsExecutionMode::SafeSoftwareQa)
+        );
+        assert_eq!(
+            policy.runtime_revision.as_deref(),
+            Some("37.2.10 (8164c211)")
+        );
+        assert!(is_quarantined(
+            &policy.quarantined_binaries,
+            "FA9A36C004197D2D2E5B9401F9B6AAB1F6D886A25CC65A655252CF625DBEA0FE"
+        ));
     }
 }
