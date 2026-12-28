@@ -290,7 +290,7 @@ pub fn sample_system_profile_with_goal(
     let mut total_vm_commit_mb = 0.0;
     for (pid, p) in sys.processes() {
         let name = p.name().to_string_lossy().to_ascii_lowercase();
-        if name.contains("qemu-system") || name.contains("emulator") {
+        if name.contains("aether-vm") || name.contains("qemu-system") || name.contains("emulator") {
             let rss = (p.memory() as f64 / (1024.0 * 1024.0) * 100.0).round() / 100.0;
             let vmem = (p.virtual_memory() as f64 / (1024.0 * 1024.0) * 100.0).round() / 100.0;
             total_vm_rss_mb += rss;

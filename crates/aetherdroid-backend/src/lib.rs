@@ -3,7 +3,17 @@
 //! official Google ARM64 (`libndk_translation`) SDK image discovery/bootstrap, loopback ADB bridge,
 //! GPU verification, and APK/XAPK/Split-APK installer.
 
+pub mod aether_runtime;
 pub mod grpc;
+pub use aether_runtime::{
+    aether_os_image_catalog, clone_avd_userdata, create_avd_userdata_snapshot, find_aether_runtime,
+    list_avd_snapshots, recover_interrupted_userdata_restore, resolve_aether_os_image,
+    restore_avd_userdata_snapshot, validate_ini_value, AetherOsImageSpec, AetherRuntimePaths,
+    RunningAetherInstance, SnapshotRecord, CONSOLE_PORT_MAX, CONSOLE_PORT_MIN,
+};
+pub use aetherdroid_core::shm_fb::{
+    self, shm_event_name, shm_mapping_name, AetherShmReader, ShmFrameMeta, ShmReadOutcome,
+};
 pub use grpc::{EmulatorGrpcClient, RawFrame, Touch as GrpcTouch};
 
 use aetherdroid_core::{BackendKind, GraphicsBackend, InstanceConfig, SystemImage};
@@ -40,6 +50,8 @@ pub type Result<T> = std::result::Result<T, BackendError>;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackendProbe {
     pub whpx_available: bool,
+    pub aether_runtime: Option<AetherRuntimePaths>,
+    pub aether_os_installed: bool,
     pub aosp_sdk_root: Option<PathBuf>,
     pub aosp_emulator_path: Option<PathBuf>,
     pub qemu_path: Option<PathBuf>,
@@ -53,6 +65,12 @@ impl BackendProbe {
             .map(|c| c.hypervisor_present)
             .unwrap_or(false);
 
+        let aether_runtime = find_aether_runtime();
+        let aether_os_installed =
+            aether_os_image_catalog(aether_runtime.as_ref().map(|r| r.root_dir.as_path()))
+                .iter()
+                .any(|i| i.installed);
+
         let aosp_sdk_root = find_sdk_root();
         let aosp_emulator_path = aosp_sdk_root
             .as_ref()
@@ -65,10 +83,15 @@ impl BackendProbe {
             r"C:\Program Files\qemu\qemu-system-x86_64.exe",
         ]);
 
-        let adb_path = aosp_sdk_root
+        let adb_path = aether_runtime
             .as_ref()
-            .map(|r| r.join("platform-tools").join("adb.exe"))
-            .filter(|p| p.exists())
+            .and_then(|r| r.adb_bin.clone())
+            .or_else(|| {
+                aosp_sdk_root
+                    .as_ref()
+                    .map(|r| r.join("platform-tools").join("adb.exe"))
+                    .filter(|p| p.exists())
+            })
             .or_else(|| {
                 find_binary(&[
                     "adb.exe",
@@ -78,16 +101,22 @@ impl BackendProbe {
                 ])
             });
 
-        let recommended_backend = if aosp_emulator_path.is_some() && whpx_available {
-            BackendKind::AospWhpx
-        } else if qemu_path.is_some() && whpx_available {
-            BackendKind::QemuWhpx
-        } else {
-            BackendKind::WhpxNative
-        };
+        // Prefer our independent source-built AetherRuntime whenever built & an AetherOS image is present.
+        let recommended_backend =
+            if aether_runtime.is_some() && aether_os_installed && whpx_available {
+                BackendKind::AetherRuntime
+            } else if aosp_emulator_path.is_some() && whpx_available {
+                BackendKind::AospWhpx
+            } else if qemu_path.is_some() && whpx_available {
+                BackendKind::QemuWhpx
+            } else {
+                BackendKind::WhpxNative
+            };
 
         Self {
             whpx_available,
+            aether_runtime,
+            aether_os_installed,
             aosp_sdk_root,
             aosp_emulator_path,
             qemu_path,
@@ -706,9 +735,9 @@ impl RunningAospInstance {
             "-no-snapshot-save".into(),
         ];
 
-        if cfg.display.headless {
-            args.push("-no-window".into());
-        }
+        // Always suppress Google's stock Qt emulator window/toolbar/taskbar icon when running
+        // under AetherDroid's native window shell (AetherDroid.exe renders frames directly).
+        args.push("-no-window".into());
         if !cfg.audio_enabled {
             args.push("-no-audio".into());
         }

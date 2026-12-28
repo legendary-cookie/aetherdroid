@@ -822,7 +822,92 @@ fn run_stream_worker(
         g.dirty = true;
     }
 
-    // 1. Primary zero-FFmpeg 60+ FPS native gRPC RGBA stream
+    // 0. Primary zero-HTTP direct Win32 Named Shared Memory framebuffer (AetherRuntime <1 ms path!)
+    #[cfg(windows)]
+    {
+        if let Ok(info) = client.get_json(&format!("/api/v1/instances/{id}/display-transport")) {
+            if let (Some(shm_map), Some(shm_evt)) = (
+                info.get("shm_mapping").and_then(|v| v.as_str()),
+                info.get("shm_event").and_then(|v| v.as_str()),
+            ) {
+                let expected_pid = info.get("pid").and_then(|v| v.as_u64()).map(|v| v as u32);
+                // Retry briefly while aether-vm-x86_64.exe initializes gfxstream post callback
+                let mut reader = None;
+                for _ in 0..25 {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if let Ok(r) = aetherdroid_core::shm_fb::AetherShmReader::open_for_pid(
+                        shm_map,
+                        shm_evt,
+                        expected_pid,
+                    ) {
+                        reader = Some(r);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+                if let Some(mut shm) = reader {
+                    let mut raw = Vec::new();
+                    let mut frames = 0u32;
+                    let mut fps_t0 = Instant::now();
+                    let mut shm_closed = false;
+                    while !stop.load(Ordering::Relaxed) {
+                        match shm.wait_and_read_outcome(&mut raw, Duration::from_millis(50)) {
+                            aetherdroid_core::shm_fb::ShmReadOutcome::Frame(meta) => {
+                                frames += 1;
+                                let elapsed = fps_t0.elapsed().as_secs_f32();
+                                let cur_fps = if elapsed >= 0.8 {
+                                    let f = frames as f32 / elapsed;
+                                    frames = 0;
+                                    fps_t0 = Instant::now();
+                                    Some(f)
+                                } else {
+                                    None
+                                };
+                                let handoff_ms = if meta.timestamp_us > 0 {
+                                    aetherdroid_core::shm_fb::shm_qpc_now_us()
+                                        .saturating_sub(meta.timestamp_us)
+                                        as f32
+                                        / 1000.0
+                                } else {
+                                    0.0
+                                };
+                                let img = ColorImage::from_rgba_unmultiplied(
+                                    [meta.width as usize, meta.height as usize],
+                                    &raw,
+                                );
+                                let mut g = buf.lock();
+                                g.latest_frame = Some(img);
+                                g.stream_mode = if handoff_ms > 0.0 && handoff_ms < 250.0 {
+                                    format!("SHM · {handoff_ms:.1}ms")
+                                } else {
+                                    "SHM".into()
+                                };
+                                if let Some(f) = cur_fps {
+                                    g.fps = f;
+                                }
+                                g.dirty = true;
+                            }
+                            aetherdroid_core::shm_fb::ShmReadOutcome::NoNewFrame => {}
+                            aetherdroid_core::shm_fb::ShmReadOutcome::Closed => {
+                                shm_closed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !shm_closed {
+                        return;
+                    }
+                    // Producer exited or restarted: fall through cleanly to gRPC/H.264/JPEG fallback.
+                    let mut g = buf.lock();
+                    g.stream_mode = "Reconnecting".into();
+                }
+            }
+        }
+    }
+
+    // 1. Secondary zero-FFmpeg 60+ FPS native gRPC RGBA stream (SDK Compatibility / fallback)
     let rgba_url = format!(
         "{}/api/v1/instances/{id}/stream.rgba?width={dec_w}&height={dec_h}",
         client.base_url()

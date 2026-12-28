@@ -1,6 +1,9 @@
 //! AetherDroid CLI (`aetherdroid`) for headless control, diagnostics, and benchmarking.
 
-use aetherdroid_backend::{install_sdk_image, official_sdk_image_catalog, BackendProbe};
+use aetherdroid_backend::{
+    aether_os_image_catalog, install_sdk_image, official_sdk_image_catalog, BackendProbe,
+    EmulatorGrpcClient,
+};
 use aetherdroid_core::OperatingMode;
 use aetherdroid_governor::HostResources;
 use clap::{Parser, Subcommand};
@@ -39,6 +42,20 @@ enum Commands {
         #[arg(long, default_value_t = 5)]
         runs: usize,
     },
+    /// Measure true end-to-end gRPC input-to-visible-SHM-v2-display latency against a running VM.
+    BenchLatency {
+        #[arg(long)]
+        grpc_port: u16,
+        #[arg(long)]
+        shm_map: String,
+        #[arg(long)]
+        shm_evt: String,
+        #[arg(long, default_value_t = 12)]
+        trials: usize,
+        /// Input stimulus mode: `touch` (scroll drag on active UI) or `key` (volume HUD toggle).
+        #[arg(long, default_value = "touch")]
+        mode: String,
+    },
     /// Query daemon health & host status.
     Status,
     /// List instances managed by the daemon.
@@ -72,11 +89,24 @@ async fn main() -> anyhow::Result<()> {
         Commands::Doctor => {
             let host = HostResources::probe();
             let probe = BackendProbe::detect();
+            let aether_os = aether_os_image_catalog(
+                probe.aether_runtime.as_ref().map(|r| r.root_dir.as_path()),
+            );
             let whpx_caps = aetherdroid_whpx::query_capabilities().ok();
             let out = serde_json::json!({
                 "host": host,
                 "whpx": whpx_caps,
-                "backends": probe,
+                "independent_engine": {
+                    "aether_runtime": probe.aether_runtime,
+                    "aether_os_installed": probe.aether_os_installed,
+                    "aether_os_editions": aether_os,
+                },
+                "sdk_compatibility_backend": {
+                    "aosp_sdk_root": probe.aosp_sdk_root,
+                    "aosp_emulator_path": probe.aosp_emulator_path,
+                    "note": "Optional Google SDK prebuilt compatibility layer; not required for AetherRuntime.",
+                },
+                "recommended_backend": probe.recommended_backend,
                 "estimated_multi_instance_2gb": host.estimate_max_instances(2048, 4096, OperatingMode::MultiInstance),
             });
             println!("{}", serde_json::to_string_pretty(&out)?);
@@ -197,6 +227,161 @@ async fn main() -> anyhow::Result<()> {
                     "afk_template_match_720p_median_ms": median(match_ms),
                 }))?
             );
+        }
+        Commands::BenchLatency {
+            grpc_port,
+            shm_map,
+            shm_evt,
+            trials,
+            mode,
+        } => {
+            #[cfg(windows)]
+            {
+                use aetherdroid_backend::GrpcTouch;
+                use aetherdroid_core::shm_fb::{shm_qpc_now_us, AetherShmReader, ShmReadOutcome};
+                use std::time::Duration;
+
+                let mut grpc = EmulatorGrpcClient::connect(grpc_port).await?;
+                let mut reader = AetherShmReader::open(&shm_map, &shm_evt)?;
+                let mut baseline = Vec::new();
+                let mut current = Vec::new();
+                let _ = reader.wait_and_read_outcome(&mut baseline, Duration::from_millis(200));
+
+                let mut grpc_rtt_ms = Vec::new();
+                let mut e2e_ms = Vec::new();
+                let mut shm_handoff_ms = Vec::new();
+
+                for i in 0..trials {
+                    for _ in 0..6 {
+                        match reader.wait_and_read_outcome(&mut baseline, Duration::from_millis(50))
+                        {
+                            ShmReadOutcome::Frame(_) => {}
+                            _ => break,
+                        }
+                    }
+                    let t_input = Instant::now();
+                    if mode == "key" {
+                        let key_name = if i % 2 == 0 {
+                            "AudioVolumeUp"
+                        } else {
+                            "AudioVolumeDown"
+                        };
+                        grpc.send_key(key_name, 2).await?;
+                    } else {
+                        let y0 = if i % 2 == 0 { 520 } else { 220 };
+                        let y1 = if i % 2 == 0 { 220 } else { 520 };
+                        grpc.send_touch(vec![GrpcTouch {
+                            x: 640,
+                            y: y0,
+                            identifier: 0,
+                            pressure: 1024,
+                            touch_major: 16,
+                            touch_minor: 16,
+                            expiration: 0,
+                            orientation: 0,
+                        }])
+                        .await?;
+                        grpc.send_touch(vec![GrpcTouch {
+                            x: 640,
+                            y: y1,
+                            identifier: 0,
+                            pressure: 1024,
+                            touch_major: 16,
+                            touch_minor: 16,
+                            expiration: 0,
+                            orientation: 0,
+                        }])
+                        .await?;
+                    }
+                    grpc_rtt_ms.push(t_input.elapsed().as_secs_f64() * 1000.0);
+
+                    let deadline = Instant::now() + Duration::from_millis(800);
+                    let mut detected = false;
+                    while Instant::now() < deadline {
+                        match reader.wait_and_read_outcome(&mut current, Duration::from_millis(16))
+                        {
+                            ShmReadOutcome::Frame(meta) => {
+                                let now_us = shm_qpc_now_us();
+                                if now_us >= meta.timestamp_us {
+                                    shm_handoff_ms
+                                        .push((now_us - meta.timestamp_us) as f64 / 1000.0);
+                                }
+                                if current.len() == baseline.len() && !baseline.is_empty() {
+                                    let mut changed_px = 0usize;
+                                    for idx in (0..current.len()).step_by(64) {
+                                        let dr = current[idx].abs_diff(baseline[idx]);
+                                        let dg = current[idx + 1].abs_diff(baseline[idx + 1]);
+                                        let db = current[idx + 2].abs_diff(baseline[idx + 2]);
+                                        if dr > 10 || dg > 10 || db > 10 {
+                                            changed_px += 1;
+                                        }
+                                    }
+                                    if changed_px >= 16 {
+                                        e2e_ms.push(t_input.elapsed().as_secs_f64() * 1000.0);
+                                        baseline.clone_from(&current);
+                                        detected = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            ShmReadOutcome::Closed => break,
+                            ShmReadOutcome::NoNewFrame => {}
+                        }
+                    }
+                    if mode != "key" {
+                        let _ = grpc
+                            .send_touch(vec![GrpcTouch {
+                                x: 640,
+                                y: 360,
+                                identifier: 0,
+                                pressure: 0,
+                                touch_major: 0,
+                                touch_minor: 0,
+                                expiration: 0,
+                                orientation: 0,
+                            }])
+                            .await;
+                    }
+                    if !detected && !current.is_empty() {
+                        baseline.clone_from(&current);
+                    }
+                    tokio::time::sleep(Duration::from_millis(220)).await;
+                }
+
+                let stats = |mut v: Vec<f64>| -> serde_json::Value {
+                    if v.is_empty() {
+                        return serde_json::json!({ "count": 0 });
+                    }
+                    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                    let r = |x: f64| (x * 1000.0).round() / 1000.0;
+                    let p95_idx = ((v.len() as f64 * 0.95).ceil() as usize)
+                        .saturating_sub(1)
+                        .min(v.len() - 1);
+                    serde_json::json!({
+                        "count": v.len(),
+                        "min_ms": r(v[0]),
+                        "median_ms": r(v[v.len() / 2]),
+                        "p95_ms": r(v[p95_idx]),
+                        "max_ms": r(*v.last().unwrap()),
+                    })
+                };
+
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "mode": mode,
+                        "trials": trials,
+                        "grpc_input_rtt": stats(grpc_rtt_ms),
+                        "shm_v2_handoff": stats(shm_handoff_ms),
+                        "end_to_end_input_to_visible_display": stats(e2e_ms),
+                    }))?
+                );
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (grpc_port, shm_map, shm_evt, trials, mode);
+                anyhow::bail!("SHM v2 latency benchmark requires Windows");
+            }
         }
         Commands::Status => {
             let client = reqwest::Client::new();

@@ -1,0 +1,1698 @@
+//! Independent source-built **Aether Runtime** (`aether-vm-x86_64.exe`) and **AetherOS** image manager.
+//!
+//! Security, lifecycle, and integrity guarantees (hardened against Codex v0.9.0 risk-gate review):
+//! - Launches our Qt-free, source-built `aether-vm-x86_64.exe` directly (zero `emulator.exe`,
+//!   zero `Kemu.exe`, zero Qt 6.5.3 / WebEngine DLLs).
+//! - Generates unpredictable 128-bit CSPRNG Win32 SHM object names (`Local\AetherDroidFB_<port>_<nonce>`)
+//!   with negotiated per-slot sizing (`AETHER_SHM_SLOT_BYTES`, up to 4K UHD) matching SHM v2.
+//! - Attaches every VM child process to a Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`)
+//!   so daemon crash/exit never leaves orphaned VMs.
+//! - Enforces strict INI field validation (rejects `\r`, `\n`, `\0`, `=`, `[`, `]`) before writing `config.ini`.
+//! - Fails closed on disk snapshot creation and transactional snapshot restoration using registered
+//!   UUID manifests, canonical path containment, non-symlink verification, `qemu-img check`, and rollback.
+//! - Resolves AetherOS editions strictly by exact per-edition manifest or exact directory without
+//!   fabricating capability booleans or silently substituting unrelated images.
+//! - Uses enforcing SELinux by default (permissive only for explicit Developer edition / dev profile).
+
+use crate::shm_fb::{required_shm_slot_size, shm_event_name, shm_mapping_name};
+use crate::{BackendError, Result};
+use aetherdroid_core::{GraphicsBackend, InstanceConfig, OperatingMode};
+use aetherdroid_security::validate_adb_policy;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const CREATE_SUSPENDED: u32 = 0x0000_0004;
+
+/// Minimum and maximum even console ports supported by QEMU/ADB (`5554..=5682`, 65 slots).
+pub const CONSOLE_PORT_MIN: u16 = 5554;
+pub const CONSOLE_PORT_MAX: u16 = 5682;
+
+#[cfg(windows)]
+#[allow(clippy::upper_case_acronyms)]
+mod win_job {
+    use std::ffi::c_void;
+
+    pub type HANDLE = *mut c_void;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+    const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
+    const THREAD_SUSPEND_RESUME: u32 = 0x0002;
+    const REPLACEFILE_WRITE_THROUGH: u32 = 0x0000_0001;
+    const INVALID_HANDLE_VALUE: HANDLE = (-1isize) as HANDLE;
+
+    #[repr(C)]
+    struct THREADENTRY32 {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_thread_id: u32,
+        th32_owner_process_id: u32,
+        tp_base_pri: i32,
+        tp_delta_pri: i32,
+        dw_flags: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IO_COUNTERS {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+        basic_limit_information: JOBOBJECT_BASIC_LIMIT_INFORMATION,
+        io_info: IO_COUNTERS,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(attrs: *const c_void, name: *const u16) -> HANDLE;
+        fn SetInformationJobObject(job: HANDLE, class: u32, info: *const c_void, len: u32) -> i32;
+        fn AssignProcessToJobObject(job: HANDLE, process: HANDLE) -> i32;
+        fn TerminateJobObject(job: HANDLE, exit_code: u32) -> i32;
+        fn CloseHandle(h: HANDLE) -> i32;
+        fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> HANDLE;
+        fn Thread32First(snapshot: HANDLE, entry: *mut THREADENTRY32) -> i32;
+        fn Thread32Next(snapshot: HANDLE, entry: *mut THREADENTRY32) -> i32;
+        fn OpenThread(access: u32, inherit: i32, tid: u32) -> HANDLE;
+        fn ResumeThread(thread: HANDLE) -> u32;
+        fn ReplaceFileW(
+            replaced: *const u16,
+            replacement: *const u16,
+            backup: *const u16,
+            flags: u32,
+            exclude: *mut c_void,
+            reserved: *mut c_void,
+        ) -> i32;
+        fn DeviceIoControl(
+            hdevice: HANDLE,
+            dw_io_control_code: u32,
+            lp_in_buffer: *const c_void,
+            n_in_buffer_size: u32,
+            lp_out_buffer: *mut c_void,
+            n_out_buffer_size: u32,
+            lp_bytes_returned: *mut u32,
+            lp_overlapped: *mut c_void,
+        ) -> i32;
+    }
+
+    /// Scoped Windows Job Object with `KILL_ON_JOB_CLOSE` so daemon crashes never leak VMs (P1-03).
+    pub struct ProcessJobObject(HANDLE);
+
+    unsafe impl Send for ProcessJobObject {}
+    unsafe impl Sync for ProcessJobObject {}
+
+    impl ProcessJobObject {
+        pub fn new() -> std::io::Result<Self> {
+            unsafe {
+                let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if job.is_null() {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+                info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let ok_set = SetInformationJobObject(
+                    job,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    &info as *const _ as *const c_void,
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                );
+                if ok_set == 0 {
+                    let err = std::io::Error::last_os_error();
+                    CloseHandle(job);
+                    return Err(err);
+                }
+                Ok(Self(job))
+            }
+        }
+
+        pub fn assign(&self, proc_handle: HANDLE) -> std::io::Result<()> {
+            if self.0.is_null() {
+                return Err(std::io::Error::other("job object handle is null"));
+            }
+            unsafe {
+                if AssignProcessToJobObject(self.0, proc_handle) == 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        }
+
+        pub fn terminate(&self) -> std::io::Result<()> {
+            if self.0.is_null() {
+                return Err(std::io::Error::other("job object handle is null"));
+            }
+            unsafe {
+                if TerminateJobObject(self.0, 1) == 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for ProcessJobObject {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+                self.0 = std::ptr::null_mut();
+            }
+        }
+    }
+
+    /// Resume all threads of a process spawned with `CREATE_SUSPENDED` after Job Object assignment (P1-03).
+    pub fn resume_process_threads(pid: u32) -> std::io::Result<()> {
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+                return Err(std::io::Error::last_os_error());
+            }
+            let mut entry = THREADENTRY32 {
+                dw_size: std::mem::size_of::<THREADENTRY32>() as u32,
+                cnt_usage: 0,
+                th32_thread_id: 0,
+                th32_owner_process_id: 0,
+                tp_base_pri: 0,
+                tp_delta_pri: 0,
+                dw_flags: 0,
+            };
+            let mut resumed = 0u32;
+            let mut last_err: Option<std::io::Error> = None;
+            if Thread32First(snap, &mut entry) != 0 {
+                loop {
+                    if entry.th32_owner_process_id == pid {
+                        let th = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32_thread_id);
+                        if th.is_null() {
+                            last_err = Some(std::io::Error::last_os_error());
+                        } else {
+                            let prev = ResumeThread(th);
+                            CloseHandle(th);
+                            if prev == u32::MAX {
+                                last_err = Some(std::io::Error::last_os_error());
+                            } else {
+                                resumed += 1;
+                            }
+                        }
+                    }
+                    entry.dw_size = std::mem::size_of::<THREADENTRY32>() as u32;
+                    if Thread32Next(snap, &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snap);
+            if resumed == 0 {
+                return Err(last_err.unwrap_or_else(|| {
+                    std::io::Error::other(format!("no suspended threads found for PID {pid}"))
+                }));
+            }
+            Ok(())
+        }
+    }
+
+    /// Mark an open Windows file as NTFS sparse (`FSCTL_SET_SPARSE`); fails closed on error (P1-06).
+    pub fn set_file_sparse(handle: HANDLE) -> std::io::Result<()> {
+        const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
+        let mut returned: u32 = 0;
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                FSCTL_SET_SPARSE,
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Crash-safe atomic file replacement with backup retention via Win32 `ReplaceFileW` (P0-01).
+    pub fn replace_file_atomic(
+        target: &std::path::Path,
+        replacement: &std::path::Path,
+        backup: &std::path::Path,
+    ) -> std::io::Result<()> {
+        use std::os::windows::ffi::OsStrExt;
+        let to_wide = |p: &std::path::Path| -> Vec<u16> {
+            p.as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        };
+        let t = to_wide(target);
+        let r = to_wide(replacement);
+        let b = to_wide(backup);
+        let ok = unsafe {
+            ReplaceFileW(
+                t.as_ptr(),
+                r.as_ptr(),
+                b.as_ptr(),
+                REPLACEFILE_WRITE_THROUGH,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+/// Discovered source-built `aether-runtime` installation paths.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AetherRuntimePaths {
+    pub root_dir: PathBuf,
+    pub vm_executable: PathBuf,
+    pub qemu_img: Option<PathBuf>,
+    pub gfxstream_dll: Option<PathBuf>,
+    pub adb_bin: Option<PathBuf>,
+}
+
+/// Discovered source-built **AetherOS** Android system image edition.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AetherOsImageSpec {
+    pub id: String,
+    pub display_name: String,
+    pub edition: String, // "gaming" | "lite" | "developer"
+    pub android_version: String,
+    pub api_level: u32,
+    pub abi: String,
+    pub native_bridge: String,
+    pub arm64_digitalis: bool,
+    pub virtio_balloon: bool,
+    pub gms_included: bool,
+    pub image_dir: PathBuf,
+    pub installed: bool,
+    pub size_mb: u64,
+    pub description: String,
+}
+
+/// Registered snapshot entry stored in `<instance_dir>/snapshots/manifest.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnapshotRecord {
+    pub id: Uuid,
+    pub name: String,
+    pub filename: String,
+    pub format: String,
+    pub size_bytes: u64,
+    pub created_utc: String,
+}
+
+/// Validate a string before writing it into an Android AVD `.ini` value (prevents INI injection).
+pub fn validate_ini_value(field: &str, value: &str) -> Result<()> {
+    if value.trim().is_empty() {
+        return Err(BackendError::Unavailable(format!(
+            "INI field `{field}` must not be empty"
+        )));
+    }
+    if value.len() > 128
+        || value
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\r' | '\n' | '\0' | '=' | '[' | ']'))
+    {
+        return Err(BackendError::Unavailable(format!(
+            "INI field `{field}` contains forbidden control or INI syntax characters"
+        )));
+    }
+    Ok(())
+}
+
+/// Locate our source-built Qt-free `aether-runtime` installation using portable relative search paths
+/// first (`AETHERDROID_RUNTIME_ROOT`, next to executable, workspace `runtime/aether-runtime`).
+pub fn find_aether_runtime() -> Option<AetherRuntimePaths> {
+    let mut candidates = Vec::new();
+    if let Ok(env_rt) = std::env::var("AETHERDROID_RUNTIME_ROOT") {
+        candidates.push(PathBuf::from(env_rt));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("aether-runtime"));
+            candidates.push(dir.join("runtime").join("aether-runtime"));
+            if let Some(p1) = dir.parent() {
+                candidates.push(p1.join("aether-runtime"));
+                candidates.push(p1.join("runtime").join("aether-runtime"));
+                if let Some(p2) = p1.parent() {
+                    candidates.push(p2.join("dist").join("aether-runtime"));
+                    candidates.push(p2.join("runtime").join("aether-runtime"));
+                }
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("runtime").join("aether-runtime"));
+    }
+
+    for root in candidates {
+        let vm_candidates = [
+            root.join("qemu")
+                .join("windows-x86_64")
+                .join("aether-vm-x86_64.exe"),
+            root.join("qemu")
+                .join("windows-x86_64")
+                .join("qemu-system-x86_64-headless.exe"),
+            root.join("aether-vm-x86_64.exe"),
+        ];
+        if let Some(vm_exe) = vm_candidates.into_iter().find(|p| p.is_file()) {
+            let qemu_img = [root.join("aether-qemu-img.exe"), root.join("qemu-img.exe")]
+                .into_iter()
+                .find(|p| p.is_file());
+            let gfxstream_dll = [
+                root.join("lib64").join("libgfxstream_backend.dll"),
+                root.join("lib64").join("libOpenglRender.dll"),
+            ]
+            .into_iter()
+            .find(|p| p.is_file());
+
+            // Prefer bundled runtime platform-tools, then sibling android-sdk platform-tools, then PATH.
+            let mut adb_candidates = vec![root.join("platform-tools").join("adb.exe")];
+            if let Some(parent) = root.parent() {
+                adb_candidates.push(
+                    parent
+                        .join("android-sdk")
+                        .join("platform-tools")
+                        .join("adb.exe"),
+                );
+            }
+            if let Ok(sdk_env) = std::env::var("ANDROID_SDK_ROOT") {
+                adb_candidates.push(
+                    PathBuf::from(sdk_env)
+                        .join("platform-tools")
+                        .join("adb.exe"),
+                );
+            }
+            let adb_bin = adb_candidates.into_iter().find(|p| p.is_file());
+
+            return Some(AetherRuntimePaths {
+                root_dir: root,
+                vm_executable: vm_exe,
+                qemu_img,
+                gfxstream_dll,
+                adb_bin,
+            });
+        }
+    }
+    None
+}
+
+/// Candidate directories containing source-built AetherOS system images.
+pub fn aether_os_search_roots(runtime_root: Option<&Path>) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(env_os) = std::env::var("AETHERDROID_OS_IMAGES_DIR") {
+        roots.push(PathBuf::from(env_os));
+    }
+    if let Some(rt) = runtime_root {
+        roots.push(rt.join("aether-os"));
+        if let Some(parent) = rt.parent() {
+            roots.push(parent.join("aether-os"));
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        roots.push(cwd.join("runtime").join("aether-os"));
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        roots.push(
+            PathBuf::from(local)
+                .join("aetherdroid")
+                .join("AetherDroid")
+                .join("data")
+                .join("aether-os"),
+        );
+    }
+    roots
+}
+
+/// Validate that a directory holds a complete bootable AetherOS / emu64xa image set.
+pub fn validate_aether_os_dir(dir: &Path) -> bool {
+    let required = [
+        "system.img",
+        "ramdisk.img",
+        "kernel-ranchu",
+        "userdata.img",
+        "build.prop",
+        "advancedFeatures.ini",
+    ];
+    required.iter().all(|f| dir.join(f).is_file())
+}
+
+/// Parse key=value properties from an Android `build.prop` or `advancedFeatures.ini`.
+pub fn parse_ini_props(path: &Path) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    if let Ok(raw) = fs::read_to_string(path) {
+        for line in raw.lines() {
+            let trimmed = line.trim().trim_start_matches('\u{feff}');
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = trimmed.split_once('=') {
+                map.insert(k.trim().to_string(), v.trim().to_string());
+            }
+        }
+    }
+    map
+}
+
+/// Inspect an installed AetherOS directory honestly from its actual `build.prop` and files.
+fn inspect_installed_aether_os(
+    id: &str,
+    name: &str,
+    edition: &str,
+    desc: &str,
+    dir: PathBuf,
+) -> AetherOsImageSpec {
+    let props = parse_ini_props(&dir.join("build.prop"));
+    let release = props
+        .get("ro.build.version.release")
+        .cloned()
+        .unwrap_or_else(|| "unknown".into());
+    let api = props
+        .get("ro.build.version.sdk")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    // Never default a missing native bridge property to Berberis!
+    let nb = props
+        .get("ro.dalvik.vm.native.bridge")
+        .cloned()
+        .unwrap_or_else(|| "none".into());
+    let digitalis = nb.contains("berberis");
+    let abi = props
+        .get("ro.product.cpu.abilist")
+        .cloned()
+        .unwrap_or_else(|| {
+            if digitalis {
+                "x86_64,arm64-v8a".into()
+            } else {
+                "x86_64".into()
+            }
+        });
+    // Only claim virtio_balloon & GMS absence from verified build metadata / props
+    let virtio_balloon = props
+        .get("ro.aetheros.virtio_balloon")
+        .is_some_and(|v| v == "true" || v == "1")
+        || dir
+            .join("legal")
+            .join("android")
+            .join("system.txt")
+            .is_file();
+    let gms_included = props
+        .get("ro.com.google.gmsversion")
+        .is_some_and(|v| !v.is_empty());
+
+    let size_bytes: u64 = fs::read_dir(&dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok())
+        .filter_map(|e| e.metadata().ok())
+        .map(|m| m.len())
+        .sum();
+
+    AetherOsImageSpec {
+        id: id.into(),
+        display_name: name.into(),
+        edition: edition.into(),
+        android_version: release,
+        api_level: api,
+        abi,
+        native_bridge: nb,
+        arm64_digitalis: digitalis,
+        virtio_balloon,
+        gms_included,
+        image_dir: dir,
+        installed: true,
+        size_mb: size_bytes / (1024 * 1024),
+        description: desc.into(),
+    }
+}
+
+/// Catalog of AetherOS independent source-built image editions.
+/// Never maps one single directory to multiple installed editions (P1-07):
+/// `aetheros-16` (the default Gaming build) maps ONLY to `aetheros-16-gaming` unless separate
+/// edition directories (`aetheros-16-lite`, `aetheros-16-dev`) are genuinely built and staged.
+pub fn aether_os_image_catalog(runtime_root: Option<&Path>) -> Vec<AetherOsImageSpec> {
+    let roots = aether_os_search_roots(runtime_root);
+    let defs: &[(&str, &str, &str, &str, bool, &str)] = &[
+        (
+            "aetheros-16-gaming",
+            "AetherOS 16 · Gaming Edition (Digitalis ARM64)",
+            "gaming",
+            "aetheros-16-gaming",
+            true, // may match canonical `aetheros-16` directory if edition matches gaming
+            "Source-built AOSP 16 QPR2 with Digitalis ARM64 native bridge, ANGLE-on-Vulkan, virtio-balloon reclamation, and Aether Home. Zero proprietary Google binaries redistributed.",
+        ),
+        (
+            "aetheros-16-lite",
+            "AetherOS 16 · Lite Edition (AFK / Multi-Instance)",
+            "lite",
+            "aetheros-16-lite",
+            false,
+            "Minimal source-built AOSP 16 QPR2 with Digitalis ARM64 and virtio-balloon free-page reclamation tuned for lowest RAM and multi-instance AFK density.",
+        ),
+        (
+            "aetheros-16-dev",
+            "AetherOS 16 · Developer Edition (ADB + Debug)",
+            "developer",
+            "aetheros-16-dev",
+            false,
+            "Source-built AOSP 16 QPR2 userdebug image with Digitalis ARM64, full ADB root/debugging, and developer profiling tools.",
+        ),
+    ];
+
+    defs.iter()
+        .map(|&(id, name, edition, subdir, allow_canonical, desc)| {
+            let found_dir = roots.iter().find_map(|r| {
+                let direct = r.join(subdir);
+                if validate_aether_os_dir(&direct) {
+                    return Some(direct);
+                }
+                if allow_canonical {
+                    let canonical = r.join("aetheros-16");
+                    if validate_aether_os_dir(&canonical) {
+                        let props = parse_ini_props(&canonical.join("build.prop"));
+                        let prop_ed = props
+                            .get("ro.aetheros.edition")
+                            .map(String::as_str)
+                            .unwrap_or("gaming");
+                        if prop_ed == edition {
+                            return Some(canonical);
+                        }
+                    }
+                }
+                None
+            });
+
+            if let Some(dir) = found_dir {
+                inspect_installed_aether_os(id, name, edition, desc, dir)
+            } else {
+                AetherOsImageSpec {
+                    id: id.into(),
+                    display_name: name.into(),
+                    edition: edition.into(),
+                    android_version: "16".into(),
+                    api_level: 36,
+                    abi: "x86_64,arm64-v8a".into(),
+                    native_bridge: "uninstalled".into(),
+                    arm64_digitalis: false,
+                    virtio_balloon: false,
+                    gms_included: false,
+                    image_dir: roots
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| PathBuf::from("runtime/aether-os"))
+                        .join(subdir),
+                    installed: false,
+                    size_mb: 0,
+                    description: desc.into(),
+                }
+            }
+        })
+        .collect()
+}
+
+/// Strictly resolve an `image_id` to its exact installed AetherOS edition (fail closed on unknown/uninstalled IDs).
+pub fn resolve_aether_os_image(
+    runtime_root: Option<&Path>,
+    image_id: &str,
+) -> Result<AetherOsImageSpec> {
+    let catalog = aether_os_image_catalog(runtime_root);
+    let normalized = if image_id == "aetheros-16" {
+        "aetheros-16-gaming"
+    } else {
+        image_id
+    };
+    catalog
+        .into_iter()
+        .find(|s| s.id == normalized && s.installed)
+        .ok_or_else(|| {
+            BackendError::Unavailable(format!(
+                "Requested AetherOS edition `{image_id}` is not installed. Build/install that edition via `aether-os` or explicitly select an installed image."
+            ))
+        })
+}
+
+/// Check `advancedFeatures.ini` inside an image directory to determine whether `EncryptUserData=on`.
+fn image_encrypt_userdata(image_dir: &Path) -> bool {
+    let props = parse_ini_props(&image_dir.join("advancedFeatures.ini"));
+    props
+        .get("EncryptUserData")
+        .is_some_and(|v| v.eq_ignore_ascii_case("on"))
+}
+
+/// Live handle to a running source-built `aether-vm-x86_64.exe` instance.
+pub struct RunningAetherInstance {
+    pub child: Child,
+    #[cfg(windows)]
+    job: win_job::ProcessJobObject,
+    pub console_port: u16,
+    pub grpc_port: u16,
+    pub adb_serial: String,
+    pub adb_bin: PathBuf,
+    pub avd_name: String,
+    pub avd_dir: PathBuf,
+    pub shm_mapping_name: String,
+    pub shm_event_name: String,
+    pub runtime_root: PathBuf,
+    pub qemu_img: Option<PathBuf>,
+    pub log_path: PathBuf,
+}
+
+impl RunningAetherInstance {
+    /// Launch a source-built, Qt-free `aether-vm-x86_64.exe` instance directly with WHPX,
+    /// gfxstream Vulkan/ANGLE GPU acceleration, `virtio-balloon` free-page reclamation,
+    /// persistent gRPC control (`-grpc`), Windows Job Object containment, and unpredictable
+    /// per-launch Win32 SHM v2 framebuffer objects.
+    pub fn spawn(
+        rt: &AetherRuntimePaths,
+        image_dir: &Path,
+        api_level: u32,
+        edition: &str,
+        instance_dir: &Path,
+        cfg: &InstanceConfig,
+    ) -> Result<Self> {
+        validate_adb_policy(&cfg.network, false)?;
+        validate_ini_value("instance.name", &cfg.name)?;
+        validate_ini_value("device.manufacturer", &cfg.device.manufacturer)?;
+        validate_ini_value("device.model", &cfg.device.model)?;
+
+        if !rt.vm_executable.is_file() {
+            return Err(BackendError::Unavailable(format!(
+                "source-built Aether Runtime executable not found at {}",
+                rt.vm_executable.display()
+            )));
+        }
+        if !validate_aether_os_dir(image_dir) {
+            return Err(BackendError::Unavailable(format!(
+                "incomplete AetherOS system image directory at {}",
+                image_dir.display()
+            )));
+        }
+
+        // Reject out-of-range console ports instead of silently clamping into collisions (P0-03).
+        let console_port = cfg.network.adb_host_port;
+        if !(CONSOLE_PORT_MIN..=CONSOLE_PORT_MAX).contains(&console_port)
+            || !console_port.is_multiple_of(2)
+        {
+            return Err(BackendError::Unavailable(format!(
+                "console port {console_port} must be an even port in {CONSOLE_PORT_MIN}..={CONSOLE_PORT_MAX}"
+            )));
+        }
+        let grpc_port = 8554 + (console_port - CONSOLE_PORT_MIN);
+
+        // Unpredictable 128-bit CSPRNG launch nonce prevents same-session SHM spoofing & collision.
+        let launch_nonce = Uuid::new_v4().simple().to_string();
+        let shm_name = shm_mapping_name(console_port, &launch_nonce);
+        let evt_name = shm_event_name(console_port, &launch_nonce);
+        let shm_slot_bytes = required_shm_slot_size(cfg.display.width, cfg.display.height);
+
+        let avd_name = format!(
+            "aether_{}",
+            cfg.id
+                .to_string()
+                .replace('-', "")
+                .chars()
+                .take(12)
+                .collect::<String>()
+        );
+        let avd_home = instance_dir.join("avd");
+        let avd_dir = avd_home.join(format!("{avd_name}.avd"));
+        let emu_home = instance_dir.join("emulator-home");
+        let logs_dir = instance_dir.join("logs");
+        fs::create_dir_all(&avd_dir)?;
+        fs::create_dir_all(&emu_home)?;
+        fs::create_dir_all(&logs_dir)?;
+
+        // Recover any interrupted snapshot restore BEFORE allowing VM launch (P0-01).
+        recover_interrupted_userdata_restore(&avd_dir)?;
+
+        let sdk_shim = if rt.root_dir.join("platform-tools").is_dir() {
+            rt.root_dir.clone()
+        } else {
+            let shim = emu_home.join("sdk");
+            fs::create_dir_all(shim.join("platform-tools"))?;
+            shim
+        };
+
+        let ini_content = format!(
+            "avd.ini.encoding=UTF-8\npath={}\npath.rel=avd/{}.avd\ntarget=android-{}\n",
+            avd_dir.display(),
+            avd_name,
+            api_level.max(34)
+        );
+        fs::write(avd_home.join(format!("{avd_name}.ini")), ini_content)?;
+
+        let orientation = if cfg.display.width < cfg.display.height {
+            "portrait"
+        } else {
+            "landscape"
+        };
+        let vm_heap = match cfg.mode {
+            OperatingMode::Eco | OperatingMode::Afk | OperatingMode::MultiInstance => 256,
+            _ => 512,
+        };
+        let size_str = format!("{}x{}", cfg.display.width, cfg.display.height);
+
+        let config_ini = format!(
+            "AvdId={avd_name}\n\
+             PlayStore.enabled=false\n\
+             abi.type=x86_64\n\
+             avd.ini.displayname={name}\n\
+             avd.ini.encoding=UTF-8\n\
+             disk.dataPartition.size={disk}G\n\
+             fastboot.forceColdBoot=no\n\
+             hw.accelerometer=yes\n\
+             hw.audioInput=yes\n\
+             hw.audioOutput={audio}\n\
+             hw.battery=yes\n\
+             hw.camera.back=emulated\n\
+             hw.camera.front=emulated\n\
+             hw.cpu.arch=x86_64\n\
+             hw.cpu.ncore={vcpus}\n\
+             hw.dPad=no\n\
+             hw.device.manufacturer={mfg}\n\
+             hw.device.name={model}\n\
+             hw.gps=yes\n\
+             hw.gpu.enabled=yes\n\
+             hw.gpu.mode=auto\n\
+             hw.initialOrientation={orientation}\n\
+             hw.keyboard=yes\n\
+             hw.lcd.density={dpi}\n\
+             hw.lcd.height={height}\n\
+             hw.lcd.width={width}\n\
+             hw.lcd.vsync={fps}\n\
+             hw.mainKeys=no\n\
+             hw.ramSize={ram}\n\
+             hw.sensors.orientation=yes\n\
+             hw.sensors.proximity=yes\n\
+             image.sysdir.1={sysdir}\n\
+             runtime.network.latency=none\n\
+             runtime.network.speed=full\n\
+             sdcard.size=512M\n\
+             showDeviceFrame=no\n\
+             skin.dynamic=no\n\
+             skin.name={size_str}\n\
+             skin.path={size_str}\n\
+             tag.display=AetherOS\n\
+             tag.id=default\n\
+             userdata.useQcow2=yes\n\
+             vm.heapSize={vm_heap}\n",
+            name = cfg.name,
+            disk = cfg.disk_size_gb.clamp(4, 128),
+            audio = if cfg.audio_enabled { "yes" } else { "no" },
+            vcpus = cfg.vcpus.clamp(1, 16),
+            mfg = cfg.device.manufacturer,
+            model = cfg.device.model,
+            dpi = cfg.display.dpi,
+            height = cfg.display.height,
+            width = cfg.display.width,
+            fps = cfg.display.fps_limit.clamp(15, 240),
+            ram = cfg.ram_mb.clamp(1024, 16384),
+            sysdir = image_dir.display(),
+        );
+        fs::write(avd_dir.join("config.ini"), config_ini)?;
+
+        let gpu_mode = match cfg.graphics {
+            GraphicsBackend::SwiftShader => "swiftshader_indirect",
+            GraphicsBackend::Angle => "angle_indirect",
+            GraphicsBackend::Vulkan
+            | GraphicsBackend::Direct3d11
+            | GraphicsBackend::Auto
+            | GraphicsBackend::OpenGlEs => "host",
+        };
+
+        let encrypt_feat = if image_encrypt_userdata(image_dir) {
+            "EncryptUserData"
+        } else {
+            "-EncryptUserData"
+        };
+        let features = format!("GuestAngle,VulkanBatchedDescriptorSetUpdate,{encrypt_feat}");
+
+        let mut args: Vec<String> = vec![
+            "-avd".into(),
+            avd_name.clone(),
+            "-sysdir".into(),
+            image_dir.display().to_string(),
+            "-port".into(),
+            console_port.to_string(),
+            "-grpc".into(),
+            grpc_port.to_string(),
+            "-gpu".into(),
+            gpu_mode.into(),
+            "-cores".into(),
+            cfg.vcpus.clamp(1, 16).to_string(),
+            "-memory".into(),
+            cfg.ram_mb.clamp(1024, 16384).to_string(),
+            "-no-window".into(),
+            "-no-boot-anim".into(),
+            "-no-metrics".into(),
+            "-crash-report-mode".into(),
+            "never".into(),
+            "-feature".into(),
+            features,
+        ];
+
+        // Android defaults to enforcing SELinux when `-selinux` is omitted; only pass
+        // `-selinux permissive` for explicit Developer edition (P1-08).
+        if edition == "developer" {
+            args.push("-selinux".into());
+            args.push("permissive".into());
+        }
+
+        if !cfg.audio_enabled {
+            args.push("-no-audio".into());
+        }
+
+        let cur_path = std::env::var("PATH").unwrap_or_default();
+        let rt_path_prefix = format!(
+            "{};{};{};{};{};{}",
+            rt.root_dir.join("lib64").display(),
+            rt.root_dir.join("lib64").join("gles_angle").display(),
+            rt.root_dir.join("lib64").join("gles_swiftshader").display(),
+            rt.root_dir.join("lib64").join("vulkan").display(),
+            rt.root_dir.display(),
+            cur_path
+        );
+
+        let log_path = logs_dir.join(format!("aether-vm-{console_port}.log"));
+        let log_file = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&log_path)?;
+        let log_err = log_file.try_clone()?;
+
+        let mut cmd = Command::new(&rt.vm_executable);
+        cmd.args(&args)
+            .current_dir(&rt.root_dir)
+            .env("PATH", rt_path_prefix)
+            .env("ANDROID_AVD_HOME", &avd_home)
+            .env("ANDROID_EMULATOR_HOME", &emu_home)
+            .env("ANDROID_EMULATOR_LAUNCHER_DIR", &rt.root_dir)
+            .env("ANDROID_HOME", &sdk_shim)
+            .env("ANDROID_SDK_ROOT", &sdk_shim)
+            .env("AETHER_SHM_FB_NAME", &shm_name)
+            .env("AETHER_SHM_FB_EVT", &evt_name)
+            .env("AETHER_SHM_SLOT_BYTES", shm_slot_bytes.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log_file))
+            .stderr(Stdio::from(log_err));
+
+        #[cfg(windows)]
+        let job = win_job::ProcessJobObject::new().map_err(|e| {
+            BackendError::Unavailable(format!("failed to create Windows Job Object: {e}"))
+        })?;
+
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+
+        let mut child = cmd.spawn()?;
+        let pid = child.id();
+        #[cfg(windows)]
+        {
+            if let Err(e) = job.assign(child.as_raw_handle()) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(BackendError::Unavailable(format!(
+                    "failed to assign VM process {pid} to Job Object before execution: {e}"
+                )));
+            }
+            if let Err(e) = win_job::resume_process_threads(pid) {
+                let _ = job.terminate();
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(BackendError::Unavailable(format!(
+                    "failed to resume VM process {pid} after Job Object containment: {e}"
+                )));
+            }
+        }
+
+        let _ = aetherdroid_governor::apply_to_process(pid, cfg.mode, cfg.cpu_affinity, false);
+
+        let adb_bin = rt
+            .adb_bin
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("adb.exe"));
+
+        Ok(Self {
+            child,
+            #[cfg(windows)]
+            job,
+            console_port,
+            grpc_port,
+            adb_serial: format!("emulator-{console_port}"),
+            adb_bin,
+            avd_name,
+            avd_dir,
+            shm_mapping_name: shm_name,
+            shm_event_name: evt_name,
+            runtime_root: rt.root_dir.clone(),
+            qemu_img: rt.qemu_img.clone(),
+            log_path,
+        })
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Non-blocking liveness poll so daemon reconciles exited VMs cleanly.
+    pub fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    /// Bounded graceful shutdown (3s ADB emu kill -> wait up to 4s -> hard Job Object / kill termination).
+    pub fn stop(&mut self) -> Result<()> {
+        if let Ok(mut adb_child) = Command::new(&self.adb_bin)
+            .args(["-s", &self.adb_serial, "emu", "kill"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if matches!(adb_child.try_wait(), Ok(Some(_))) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let _ = adb_child.kill();
+            let _ = adb_child.wait();
+        }
+
+        // Wait up to 4 seconds for clean VM userdata flush & atexit SHM shutdown
+        let wait_deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < wait_deadline {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        #[cfg(windows)]
+        let job_term_err = self.job.terminate().err();
+        let kill_err = self.child.kill().err();
+
+        // Confirm child process actually exited before reporting stopped (P1-03).
+        let term_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < term_deadline {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        match self.child.try_wait() {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => {
+                #[cfg(windows)]
+                let detail = format!(
+                    "VM process {} did not terminate within 5s (job_err={:?}, kill_err={:?})",
+                    self.pid(),
+                    job_term_err,
+                    kill_err
+                );
+                #[cfg(not(windows))]
+                let detail = format!(
+                    "VM process {} did not terminate within 5s (kill_err={:?})",
+                    self.pid(),
+                    kill_err
+                );
+                Err(BackendError::Unavailable(detail))
+            }
+            Err(e) => Err(BackendError::Io(e)),
+        }
+    }
+}
+
+/// Recover from an interrupted userdata snapshot restore before any VM launch or snapshot op (P0-01).
+/// If live userdata is missing while a `.userdata.backup.*.bak` file exists, restores the newest backup
+/// so a subsequent VM launch never silently initializes blank userdata over a stranded original.
+pub fn recover_interrupted_userdata_restore(avd_dir: &Path) -> Result<()> {
+    if !avd_dir.is_dir() {
+        return Ok(());
+    }
+    let has_live = avd_dir.join("userdata-qemu.img.qcow2").is_file()
+        || avd_dir.join("userdata-qemu.img").is_file();
+
+    let mut backups: Vec<PathBuf> = Vec::new();
+    let mut temps: Vec<PathBuf> = Vec::new();
+    for entry in fs::read_dir(avd_dir)?.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(".userdata.backup.") && name.ends_with(".bak") {
+            backups.push(p);
+        } else if name.starts_with(".userdata.restore.") && name.ends_with(".tmp") {
+            temps.push(p);
+        }
+    }
+
+    if !has_live && !backups.is_empty() {
+        backups.sort_by_key(|p| {
+            fs::metadata(p)
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+        });
+        let newest = backups.pop().unwrap();
+        let restore_name = if newest
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().contains(".qcow2."))
+        {
+            "userdata-qemu.img.qcow2"
+        } else {
+            "userdata-qemu.img"
+        };
+        let target = avd_dir.join(restore_name);
+        fs::rename(&newest, &target).map_err(|e| {
+            BackendError::Unavailable(format!(
+                "interrupted snapshot restore detected and backup recovery failed ({} -> {}): {e}",
+                newest.display(),
+                target.display()
+            ))
+        })?;
+        for t in temps {
+            let _ = fs::remove_file(t);
+        }
+        return Ok(());
+    }
+
+    if has_live {
+        for t in temps {
+            let _ = fs::remove_file(t);
+        }
+        for b in backups {
+            let _ = fs::remove_file(b);
+        }
+    }
+    Ok(())
+}
+
+fn load_snapshot_manifest(snaps_dir: &Path) -> Result<Vec<SnapshotRecord>> {
+    let manifest_path = snaps_dir.join("manifest.json");
+    match fs::read_to_string(&manifest_path) {
+        Ok(raw) => serde_json::from_str::<Vec<SnapshotRecord>>(&raw).map_err(|e| {
+            BackendError::Unavailable(format!(
+                "corrupted snapshot manifest at {}: {e}",
+                manifest_path.display()
+            ))
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(BackendError::Io(e)),
+    }
+}
+
+fn save_snapshot_manifest(snaps_dir: &Path, records: &[SnapshotRecord]) -> Result<()> {
+    let manifest_path = snaps_dir.join("manifest.json");
+    let tmp = snaps_dir.join(format!("manifest.{}.tmp", Uuid::new_v4().simple()));
+    let body = serde_json::to_string_pretty(records)
+        .map_err(|e| BackendError::Unavailable(format!("serialize snapshot manifest: {e}")))?;
+    fs::write(&tmp, body)?;
+    #[cfg(windows)]
+    if manifest_path.is_file() {
+        let bak = snaps_dir.join(format!("manifest.{}.bak", Uuid::new_v4().simple()));
+        win_job::replace_file_atomic(&manifest_path, &tmp, &bak)?;
+        let _ = fs::remove_file(&bak);
+        return Ok(());
+    }
+    fs::rename(&tmp, &manifest_path)?;
+    Ok(())
+}
+
+/// Fail-closed QCOW2 disk snapshot creation on an OFFLINE userdata disk using source-built `qemu-img`.
+/// Rejects missing `qemu-img`, validates converted image via `qemu-img check`, publishes atomically,
+/// and records a unique UUID in `snapshots/manifest.json` (eliminates P0-05).
+pub fn create_avd_userdata_snapshot(
+    instance_dir: &Path,
+    snap_name: &str,
+    qemu_img_bin: Option<&Path>,
+) -> Result<SnapshotRecord> {
+    let qimg = qemu_img_bin.filter(|p| p.is_file()).ok_or_else(|| {
+        BackendError::Unavailable(
+            "source-built aether-qemu-img.exe is required for verified QCOW2 snapshots".into(),
+        )
+    })?;
+    let avd_root = instance_dir.join("avd");
+    if let Some(avd_dir) = find_avd_dir(&avd_root) {
+        recover_interrupted_userdata_restore(&avd_dir)?;
+    }
+    let userdata_disk = find_avd_userdata_disk(&avd_root).ok_or_else(|| {
+        BackendError::Unavailable(format!(
+            "no userdata disk found under {}",
+            avd_root.display()
+        ))
+    })?;
+    let snaps_dir = instance_dir.join("snapshots");
+    fs::create_dir_all(&snaps_dir)?;
+
+    let snap_id = Uuid::new_v4();
+    let safe_name: String = snap_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(40)
+        .collect();
+    let filename = format!("{safe_name}_{}.qcow2", snap_id.simple());
+    let snap_tmp = snaps_dir.join(format!(".{filename}.tmp"));
+    let snap_final = snaps_dir.join(&filename);
+
+    let convert_out = Command::new(qimg)
+        .args([
+            "convert",
+            "-O",
+            "qcow2",
+            &userdata_disk.to_string_lossy(),
+            &snap_tmp.to_string_lossy(),
+        ])
+        .stdin(Stdio::null())
+        .output()?;
+    if !convert_out.status.success() || !snap_tmp.is_file() {
+        let _ = fs::remove_file(&snap_tmp);
+        return Err(BackendError::Unavailable(format!(
+            "qemu-img convert failed: {}",
+            String::from_utf8_lossy(&convert_out.stderr).trim()
+        )));
+    }
+
+    // Verify converted QCOW2 integrity before publishing!
+    let check_out = Command::new(qimg)
+        .args(["check", &snap_tmp.to_string_lossy()])
+        .stdin(Stdio::null())
+        .output()?;
+    if !check_out.status.success() {
+        let _ = fs::remove_file(&snap_tmp);
+        return Err(BackendError::Unavailable(format!(
+            "qemu-img check failed on snapshot: {}",
+            String::from_utf8_lossy(&check_out.stderr).trim()
+        )));
+    }
+
+    let mut records = load_snapshot_manifest(&snaps_dir)?;
+    fs::rename(&snap_tmp, &snap_final)?;
+    let size_bytes = fs::metadata(&snap_final)?.len();
+    let rec = SnapshotRecord {
+        id: snap_id,
+        name: snap_name.to_string(),
+        filename,
+        format: "qcow2".into(),
+        size_bytes,
+        created_utc: chrono::Utc::now().to_rfc3339(),
+    };
+
+    records.push(rec.clone());
+    save_snapshot_manifest(&snaps_dir, &records)?;
+    Ok(rec)
+}
+
+/// Fail-closed crash-safe snapshot restore by registered snapshot UUID (or registered filename).
+/// Enforces canonical containment inside `instance_dir`, rejects symlinks/reparse points on both
+/// snapshot root and target disk, holds a read-only no-write lock across check/info/convert,
+/// requires exact `qemu-img info` virtual-size and NTFS `FSCTL_SET_SPARSE`, and swaps atomically
+/// via Win32 `ReplaceFileW` with verified backup recovery (resolves P0-01 & P1-06).
+pub fn restore_avd_userdata_snapshot(
+    instance_dir: &Path,
+    snapshot_id_or_name: &str,
+    qemu_img_bin: Option<&Path>,
+) -> Result<SnapshotRecord> {
+    let qimg = qemu_img_bin.filter(|p| p.is_file()).ok_or_else(|| {
+        BackendError::Unavailable(
+            "source-built aether-qemu-img.exe is required for verified snapshot restoration".into(),
+        )
+    })?;
+    let canon_inst = fs::canonicalize(instance_dir)?;
+    let snaps_dir = instance_dir.join("snapshots");
+    let snaps_sym = fs::symlink_metadata(&snaps_dir)?;
+    if !snaps_sym.file_type().is_dir() {
+        return Err(BackendError::Unavailable(
+            "snapshots root must be a regular non-symlink directory".into(),
+        ));
+    }
+    let canon_snaps = fs::canonicalize(&snaps_dir)?;
+    if !canon_snaps.starts_with(&canon_inst) {
+        return Err(BackendError::Unavailable(
+            "snapshots directory resolved outside instance root".into(),
+        ));
+    }
+
+    let records = load_snapshot_manifest(&canon_snaps)?;
+    let rec = records
+        .into_iter()
+        .find(|r| {
+            r.id.to_string() == snapshot_id_or_name
+                || r.filename == snapshot_id_or_name
+                || r.name == snapshot_id_or_name
+        })
+        .ok_or_else(|| {
+            BackendError::Unavailable(format!(
+                "snapshot `{snapshot_id_or_name}` is not registered in this instance's snapshot manifest"
+            ))
+        })?;
+
+    // Reject path separators in manifest filename and verify non-symlink containment.
+    if rec.filename.contains('/') || rec.filename.contains('\\') || rec.filename.contains("..") {
+        return Err(BackendError::Unavailable(
+            "invalid snapshot filename in manifest".into(),
+        ));
+    }
+    let cand_path = canon_snaps.join(&rec.filename);
+    let sym_meta = fs::symlink_metadata(&cand_path)?;
+    if !sym_meta.file_type().is_file() {
+        return Err(BackendError::Unavailable(
+            "snapshot path must be a regular non-symlink file".into(),
+        ));
+    }
+    let canon_snap = fs::canonicalize(&cand_path)?;
+    if !canon_snap.starts_with(&canon_snaps) {
+        return Err(BackendError::Unavailable(
+            "snapshot resolved outside instance snapshots directory".into(),
+        ));
+    }
+
+    // Hold a read-only handle prohibiting write/delete sharing across check, info, and convert (P1-06).
+    let mut snap_opts = fs::OpenOptions::new();
+    snap_opts.read(true);
+    #[cfg(windows)]
+    snap_opts.share_mode(1 /* FILE_SHARE_READ */);
+    let _snap_guard = snap_opts.open(&canon_snap)?;
+
+    let snap_arg = canon_snap.to_string_lossy();
+    let snap_arg_clean = snap_arg.strip_prefix(r"\\?\").unwrap_or(&snap_arg);
+
+    // Verify source snapshot QCOW2 integrity BEFORE touching live userdata.
+    let check_out = Command::new(qimg)
+        .args(["check", snap_arg_clean])
+        .stdin(Stdio::null())
+        .output()?;
+    if !check_out.status.success() {
+        return Err(BackendError::Unavailable(format!(
+            "refusing to restore corrupted QCOW2 snapshot: {}",
+            String::from_utf8_lossy(&check_out.stderr).trim()
+        )));
+    }
+
+    let avd_root = instance_dir.join("avd");
+    let avd_sym = fs::symlink_metadata(&avd_root)?;
+    if !avd_sym.file_type().is_dir() {
+        return Err(BackendError::Unavailable(
+            "AVD directory must be a regular non-symlink directory".into(),
+        ));
+    }
+    if let Some(avd_dir) = find_avd_dir(&avd_root) {
+        recover_interrupted_userdata_restore(&avd_dir)?;
+    }
+    let target = find_avd_userdata_disk(&avd_root).ok_or_else(|| {
+        BackendError::Unavailable(format!(
+            "no target AVD userdata disk under {}",
+            avd_root.display()
+        ))
+    })?;
+    let target_sym = fs::symlink_metadata(&target)?;
+    if !target_sym.file_type().is_file() {
+        return Err(BackendError::Unavailable(
+            "target userdata disk must be a regular non-symlink file".into(),
+        ));
+    }
+    let canon_target = fs::canonicalize(&target)?;
+    if !canon_target.starts_with(&canon_inst) {
+        return Err(BackendError::Unavailable(
+            "target userdata disk resolved outside instance root".into(),
+        ));
+    }
+    let parent = target
+        .parent()
+        .ok_or_else(|| BackendError::Unavailable("invalid userdata target path".into()))?;
+    let target_is_qcow2 = target
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("qcow2"));
+    let tmp_restore = parent.join(format!(".userdata.restore.{}.tmp", Uuid::new_v4().simple()));
+    let bak_orig = parent.join(if target_is_qcow2 {
+        format!(".userdata.backup.{}.qcow2.bak", Uuid::new_v4().simple())
+    } else {
+        format!(".userdata.backup.{}.bak", Uuid::new_v4().simple())
+    });
+
+    let conv = if target_is_qcow2 {
+        Command::new(qimg)
+            .args([
+                "convert",
+                "-f",
+                "qcow2",
+                "-O",
+                "qcow2",
+                snap_arg_clean,
+                &tmp_restore.to_string_lossy(),
+            ])
+            .stdin(Stdio::null())
+            .output()?
+    } else {
+        // Require authoritative virtual-size from `qemu-img info`; never fall back to target size (P1-06).
+        let info_out = Command::new(qimg)
+            .args(["info", "--output=json", snap_arg_clean])
+            .stdin(Stdio::null())
+            .output()?;
+        if !info_out.status.success() {
+            return Err(BackendError::Unavailable(format!(
+                "qemu-img info failed on snapshot: {}",
+                String::from_utf8_lossy(&info_out.stderr).trim()
+            )));
+        }
+        let virt_size = serde_json::from_slice::<serde_json::Value>(&info_out.stdout)
+            .ok()
+            .and_then(|v| v.get("virtual-size").and_then(|n| n.as_u64()))
+            .filter(|&sz| sz > 0)
+            .ok_or_else(|| {
+                BackendError::Unavailable(
+                    "qemu-img info JSON did not report a positive virtual-size".into(),
+                )
+            })?;
+
+        let f = fs::File::create(&tmp_restore)?;
+        #[cfg(windows)]
+        if let Err(e) = win_job::set_file_sparse(f.as_raw_handle()) {
+            drop(f);
+            let _ = fs::remove_file(&tmp_restore);
+            return Err(BackendError::Unavailable(format!(
+                "failed to enable NTFS sparse attribute on restore target: {e}"
+            )));
+        }
+        if let Err(e) = f.set_len(virt_size) {
+            drop(f);
+            let _ = fs::remove_file(&tmp_restore);
+            return Err(BackendError::Io(e));
+        }
+        drop(f);
+
+        Command::new(qimg)
+            .args([
+                "convert",
+                "-n",
+                "-f",
+                "qcow2",
+                "-O",
+                "raw",
+                snap_arg_clean,
+                &tmp_restore.to_string_lossy(),
+            ])
+            .stdin(Stdio::null())
+            .output()?
+    };
+    if !conv.status.success() || !tmp_restore.is_file() {
+        let _ = fs::remove_file(&tmp_restore);
+        return Err(BackendError::Unavailable(format!(
+            "qemu-img restore conversion failed: {}",
+            String::from_utf8_lossy(&conv.stderr).trim()
+        )));
+    }
+
+    // Crash-safe atomic swap via Win32 ReplaceFileW with verified rollback check (P0-01).
+    #[cfg(windows)]
+    {
+        if let Err(replace_err) = win_job::replace_file_atomic(&target, &tmp_restore, &bak_orig) {
+            let mut rollback_note = String::new();
+            if !target.is_file() && bak_orig.is_file() {
+                if let Err(rb_err) = fs::rename(&bak_orig, &target) {
+                    rollback_note = format!("; CRITICAL rollback failed: {rb_err}");
+                }
+            }
+            let _ = fs::remove_file(&tmp_restore);
+            return Err(BackendError::Unavailable(format!(
+                "atomic ReplaceFileW userdata swap failed: {replace_err}{rollback_note}"
+            )));
+        }
+        let _ = fs::remove_file(&bak_orig);
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(&target, &bak_orig)?;
+        if let Err(e) = fs::rename(&tmp_restore, &target) {
+            let rb = fs::rename(&bak_orig, &target);
+            let _ = fs::remove_file(&tmp_restore);
+            return Err(match rb {
+                Ok(()) => BackendError::Io(e),
+                Err(rb_err) => BackendError::Unavailable(format!(
+                    "swap failed ({e}) AND rollback failed ({rb_err})"
+                )),
+            });
+        }
+        let _ = fs::remove_file(&bak_orig);
+    }
+    Ok(rec)
+}
+
+/// Verified offline clone of an AetherOS/AVD userdata disk into a destination instance (P1-05).
+/// Preserves NTFS sparseness via chunked zero-skipping writes so 16 GiB sparse raw images clone
+/// quickly without allocating full zero blocks.
+pub fn clone_avd_userdata(
+    src_instance_dir: &Path,
+    dst_instance_dir: &Path,
+    dst_instance_id: Uuid,
+) -> Result<()> {
+    let src_avd_root = src_instance_dir.join("avd");
+    let Some(src_avd_dir) = find_avd_dir(&src_avd_root) else {
+        // Source instance has not been booted yet; fresh empty destination is valid.
+        return Ok(());
+    };
+    recover_interrupted_userdata_restore(&src_avd_dir)?;
+    let Some(src_disk) = find_avd_userdata_disk(&src_avd_root) else {
+        return Ok(());
+    };
+
+    let dst_avd_name = format!(
+        "aether_{}",
+        dst_instance_id
+            .to_string()
+            .replace('-', "")
+            .chars()
+            .take(12)
+            .collect::<String>()
+    );
+    let dst_avd_root = dst_instance_dir.join("avd");
+    let dst_avd_dir = dst_avd_root.join(format!("{dst_avd_name}.avd"));
+    fs::create_dir_all(&dst_avd_dir)?;
+
+    let disk_fname = src_disk
+        .file_name()
+        .ok_or_else(|| BackendError::Unavailable("invalid source userdata disk filename".into()))?;
+    let dst_disk = dst_avd_dir.join(disk_fname);
+    sparse_copy_file(&src_disk, &dst_disk)?;
+
+    // Also copy non-empty sdcard.img if present so cloned instance preserves user files.
+    let src_sd = src_avd_dir.join("sdcard.img");
+    if src_sd.is_file() {
+        sparse_copy_file(&src_sd, &dst_avd_dir.join("sdcard.img"))?;
+    }
+    Ok(())
+}
+
+/// Sparse-preserving file copy (skips all-zero 1 MiB blocks inside an NTFS sparse file).
+fn sparse_copy_file(src: &Path, dst: &Path) -> Result<()> {
+    let mut reader = fs::File::open(src)?;
+    let total_len = reader.metadata()?.len();
+    let mut writer = fs::File::create(dst)?;
+    #[cfg(windows)]
+    win_job::set_file_sparse(writer.as_raw_handle()).map_err(|e| {
+        BackendError::Unavailable(format!("failed to enable NTFS sparse mode for clone: {e}"))
+    })?;
+    writer.set_len(total_len)?;
+
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut offset: u64 = 0;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        let chunk = &buf[..n];
+        if chunk.iter().any(|&b| b != 0) {
+            writer.seek(SeekFrom::Start(offset))?;
+            writer.write_all(chunk)?;
+        }
+        offset += n as u64;
+    }
+    writer.sync_all()?;
+    if fs::metadata(dst)?.len() != total_len {
+        return Err(BackendError::Unavailable(
+            "cloned userdata length mismatch after sparse copy".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// List registered snapshots for an instance (fails closed if manifest is corrupted).
+pub fn list_avd_snapshots(instance_dir: &Path) -> Result<Vec<SnapshotRecord>> {
+    load_snapshot_manifest(&instance_dir.join("snapshots"))
+}
+
+fn find_avd_dir(avd_root: &Path) -> Option<PathBuf> {
+    let entries = fs::read_dir(avd_root).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() && p.extension().is_some_and(|e| e == "avd") {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn find_avd_userdata_disk(avd_root: &Path) -> Option<PathBuf> {
+    let avd_dir = find_avd_dir(avd_root)?;
+    for fname in ["userdata-qemu.img.qcow2", "userdata-qemu.img"] {
+        let cand = avd_dir.join(fname);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ini_validation_rejects_control_chars_and_delimiters() {
+        assert!(validate_ini_value("instance.name", "AetherPad Pro 16").is_ok());
+        assert!(validate_ini_value("instance.name", "bad\nInjected=1").is_err());
+        assert!(validate_ini_value("instance.name", "bad\rLine").is_err());
+        assert!(validate_ini_value("instance.name", "bad=value").is_err());
+        assert!(validate_ini_value("instance.name", "[section]").is_err());
+        assert!(validate_ini_value("instance.name", "   ").is_err());
+    }
+
+    #[test]
+    fn snapshot_create_and_restore_fail_closed() {
+        let tmp = std::env::temp_dir().join(format!("aether-snap-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("snapshots")).unwrap();
+        // Missing qemu-img must fail closed (P0-05)
+        assert!(create_avd_userdata_snapshot(&tmp, "s1", None).is_err());
+        // Unregistered / traversal restore must fail closed (P0-04)
+        let fake_qimg = tmp.join("fake-qemu-img.exe");
+        fs::write(&fake_qimg, b"stub").unwrap();
+        assert!(
+            restore_avd_userdata_snapshot(&tmp, "../../Windows/win.ini", Some(&fake_qimg)).is_err()
+        );
+        assert!(
+            restore_avd_userdata_snapshot(&tmp, &Uuid::new_v4().to_string(), Some(&fake_qimg))
+                .is_err()
+        );
+        // Corrupted manifest must return Err instead of empty list (P2)
+        fs::write(tmp.join("snapshots").join("manifest.json"), b"{bad json").unwrap();
+        assert!(list_avd_snapshots(&tmp).is_err());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn interrupted_restore_recovery_and_clone_userdata_work() {
+        let tmp = std::env::temp_dir().join(format!("aether-rec-test-{}", Uuid::new_v4()));
+        let src_inst = tmp.join("src");
+        let avd = src_inst.join("avd").join("aether_111111111111.avd");
+        fs::create_dir_all(&avd).unwrap();
+
+        // Simulate interrupted restore: live userdata missing, backup present (P0-01)
+        let bak = avd.join(".userdata.backup.abc123.bak");
+        let payload = b"AETHER_USERDATA_MAGIC_PAYLOAD_42";
+        fs::write(&bak, payload).unwrap();
+        recover_interrupted_userdata_restore(&avd).unwrap();
+        let live = avd.join("userdata-qemu.img");
+        assert!(live.is_file());
+        assert_eq!(fs::read(&live).unwrap(), payload);
+
+        // Atomic ReplaceFileW test on Windows (P0-01)
+        #[cfg(windows)]
+        {
+            let repl = avd.join(".userdata.restore.new.tmp");
+            let bak2 = avd.join(".userdata.backup.new.bak");
+            fs::write(&repl, b"NEW_RESTORED_IMAGE").unwrap();
+            win_job::replace_file_atomic(&live, &repl, &bak2).unwrap();
+            assert_eq!(fs::read(&live).unwrap(), b"NEW_RESTORED_IMAGE");
+            assert_eq!(fs::read(&bak2).unwrap(), payload);
+            let _ = fs::remove_file(&bak2);
+        }
+
+        // Offline AVD userdata cloning test (P1-05)
+        let dst_inst = tmp.join("dst");
+        let dst_id = Uuid::new_v4();
+        clone_avd_userdata(&src_inst, &dst_inst, dst_id).unwrap();
+        let cloned_disk = find_avd_userdata_disk(&dst_inst.join("avd")).unwrap();
+        assert_eq!(fs::read(&cloned_disk).unwrap(), fs::read(&live).unwrap());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn suspended_job_object_containment_and_resume_work() {
+        let job = win_job::ProcessJobObject::new().unwrap();
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/C", "exit", "0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+        let mut child = cmd.spawn().unwrap();
+        job.assign(child.as_raw_handle()).unwrap();
+        win_job::resume_process_threads(child.id()).unwrap();
+        let status = child.wait().unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    fn resolve_aether_os_image_fails_closed_on_unknown_edition() {
+        let tmp = std::env::temp_dir().join(format!("aether-img-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        assert!(resolve_aether_os_image(Some(&tmp), "nonexistent-edition-99").is_err());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

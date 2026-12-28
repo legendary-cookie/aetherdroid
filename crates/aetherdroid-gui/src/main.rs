@@ -1303,7 +1303,7 @@ impl AetherApp {
                 if let Some(inst) = target {
                     self.spawn_post(
                         format!("/api/v1/instances/{}/clone", inst.config.id),
-                        Some(json!({ "new_name": format!("{}-Copy", inst.config.name) })),
+                        Some(json!({ "name": format!("{}-Copy", inst.config.name) })),
                         format!("Cloned {}", inst.config.name),
                     );
                 }
@@ -1847,7 +1847,7 @@ impl AetherApp {
         if context_menu_item(ui, p, Icon::Clone, "Clone", false).clicked() {
             self.spawn_post(
                 format!("/api/v1/instances/{id}/clone"),
-                Some(json!({ "new_name": format!("{}-Copy", inst.config.name) })),
+                Some(json!({ "name": format!("{}-Copy", inst.config.name) })),
                 format!("Cloned {}", inst.config.name),
             );
             ui.close_menu();
@@ -2206,7 +2206,7 @@ impl AetherApp {
             }
             ToolSubTab::ImagesApks => {
                 let active_dl = self.installing_image.lock().clone();
-                section_label(ui, p, "Official Android System Images (Gaming · Lite · Developer)");
+                section_label(ui, p, "Android System Images (AetherOS 16 Independent & SDK Compatibility)");
                 settings_group(ui, p, |ui| {
                     for (idx, img) in images.iter().enumerate() {
                         let id = img.get("id").and_then(|v| v.as_str()).unwrap_or("");
@@ -2215,6 +2215,8 @@ impl AetherApp {
                         let installed = img.get("installed").and_then(|v| v.as_bool()).unwrap_or(false);
                         let play = img.get("play_store_enabled").and_then(|v| v.as_bool()).unwrap_or(false);
                         let arm64 = img.get("arm64_translation").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let runtime = img.get("runtime").and_then(|v| v.as_str()).unwrap_or("sdk_compatibility");
+                        let is_aether_os = runtime == "aether_runtime";
                         let size_mb = img.get("download_size_mb").and_then(|v| v.as_u64()).unwrap_or(1400);
                         let is_dl = active_dl.as_deref() == Some(id);
 
@@ -2224,7 +2226,7 @@ impl AetherApp {
                                 ui.label(RichText::new("Downloading…").size(12.0).color(p.accent));
                                 loading_spinner(ui, p, 15.0);
                             } else if installed {
-                                if secondary_button(ui, p, None, "Remove", true).clicked() {
+                                if !is_aether_os && secondary_button(ui, p, None, "Remove", true).clicked() {
                                     self.spawn_post(
                                         "/api/v1/images/uninstall".into(),
                                         Some(json!({ "image_id": id })),
@@ -2232,14 +2234,21 @@ impl AetherApp {
                                     );
                                 }
                                 metadata_tag(ui, p, "Installed", Some((p.online_soft, p.online)));
-                            } else if secondary_button(ui, p, Some(Icon::Download), "Download", active_dl.is_none()).clicked() {
+                            } else if !is_aether_os && secondary_button(ui, p, Some(Icon::Download), "Download", active_dl.is_none()).clicked() {
                                 self.spawn_install_image(id.to_string());
+                            } else if is_aether_os {
+                                metadata_tag(ui, p, "Source build", None);
+                            }
+                            if is_aether_os {
+                                metadata_tag(ui, p, "Aether Runtime", Some((p.accent_soft, p.accent)));
+                            } else {
+                                metadata_tag(ui, p, "SDK Compat", None);
                             }
                             if play {
                                 metadata_tag(ui, p, "Play Store", Some((p.accent_soft, p.accent)));
                             }
                             if arm64 {
-                                metadata_tag(ui, p, "ARM64", None);
+                                metadata_tag(ui, p, if is_aether_os { "Digitalis ARM64" } else { "ARM64" }, None);
                             }
                         });
                     }
@@ -2310,6 +2319,16 @@ impl AetherApp {
 }
 
 fn edition_badges(image_id: &str) -> (&'static str, Option<&'static str>) {
+    if image_id.starts_with("aetheros-") {
+        let ed = if image_id.contains("lite") {
+            Some("Lite")
+        } else if image_id.contains("dev") {
+            Some("Developer")
+        } else {
+            Some("Digitalis")
+        };
+        return ("AetherOS 16", ed);
+    }
     let ver = if image_id.contains("16") || image_id.contains("36") {
         "Android 16"
     } else if image_id.contains("15") || image_id.contains("35") {
@@ -2318,11 +2337,11 @@ fn edition_badges(image_id: &str) -> (&'static str, Option<&'static str>) {
         "Android 14"
     };
     let ed = if image_id.contains("play") {
-        Some("Gaming")
+        Some("SDK Gaming")
     } else if image_id.contains("google") {
-        Some("Developer")
+        Some("SDK Dev")
     } else {
-        Some("Lite")
+        Some("SDK Lite")
     };
     (ver, ed)
 }
