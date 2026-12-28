@@ -34,6 +34,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -43,6 +44,43 @@ const DRIVER_SCAN_FRESHNESS_MINS: i64 = 15;
 pub const AUTHORITATIVE_DRIVER_SCAN_HOURS: u32 = 24;
 pub const PRIMARY_GPU_RESOURCE: &str = "primary-rx9070xt";
 pub const DEFAULT_GPU_LIFECYCLE_COOLDOWN_MS: u64 = 3_000;
+
+/// In-process fail-closed latch for unresolved GPU device-loss incidents whose drop-time
+/// persistence failed (`R9-P0-01`). Flushed into `state.json` BEFORE dead-lease reconciliation
+/// upon storage recovery, and never cleared until durable persistence succeeds.
+#[derive(Debug, Clone)]
+struct PendingUnresolvedDeviceLoss {
+    lease_id: Uuid,
+    owner_token_sha256: String,
+    instance_id: String,
+    vm_pid: u32,
+    mode: GraphicsPolicyMode,
+    reason: String,
+    persist_error: String,
+    wrote_any_sentinel: bool,
+    sentinel_errors: Vec<String>,
+    recorded_utc: String,
+}
+
+static PENDING_UNRESOLVED_DEVICE_LOSS: OnceLock<
+    Mutex<BTreeMap<String, Vec<PendingUnresolvedDeviceLoss>>>,
+> = OnceLock::new();
+
+fn pending_device_loss_store() -> &'static Mutex<BTreeMap<String, Vec<PendingUnresolvedDeviceLoss>>>
+{
+    PENDING_UNRESOLVED_DEVICE_LOSS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// Pure lexicographical coordinator-root key (zero filesystem I/O so keys remain identical
+/// across temporary storage unavailability and subsequent recovery, `R9-P0-01`).
+fn coordinator_root_key(root_dir: &Path) -> String {
+    let raw = root_dir.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    stripped
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
 
 fn default_gpu_lifecycle_cooldown_ms() -> u64 {
     DEFAULT_GPU_LIFECYCLE_COOLDOWN_MS
@@ -833,7 +871,10 @@ impl LabCoordinator {
     }
 
     fn sentinel_paths(&self) -> Result<Vec<PathBuf>> {
-        let mut paths = vec![self.root_dir.join("EMERGENCY_STOP")];
+        let mut paths = vec![
+            self.root_dir.join("EMERGENCY_STOP"),
+            self.root_dir.join("EMERGENCY_STOP.incident"),
+        ];
         if self.check_global_sentinels {
             let prog = resolve_windows_program_data_dir()?;
             let prog_aether = prog.join("aetherdroid");
@@ -852,6 +893,186 @@ impl LabCoordinator {
             paths.push(local_aether.join("EMERGENCY_STOP"));
         }
         Ok(paths)
+    }
+
+    /// Explicitly write durable `EMERGENCY_STOP` sentinels across all local and (when enabled)
+    /// global sentinel paths, returning `(written_paths, error_messages)` without silently
+    /// discarding I/O failures (`R9-P0-01`).
+    fn write_emergency_stop_sentinels(&self, body: &str) -> (Vec<PathBuf>, Vec<String>) {
+        let mut written = Vec::new();
+        let mut errors = Vec::new();
+        let mut candidates = vec![
+            self.root_dir.join("EMERGENCY_STOP"),
+            self.root_dir.join("EMERGENCY_STOP.incident"),
+        ];
+        if self.check_global_sentinels {
+            match resolve_windows_program_data_dir() {
+                Ok(prog) => candidates.push(prog.join("aetherdroid").join("EMERGENCY_STOP")),
+                Err(e) => errors.push(format!("ProgramData resolution failed: {e}")),
+            }
+            match resolve_windows_local_app_data_dir() {
+                Ok(local) => candidates.push(local.join("aetherdroid").join("EMERGENCY_STOP")),
+                Err(e) => errors.push(format!("LocalAppData resolution failed: {e}")),
+            }
+        }
+        for path in candidates {
+            if let Some(parent) = path.parent() {
+                if let Err(e) = fs::create_dir_all(parent) {
+                    errors.push(format!("mkdir {} failed: {e}", parent.display()));
+                    continue;
+                }
+            }
+            match fs::write(&path, body) {
+                Ok(()) => written.push(path),
+                Err(e) => errors.push(format!("write {} failed: {e}", path.display())),
+            }
+        }
+        (written, errors)
+    }
+
+    fn pending_unresolved_device_loss_entries(&self) -> Vec<PendingUnresolvedDeviceLoss> {
+        let key = coordinator_root_key(&self.root_dir);
+        let guard = pending_device_loss_store()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard.get(&key).cloned().unwrap_or_default()
+    }
+
+    fn record_pending_unresolved_device_loss(&self, entry: PendingUnresolvedDeviceLoss) {
+        let key = coordinator_root_key(&self.root_dir);
+        let mut guard = pending_device_loss_store()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard.entry(key).or_default().push(entry);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_unresolved_device_loss_to_state(
+        state: &mut CoordinatorState,
+        lease_id: Uuid,
+        token_hash: &str,
+        instance_id: &str,
+        vm_pid: u32,
+        mode: GraphicsPolicyMode,
+        reason: &str,
+        arm_emergency_stop: bool,
+        emergency_detail: Option<&str>,
+        now: &str,
+    ) {
+        if let Some(lease) = state.vm_leases.get_mut(&lease_id) {
+            if lease.owner_token_sha256 == token_hash {
+                let has_full_vm_ident = lease.vm_pid.is_some_and(|p| p > 0)
+                    && lease.vm_creation_filetime.is_some_and(|ft| ft > 0)
+                    && lease
+                        .vm_image_path
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty());
+                if has_full_vm_ident {
+                    lease.phase = VmLeasePhase::CleanupRequired;
+                }
+            }
+        }
+        let detail = format!(
+            "Unresolved GPU device-loss incident retained on guard drop (instance={instance_id}, pid={vm_pid}, mode={}): {reason}",
+            mode.as_str()
+        );
+        state.driver_health_hold.active = true;
+        state.driver_health_hold.runtime_device_loss_active = true;
+        state.driver_health_hold.runtime_device_loss_count = state
+            .driver_health_hold
+            .runtime_device_loss_count
+            .saturating_add(1);
+        state.driver_health_hold.runtime_device_loss_utc = Some(now.to_string());
+        state.driver_health_hold.runtime_device_loss_reason = Some(detail.clone());
+        state.driver_health_hold.events_detected =
+            state.driver_health_hold.events_detected.saturating_add(1);
+        state.driver_health_hold.latest_event_utc = Some(now.to_string());
+        state.driver_health_hold.acknowledged_event_utc = None;
+        state.driver_health_hold.acknowledged_until_utc = None;
+        state.driver_health_hold.reason = Some(detail.clone());
+        state.last_gpu_lifecycle_utc = Some(now.to_string());
+        if arm_emergency_stop {
+            state.emergency_stop = EmergencyStopState {
+                active: true,
+                reason: Some(emergency_detail.unwrap_or(&detail).to_string()),
+                triggered_by: Some("aetherdroid-lab-drop-failsafe-recovery".into()),
+                triggered_utc: Some(now.to_string()),
+            };
+        }
+    }
+
+    /// Flush any latched unresolved GPU device-loss incidents into `state.json` BEFORE dead-lease
+    /// reconciliation runs (`R9-P0-01`). Retains the in-process latch if `save_state_locked` fails.
+    fn flush_pending_unresolved_device_loss_locked(
+        &self,
+        state: &mut CoordinatorState,
+    ) -> Result<bool> {
+        let pending = self.pending_unresolved_device_loss_entries();
+        if pending.is_empty() {
+            return Ok(false);
+        }
+        let now = Utc::now().to_rfc3339();
+        let mut need_sentinel_backfill = false;
+        let mut backfill_summary = String::new();
+        for entry in &pending {
+            let arm_estop = !entry.wrote_any_sentinel;
+            let estop_detail = if arm_estop {
+                need_sentinel_backfill = true;
+                let msg = format!(
+                    "Recovered unresolved GPU device-loss incident after storage/sentinel outage (instance={}, lease={}, original_utc={}, persist_err={}, sentinel_errs={}): {}",
+                    entry.instance_id,
+                    entry.lease_id,
+                    entry.recorded_utc,
+                    entry.persist_error,
+                    entry.sentinel_errors.join("; "),
+                    entry.reason
+                );
+                backfill_summary = msg.clone();
+                Some(msg)
+            } else {
+                None
+            };
+            Self::apply_unresolved_device_loss_to_state(
+                state,
+                entry.lease_id,
+                &entry.owner_token_sha256,
+                &entry.instance_id,
+                entry.vm_pid,
+                entry.mode,
+                &entry.reason,
+                arm_estop,
+                estop_detail.as_deref(),
+                &now,
+            );
+        }
+        // Durably persist state FIRST; only release the in-memory latch after commit succeeds.
+        self.save_state_locked(state)?;
+        if need_sentinel_backfill {
+            let body = format!(
+                "reason={backfill_summary}\ntriggered_by=aetherdroid-lab-drop-failsafe-recovery\nutc={now}\n"
+            );
+            let _ = self.write_emergency_stop_sentinels(&body);
+        }
+        let key = coordinator_root_key(&self.root_dir);
+        let mut guard = pending_device_loss_store()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(entries) = guard.get_mut(&key) {
+            let drain_n = pending.len().min(entries.len());
+            entries.drain(0..drain_n);
+            if entries.is_empty() {
+                guard.remove(&key);
+            }
+        }
+        drop(guard);
+        self.append_session_event(
+            "unresolved_gpu_device_loss_flushed_on_recovery",
+            serde_json::json!({
+                "flushed_count": pending.len(),
+                "sentinel_backfilled": need_sentinel_backfill,
+            }),
+        );
+        Ok(true)
     }
 
     /// Fallible inspection of ALL emergency-stop sentinel files using OS-authoritative Known Folders (P1-3 / P2-19).
@@ -1052,15 +1273,18 @@ impl LabCoordinator {
 
     /// Reconcile dead leases/snapshots/reservations/windows and durably persist state immediately
     /// whenever ANY entry was reaped, independent of subsequent gate failures (R8-P1-03).
+    /// Flushes any latched unresolved GPU device-loss incidents FIRST so storage recovery can NEVER
+    /// expose an incident lease to ordinary dead-owner reconciliation (`R9-P0-01`).
     fn reconcile_and_persist_dead_leases_locked(
         &self,
         state: &mut CoordinatorState,
     ) -> Result<bool> {
+        let flushed = self.flush_pending_unresolved_device_loss_locked(state)?;
         let mutated = self.reconcile_dead_leases_locked(state);
         if mutated {
             self.save_state_locked(state)?;
         }
-        Ok(mutated)
+        Ok(flushed || mutated)
     }
 
     /// Inspect full machine-wide status.
@@ -1153,26 +1377,16 @@ impl LabCoordinator {
         };
         self.save_state_locked(&mut state)?;
         let sentinel_body = format!("reason={reason}\ntriggered_by={triggered_by}\nutc={now}\n");
-        let _ = fs::write(self.root_dir.join("EMERGENCY_STOP"), &sentinel_body);
-        if self.check_global_sentinels {
-            if let Ok(prog) = resolve_windows_program_data_dir() {
-                let p = prog.join("aetherdroid").join("EMERGENCY_STOP");
-                if let Some(parent) = p.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-                let _ = fs::write(p, &sentinel_body);
-            }
-            if let Ok(local) = resolve_windows_local_app_data_dir() {
-                let p = local.join("aetherdroid").join("EMERGENCY_STOP");
-                if let Some(parent) = p.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-                let _ = fs::write(p, &sentinel_body);
-            }
-        }
+        let (written_sentinels, sentinel_errors) =
+            self.write_emergency_stop_sentinels(&sentinel_body);
         self.append_session_event(
             "emergency_stop_armed",
-            serde_json::json!({ "reason": reason, "triggered_by": triggered_by }),
+            serde_json::json!({
+                "reason": reason,
+                "triggered_by": triggered_by,
+                "written_sentinels": written_sentinels,
+                "sentinel_errors": sentinel_errors,
+            }),
         );
         Ok(state.emergency_stop)
     }
@@ -1208,23 +1422,8 @@ impl LabCoordinator {
         };
         self.save_state_locked(&mut state)?;
         let sentinel_body = format!("reason={reason}\ntriggered_by={triggered_by}\nutc={now}\n");
-        let _ = fs::write(self.root_dir.join("EMERGENCY_STOP"), &sentinel_body);
-        if self.check_global_sentinels {
-            if let Ok(prog) = resolve_windows_program_data_dir() {
-                let p = prog.join("aetherdroid").join("EMERGENCY_STOP");
-                if let Some(parent) = p.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-                let _ = fs::write(p, &sentinel_body);
-            }
-            if let Ok(local) = resolve_windows_local_app_data_dir() {
-                let p = local.join("aetherdroid").join("EMERGENCY_STOP");
-                if let Some(parent) = p.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-                let _ = fs::write(p, &sentinel_body);
-            }
-        }
+        let (written_sentinels, sentinel_errors) =
+            self.write_emergency_stop_sentinels(&sentinel_body);
         self.append_session_event(
             "emergency_stop_armed_for_lease",
             serde_json::json!({
@@ -1232,6 +1431,8 @@ impl LabCoordinator {
                 "vm_pid": expected_vm_pid,
                 "reason": reason,
                 "triggered_by": triggered_by,
+                "written_sentinels": written_sentinels,
+                "sentinel_errors": sentinel_errors,
             }),
         );
         Ok(Some(state.emergency_stop))
@@ -1367,6 +1568,7 @@ impl LabCoordinator {
         fs::create_dir_all(&self.root_dir)?;
         let _lock = ExclusiveFileLock::acquire(&self.lock_path(), LOCK_TIMEOUT)?;
         let mut state = self.load_state_locked()?;
+        self.flush_pending_unresolved_device_loss_locked(&mut state)?;
         state.emergency_stop = EmergencyStopState::default();
         self.save_state_locked(&mut state)?;
 
@@ -1487,6 +1689,7 @@ impl LabCoordinator {
         fs::create_dir_all(&self.root_dir)?;
         let _lock = ExclusiveFileLock::acquire(&self.lock_path(), LOCK_TIMEOUT)?;
         let mut state = self.load_state_locked()?;
+        self.flush_pending_unresolved_device_loss_locked(&mut state)?;
         let until = Utc::now() + ChronoDuration::hours(ttl_hours.clamp(1, 72) as i64);
         state.driver_health_hold.active = false;
         state.driver_health_hold.runtime_device_loss_active = false;
@@ -1877,11 +2080,28 @@ impl LabCoordinator {
     }
 
     /// Fail-closed EMERGENCY_STOP check for destructive daemon lifecycle operations (restore/delete, P1-14).
+    /// Also flushes or fails closed on any latched in-process unresolved device-loss incident (`R9-P0-01`).
     pub fn check_emergency_stop_only(&self) -> Result<()> {
-        fs::create_dir_all(&self.root_dir)?;
-        let _lock = ExclusiveFileLock::acquire(&self.lock_path(), LOCK_TIMEOUT)?;
-        let state = self.load_state_locked()?;
-        self.check_emergency_stop_locked(&state)
+        let pending = self.pending_unresolved_device_loss_entries();
+        let storage_res = (|| -> Result<CoordinatorState> {
+            fs::create_dir_all(&self.root_dir)?;
+            let _lock = ExclusiveFileLock::acquire(&self.lock_path(), LOCK_TIMEOUT)?;
+            let mut state = self.load_state_locked()?;
+            self.flush_pending_unresolved_device_loss_locked(&mut state)?;
+            Ok(state)
+        })();
+        match storage_res {
+            Ok(state) => self.check_emergency_stop_locked(&state),
+            Err(e) => {
+                if !pending.is_empty() {
+                    return Err(LabError::EmergencyStop(format!(
+                        "unresolved GPU device-loss incident latched in memory ({} pending) while coordinator storage is unavailable ({e})",
+                        pending.len()
+                    )));
+                }
+                Err(e)
+            }
+        }
     }
 
     /// Record a detected Vulkan/gfxstream/DXGI GPU device-loss event or unexpected hardware-GPU VM crash.
@@ -1977,6 +2197,13 @@ impl LabCoordinator {
     }
 
     fn check_emergency_stop_locked(&self, state: &CoordinatorState) -> Result<()> {
+        let pending = self.pending_unresolved_device_loss_entries();
+        if !pending.is_empty() {
+            return Err(LabError::EmergencyStop(format!(
+                "unflushed unresolved GPU device-loss incident latched in process ({} pending; failing closed)",
+                pending.len()
+            )));
+        }
         let sentinels = self.active_sentinel_files()?;
         if state.emergency_stop.active || !sentinels.is_empty() {
             let reason = state
@@ -3181,17 +3408,26 @@ impl LabCoordinator {
     }
 
     /// Release a VM lease ONLY if unattached (`Pending`) or attached VM is `ConfirmedDead` (P1-14).
+    /// Refuses ordinary release of `CleanupRequired` leases (forcing explicit `cleanup_owned_lease`).
     pub fn release_vm_lease(&self, lease_id: Uuid, owner_token: Uuid) -> Result<bool> {
         let token_hash = sha256_bytes_hex(owner_token.as_bytes());
         fs::create_dir_all(&self.root_dir)?;
         let _lock = ExclusiveFileLock::acquire(&self.lock_path(), LOCK_TIMEOUT)?;
         let mut state = self.load_state_locked()?;
+        self.flush_pending_unresolved_device_loss_locked(&mut state)?;
         let Some(existing) = state.vm_leases.get(&lease_id).cloned() else {
             return Ok(false);
         };
         if existing.owner_token_sha256 != token_hash {
             return Err(LabError::SafetyBlocked(format!(
                 "owner token mismatch releasing lease {lease_id}"
+            )));
+        }
+        if existing.phase == VmLeasePhase::CleanupRequired
+            && state.driver_health_hold.runtime_device_loss_active
+        {
+            return Err(LabError::SafetyBlocked(format!(
+                "refusing ordinary release of CleanupRequired lease {lease_id} while runtime GPU device-loss hold is active (operator inspection / cleanup_owned_lease required)"
             )));
         }
         if let (Some(pid), Some(ft), Some(ref path)) = (
@@ -3223,10 +3459,13 @@ impl LabCoordinator {
     }
 
     /// Fail-closed handler invoked by `VmLeaseGuard::drop` when an unresolved GPU device-loss
-    /// incident could not be recorded earlier (`R8-P0-01`). NEVER performs ordinary lease release:
-    /// attempts to mark the lease `CleanupRequired` AND arm `runtime_device_loss_active = true`;
-    /// if coordinator state remains inaccessible/corrupted, writes durable `EMERGENCY_STOP` sentinel
-    /// files directly so recovery of `state.json` still fails closed until operator inspection.
+    /// incident could not be recorded earlier (`R8-P0-01` / `R9-P0-01`). NEVER performs ordinary lease
+    /// release: attempts to mark the lease `CleanupRequired` AND arm `runtime_device_loss_active = true`;
+    /// if coordinator state remains inaccessible/corrupted, explicitly writes durable `EMERGENCY_STOP`
+    /// sentinels (including `EMERGENCY_STOP.incident` secondary fallback) without discarding write
+    /// errors AND latches `PendingUnresolvedDeviceLoss` in-process so complete storage unavailability
+    /// followed by recovery ALWAYS flushes `CleanupRequired` + `runtime_device_loss_active` +
+    /// `emergency_stop` BEFORE dead-owner reconciliation can run.
     fn retain_unresolved_device_loss_on_drop(
         &self,
         lease_id: Uuid,
@@ -3242,38 +3481,18 @@ impl LabCoordinator {
             let _lock = ExclusiveFileLock::acquire(&self.lock_path(), LOCK_TIMEOUT)?;
             let mut state = self.load_state_locked()?;
             let now = Utc::now().to_rfc3339();
-            if let Some(lease) = state.vm_leases.get_mut(&lease_id) {
-                if lease.owner_token_sha256 == token_hash {
-                    let has_full_vm_ident = lease.vm_pid.is_some_and(|p| p > 0)
-                        && lease.vm_creation_filetime.is_some_and(|ft| ft > 0)
-                        && lease
-                            .vm_image_path
-                            .as_deref()
-                            .is_some_and(|s| !s.trim().is_empty());
-                    if has_full_vm_ident {
-                        lease.phase = VmLeasePhase::CleanupRequired;
-                    }
-                }
-            }
-            let detail = format!(
-                "Unresolved GPU device-loss incident retained on guard drop (instance={instance_id}, pid={vm_pid}, mode={}): {reason}",
-                mode.as_str()
+            Self::apply_unresolved_device_loss_to_state(
+                &mut state,
+                lease_id,
+                &token_hash,
+                instance_id,
+                vm_pid,
+                mode,
+                reason,
+                false,
+                None,
+                &now,
             );
-            state.driver_health_hold.active = true;
-            state.driver_health_hold.runtime_device_loss_active = true;
-            state.driver_health_hold.runtime_device_loss_count = state
-                .driver_health_hold
-                .runtime_device_loss_count
-                .saturating_add(1);
-            state.driver_health_hold.runtime_device_loss_utc = Some(now.clone());
-            state.driver_health_hold.runtime_device_loss_reason = Some(detail.clone());
-            state.driver_health_hold.events_detected =
-                state.driver_health_hold.events_detected.saturating_add(1);
-            state.driver_health_hold.latest_event_utc = Some(now.clone());
-            state.driver_health_hold.acknowledged_event_utc = None;
-            state.driver_health_hold.acknowledged_until_utc = None;
-            state.driver_health_hold.reason = Some(detail);
-            state.last_gpu_lifecycle_utc = Some(now);
             self.save_state_locked(&mut state)?;
             self.append_session_event(
                 "unresolved_gpu_device_loss_retained",
@@ -3288,30 +3507,30 @@ impl LabCoordinator {
         })();
 
         if let Err(e) = persist_attempt {
-            // Coordinator storage still unavailable/corrupted: write fail-closed EMERGENCY_STOP sentinel files
-            // directly so recovering state.json CANNOT silently admit hardware launches (R8-P0-01).
             let now = Utc::now().to_rfc3339();
             let body = format!(
                 "reason=unresolved GPU device-loss retention failed ({e}): {reason}\ntriggered_by=aetherdroid-lab-drop-failsafe\nlease_id={lease_id}\ninstance_id={instance_id}\nutc={now}\n"
             );
-            let _ = fs::create_dir_all(&self.root_dir);
-            let _ = fs::write(self.root_dir.join("EMERGENCY_STOP"), &body);
-            if self.check_global_sentinels {
-                if let Ok(prog) = resolve_windows_program_data_dir() {
-                    let p = prog.join("aetherdroid").join("EMERGENCY_STOP");
-                    if let Some(parent) = p.parent() {
-                        let _ = fs::create_dir_all(parent);
-                    }
-                    let _ = fs::write(p, &body);
-                }
-                if let Ok(local) = resolve_windows_local_app_data_dir() {
-                    let p = local.join("aetherdroid").join("EMERGENCY_STOP");
-                    if let Some(parent) = p.parent() {
-                        let _ = fs::create_dir_all(parent);
-                    }
-                    let _ = fs::write(p, &body);
-                }
+            let (written_sentinels, sentinel_errors) = self.write_emergency_stop_sentinels(&body);
+            let wrote_any_sentinel = !written_sentinels.is_empty();
+            if !wrote_any_sentinel {
+                eprintln!(
+                    "[AETHER-LAB CRITICAL] unresolved GPU device-loss retention AND all EMERGENCY_STOP sentinel writes failed (lease={lease_id}, instance={instance_id}, persist_err={e}, sentinel_errs={}); armed in-process fail-closed recovery latch",
+                    sentinel_errors.join("; ")
+                );
             }
+            self.record_pending_unresolved_device_loss(PendingUnresolvedDeviceLoss {
+                lease_id,
+                owner_token_sha256: token_hash,
+                instance_id: instance_id.to_string(),
+                vm_pid,
+                mode,
+                reason: reason.to_string(),
+                persist_error: e.to_string(),
+                wrote_any_sentinel,
+                sentinel_errors,
+                recorded_utc: now,
+            });
         }
     }
 
@@ -3348,6 +3567,7 @@ impl LabCoordinator {
         fs::create_dir_all(&self.root_dir)?;
         let _lock = ExclusiveFileLock::acquire(&self.lock_path(), LOCK_TIMEOUT)?;
         let mut state = self.load_state_locked()?;
+        self.flush_pending_unresolved_device_loss_locked(&mut state)?;
         let Some(lease) = state.vm_leases.get(&lease_id).cloned() else {
             return Ok(false);
         };
@@ -4839,6 +5059,10 @@ mod tests {
             LabError::EmergencyStop(_)
         ));
         coord.clear_emergency_stop("user").unwrap();
+        // Recovery flush ALSO armed runtime_device_loss_active in state.json:
+        let st_after_clear = coord.status().unwrap().state;
+        assert!(st_after_clear.driver_health_hold.runtime_device_loss_active);
+        coord.acknowledge_driver_hold("user", 1).unwrap();
         // Clean the previous pending lease left in restored backup before Case B
         let mut st_clean = coord.status().unwrap().state;
         st_clean.vm_leases.clear();
@@ -4940,5 +5164,144 @@ mod tests {
         atomic_write_json(&coord2_dir.join("state.json"), &st_aged).unwrap();
         let ok_guard = coord2.preflight_and_acquire_vm(&hw_req).unwrap();
         ok_guard.release().unwrap();
+
+        // Case D (R9-P0-01): Simultaneous coordinator persistence AND ALL sentinel write failures
+        // (complete storage unavailability — root_dir replaced by regular file) followed by storage
+        // recovery MUST flush CleanupRequired + runtime_device_loss_active + emergency_stop BEFORE
+        // dead-owner reconciliation can reap the committed lease, and MUST stay fail-closed!
+        let coord3_dir = tmp.path().join("coord-total-outage");
+        let coord3 = LabCoordinator::open_isolated(coord3_dir.clone());
+        coord3
+            .grant_hw_approval_window(
+                GraphicsPolicyMode::SingleInstanceHardwareTest,
+                1,
+                30,
+                "user",
+                "r9-p0-01 total outage test",
+                false,
+            )
+            .unwrap();
+        let mut guard3 = coord3.preflight_and_acquire_vm(&hw_req).unwrap();
+        let lease3_id = guard3.lease.lease_id;
+        let lease3_token = guard3.owner_token;
+        let hooks3 = CommitTestHooks {
+            vm_ident: crate::win_probe::WinProcessIdentity {
+                pid: 4_194_112, // confirmed-dead nonexistent PID
+                creation_filetime: guard3.lease.owner_creation_filetime.saturating_add(10),
+                image_path: r"C:\aether\aether-vm-x86_64.exe".into(),
+                executable_name: "aether-vm-x86_64.exe".into(),
+            },
+            actual_parent_pid: owner_pid,
+            synthetic_probe: Some(SyntheticHostProbe {
+                hw_vulkan_env_approved: true,
+                ..Default::default()
+            }),
+            resume_result: Some(Ok(())),
+        };
+        guard3.lease = coord3
+            .commit_attach_and_resume_vm_pid_inner(
+                lease3_id,
+                lease3_token,
+                4_194_112,
+                None,
+                true,
+                Some(hooks3),
+            )
+            .unwrap();
+        // Snapshot the committed state.json with expired cooldown so ONLY the recovery latch
+        // prevents ordinary dead-owner reap + HW admission after storage returns!
+        let mut committed_backup: CoordinatorState =
+            serde_json::from_str(&fs::read_to_string(coord3_dir.join("state.json")).unwrap())
+                .unwrap();
+        committed_backup.last_gpu_lifecycle_utc =
+            Some((Utc::now() - ChronoDuration::seconds(10)).to_rfc3339());
+        let committed_backup_json = serde_json::to_string_pretty(&committed_backup).unwrap();
+
+        // Simulate complete storage unavailability: remove coord3_dir and block it with a regular file
+        // so create_dir_all, state.json, EMERGENCY_STOP, and EMERGENCY_STOP.incident ALL fail!
+        fs::remove_dir_all(&coord3_dir).unwrap();
+        fs::write(&coord3_dir, "storage-unavailable-blocker").unwrap();
+
+        guard3.mark_unresolved_device_loss("VK_ERROR_DEVICE_LOST total storage outage".into());
+        drop(guard3);
+
+        // While storage remains unavailable, emergency-stop gate fails closed immediately:
+        assert!(matches!(
+            coord3.check_emergency_stop_only().unwrap_err(),
+            LabError::EmergencyStop(_)
+        ));
+
+        // Simulate subsequent storage recovery with original committed lease & zero sentinels on disk:
+        fs::remove_file(&coord3_dir).unwrap();
+        fs::create_dir_all(&coord3_dir).unwrap();
+        fs::write(coord3_dir.join("state.json"), &committed_backup_json).unwrap();
+        assert!(!coord3_dir.join("EMERGENCY_STOP").exists());
+
+        // First admission after storage recovery MUST flush CleanupRequired + runtime_device_loss_active
+        // + emergency_stop BEFORE dead-owner reconciliation, backfill sentinel, and fail closed:
+        assert!(matches!(
+            coord3.preflight_and_acquire_vm(&hw_req).err().unwrap(),
+            LabError::EmergencyStop(_)
+        ));
+        assert!(
+            coord3_dir.join("EMERGENCY_STOP").is_file(),
+            "recovery flush must backfill durable EMERGENCY_STOP sentinel"
+        );
+        let recovered_st: CoordinatorState =
+            serde_json::from_str(&fs::read_to_string(coord3_dir.join("state.json")).unwrap())
+                .unwrap();
+        assert!(recovered_st.emergency_stop.active);
+        assert!(recovered_st.driver_health_hold.runtime_device_loss_active);
+        assert_eq!(
+            recovered_st.vm_leases.len(),
+            1,
+            "committed incident lease must NOT be silently reaped on recovery"
+        );
+        assert_eq!(
+            recovered_st.vm_leases.get(&lease3_id).unwrap().phase,
+            VmLeasePhase::CleanupRequired
+        );
+
+        // Even after clearing EMERGENCY_STOP and opening a fresh LabCoordinator handle,
+        // ordinary release is refused AND HW admission stays blocked by persisted runtime_device_loss_active!
+        coord3.clear_emergency_stop("user").unwrap();
+        let coord3_fresh = LabCoordinator::open_isolated(coord3_dir.clone());
+        assert!(matches!(
+            coord3_fresh
+                .release_vm_lease(lease3_id, lease3_token)
+                .unwrap_err(),
+            LabError::SafetyBlocked(_)
+        ));
+        assert!(matches!(
+            coord3_fresh
+                .preflight_and_acquire_vm(&hw_req)
+                .err()
+                .unwrap(),
+            LabError::SafetyBlocked(_)
+        ));
+
+        // Case E (R9-P0-01): When primary EMERGENCY_STOP path is blocked (occupied by a directory)
+        // while root_dir is writable, Drop explicitly falls back to EMERGENCY_STOP.incident!
+        let coord4_dir = tmp.path().join("coord-secondary-sentinel");
+        let coord4 = LabCoordinator::open_isolated(coord4_dir.clone());
+        coord4
+            .grant_hw_approval_window(
+                GraphicsPolicyMode::SingleInstanceHardwareTest,
+                1,
+                30,
+                "user",
+                "r9-p0-01 secondary sentinel test",
+                false,
+            )
+            .unwrap();
+        let mut guard4 = coord4.preflight_and_acquire_vm(&hw_req).unwrap();
+        fs::write(coord4_dir.join("state.json"), "{corrupt").unwrap();
+        fs::create_dir_all(coord4_dir.join("EMERGENCY_STOP")).unwrap();
+        guard4.mark_unresolved_device_loss("VK_ERROR_DEVICE_LOST blocked primary sentinel".into());
+        drop(guard4);
+        assert!(
+            coord4_dir.join("EMERGENCY_STOP.incident").is_file(),
+            "Drop must fall back to durable EMERGENCY_STOP.incident when primary EMERGENCY_STOP fails"
+        );
     }
 }

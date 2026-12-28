@@ -1,9 +1,9 @@
 {
-  "timestamp_utc": "2026-12-28T13:23:06.605602+00:00",
+  "timestamp_utc": "2026-12-28T13:37:23.576605+00:00",
   "policy_requested": "safe_software_qa",
   "binaries": {
-    "aether-lab.exe": "221897472263f644",
-    "aetherdroidd.exe": "2ec3322227b592ed"
+    "aether-lab.exe": "d155ca41c2535848",
+    "aetherdroidd.exe": "47a78eabfc8314f1"
   },
   "lab_gate": {
     "emergency_stop_active": false,
@@ -83,12 +83,15 @@
   "all_apks_present": true,
   "all_apks_sha256_verified": true,
   "daemon_contract_self_test": {
+    "validator_bounds_self_test_ok": true,
     "create_http": 201,
     "create_swift_shader_ok": true,
     "get_instance_http": 200,
     "instance_view_metrics_state": "stopped",
     "instance_view_shape_ok": true,
     "lab_start_validate_only_http": 423,
+    "lab_start_validate_only_block_reason": "active_host_gaming",
+    "expected_block_reason": "active_host_gaming",
     "lab_start_validate_only_ok": true,
     "vm_launched": false,
     "passed": true

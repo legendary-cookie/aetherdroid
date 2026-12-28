@@ -149,13 +149,13 @@ def api(base: str, method: str, path: str, token: str | None = None, body: dict 
         return -1, str(e)
 
 
-def query_lab_status_strict() -> dict:
-    """Query `aether-lab status --json` and fail closed on missing/malformed top-level OR nested
-    `ObservedProcess` fields (R7-P1-06 / R8-P2-03)."""
-    p = subprocess.run([str(LAB_EXE), "status", "--json"], capture_output=True, text=True, timeout=20)
-    if p.returncode != 0:
-        raise RuntimeError(f"aether-lab status failed ({p.returncode}): {p.stderr.strip()}")
-    data = json.loads(p.stdout)
+U32_MAX = (1 << 32) - 1
+U64_MAX = (1 << 64) - 1
+
+
+def validate_lab_status_payload(data: object) -> dict:
+    """Strictly validate `aether-lab status --json` schema including exact Rust u32/u64 bounds on
+    every nested `ObservedProcess` record (`R7-P1-06` / `R8-P2-03` / `R9-P2-02`)."""
     if not isinstance(data, dict):
         raise RuntimeError("aether-lab status did not return a JSON object")
     required_types = {
@@ -174,13 +174,44 @@ def query_lab_status_strict() -> dict:
         mem = proc.get("memory_mb")
         start_ts = proc.get("start_time_unix")
         if (
-            not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0
+            not isinstance(pid, int) or isinstance(pid, bool) or not (1 <= pid <= U32_MAX)
             or not isinstance(name, str) or not name.strip()
-            or not isinstance(mem, int) or isinstance(mem, bool) or mem < 0
-            or not isinstance(start_ts, int) or isinstance(start_ts, bool) or start_ts < 0
+            or not isinstance(mem, int) or isinstance(mem, bool) or not (0 <= mem <= U64_MAX)
+            or not isinstance(start_ts, int) or isinstance(start_ts, bool) or not (0 <= start_ts <= U64_MAX)
         ):
             raise RuntimeError(f"active_gaming_processes[{idx}] failed ObservedProcess schema validation: {proc}")
     return data
+
+
+def self_test_lab_status_validator() -> bool:
+    """Regression assertions proving malformed / out-of-range ObservedProcess records are rejected (R9-P2-02)."""
+    base_good = {
+        "emergency_stop_active": False,
+        "active_gaming_processes": [{"pid": 1234, "name": "Game.exe", "memory_mb": 512, "start_time_unix": 1700000000}],
+        "driver_hold_blocks_hw_qa": False,
+    }
+    validate_lab_status_payload(base_good)
+    bad_cases = [
+        {"emergency_stop_active": False, "active_gaming_processes": [{"pid": True, "name": "G.exe", "memory_mb": 1, "start_time_unix": 1}], "driver_hold_blocks_hw_qa": False},
+        {"emergency_stop_active": False, "active_gaming_processes": [{"pid": U32_MAX + 1, "name": "G.exe", "memory_mb": 1, "start_time_unix": 1}], "driver_hold_blocks_hw_qa": False},
+        {"emergency_stop_active": False, "active_gaming_processes": [{"pid": 10, "name": "G.exe", "memory_mb": U64_MAX + 1, "start_time_unix": 1}], "driver_hold_blocks_hw_qa": False},
+        {"emergency_stop_active": False, "active_gaming_processes": [{"pid": 10, "name": "G.exe", "memory_mb": 1, "start_time_unix": U64_MAX + 1}], "driver_hold_blocks_hw_qa": False},
+        {"emergency_stop_active": False, "active_gaming_processes": [{"pid": 10, "name": "", "memory_mb": 1, "start_time_unix": 1}], "driver_hold_blocks_hw_qa": False},
+    ]
+    for bad in bad_cases:
+        try:
+            validate_lab_status_payload(bad)
+        except RuntimeError:
+            continue
+        raise RuntimeError(f"validator unexpectedly accepted malformed payload: {bad}")
+    return True
+
+
+def query_lab_status_strict() -> dict:
+    p = subprocess.run([str(LAB_EXE), "status", "--json"], capture_output=True, text=True, timeout=20)
+    if p.returncode != 0:
+        raise RuntimeError(f"aether-lab status failed ({p.returncode}): {p.stderr.strip()}")
+    return validate_lab_status_payload(json.loads(p.stdout))
 
 
 def audit_apk_corpus() -> list[dict]:
@@ -219,10 +250,11 @@ def build_create_instance_payload(policy: str) -> dict:
     }
 
 
-def verify_daemon_contracts_zero_vm(policy: str) -> dict:
-    """Deterministic zero-VM verification of exact daemon API contracts (`R8-P1-02`).
+def verify_daemon_contracts_zero_vm(policy: str, expected_block_reason: str | None) -> dict:
+    """Deterministic zero-VM verification of exact daemon API contracts (`R8-P1-02` / `R9-P2-02` / `R9-P2-03`).
     Sends `validate_only: true` on `/api/v1/lab/instances/{id}/start`, which structurally cannot
-    launch any VM regardless of host gaming or safety-gate transitions."""
+    launch any VM, and verifies the machine-readable `block_reason` returned by the daemon."""
+    validator_self_test_ok = self_test_lab_status_validator()
     tmp_dir = create_isolated_temp_dir("qa-compat-contract-")
     port = free_port()
     base = f"http://127.0.0.1:{port}"
@@ -266,22 +298,32 @@ def verify_daemon_contracts_zero_vm(policy: str) -> dict:
             {"graphics_policy": policy, "validate_only": True},
         ) if create_ok else (-1, "")
         start_body = json.loads(b_s) if st_s in (200, 423) and b_s.strip().startswith("{") else {}
+        block_reason = start_body.get("block_reason")
+        reason_ok = (
+            block_reason == expected_block_reason
+            if expected_block_reason is not None
+            else (st_s == 200 and block_reason is None)
+        )
         start_contract_ok = (
             st_s in (200, 423)
             and start_body.get("validated_only") is True
             and start_body.get("vm_launched") is False
+            and reason_ok
         )
 
         return {
+            "validator_bounds_self_test_ok": validator_self_test_ok,
             "create_http": st_c,
             "create_swift_shader_ok": create_ok,
             "get_instance_http": st_g,
             "instance_view_metrics_state": metrics_state,
             "instance_view_shape_ok": view_ok,
             "lab_start_validate_only_http": st_s,
+            "lab_start_validate_only_block_reason": block_reason,
+            "expected_block_reason": expected_block_reason,
             "lab_start_validate_only_ok": start_contract_ok,
             "vm_launched": False,
-            "passed": create_ok and view_ok and start_contract_ok,
+            "passed": validator_self_test_ok and create_ok and view_ok and start_contract_ok,
         }
     finally:
         daemon.terminate()
@@ -310,8 +352,13 @@ def main() -> int:
     estop = lab_status["emergency_stop_active"]
     driver_hold = lab_status["driver_hold_blocks_hw_qa"]
 
+    expected_block_reason = (
+        "emergency_stop"
+        if estop
+        else ("active_host_gaming" if active_games else ("driver_health_hold" if (args.policy != "safe_software_qa" and driver_hold) else None))
+    )
     zero_vm_mode = bool(args.verify_contracts or args.preflight_only)
-    contract_check = verify_daemon_contracts_zero_vm(args.policy) if zero_vm_mode else None
+    contract_check = verify_daemon_contracts_zero_vm(args.policy, expected_block_reason) if zero_vm_mode else None
 
     report: dict = {
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),

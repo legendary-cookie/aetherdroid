@@ -1603,6 +1603,7 @@ async fn lab_start_instance_handler(
                     Json(serde_json::json!({
                         "validated_only": true,
                         "vm_launched": false,
+                        "block_reason": "coordinator_unavailable",
                         "error": format!("Lab Coordinator unavailable (fail-closed): {e}")
                     })),
                 )
@@ -1614,6 +1615,7 @@ async fn lab_start_instance_handler(
                     "validated_only": true,
                     "vm_launched": false,
                     "graphics_policy": effective_policy.as_str(),
+                    "block_reason": "emergency_stop",
                     "error": "EMERGENCY_STOP active"
                 })),
             ));
@@ -1625,6 +1627,7 @@ async fn lab_start_instance_handler(
                     "validated_only": true,
                     "vm_launched": false,
                     "graphics_policy": effective_policy.as_str(),
+                    "block_reason": "active_host_gaming",
                     "error": "active user gaming process detected on host"
                 })),
             ));
@@ -1642,6 +1645,7 @@ async fn lab_start_instance_handler(
                     "validated_only": true,
                     "vm_launched": false,
                     "graphics_policy": effective_policy.as_str(),
+                    "block_reason": "driver_health_hold",
                     "error": "driver_health_hold / runtime device-loss interlock active"
                 })),
             ));
@@ -1651,6 +1655,7 @@ async fn lab_start_instance_handler(
             "vm_launched": false,
             "instance_id": id,
             "graphics_policy": effective_policy.as_str(),
+            "block_reason": serde_json::Value::Null,
         })));
     }
     start_instance_with_policy(state, id, effective_policy, req.hw_reservation_token).await

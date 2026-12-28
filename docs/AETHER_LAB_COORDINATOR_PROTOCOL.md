@@ -44,12 +44,12 @@ Every agent (Agents 1, 2, 3, and 4), daemon (`aetherdroidd.exe`), desktop app (`
 ## 4. Adoption Guide for Agents 2, 3, and 4
 
 ### 4.1 Locate the Canonical CLI
-Use `C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\target\release\aether-lab.exe` (or build `cargo build --release -p aetherdroid-lab` once merged into your branch).
+Use `<AETHERDROID_REPO>\target\release\aether-lab.exe` (or build `cargo build --release -p aetherdroid-lab` once merged into your branch).
 
 ### 4.2 PowerShell Integration (Recommended for QA Scripts)
 ```powershell
 $ErrorActionPreference = "Stop"
-Import-Module "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\scripts\AetherLabCoordinator.psm1" -Force
+Import-Module "<AETHERDROID_REPO>\scripts\AetherLabCoordinator.psm1" -Force
 
 # 1. Mandatory authenticated daemon handshake + fail-closed preflight
 $null = Assert-AetherLabQaPreflight -AgentId "agent-2" -PolicyMode "safe_software_qa" -MaxVms 1 -RamMbPerVm 2048
@@ -69,7 +69,7 @@ try {
 ### 4.3 Python Integration (Agent 4 `qa_safety_guard.py`)
 ```python
 import json, os, subprocess
-AETHER_LAB = r"C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\target\release\aether-lab.exe"
+AETHER_LAB = r"<AETHERDROID_REPO>\target\release\aether-lab.exe"
 
 # Direct VM launch lease (`--owner-pid` defaults to direct parent and MUST equal the exact verified direct parent process)
 proc = subprocess.run(
@@ -105,7 +105,7 @@ finally:
 aether-lab status --json
 
 # Scan all sibling workspaces for stale or quarantined binaries (read-only)
-aether-lab scan-workspaces --root "C:\Users\Zhen Li\.gemini\antigravity\scratch" --json
+aether-lab scan-workspaces --root "<WORKSPACES_ROOT>" --json
 
 # Scan Windows Event Logs (last 24h) for Kernel-Power 41 / EventLog 6008 / Display 4101 / AMD timeouts and arm hold
 aether-lab check-driver-events --hours 24 --arm-hold --json
