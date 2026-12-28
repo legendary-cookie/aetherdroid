@@ -188,6 +188,11 @@ impl Default for SharedState {
     }
 }
 
+type InputQueue = Arc<(
+    std::sync::Mutex<std::collections::VecDeque<(String, Option<Value>)>>,
+    std::sync::Condvar,
+)>;
+
 struct AetherApp {
     client: DaemonClient,
     shared: Arc<Mutex<SharedState>>,
@@ -229,8 +234,8 @@ struct AetherApp {
     showcase_state: ShowcaseState,
     // Active background SDK image download ID
     installing_image: Arc<Mutex<Option<String>>>,
-    // Strictly ordered FIFO input queue (prevents down/move/up/release-inputs reordering — P1-03!)
-    input_tx: std::sync::mpsc::SyncSender<(String, Option<Value>)>,
+    // Strictly ordered FIFO input queue (flushes pending Down/Move before `/release-inputs` — P1-05!)
+    input_queue: InputQueue,
 }
 
 impl AetherApp {
@@ -438,12 +443,30 @@ impl AetherApp {
             });
         }
 
-        // Dedicated single-threaded FIFO worker for ordered touch/key/mouse/release-inputs (P1-03)
-        let (input_tx, input_rx) = std::sync::mpsc::sync_channel::<(String, Option<Value>)>(64);
+        // Dedicated single-threaded FIFO worker for ordered touch/key/mouse/release-inputs (P1-05)
+        let input_queue: InputQueue = Arc::new((
+            std::sync::Mutex::new(std::collections::VecDeque::with_capacity(64)),
+            std::sync::Condvar::new(),
+        ));
         {
             let c = client.clone();
-            std::thread::spawn(move || {
-                while let Ok((ep, body)) = input_rx.recv() {
+            let iq = input_queue.clone();
+            std::thread::spawn(move || loop {
+                let item = {
+                    let (lock, cv) = &*iq;
+                    let mut q = match lock.lock() {
+                        Ok(g) => g,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    while q.is_empty() {
+                        q = match cv.wait(q) {
+                            Ok(g) => g,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                    }
+                    q.pop_front()
+                };
+                if let Some((ep, body)) = item {
                     let _ = c.post_json(&ep, body);
                 }
             });
@@ -487,7 +510,7 @@ impl AetherApp {
             showcase_mode,
             showcase_state: ShowcaseState::default(),
             installing_image: Arc::new(Mutex::new(None)),
-            input_tx,
+            input_queue,
         }
     }
 
@@ -771,14 +794,17 @@ impl eframe::App for AetherApp {
             self.open_emulators.remove(&id);
         }
         for (ep, body, msg) in emu_posts {
-            // High-priority safety release MUST NEVER be dropped even when FIFO queue is saturated (P1-05)
+            // High-priority safety release flushes all queued non-release inputs on the SAME
+            // single-threaded FIFO worker so no stale Down/Move can execute after release (P1-05).
             if ep.ends_with("/release-inputs") {
-                if self.input_tx.try_send((ep.clone(), body.clone())).is_err() {
-                    let c = self.client.clone();
-                    std::thread::spawn(move || {
-                        let _ = c.post_json(&ep, body);
-                    });
-                }
+                let (lock, cv) = &*self.input_queue;
+                let mut q = match lock.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                q.retain(|(queued_ep, _)| queued_ep.ends_with("/release-inputs"));
+                q.push_back((ep, body));
+                cv.notify_one();
                 if !msg.is_empty() {
                     self.shared.lock().toast = Some((msg, Instant::now()));
                 }
@@ -788,7 +814,15 @@ impl eframe::App for AetherApp {
                 || ep.ends_with("/mouse")
                 || ep.ends_with("/gamepad")
             {
-                let _ = self.input_tx.try_send((ep, body));
+                let (lock, cv) = &*self.input_queue;
+                let mut q = match lock.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                if q.len() < 64 {
+                    q.push_back((ep, body));
+                    cv.notify_one();
+                }
             } else {
                 self.spawn_post(ep, body, msg);
             }

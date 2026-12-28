@@ -226,6 +226,7 @@ impl EmulatorWindowState {
         let mut actions: Vec<EmulatorAction> = Vec::new();
         ctx.show_viewport_immediate(vp_id, builder, |vctx, _class| {
             handle_frameless_resize(vctx);
+            let mut closing = false;
             if vctx.input(|i| i.viewport().close_requested()) {
                 self.drag_start = None;
                 self.aim_locked = false;
@@ -338,6 +339,7 @@ impl EmulatorWindowState {
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if win_control_btn(ui, p, Icon::Close, true, "Close window").clicked() {
+                                closing = true;
                                 self.drag_start = None;
                                 self.aim_locked = false;
                                 let _ = self.keymap_engine.release_all(self.width, self.height);
@@ -501,8 +503,8 @@ impl EmulatorWindowState {
                             Color32::WHITE,
                         );
 
-                        // Real-time low-latency touch Down/Move/Up + Keyboard/WASD/XInput ONLY while focused & not halted (P1-05)
-                        if is_focused && !emergency_triggered && !self.keymap_mode && !self.show_more_tools {
+                        // Real-time low-latency touch Down/Move/Up + Keyboard/WASD/XInput ONLY while focused, open, & not halted (P1-05)
+                        if is_focused && !closing && !emergency_triggered && !self.keymap_mode && !self.show_more_tools {
                             let gw = self.width.max(1) as f32;
                             let gh = self.height.max(1) as f32;
                             let to_guest = |pos: Pos2| -> Option<(i32, i32)> {
@@ -666,8 +668,30 @@ impl EmulatorWindowState {
                                 let ry = (-gp.right_stick.1 * 32767.0).round().clamp(-32767.0, 32767.0) as i16;
                                 let lt = (gp.left_trigger * 255.0).round().clamp(0.0, 255.0) as u8;
                                 let rt = (gp.right_trigger * 255.0).round().clamp(0.0, 255.0) as u8;
+                                // Always emit when crossing trigger activation threshold (40) or stick deadzone (0.15)
+                                // so subtle release transitions (e.g. 45 -> 35) never leave controls stuck (P1-07).
+                                let prev_l_active = ((self.last_xinput_axes.0 as f32) / 32767.0)
+                                    .hypot((self.last_xinput_axes.1 as f32) / 32767.0)
+                                    > 0.15;
+                                let cur_l_active = ((lx as f32) / 32767.0)
+                                    .hypot((ly as f32) / 32767.0)
+                                    > 0.15;
+                                let prev_r_active = ((self.last_xinput_axes.2 as f32) / 32767.0)
+                                    .hypot((self.last_xinput_axes.3 as f32) / 32767.0)
+                                    > 0.15;
+                                let cur_r_active = ((rx as f32) / 32767.0)
+                                    .hypot((ry as f32) / 32767.0)
+                                    > 0.15;
+                                let lt_crossed = (lt >= 40) != (self.last_xinput_triggers.0 >= 40)
+                                    || (lt == 0 && self.last_xinput_triggers.0 != 0);
+                                let rt_crossed = (rt >= 40) != (self.last_xinput_triggers.1 >= 40)
+                                    || (rt == 0 && self.last_xinput_triggers.1 != 0);
                                 let axes_moved =
-                                    ((lx as i32) - (self.last_xinput_axes.0 as i32)).abs() > 1500
+                                    prev_l_active != cur_l_active
+                                        || prev_r_active != cur_r_active
+                                        || lt_crossed
+                                        || rt_crossed
+                                        || ((lx as i32) - (self.last_xinput_axes.0 as i32)).abs() > 1500
                                         || ((ly as i32) - (self.last_xinput_axes.1 as i32)).abs() > 1500
                                         || ((rx as i32) - (self.last_xinput_axes.2 as i32)).abs() > 1500
                                         || ((ry as i32) - (self.last_xinput_axes.3 as i32)).abs() > 1500

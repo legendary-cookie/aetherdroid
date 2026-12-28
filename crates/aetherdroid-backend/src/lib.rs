@@ -409,7 +409,7 @@ pub fn official_sdk_image_catalog(sdk_root: Option<&Path>) -> Vec<SdkImageSpec> 
             )| {
                 let installed = sdk_root.is_some_and(|r| {
                     let p = r.join(rel.trim_end_matches('/'));
-                    p.join("system.img").exists() || p.join("source.properties").exists()
+                    p.join("system.img").is_file()
                 });
                 SdkImageSpec {
                     id: id.into(),

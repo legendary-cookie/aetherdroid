@@ -695,28 +695,19 @@ pub async fn instance_gamepad_handler(
             )
         })?;
 
-    // Map left stick (slot 1), right stick (slot 2), A/B/X/Y (slots 3..=6), and LT/RT triggers (slots 7..=8) (P1-07).
-    let mut points = Vec::new();
+    // Reserve pointer slots `6..=9` exclusively for gamepad virtual touch overlay so they NEVER
+    // collide with slot `0` (direct mouse) or slots `1..=5` (keymap engine), and only emit `Up`
+    // for controls that were previously active in this instance's gamepad slot table (P1-06).
+    const GP_SLOT_MIN: u8 = 6;
+    const GP_SLOT_MAX: u8 = 9;
+
+    let mut desired: Vec<(u8, i32, i32)> = Vec::new();
     let lx = (pkt.lx as f32 / 32767.0).clamp(-1.0, 1.0);
     let ly = (pkt.ly as f32 / 32767.0).clamp(-1.0, 1.0);
     if lx.hypot(ly) > 0.15 {
         let cx = ((0.16 + lx * 0.08).clamp(0.02, 0.98) * w).round() as i32;
         let cy = ((0.74 - ly * 0.12).clamp(0.02, 0.98) * h).round() as i32;
-        points.push(MultiTouchPoint {
-            pointer_id: 1,
-            x: cx,
-            y: cy,
-            pressure: 1024,
-            phase: TouchPhase::Move,
-        });
-    } else {
-        points.push(MultiTouchPoint {
-            pointer_id: 1,
-            x: (0.16 * w) as i32,
-            y: (0.74 * h) as i32,
-            pressure: 0,
-            phase: TouchPhase::Up,
-        });
+        desired.push((1, cx, cy)); // control 1 = left stick
     }
 
     let rx = (pkt.rx as f32 / 32767.0).clamp(-1.0, 1.0);
@@ -724,21 +715,7 @@ pub async fn instance_gamepad_handler(
     if rx.hypot(ry) > 0.15 {
         let cx = ((0.64 + rx * 0.10).clamp(0.02, 0.98) * w).round() as i32;
         let cy = ((0.48 - ry * 0.14).clamp(0.02, 0.98) * h).round() as i32;
-        points.push(MultiTouchPoint {
-            pointer_id: 2,
-            x: cx,
-            y: cy,
-            pressure: 1024,
-            phase: TouchPhase::Move,
-        });
-    } else {
-        points.push(MultiTouchPoint {
-            pointer_id: 2,
-            x: (0.64 * w) as i32,
-            y: (0.48 * h) as i32,
-            pressure: 0,
-            phase: TouchPhase::Up,
-        });
+        desired.push((2, cx, cy)); // control 2 = right stick
     }
 
     // Standard XInput / Android button mask bits: A=0x1000, B=0x2000, X=0x4000, Y=0x8000
@@ -748,37 +725,81 @@ pub async fn instance_gamepad_handler(
         (0x4000, 5, 0.77, 0.68), // X
         (0x8000, 6, 0.84, 0.58), // Y
     ];
-    for &(mask, slot, nx, ny) in btn_specs {
-        let down = (pkt.buttons & mask) != 0;
-        points.push(MultiTouchPoint {
-            pointer_id: slot,
-            x: (nx * w) as i32,
-            y: (ny * h) as i32,
-            pressure: if down { 1024 } else { 0 },
-            phase: if down {
-                TouchPhase::Down
-            } else {
-                TouchPhase::Up
-            },
-        });
+    for &(mask, ctrl_id, nx, ny) in btn_specs {
+        if (pkt.buttons & mask) != 0 {
+            desired.push((ctrl_id, (nx * w) as i32, (ny * h) as i32));
+        }
     }
 
-    for &(val, slot, nx, ny) in &[
+    for &(val, ctrl_id, nx, ny) in &[
         (pkt.lt, 7u8, 0.18f32, 0.24f32),
         (pkt.rt, 8u8, 0.82f32, 0.24f32),
     ] {
-        let down = val >= 40;
-        points.push(MultiTouchPoint {
-            pointer_id: slot,
-            x: (nx * w) as i32,
-            y: (ny * h) as i32,
-            pressure: if down { 1024 } else { 0 },
-            phase: if down {
-                TouchPhase::Down
+        if val >= 40 {
+            desired.push((ctrl_id, (nx * w) as i32, (ny * h) as i32));
+        }
+    }
+
+    let mut points = Vec::new();
+    {
+        let mut all_slots = state.gamepad_slots.lock();
+        let active = all_slots.entry(id).or_default();
+
+        // 1. Emit `Up` ONLY for previously active gamepad controls that are now released.
+        let desired_ids: std::collections::BTreeSet<u8> =
+            desired.iter().map(|(cid, _, _)| *cid).collect();
+        let released: Vec<u8> = active
+            .keys()
+            .copied()
+            .filter(|cid| !desired_ids.contains(cid))
+            .collect();
+        for cid in released {
+            if let Some((slot, lx_prev, ly_prev)) = active.remove(&cid) {
+                points.push(MultiTouchPoint {
+                    pointer_id: slot,
+                    x: lx_prev,
+                    y: ly_prev,
+                    pressure: 0,
+                    phase: TouchPhase::Up,
+                });
+            }
+        }
+
+        // 2. Emit `Down` for newly activated controls (allocating from slots `6..=9`) and `Move` for held ones.
+        for (cid, cx, cy) in desired {
+            if let Some(entry) = active.get_mut(&cid) {
+                entry.1 = cx;
+                entry.2 = cy;
+                points.push(MultiTouchPoint {
+                    pointer_id: entry.0,
+                    x: cx,
+                    y: cy,
+                    pressure: 1024,
+                    phase: TouchPhase::Move,
+                });
             } else {
-                TouchPhase::Up
-            },
-        });
+                let used: std::collections::BTreeSet<u8> =
+                    active.values().map(|(slot, _, _)| *slot).collect();
+                if let Some(free_slot) = (GP_SLOT_MIN..=GP_SLOT_MAX).find(|s| !used.contains(s)) {
+                    active.insert(cid, (free_slot, cx, cy));
+                    points.push(MultiTouchPoint {
+                        pointer_id: free_slot,
+                        x: cx,
+                        y: cy,
+                        pressure: 1024,
+                        phase: TouchPhase::Down,
+                    });
+                }
+            }
+        }
+    }
+
+    if points.is_empty() {
+        return Ok(Json(serde_json::json!({
+            "ok": true,
+            "sequence": pkt.sequence,
+            "controller_id": pkt.controller_id,
+        })));
     }
 
     let rt_handle = tokio::runtime::Handle::current();

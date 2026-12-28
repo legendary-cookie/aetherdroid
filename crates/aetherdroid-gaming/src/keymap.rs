@@ -8,10 +8,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 
 /// Reserve pointer slot `0` exclusively for direct mouse touch clicks; allocate
-/// 9 simultaneous hardware multi-touch slots (`1..=9`) matching QEMU goldfish `ABS_MT_SLOT`
-/// (`0..=9`) and `EmulatorController::sendTouch` so simultaneous controls never clamp/collide.
+/// 5 exclusive simultaneous hardware multi-touch slots (`1..=5`) for keyboard/mouse-look
+/// keymapping while reserving slots `6..=9` for virtual gamepad controls (matching QEMU
+/// goldfish `ABS_MT_SLOT` `0..=9` with zero cross-cancellation, P1-06).
 pub const FIRST_KEYMAP_POINTER_ID: u8 = 1;
-pub const MAX_KEYMAP_POINTERS: u8 = 9; // slots 1..=9
+pub const MAX_KEYMAP_POINTERS: u8 = 5; // slots 1..=5 (slots 6..=9 reserved for gamepad)
 pub const DEFAULT_AIM_REACH: f32 = 0.22;
 
 const DIRECTIONS: [(f32, f32); 4] = [(0.0, -1.0), (-1.0, 0.0), (0.0, 1.0), (1.0, 0.0)];
@@ -1290,24 +1291,37 @@ mod tests {
             _ => panic!("expected batch"),
         };
         assert_ne!(p0, p9);
-        assert!((1..=9).contains(&p0) && (1..=9).contains(&p9));
+        let max_slot = FIRST_KEYMAP_POINTER_ID + MAX_KEYMAP_POINTERS - 1;
+        assert!(
+            (FIRST_KEYMAP_POINTER_ID..=max_slot).contains(&p0)
+                && (FIRST_KEYMAP_POINTER_ID..=max_slot).contains(&p9)
+        );
 
-        // Fill all 9 simultaneous hardware multi-touch slots (1..=9, leaving 0 for mouse)
-        for i in 1..8 {
+        // Fill all exclusive keymap multi-touch slots (1..=5, leaving 0 for mouse and 6..=9 for gamepad)
+        for i in 1..usize::from(MAX_KEYMAP_POINTERS - 1) {
             engine.on_key(&format!("K{i}"), true, 1280, 720);
         }
-        assert_eq!(engine.active_touch_count(), 9);
+        assert_eq!(
+            engine.active_touch_count(),
+            usize::from(MAX_KEYMAP_POINTERS)
+        );
 
-        // A 10th simultaneous keymap touch MUST be dropped rather than hijacking an existing slot!
+        // An overflow keymap touch MUST be dropped rather than hijacking an existing slot!
         let overflow = engine.on_key("K10", true, 1280, 720);
         assert!(overflow.is_empty());
-        assert_eq!(engine.active_touch_count(), 9);
+        assert_eq!(
+            engine.active_touch_count(),
+            usize::from(MAX_KEYMAP_POINTERS)
+        );
 
         // Releasing K0 frees its slot so K10 can cleanly acquire it.
         engine.on_key("K0", false, 1280, 720);
         let acquired = engine.on_key("K10", true, 1280, 720);
         assert_eq!(acquired.len(), 1);
-        assert_eq!(engine.active_touch_count(), 9);
+        assert_eq!(
+            engine.active_touch_count(),
+            usize::from(MAX_KEYMAP_POINTERS)
+        );
     }
 
     #[test]

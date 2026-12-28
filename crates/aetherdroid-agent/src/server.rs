@@ -623,6 +623,7 @@ mod tests {
             [AgentScope::AppManage],
             vec![id],
         );
+        coord.register_token("tok_app_mgr_12345678", grant.clone());
 
         assert!(coord.install_apk(&grant, id, &outside_apk).await.is_err());
         assert!(coord

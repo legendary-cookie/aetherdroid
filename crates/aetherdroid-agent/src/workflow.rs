@@ -243,12 +243,21 @@ impl<B: AgentBackend + 'static> AgentCoordinator<B> {
         self.tokens.write().push(grant);
     }
 
-    /// Replace all existing grants with a single freshly rotated token (prevents credential accumulation).
+    /// Replace all existing grants with a single freshly rotated token (prevents credential accumulation)
+    /// and wake idle WebSocket subscribers so revoked sessions terminate immediately (P1-02).
     pub fn replace_token(&self, raw_token: &str, grant: AgentTokenGrant) {
         self.secret_guard.register_secret(raw_token);
-        let mut guard = self.tokens.write();
-        guard.clear();
-        guard.push(grant);
+        {
+            let mut guard = self.tokens.write();
+            guard.clear();
+            guard.push(grant);
+        }
+        self.emit_event(
+            "agent.token_rotated",
+            None,
+            "host-admin",
+            "agent token rotated",
+        );
     }
 
     pub fn is_token_active(&self, token_sha256: &str) -> bool {
@@ -463,6 +472,9 @@ impl<B: AgentBackend + 'static> AgentCoordinator<B> {
         if !self.is_enabled() {
             return Err(AgentError::Disabled);
         }
+        if !self.is_token_active(&grant.token_sha256) {
+            return Err(AgentError::Unauthorized);
+        }
         if self.emergency_stop.is_stopped_for(instance_id) {
             return Err(AgentError::EmergencyStopped);
         }
@@ -539,9 +551,12 @@ impl<B: AgentBackend + 'static> AgentCoordinator<B> {
             .await
             .map_err(|_| AgentError::InvalidInput("coordinator shutting down".into()))?;
 
-        // Re-check BOTH enabled state AND stop/reset transitions after waiting on locks/permits (P1-02).
+        // Re-check enabled state, active token grant, AND stop/reset transitions after waiting on locks/permits (P1-02).
         if !self.is_enabled() {
             return Err(AgentError::Disabled);
+        }
+        if !self.is_token_active(&grant.token_sha256) {
+            return Err(AgentError::Unauthorized);
         }
         if self
             .emergency_stop
@@ -1365,7 +1380,7 @@ fn stage_approved_apk_immutable(
     // Open ONCE and perform handle-level final-path containment, size, magic, and immutable
     // staging reads strictly on the opened kernel file handle (closes path-swap TOCTOU, P0-03).
     let mut src = File::open(&canonical_apk)?;
-    let handle_path = final_path_of_open_file(&src)?;
+    let handle_path = final_path_of_open_file(&src, &canonical_apk)?;
     let norm_handle = strip_win_verbatim(&handle_path);
     let norm_root = strip_win_verbatim(&canonical_root);
     if !norm_handle.starts_with(&norm_root) {
@@ -1424,9 +1439,10 @@ fn stage_approved_apk_immutable(
 
 /// Resolve the kernel-verified canonical path of an ALREADY-OPEN file handle so a path swap
 /// between canonicalization and `File::open` cannot escape `approved_apk_root` (P0-03).
-fn final_path_of_open_file(file: &File) -> AgentResult<PathBuf> {
+fn final_path_of_open_file(file: &File, canonical_hint: &Path) -> AgentResult<PathBuf> {
     #[cfg(windows)]
     {
+        let _ = canonical_hint;
         use std::ffi::OsString;
         use std::os::windows::ffi::OsStringExt;
         use std::os::windows::io::AsRawHandle;
@@ -1479,9 +1495,32 @@ fn final_path_of_open_file(file: &File) -> AgentResult<PathBuf> {
         }
         Ok(PathBuf::from(OsString::from_wide(&buf)))
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     {
-        let _ = file;
+        use std::os::unix::io::AsRawFd;
+        let _ = canonical_hint;
+        let fd_link = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+        fs::read_link(&fd_link).map_err(|e| {
+            AgentError::PolicyRejected(format!(
+                "failed to verify final kernel path of opened APK fd: {e}"
+            ))
+        })
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let fd_meta = file.metadata()?;
+        let path_meta = fs::metadata(canonical_hint)?;
+        if fd_meta.dev() != path_meta.dev() || fd_meta.ino() != path_meta.ino() {
+            return Err(AgentError::PolicyRejected(
+                "opened APK handle inode/device mismatch (TOCTOU blocked)".into(),
+            ));
+        }
+        Ok(canonical_hint.to_path_buf())
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (file, canonical_hint);
         Err(AgentError::PolicyRejected(
             "handle final-path verification unsupported on this OS".into(),
         ))
@@ -1511,6 +1550,7 @@ mod tests {
             [AgentScope::Admin],
             vec![],
         );
+        coord.register_token("tok_admin_sleep_test_9999", admin.clone());
 
         let wf = WorkflowDefinition {
             name: "Sleepy".into(),
@@ -1564,6 +1604,8 @@ mod tests {
             [AgentScope::AutomationRun, AgentScope::Input],
             vec![inst_b],
         );
+        coord.register_token("tok_agent_a_99999999", grant_a.clone());
+        coord.register_token("tok_agent_b_88888888", grant_b.clone());
 
         let wf_b = WorkflowDefinition {
             name: "KeepRunningB".into(),
@@ -1625,7 +1667,10 @@ mod tests {
         );
         let raw = "tok_revoke_test_1234567890abcdef";
         let grant = AgentTokenGrant::from_raw_token("owner", raw, [AgentScope::Admin], vec![]);
+        let mut rx = coord.subscribe_events();
         coord.replace_token(raw, grant.clone());
+        let evt = rx.try_recv().unwrap();
+        assert_eq!(evt.kind, "agent.token_rotated");
         assert!(coord.authenticate(raw).is_ok());
         assert!(coord.is_token_active(&grant.token_sha256));
 
@@ -1633,5 +1678,6 @@ mod tests {
         assert!(!coord.is_token_active(&grant.token_sha256));
         coord.set_enabled(true);
         assert!(coord.authenticate(raw).is_err());
+        assert!(!coord.is_token_active(&grant.token_sha256));
     }
 }

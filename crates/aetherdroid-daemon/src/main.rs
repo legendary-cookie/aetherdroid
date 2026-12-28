@@ -190,6 +190,8 @@ impl Drop for LifecycleGuard {
     }
 }
 
+pub(crate) type GamepadSlotTable = BTreeMap<u8, (u8, i32, i32)>;
+
 pub(crate) struct DaemonState {
     pub(crate) config: RwLock<GlobalConfig>,
     token: ApiAuthToken,
@@ -205,6 +207,7 @@ pub(crate) struct DaemonState {
     macros: RwLock<Vec<MacroScript>>,
     pub(crate) visual_macros: RwLock<Vec<aetherdroid_gaming::VisualMacro>>,
     pub(crate) macro_stops: RwLock<BTreeMap<String, Arc<std::sync::atomic::AtomicBool>>>,
+    pub(crate) gamepad_slots: parking_lot::Mutex<BTreeMap<Uuid, GamepadSlotTable>>,
     pub(crate) agent_coordinator: RwLock<
         Option<Arc<aetherdroid_agent::AgentCoordinator<runtime_adapter::DaemonRuntimeAdapter>>>,
     >,
@@ -462,23 +465,63 @@ pub(crate) fn write_owner_only_token(path: &std::path::Path, token: &str) -> std
     }
     #[cfg(not(unix))]
     {
-        fs::write(&tmp, token)?;
-    }
-    fs::rename(&tmp, path)?;
-    #[cfg(windows)]
-    {
-        // Restrict NTFS ACL to current user + SYSTEM (best-effort fail-loud if icacls fails)
-        if let Ok(user) = std::env::var("USERNAME") {
-            let _ = std::process::Command::new("icacls")
+        use std::io::Write;
+        // Create empty temp file, apply restrictive owner-only NTFS ACL BEFORE writing secret bytes,
+        // fail closed if USERNAME or icacls fails, then write and atomically replace target (P1-01).
+        drop(
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?,
+        );
+        #[cfg(windows)]
+        {
+            let user = std::env::var("USERNAME").map_err(|_| {
+                let _ = fs::remove_file(&tmp);
+                std::io::Error::other(
+                    "USERNAME env var missing; refusing to write unprotected token",
+                )
+            })?;
+            let out = std::process::Command::new("icacls")
                 .args([
-                    path.to_string_lossy().as_ref(),
+                    tmp.to_string_lossy().as_ref(),
                     "/inheritance:r",
                     "/grant:r",
                     &format!("{user}:(R,W)"),
                 ])
                 .output();
+            match out {
+                Ok(o) if o.status.success() => {}
+                Ok(o) => {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(std::io::Error::other(format!(
+                        "icacls failed hardening token ACL (exit={:?}): {}",
+                        o.status.code(),
+                        String::from_utf8_lossy(&o.stderr).trim()
+                    )));
+                }
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(std::io::Error::other(format!(
+                        "failed to invoke icacls for token ACL: {e}"
+                    )));
+                }
+            }
+        }
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&tmp)?;
+            f.write_all(token.as_bytes())?;
+            f.sync_all()
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
         }
     }
+    fs::rename(&tmp, path)?;
     Ok(())
 }
 
@@ -2934,6 +2977,7 @@ async fn release_inputs_handler(
     State(state): State<Arc<DaemonState>>,
     AxumPath(id): AxumPath<Uuid>,
 ) -> Json<serde_json::Value> {
+    state.gamepad_slots.lock().remove(&id);
     if let Some(mut grpc) = state.get_or_connect_grpc(id).await {
         let ok = grpc.release_all_touches().await.is_ok();
         return Json(serde_json::json!({ "released": ok, "transport": "grpc" }));
@@ -3575,6 +3619,7 @@ async fn main() -> anyhow::Result<()> {
         macros: RwLock::new(Vec::new()),
         visual_macros: RwLock::new(Vec::new()),
         macro_stops: RwLock::new(BTreeMap::new()),
+        gamepad_slots: parking_lot::Mutex::new(BTreeMap::new()),
         agent_coordinator: RwLock::new(None),
         plugins: RwLock::new(Vec::new()),
         sys: parking_lot::Mutex::new(System::new()),
