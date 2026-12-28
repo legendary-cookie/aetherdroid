@@ -18,9 +18,10 @@ use aetherdroid_core::InstanceState;
 use client::{list_local_apks, DaemonClient, InstanceView, LocalApk};
 use components::{
     circle_action_button, context_menu_item, dialog_footer, dialog_header, empty_state,
-    fluent_checkbox, fluent_search_field, fluent_text_field, loading_spinner, metadata_tag,
-    primary_button, rail_nav_item, render_component_showcase, secondary_button, section_label,
-    settings_group, settings_group_row, subtle_button, tab_strip, toggle_switch, ShowcaseState,
+    fluent_checkbox, fluent_search_field, fluent_slider_f32, fluent_text_field, loading_spinner,
+    metadata_tag, primary_button, rail_nav_item, render_component_showcase, secondary_button,
+    section_label, segmented_control, settings_group, settings_group_row, subtle_button, tab_strip,
+    toggle_switch, ShowcaseState,
 };
 use egui::{
     Color32, ColorImage, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, Vec2,
@@ -226,6 +227,13 @@ struct AetherApp {
     // Macros editor state
     macro_name: String,
     macro_steps: Vec<(String, String, u64)>,
+    macro_speed: f32,
+    macro_loops: u32,
+    macro_gap_ms: u64,
+    // Multi-instance synchronizer state (Master -> Followers with per-instance resolution scaling)
+    sync_master: Option<String>,
+    sync_followers: BTreeSet<String>,
+    sync_paused: bool,
     // Auto-open flags for QA / shortcuts
     auto_open_emu: Option<String>,
     auto_open_done: bool,
@@ -505,6 +513,12 @@ impl AetherApp {
                 ("Tap".into(), "640, 360".into(), 500),
                 ("Wait".into(), "2000 ms".into(), 2000),
             ],
+            macro_speed: 1.0,
+            macro_loops: 1,
+            macro_gap_ms: 250,
+            sync_master: None,
+            sync_followers: BTreeSet::new(),
+            sync_paused: false,
             auto_open_emu,
             auto_open_done: false,
             showcase_mode,
@@ -732,7 +746,25 @@ impl eframe::App for AetherApp {
         let mut emu_switch_rail = None;
         let mut emu_switch_tool = None;
 
+        let active_sync_master = if self.sync_paused {
+            None
+        } else {
+            self.sync_master.clone()
+        };
+        let active_sync_followers: Vec<String> = self
+            .sync_followers
+            .iter()
+            .filter(|fid| active_sync_master.as_deref() != Some(fid.as_str()))
+            .cloned()
+            .collect();
         for (id, emu) in self.open_emulators.iter_mut() {
+            if active_sync_master.as_deref() == Some(id.as_str()) {
+                emu.sync_all = !active_sync_followers.is_empty();
+                emu.sync_followers = active_sync_followers.clone();
+            } else {
+                emu.sync_all = false;
+                emu.sync_followers.clear();
+            }
             for act in emu.show_viewport(ctx, &p) {
                 match act {
                     EmulatorAction::CloseWindow => to_close.push(id.clone()),
@@ -799,13 +831,68 @@ impl eframe::App for AetherApp {
             // are preserved and no stale Down/Move can execute after release (P1-05).
             if ep.ends_with("/release-inputs") {
                 let target_prefix = ep.trim_end_matches("release-inputs");
+                let target_id = target_prefix
+                    .trim_end_matches('/')
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("");
                 let (lock, cv) = &*self.input_queue;
                 let mut q = match lock.lock() {
                     Ok(g) => g,
                     Err(poisoned) => poisoned.into_inner(),
                 };
-                q.retain(|(queued_ep, _)| {
-                    queued_ep.ends_with("/release-inputs") || !queued_ep.starts_with(target_prefix)
+                // Strip target_id from multi-instance sync payloads in-place so we NEVER drop
+                // pending Up/key events belonging to other instances; if a sync batch still needs
+                // to run for followers, this release-inputs stays queued AFTER it on the FIFO.
+                for (queued_ep, queued_body) in q.iter_mut() {
+                    if target_id.is_empty() {
+                        break;
+                    }
+                    if queued_ep.ends_with("/sync/batch") {
+                        if let Some(b) = queued_body.as_mut() {
+                            if let Some(arr) =
+                                b.get_mut("follower_ids").and_then(|v| v.as_array_mut())
+                            {
+                                arr.retain(|x| x.as_str() != Some(target_id));
+                            }
+                        }
+                    } else if queued_ep.ends_with("/sync/key") {
+                        if let Some(b) = queued_body.as_mut() {
+                            if let Some(arr) = b.get_mut("ids").and_then(|v| v.as_array_mut()) {
+                                arr.retain(|x| x.as_str() != Some(target_id));
+                            }
+                        }
+                    }
+                }
+                q.retain(|(queued_ep, queued_body)| {
+                    if queued_ep.ends_with("/release-inputs") {
+                        return true;
+                    }
+                    if queued_ep.starts_with(target_prefix) {
+                        return false;
+                    }
+                    if !target_id.is_empty() && queued_ep.ends_with("/sync/batch") {
+                        let only_target = queued_body.as_ref().is_some_and(|b| {
+                            b.get("leader_id").and_then(|v| v.as_str()) == Some(target_id)
+                                && b.get("follower_ids")
+                                    .and_then(|v| v.as_array())
+                                    .is_none_or(|arr| arr.is_empty())
+                        });
+                        if only_target {
+                            return false;
+                        }
+                    }
+                    if !target_id.is_empty() && queued_ep.ends_with("/sync/key") {
+                        let empty_ids = queued_body.as_ref().is_some_and(|b| {
+                            b.get("ids")
+                                .and_then(|v| v.as_array())
+                                .is_some_and(|arr| arr.is_empty())
+                        });
+                        if empty_ids {
+                            return false;
+                        }
+                    }
+                    true
                 });
                 q.push_back((ep, body));
                 cv.notify_one();
@@ -817,13 +904,26 @@ impl eframe::App for AetherApp {
                 || ep.ends_with("/key")
                 || ep.ends_with("/mouse")
                 || ep.ends_with("/gamepad")
+                || ep.ends_with("/sync/batch")
+                || ep.ends_with("/sync/key")
             {
                 let (lock, cv) = &*self.input_queue;
                 let mut q = match lock.lock() {
                     Ok(g) => g,
                     Err(poisoned) => poisoned.into_inner(),
                 };
-                if q.len() < 64 {
+                let is_move_only = body.as_ref().is_some_and(|b| {
+                    b.get("action").and_then(|v| v.as_str()) == Some("move")
+                        || b.pointer("/command/points")
+                            .and_then(|v| v.as_array())
+                            .is_some_and(|pts| {
+                                !pts.is_empty()
+                                    && pts.iter().all(|p| {
+                                        p.get("phase").and_then(|v| v.as_str()) == Some("move")
+                                    })
+                            })
+                });
+                if q.len() < 64 || !is_move_only {
                     q.push_back((ep, body));
                     cv.notify_one();
                 }
@@ -2155,6 +2255,8 @@ impl AetherApp {
 
         egui::ScrollArea::vertical().show(ui, |ui| match self.tool_tab {
             ToolSubTab::MultiInstance => {
+                let running_list: Vec<&InstanceView> =
+                    instances.iter().filter(|i| is_online(i.metrics.state)).collect();
                 ui.horizontal(|ui| {
                     if accent_btn(ui, p, Some(Icon::Plus), "Add instance").clicked() {
                         self.create_modal.open = true;
@@ -2168,18 +2270,100 @@ impl AetherApp {
                 });
                 ui.add_space(12.0);
 
+                // Clean MuMuPlayer/LDPlayer-style Synchronizer control section
+                section_label(ui, p, "Multi-Instance Synchronizer");
+                settings_group(ui, p, |ui| {
+                    let follower_cnt = self
+                        .sync_followers
+                        .iter()
+                        .filter(|fid| self.sync_master.as_deref() != Some(fid.as_str()))
+                        .count();
+                    let status_sub = match (&self.sync_master, self.sync_paused) {
+                        (Some(_), true) => format!("Paused · {follower_cnt} follower(s) selected"),
+                        (Some(_), false) if follower_cnt > 0 => format!(
+                            "Active · Master broadcasting with automatic coordinate scaling to {follower_cnt} follower(s)"
+                        ),
+                        (Some(_), false) => "Select one or more Follower checkboxes below".into(),
+                        (None, _) => "Pick a running Master instance below to mirror inputs across followers".into(),
+                    };
+                    settings_group_row(ui, p, "Input synchronization", Some(&status_sub), true, |ui| {
+                        let has_sync = self.sync_master.is_some() && follower_cnt > 0;
+                        if has_sync {
+                            let pause_lbl = if self.sync_paused { "Resume" } else { "Pause" };
+                            if secondary_btn(ui, p, None, pause_lbl).clicked() {
+                                self.sync_paused = !self.sync_paused;
+                            }
+                            if secondary_btn(ui, p, Some(Icon::Stop), "Release all").clicked() {
+                                if let Some(mid) = self.sync_master.clone() {
+                                    let fids: Vec<String> = self
+                                        .sync_followers
+                                        .iter()
+                                        .filter(|f| *f != &mid)
+                                        .cloned()
+                                        .collect();
+                                    self.spawn_post(
+                                        "/api/v1/instances/sync/release-all".into(),
+                                        Some(json!({ "leader_id": mid, "follower_ids": fids })),
+                                        "Released synchronized inputs on master & followers".into(),
+                                    );
+                                }
+                            }
+                            metadata_tag(
+                                ui,
+                                p,
+                                if self.sync_paused { "Paused" } else { "Syncing" },
+                                if self.sync_paused { None } else { Some((p.online_soft, p.online)) },
+                            );
+                        } else {
+                            ui.label(RichText::new(format!("{} running", running_list.len())).size(12.0).color(p.muted));
+                        }
+                    });
+                });
+                ui.add_space(10.0);
+
                 settings_group(ui, p, |ui| {
                     for (idx, inst) in instances.iter().enumerate() {
                         let id = inst.config.id.to_string();
                         let running = is_online(inst.metrics.state);
+                        let is_master = self.sync_master.as_deref() == Some(id.as_str());
                         let (ver_tag, ed_tag) = edition_badges(&inst.config.image_id);
                         let sub = format!(
-                            "{ver_tag}{} · {} cores · {} GB",
+                            "{ver_tag}{} · {}×{} · {} cores · {} GB",
                             ed_tag.map(|e| format!(" {e}")).unwrap_or_default(),
+                            inst.config.display.width,
+                            inst.config.display.height,
                             inst.config.vcpus,
                             inst.config.ram_mb / 1024
                         );
                         settings_group_row(ui, p, &inst.config.name, Some(&sub), idx + 1 == instances.len(), |ui| {
+                            if running {
+                                if secondary_btn(
+                                    ui,
+                                    p,
+                                    None,
+                                    if is_master { "Master ✓" } else { "Set Master" },
+                                )
+                                .clicked()
+                                {
+                                    if is_master {
+                                        self.sync_master = None;
+                                    } else {
+                                        self.sync_master = Some(id.clone());
+                                        self.sync_followers.remove(&id);
+                                        self.sync_paused = false;
+                                    }
+                                }
+                                if !is_master {
+                                    let mut follow = self.sync_followers.contains(&id);
+                                    if fluent_checkbox(ui, p, &mut follow, Some("Follow")).clicked() {
+                                        if follow {
+                                            self.sync_followers.insert(id.clone());
+                                        } else {
+                                            self.sync_followers.remove(&id);
+                                        }
+                                    }
+                                }
+                            }
                             if icon_ghost_btn(ui, p, Icon::Settings, false, "Settings").clicked() {
                                 self.device_modal = Some(DeviceSettingsState::from_instance(inst));
                             }
@@ -2189,6 +2373,10 @@ impl AetherApp {
                                 }
                                 if icon_ghost_btn(ui, p, Icon::Stop, false, "Stop").clicked() {
                                     self.open_emulators.remove(&id);
+                                    if self.sync_master.as_deref() == Some(id.as_str()) {
+                                        self.sync_master = None;
+                                    }
+                                    self.sync_followers.remove(&id);
                                     self.spawn_post(format!("/api/v1/instances/{id}/stop"), None, format!("Stopped {}", inst.config.name));
                                 }
                             } else if icon_ghost_btn(ui, p, Icon::Play, false, "Start").clicked() {
@@ -2200,10 +2388,6 @@ impl AetherApp {
                                 if running { "Running" } else { "Stopped" },
                                 if running { Some((p.online_soft, p.online)) } else { None },
                             );
-                            let mut chk = self.selected_ids.contains(&id);
-                            if fluent_checkbox(ui, p, &mut chk, None).clicked() {
-                                if chk { self.selected_ids.insert(id.clone()); } else { self.selected_ids.remove(&id); }
-                            }
                         });
                     }
                 });
@@ -2249,45 +2433,100 @@ impl AetherApp {
 
                 section_label(ui, p, "Visual Macro Editor");
                 ui.horizontal(|ui| {
-                    fluent_text_field(ui, p, &mut self.macro_name, "Macro name", 210.0);
+                    fluent_text_field(ui, p, &mut self.macro_name, "Macro name", 190.0);
                     if secondary_btn(ui, p, None, "+ Tap").clicked() {
-                        self.macro_steps.push(("Tap".into(), "640, 360".into(), 500));
+                        self.macro_steps.push(("Tap".into(), "640, 360".into(), 0));
+                    }
+                    if secondary_btn(ui, p, None, "+ Swipe").clicked() {
+                        self.macro_steps.push(("Swipe".into(), "640,560 -> 640,220".into(), 220));
+                    }
+                    if secondary_btn(ui, p, None, "+ Key").clicked() {
+                        self.macro_steps.push(("Key".into(), "3 (Home)".into(), 0));
                     }
                     if secondary_btn(ui, p, None, "+ Wait").clicked() {
-                        self.macro_steps.push(("Wait".into(), "2000 ms".into(), 2000));
+                        self.macro_steps.push(("Wait".into(), "1500 ms".into(), 1500));
                     }
                     if accent_btn(ui, p, None, "Save macro").clicked() {
                         let actions: Vec<Value> = self.macro_steps.iter().map(|(act, det, ms)| {
-                            if act == "Tap" {
-                                let mut parts = det.split(',').filter_map(|s| s.trim().parse::<f32>().ok());
-                                let x = (parts.next().unwrap_or(640.0) / 1280.0).clamp(0.0, 1.0);
-                                let y = (parts.next().unwrap_or(360.0) / 720.0).clamp(0.0, 1.0);
-                                json!({ "op": "tap", "x_norm": x, "y_norm": y })
-                            } else {
-                                json!({ "op": "sleep", "ms": *ms })
+                            match act.as_str() {
+                                "Tap" => {
+                                    let mut parts = det.split(',').filter_map(|s| s.trim().parse::<f32>().ok());
+                                    let x = (parts.next().unwrap_or(640.0) / 1280.0).clamp(0.0, 1.0);
+                                    let y = (parts.next().unwrap_or(360.0) / 720.0).clamp(0.0, 1.0);
+                                    json!({ "op": "tap", "x_norm": x, "y_norm": y })
+                                }
+                                "Swipe" => {
+                                    json!({ "op": "swipe", "x1_norm": 0.5, "y1_norm": 0.78, "x2_norm": 0.5, "y2_norm": 0.30, "duration_ms": (*ms).max(120) as u32 })
+                                }
+                                "Key" => {
+                                    let kc = det.split_whitespace().next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(3);
+                                    json!({ "op": "key", "keycode": kc })
+                                }
+                                _ => json!({ "op": "wait_ms", "ms": *ms }),
                             }
                         }).collect();
                         self.spawn_post(
                             "/api/v1/visual-macros".into(),
                             Some(json!({
                                 "name": self.macro_name,
-                                "speed": 1.0,
-                                "loops": 1,
-                                "gap_ms": 0,
+                                "speed": self.macro_speed,
+                                "loops": self.macro_loops,
+                                "gap_ms": self.macro_gap_ms,
                                 "actions": actions
                             })),
                             format!("Saved visual macro '{}'", self.macro_name),
                         );
                     }
                 });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Speed").size(12.0).color(p.muted));
+                    fluent_slider_f32(ui, p, "macro_speed_slider", &mut self.macro_speed, 0.5..=2.0, 110.0);
+                    ui.label(
+                        RichText::new(format!("{:.1}×", self.macro_speed))
+                            .monospace()
+                            .size(12.0)
+                            .color(p.text_sec),
+                    );
+                    ui.add_space(10.0);
+                    ui.label(RichText::new("Loops").size(12.0).color(p.muted));
+                    segmented_control(
+                        ui,
+                        p,
+                        &mut self.macro_loops,
+                        &[(1, "1×"), (3, "3×"), (5, "5×"), (10, "10×")],
+                    );
+                    ui.add_space(10.0);
+                    ui.label(RichText::new(format!("Gap {}ms", self.macro_gap_ms)).size(12.0).color(p.muted));
+                    if secondary_btn(ui, p, None, "Export JSON").clicked() {
+                        let exported = json!({
+                            "name": self.macro_name,
+                            "speed": self.macro_speed,
+                            "loops": self.macro_loops,
+                            "gap_ms": self.macro_gap_ms,
+                            "steps": self.macro_steps,
+                        });
+                        if let Ok(s) = serde_json::to_string_pretty(&exported) {
+                            ui.ctx().copy_text(s);
+                            self.shared.lock().toast = Some(("Copied macro JSON to clipboard".into(), Instant::now()));
+                        }
+                    }
+                });
                 ui.add_space(8.0);
+                let mut remove_step: Option<usize> = None;
                 settings_group(ui, p, |ui| {
                     for (i, (act, det, ms)) in self.macro_steps.iter().enumerate() {
                         settings_group_row(ui, p, &format!("Step {} — {act}", i + 1), Some(det), i + 1 == self.macro_steps.len(), |ui| {
                             ui.label(RichText::new(format!("{ms} ms")).monospace().size(12.0).color(p.muted));
+                            if icon_ghost_btn(ui, p, Icon::Close, false, "Remove step").clicked() {
+                                remove_step = Some(i);
+                            }
                         });
                     }
                 });
+                if let Some(rm) = remove_step {
+                    self.macro_steps.remove(rm);
+                }
 
                 section_label(ui, p, &format!("Saved Visual Macros ({})", visual_macros.len()));
                 if visual_macros.is_empty() {

@@ -18,6 +18,8 @@ param(
     [string]$WorkRoot = "$env:TEMP\aetherdroid-v090-live-e2e",
     [int]$Port = 47492,
     [int]$ConsolePortMin = 5610,
+    [ValidateSet("safe_software_qa", "single_hw")]
+    [string]$GraphicsPolicy = "safe_software_qa",
     [string]$RuntimeRoot = $env:AETHERDROID_RUNTIME_ROOT,
     [string]$OsImagesDir = $env:AETHERDROID_OS_IMAGES_DIR,
     [string]$AdbBin = "C:\Android\Sdk\platform-tools\adb.exe",
@@ -25,6 +27,20 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+
+# Fail-closed machine-wide Aether Lab Coordinator safety pre-check (OS-authoritative ProgramData path)
+$progData = [Environment]::GetFolderPath('CommonApplicationData')
+if (-not $progData) { throw "Could not resolve OS CommonApplicationData (ProgramData) path" }
+$coordDir = Join-Path $progData "AetherDroid\lab-coordinator"
+New-Item -ItemType Directory -Force -Path $coordDir | Out-Null
+$stopFlag = Join-Path $coordDir "emergency_stop.flag"
+if (Test-Path $stopFlag) {
+    throw "Aether Lab Coordinator EMERGENCY STOP active ($stopFlag): $((Get-Content $stopFlag -Raw).Trim())"
+}
+if ($GraphicsPolicy -eq "single_hw" -and $env:AETHERDROID_ALLOW_HW_VULKAN -ne "1") {
+    throw "single_hw requires exact AETHERDROID_ALLOW_HW_VULKAN=1; default automated QA must use safe_software_qa"
+}
+$qaStartTime = Get-Date
 
 $DaemonBin = Join-Path $BinDir "aetherdroidd.exe"
 $CliBin = Join-Path $BinDir "aetherdroid-cli.exe"
@@ -49,6 +65,8 @@ $env:AETHERDROID_OS_IMAGES_DIR = $OsImagesDir
 $env:ANDROID_AVD_HOME = $AvdDir
 $env:AETHERDROID_CONSOLE_PORT_MIN = "$ConsolePortMin"
 $env:AETHERDROID_CONSOLE_PORT_MAX = "$($ConsolePortMin + 20)"
+$env:AETHERDROID_QA_MODE = "1"
+$env:AETHERDROID_GRAPHICS_POLICY = $GraphicsPolicy
 
 function Invoke-Api {
     param([string]$Method, [string]$Path, [object]$Body = $null, [string]$Token)
@@ -112,7 +130,8 @@ try {
     try { Invoke-Api POST "/api/v1/link/quality" @{ instance_id = "00000000-0000-0000-0000-000000000000"; rtt_ms = 50; packet_loss = 0.0 } $apiToken | Out-Null } catch { $unknownBlocked = $true }
     if (-not $unknownBlocked) { throw "Unknown instance AIMD guard failed!" }
 
-    Write-Host "=== 3. Boot Real AetherOS 16 Instance ==="
+    Write-Host "=== 3. Boot Real AetherOS 16 Instance (policy=$GraphicsPolicy) ==="
+    $gfxReq = if ($GraphicsPolicy -eq "safe_software_qa") { "swift_shader" } else { "auto" }
     $inst = Invoke-Api POST "/api/v1/instances" @{
         name = "AetherOS-LiveE2E"
         backend = "aether_runtime"
@@ -123,7 +142,7 @@ try {
         height = 720
         dpi = 240
         fps_limit = 60
-        graphics = "auto"
+        graphics = $gfxReq
         mode = "balanced"
     } $apiToken
     $instanceId = $inst.id
@@ -131,6 +150,29 @@ try {
 
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $startRes = Invoke-Api POST "/api/v1/instances/$instanceId/start" $null $apiToken
+    if ($GraphicsPolicy -eq "safe_software_qa") {
+        Start-Sleep -Seconds 4
+        $vmPid = $startRes.pid
+        if (-not $vmPid) {
+            $childVm = Get-CimInstance Win32_Process -Filter "ParentProcessId = $($daemonProc.Id) AND Name = 'aether-vm-x86_64.exe'" | Select-Object -First 1
+            if ($childVm) { $vmPid = $childVm.ProcessId }
+        }
+        if (-not $vmPid) {
+            throw "SAFETY VERIFICATION FAILED: could not resolve spawned aether-vm-x86_64.exe PID for module audit"
+        }
+        $vmProc = Get-Process -Id $vmPid -ErrorAction Stop
+        $mods = @($vmProc.Modules | Select-Object -ExpandProperty ModuleName)
+        if ($mods.Count -eq 0) {
+            throw "SAFETY VERIFICATION FAILED: loaded module list for pid=$vmPid was empty/unreadable"
+        }
+        if ($mods -contains "amdvlk64.dll") {
+            throw "SAFETY VIOLATION: SafeSoftwareQa VM pid=$vmPid loaded host amdvlk64.dll!"
+        }
+        if (-not (($mods -contains "libvulkan_lvp.dll") -or ($mods -contains "vk_swiftshader.dll"))) {
+            throw "SAFETY VERIFICATION FAILED: neither libvulkan_lvp.dll nor vk_swiftshader.dll loaded in pid=$vmPid"
+        }
+        Write-Host "Software Vulkan isolation VERIFIED: pid=$vmPid has NO amdvlk64.dll and uses bundled software ICD"
+    }
     $booted = $false
     for ($i = 0; $i -lt 90; $i++) {
         Start-Sleep -Seconds 2
@@ -235,7 +277,17 @@ print(f'PYTHON_SDK_OK: screen={scr["width"]}x{scr["height"]} transport={scr["tra
     if (-not $okNew.ok) { throw "Rotated agent token failed!" }
     Write-Host "Agent disable revocation + token rotation OK!"
 
-    Write-Host "=== ALL V0.9.0 LIVE E2E CHECKS PASSED ==="
+    # Mandatory post-run Windows GPU/Display driver TDR check BEFORE declaring pass (fail-closed)
+    $tdrEvents = Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = $qaStartTime } -ErrorAction Stop |
+        Where-Object { $_.ProviderName -match 'Display|amdwddmg|amdkmdag|DxgKrnl' -and $_.Id -in @(4101, 141, 117) }
+    $firstTdr = $tdrEvents | Select-Object -First 1
+    if ($firstTdr) {
+        New-Item -ItemType Directory -Force -Path $coordDir | Out-Null
+        Set-Content -Path $stopFlag -Value "emergency_stop_utc=$((Get-Date).ToUniversalTime().ToString('o'))`nreason=Display/TDR driver error detected during QA: $($firstTdr.ProviderName) id=$($firstTdr.Id)" -Encoding UTF8
+        throw "GPU DRIVER ERROR DETECTED ($($firstTdr.ProviderName) id=$($firstTdr.Id)): tripped emergency stop at $stopFlag"
+    }
+
+    Write-Host "=== ALL V0.9.0 LIVE E2E CHECKS PASSED (0 GPU TDR EVENTS) ==="
 }
 finally {
     if ($null -ne $instanceId -and $null -ne $daemonProc -and -not $daemonProc.HasExited) {
