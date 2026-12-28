@@ -288,34 +288,54 @@ pub fn install_from_payload_checked(
 }
 
 fn ensure_confined_non_symlink(root_canon: &Path, candidate: &Path, label: &str) -> Result<()> {
-    if candidate.exists() {
-        let meta = fs::symlink_metadata(candidate)
-            .with_context(|| format!("stat {label} {}", candidate.display()))?;
-        if meta.file_type().is_symlink() {
-            bail!("Symlink rejected for {label}: {}", candidate.display());
-        }
-        let canon = fs::canonicalize(candidate)
-            .with_context(|| format!("canonicalize {label} {}", candidate.display()))?;
-        if !canon.starts_with(root_canon) {
-            bail!(
-                "Path escapes containment root for {label}: {}",
-                candidate.display()
-            );
-        }
-    } else if let Some(parent) = candidate.parent() {
-        if parent.exists() {
-            let pmeta =
-                fs::symlink_metadata(parent).with_context(|| format!("stat parent of {label}"))?;
-            if pmeta.file_type().is_symlink() {
-                bail!("Symlink parent rejected for {label}: {}", parent.display());
+    match fs::symlink_metadata(candidate) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!("Symlink rejected for {label}: {}", candidate.display());
             }
-            let pcanon = fs::canonicalize(parent)?;
-            if !pcanon.starts_with(root_canon) {
+            let canon = fs::canonicalize(candidate)
+                .with_context(|| format!("canonicalize {label} {}", candidate.display()))?;
+            if !canon.starts_with(root_canon) {
                 bail!(
-                    "Parent escapes containment root for {label}: {}",
-                    parent.display()
+                    "Path escapes containment root for {label}: {}",
+                    candidate.display()
                 );
             }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Walk up to the nearest existing ancestor using symlink_metadata so dangling symlinks
+            // anywhere in the parent chain are rejected before creating/writing files.
+            let mut cur = candidate.parent();
+            while let Some(anc) = cur {
+                match fs::symlink_metadata(anc) {
+                    Ok(ameta) => {
+                        if ameta.file_type().is_symlink() {
+                            bail!("Symlink parent rejected for {label}: {}", anc.display());
+                        }
+                        let acanon = fs::canonicalize(anc).with_context(|| {
+                            format!("canonicalize ancestor of {label} {}", anc.display())
+                        })?;
+                        if !acanon.starts_with(root_canon) {
+                            bail!(
+                                "Parent escapes containment root for {label}: {}",
+                                anc.display()
+                            );
+                        }
+                        break;
+                    }
+                    Err(ae) if ae.kind() == std::io::ErrorKind::NotFound => {
+                        cur = anc.parent();
+                    }
+                    Err(ae) => {
+                        return Err(ae).with_context(|| {
+                            format!("stat ancestor of {label} {}", anc.display())
+                        });
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            return Err(e).with_context(|| format!("stat {label} {}", candidate.display()));
         }
     }
     Ok(())
@@ -323,45 +343,84 @@ fn ensure_confined_non_symlink(root_canon: &Path, candidate: &Path, label: &str)
 
 pub fn snapshot_for_rollback(install_dir: &Path) -> Result<bool> {
     let manifest_path = install_dir.join("install_manifest.json");
-    if !manifest_path.is_file() {
+    if fs::symlink_metadata(&manifest_path).is_err() {
         return Ok(false);
     }
     let canon_root = fs::canonicalize(install_dir)
         .with_context(|| format!("canonicalize {}", install_dir.display()))?;
     ensure_confined_non_symlink(&canon_root, &manifest_path, "install_manifest.json")?;
+    if !manifest_path.is_file() {
+        return Ok(false);
+    }
     let raw = fs::read_to_string(&manifest_path)?;
     let manifest: InstallManifest = serde_json::from_str(&raw)?;
 
-    // Stage into `.rollback.tmp` first so an existing `.rollback` is NEVER deleted before the
-    // replacement snapshot is fully written and verified.
+    // Stage into `.rollback.tmp` first, verify every manifest entry & SHA-256 checksum, then swap
+    // via `.rollback.prev` so an existing `.rollback` is NEVER destroyed before the replacement
+    // snapshot is completely staged, verified, and renamed into place.
     let rb_dir = install_dir.join(".rollback");
     let rb_tmp = install_dir.join(".rollback.tmp");
-    let _ = fs::remove_dir_all(&rb_tmp);
+    let rb_prev = install_dir.join(".rollback.prev");
+    ensure_confined_non_symlink(&canon_root, &rb_dir, ".rollback")?;
+    ensure_confined_non_symlink(&canon_root, &rb_tmp, ".rollback.tmp")?;
+    ensure_confined_non_symlink(&canon_root, &rb_prev, ".rollback.prev")?;
+    if fs::symlink_metadata(&rb_tmp).is_ok() {
+        fs::remove_dir_all(&rb_tmp)?;
+    }
     fs::create_dir_all(&rb_tmp)?;
     let canon_tmp = fs::canonicalize(&rb_tmp)?;
 
-    for rel in manifest.files.keys() {
+    for (rel, expected_sha) in &manifest.files {
         if !is_safe_relative_path(rel) {
             let _ = fs::remove_dir_all(&rb_tmp);
             bail!("Unsafe manifest path blocked during snapshot: {rel}");
         }
         let src = install_dir.join(rel);
-        if src.is_file() {
-            ensure_confined_non_symlink(&canon_root, &src, rel)?;
-            let dst = rb_tmp.join(rel);
-            if let Some(parent) = dst.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            ensure_confined_non_symlink(&canon_tmp, &dst, rel)?;
-            fs::copy(&src, &dst)?;
+        ensure_confined_non_symlink(&canon_root, &src, rel)?;
+        if !src.is_file() {
+            // Current installation is incomplete/damaged (e.g. during repair): preserve any
+            // existing verified `.rollback/` untouched instead of replacing it with a broken copy.
+            let _ = fs::remove_dir_all(&rb_tmp);
+            return Ok(false);
+        }
+        let dst = rb_tmp.join(rel);
+        if let Some(parent) = dst.parent() {
+            ensure_confined_non_symlink(&canon_tmp, parent, rel)?;
+            fs::create_dir_all(parent)?;
+        }
+        ensure_confined_non_symlink(&canon_tmp, &dst, rel)?;
+        fs::copy(&src, &dst)?;
+        let staged_sha = sha256_file(&dst)?;
+        if staged_sha != *expected_sha {
+            // Current installation fails integrity (repair path): never overwrite a good
+            // `.rollback/` with corrupted binaries; leave previous snapshot intact.
+            let _ = fs::remove_dir_all(&rb_tmp);
+            return Ok(false);
         }
     }
-    fs::write(rb_tmp.join("install_manifest.json"), &raw)?;
+    let tmp_manifest = rb_tmp.join("install_manifest.json");
+    ensure_confined_non_symlink(&canon_tmp, &tmp_manifest, "staged install_manifest.json")?;
+    fs::write(&tmp_manifest, &raw)?;
 
-    if rb_dir.exists() {
-        fs::remove_dir_all(&rb_dir)?;
+    if fs::symlink_metadata(&rb_prev).is_ok() {
+        fs::remove_dir_all(&rb_prev)?;
     }
-    fs::rename(&rb_tmp, &rb_dir)?;
+    let moved_prev = if fs::symlink_metadata(&rb_dir).is_ok() {
+        fs::rename(&rb_dir, &rb_prev)?;
+        true
+    } else {
+        false
+    };
+    if let Err(e) = fs::rename(&rb_tmp, &rb_dir) {
+        if moved_prev {
+            let _ = fs::rename(&rb_prev, &rb_dir);
+        }
+        let _ = fs::remove_dir_all(&rb_tmp);
+        return Err(e).context("atomic swap of .rollback.tmp into .rollback failed");
+    }
+    if moved_prev {
+        let _ = fs::remove_dir_all(&rb_prev);
+    }
     Ok(true)
 }
 
@@ -373,25 +432,27 @@ pub fn rollback_installation(install_dir: &Path) -> Result<usize> {
     let canon_rb = fs::canonicalize(&rb_dir)
         .with_context(|| format!("No rollback snapshot found in {}", rb_dir.display()))?;
     let rb_manifest = rb_dir.join("install_manifest.json");
+    ensure_confined_non_symlink(&canon_rb, &rb_manifest, "rollback manifest")?;
     if !rb_manifest.is_file() {
         bail!("No rollback snapshot found in {}", rb_dir.display());
     }
-    ensure_confined_non_symlink(&canon_rb, &rb_manifest, "rollback manifest")?;
     let raw = fs::read_to_string(&rb_manifest)?;
     let manifest: InstallManifest = serde_json::from_str(&raw)?;
 
-    // Phase 1: Validate containment, reject symlinks/junctions, and verify ALL SHA-256 checksums
-    // BEFORE modifying a single destination file (prevents mixed-version partial restores).
+    // Phase 1: Validate containment (including destination manifest), reject live & dangling
+    // symlinks/junctions, and verify ALL SHA-256 checksums BEFORE modifying a single target file.
+    let dst_manifest = install_dir.join("install_manifest.json");
+    ensure_confined_non_symlink(&canon_root, &dst_manifest, "install_manifest.json")?;
     let mut verified_pairs: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(manifest.files.len());
     for (rel, expected) in &manifest.files {
         if !is_safe_relative_path(rel) {
             bail!("Unsafe rollback manifest path rejected: {rel}");
         }
         let src = rb_dir.join(rel);
+        ensure_confined_non_symlink(&canon_rb, &src, rel)?;
         if !src.is_file() {
             bail!("Rollback file missing: {}", src.display());
         }
-        ensure_confined_non_symlink(&canon_rb, &src, rel)?;
         let actual = sha256_file(&src)?;
         if actual != *expected {
             bail!("Rollback checksum mismatch for {rel}");
@@ -405,13 +466,15 @@ pub fn rollback_installation(install_dir: &Path) -> Result<usize> {
     let mut restored = 0usize;
     for (src, dst) in verified_pairs {
         if let Some(parent) = dst.parent() {
+            ensure_confined_non_symlink(&canon_root, parent, "rollback parent")?;
             fs::create_dir_all(parent)?;
         }
         ensure_confined_non_symlink(&canon_root, &dst, "rollback target")?;
         fs::copy(&src, &dst)?;
         restored += 1;
     }
-    fs::write(install_dir.join("install_manifest.json"), raw)?;
+    ensure_confined_non_symlink(&canon_root, &dst_manifest, "install_manifest.json")?;
+    fs::write(&dst_manifest, raw)?;
     Ok(restored)
 }
 
@@ -859,7 +922,13 @@ mod tests {
             b"gui-v2"
         );
 
-        // Rollback restores verified v1 binaries & manifest
+        // If v2 is corrupted on disk, a snapshot attempt must return Ok(false) and preserve the
+        // last verified v1 `.rollback/` untouched.
+        fs::write(dest_dir.path().join("AetherDroid.exe"), b"corrupt-v2").unwrap();
+        assert!(!snapshot_for_rollback(dest_dir.path()).unwrap());
+        assert!(!dest_dir.path().join(".rollback.tmp").exists());
+
+        // Rollback still restores verified v1 binaries & manifest
         let restored = rollback_installation(dest_dir.path()).unwrap();
         assert_eq!(restored, 2);
         assert_eq!(

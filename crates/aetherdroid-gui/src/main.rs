@@ -831,13 +831,47 @@ impl eframe::App for AetherApp {
             // are preserved and no stale Down/Move can execute after release (P1-05).
             if ep.ends_with("/release-inputs") {
                 let target_prefix = ep.trim_end_matches("release-inputs");
+                let target_id = target_prefix
+                    .trim_end_matches('/')
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("");
                 let (lock, cv) = &*self.input_queue;
                 let mut q = match lock.lock() {
                     Ok(g) => g,
                     Err(poisoned) => poisoned.into_inner(),
                 };
-                q.retain(|(queued_ep, _)| {
-                    queued_ep.ends_with("/release-inputs") || !queued_ep.starts_with(target_prefix)
+                q.retain(|(queued_ep, queued_body)| {
+                    if queued_ep.ends_with("/release-inputs") {
+                        return true;
+                    }
+                    if queued_ep.starts_with(target_prefix) {
+                        return false;
+                    }
+                    if !target_id.is_empty() && queued_ep.ends_with("/sync/batch") {
+                        let involves_target = queued_body.as_ref().is_some_and(|b| {
+                            b.get("leader_id").and_then(|v| v.as_str()) == Some(target_id)
+                                || b.get("follower_ids")
+                                    .and_then(|v| v.as_array())
+                                    .is_some_and(|arr| {
+                                        arr.iter().any(|x| x.as_str() == Some(target_id))
+                                    })
+                        });
+                        if involves_target {
+                            return false;
+                        }
+                    }
+                    if !target_id.is_empty() && queued_ep.ends_with("/sync/key") {
+                        let involves_target = queued_body.as_ref().is_some_and(|b| {
+                            b.get("ids").and_then(|v| v.as_array()).is_some_and(|arr| {
+                                arr.iter().any(|x| x.as_str() == Some(target_id))
+                            })
+                        });
+                        if involves_target {
+                            return false;
+                        }
+                    }
+                    true
                 });
                 q.push_back((ep, body));
                 cv.notify_one();
@@ -849,13 +883,26 @@ impl eframe::App for AetherApp {
                 || ep.ends_with("/key")
                 || ep.ends_with("/mouse")
                 || ep.ends_with("/gamepad")
+                || ep.ends_with("/sync/batch")
+                || ep.ends_with("/sync/key")
             {
                 let (lock, cv) = &*self.input_queue;
                 let mut q = match lock.lock() {
                     Ok(g) => g,
                     Err(poisoned) => poisoned.into_inner(),
                 };
-                if q.len() < 64 {
+                let is_move_only = body.as_ref().is_some_and(|b| {
+                    b.get("action").and_then(|v| v.as_str()) == Some("move")
+                        || b.pointer("/command/points")
+                            .and_then(|v| v.as_array())
+                            .is_some_and(|pts| {
+                                !pts.is_empty()
+                                    && pts.iter().all(|p| {
+                                        p.get("phase").and_then(|v| v.as_str()) == Some("move")
+                                    })
+                            })
+                });
+                if q.len() < 64 || !is_move_only {
                     q.push_back((ep, body));
                     cv.notify_one();
                 }
