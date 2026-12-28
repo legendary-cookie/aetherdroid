@@ -545,21 +545,13 @@ impl EmulatorWindowState {
                             if resp.drag_started() {
                                 if let Some((x, y)) = resp.interact_pointer_pos().and_then(to_guest) {
                                     self.drag_start = Some((x, y, Instant::now()));
-                                    actions.push(EmulatorAction::ApiPost(
-                                        format!("/api/v1/instances/{}/touch", self.instance_id),
-                                        Some(json!({ "pointer_id": 0, "x": x, "y": y, "action": "down" })),
-                                        "TouchDown".into(),
-                                    ));
+                                    actions.push(self.single_touch_action(x, y, "down", "TouchDown"));
                                 }
                             } else if resp.dragged() {
                                 if let Some((x, y)) = resp.interact_pointer_pos().and_then(to_guest) {
                                     if self.drag_start.as_ref().is_some_and(|(_, _, t)| t.elapsed().as_millis() >= 16) {
                                         self.drag_start = Some((x, y, Instant::now()));
-                                        actions.push(EmulatorAction::ApiPost(
-                                            format!("/api/v1/instances/{}/touch", self.instance_id),
-                                            Some(json!({ "pointer_id": 0, "x": x, "y": y, "action": "move" })),
-                                            "TouchMove".into(),
-                                        ));
+                                        actions.push(self.single_touch_action(x, y, "move", "TouchMove"));
                                     }
                                 }
                             } else if resp.drag_stopped() {
@@ -578,11 +570,7 @@ impl EmulatorWindowState {
                                             dur,
                                         );
                                     }
-                                    actions.push(EmulatorAction::ApiPost(
-                                        format!("/api/v1/instances/{}/touch", self.instance_id),
-                                        Some(json!({ "pointer_id": 0, "x": x, "y": y, "action": "up" })),
-                                        "TouchUp".into(),
-                                    ));
+                                    actions.push(self.single_touch_action(x, y, "up", "TouchUp"));
                                 }
                             } else if resp.clicked() {
                                 if let Some((x, y)) = resp.interact_pointer_pos().and_then(to_guest) {
@@ -674,8 +662,24 @@ impl EmulatorWindowState {
                                         }
                                     }
                                 });
+                                // Pulse active Turbo/RepeatTap bindings every frame so Repeat controls fire rapid taps
+                                if let Some(turbo_cmd) = self.keymap_engine.pulse_turbo(w_cur, h_cur) {
+                                    km_cmds.push(turbo_cmd);
+                                }
                                 for cmd in km_cmds {
-                                    if let Some((ep, payload)) =
+                                    if self.sync_all && !self.sync_followers.is_empty() {
+                                        if let Ok(cmd_val) = serde_json::to_value(&cmd) {
+                                            actions.push(EmulatorAction::ApiPost(
+                                                "/api/v1/instances/sync/batch".into(),
+                                                Some(json!({
+                                                    "leader_id": self.instance_id,
+                                                    "follower_ids": self.sync_followers,
+                                                    "command": cmd_val,
+                                                })),
+                                                String::new(),
+                                            ));
+                                        }
+                                    } else if let Some((ep, payload)) =
                                         input_command_to_api(&self.instance_id, cmd)
                                     {
                                         actions.push(EmulatorAction::ApiPost(
@@ -702,27 +706,41 @@ impl EmulatorWindowState {
                                 if gp.pressed_buttons.contains("Pad Y") {
                                     mask |= 0x8000;
                                 }
-                                let lx = (gp.left_stick.0 * 32767.0).round().clamp(-32767.0, 32767.0) as i16;
-                                let ly = (-gp.left_stick.1 * 32767.0).round().clamp(-32767.0, 32767.0) as i16;
-                                let rx = (gp.right_stick.0 * 32767.0).round().clamp(-32767.0, 32767.0) as i16;
-                                let ry = (-gp.right_stick.1 * 32767.0).round().clamp(-32767.0, 32767.0) as i16;
+                                // Apply user deadzone BEFORE sending so sticks inside deadzone send exact (0, 0)
+                                // and always cross both user deadzone and daemon 0.15 activation threshold cleanly.
+                                let dz = self.gamepad_deadzone.clamp(0.05, 0.35);
+                                let l_mag = gp.left_stick.0.hypot(gp.left_stick.1);
+                                let (lx, ly) = if l_mag <= dz {
+                                    (0i16, 0i16)
+                                } else {
+                                    (
+                                        (gp.left_stick.0 * 32767.0).round().clamp(-32767.0, 32767.0) as i16,
+                                        (-gp.left_stick.1 * 32767.0).round().clamp(-32767.0, 32767.0) as i16,
+                                    )
+                                };
+                                let r_mag = gp.right_stick.0.hypot(gp.right_stick.1);
+                                let (rx, ry) = if r_mag <= dz {
+                                    (0i16, 0i16)
+                                } else {
+                                    (
+                                        (gp.right_stick.0 * 32767.0).round().clamp(-32767.0, 32767.0) as i16,
+                                        (-gp.right_stick.1 * 32767.0).round().clamp(-32767.0, 32767.0) as i16,
+                                    )
+                                };
                                 let lt = (gp.left_trigger * 255.0).round().clamp(0.0, 255.0) as u8;
                                 let rt = (gp.right_trigger * 255.0).round().clamp(0.0, 255.0) as u8;
-                                // Always emit when crossing trigger activation threshold (40) or stick deadzone (0.15)
-                                // so subtle release transitions (e.g. 45 -> 35) never leave controls stuck (P1-07).
-                                let dz = self.gamepad_deadzone.clamp(0.05, 0.35);
                                 let prev_l_active = ((self.last_xinput_axes.0 as f32) / 32767.0)
                                     .hypot((self.last_xinput_axes.1 as f32) / 32767.0)
-                                    > dz;
+                                    > 0.15;
                                 let cur_l_active = ((lx as f32) / 32767.0)
                                     .hypot((ly as f32) / 32767.0)
-                                    > dz;
+                                    > 0.15;
                                 let prev_r_active = ((self.last_xinput_axes.2 as f32) / 32767.0)
                                     .hypot((self.last_xinput_axes.3 as f32) / 32767.0)
-                                    > dz;
+                                    > 0.15;
                                 let cur_r_active = ((rx as f32) / 32767.0)
                                     .hypot((ry as f32) / 32767.0)
-                                    > dz;
+                                    > 0.15;
                                 let lt_crossed = (lt >= 40) != (self.last_xinput_triggers.0 >= 40)
                                     || (lt == 0 && self.last_xinput_triggers.0 != 0);
                                 let rt_crossed = (rt >= 40) != (self.last_xinput_triggers.1 >= 40)
@@ -1139,13 +1157,53 @@ impl EmulatorWindowState {
         actions
     }
 
-    fn key_action(&self, keycode: u32, label: &str) -> EmulatorAction {
-        let ep = if self.sync_all {
-            "/api/v1/instances/sync/key".into()
+    fn single_touch_action(&self, x: i32, y: i32, phase: &str, label: &str) -> EmulatorAction {
+        if self.sync_all && !self.sync_followers.is_empty() {
+            let pressure = if phase == "up" { 0 } else { 1024 };
+            EmulatorAction::ApiPost(
+                "/api/v1/instances/sync/batch".into(),
+                Some(json!({
+                    "leader_id": self.instance_id,
+                    "follower_ids": self.sync_followers,
+                    "command": {
+                        "kind": "touch_batch",
+                        "points": [{
+                            "pointer_id": 0,
+                            "x": x,
+                            "y": y,
+                            "pressure": pressure,
+                            "phase": phase,
+                        }]
+                    }
+                })),
+                label.into(),
+            )
         } else {
-            format!("/api/v1/instances/{}/key", self.instance_id)
-        };
-        EmulatorAction::ApiPost(ep, Some(json!({ "keycode": keycode })), label.into())
+            EmulatorAction::ApiPost(
+                format!("/api/v1/instances/{}/touch", self.instance_id),
+                Some(json!({ "pointer_id": 0, "x": x, "y": y, "action": phase })),
+                label.into(),
+            )
+        }
+    }
+
+    fn key_action(&self, keycode: u32, label: &str) -> EmulatorAction {
+        if self.sync_all && !self.sync_followers.is_empty() {
+            let mut ids = Vec::with_capacity(1 + self.sync_followers.len());
+            ids.push(self.instance_id.clone());
+            ids.extend(self.sync_followers.iter().cloned());
+            EmulatorAction::ApiPost(
+                "/api/v1/instances/sync/key".into(),
+                Some(json!({ "ids": ids, "keycode": keycode })),
+                label.into(),
+            )
+        } else {
+            EmulatorAction::ApiPost(
+                format!("/api/v1/instances/{}/key", self.instance_id),
+                Some(json!({ "keycode": keycode })),
+                label.into(),
+            )
+        }
     }
 }
 

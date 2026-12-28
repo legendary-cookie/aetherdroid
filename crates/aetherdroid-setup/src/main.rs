@@ -190,9 +190,9 @@ pub fn install_from_payload_checked(
     };
 
     fs::create_dir_all(dest_dir).with_context(|| format!("create {}", dest_dir.display()))?;
-    // Snapshot any existing verified installation into `.rollback/` before mutating files so
-    // interrupted or unwanted upgrades can roll back cleanly (Section 11).
-    let _ = snapshot_for_rollback(dest_dir);
+    // Snapshot any existing verified installation into `.rollback/` atomically before mutating
+    // files; propagate errors fail-closed instead of silently dropping rollback safety.
+    snapshot_for_rollback(dest_dir)?;
     let mut files = BTreeMap::new();
 
     if payload.is_file()
@@ -287,42 +287,102 @@ pub fn install_from_payload_checked(
     Ok(manifest)
 }
 
+fn ensure_confined_non_symlink(root_canon: &Path, candidate: &Path, label: &str) -> Result<()> {
+    if candidate.exists() {
+        let meta = fs::symlink_metadata(candidate)
+            .with_context(|| format!("stat {label} {}", candidate.display()))?;
+        if meta.file_type().is_symlink() {
+            bail!("Symlink rejected for {label}: {}", candidate.display());
+        }
+        let canon = fs::canonicalize(candidate)
+            .with_context(|| format!("canonicalize {label} {}", candidate.display()))?;
+        if !canon.starts_with(root_canon) {
+            bail!(
+                "Path escapes containment root for {label}: {}",
+                candidate.display()
+            );
+        }
+    } else if let Some(parent) = candidate.parent() {
+        if parent.exists() {
+            let pmeta =
+                fs::symlink_metadata(parent).with_context(|| format!("stat parent of {label}"))?;
+            if pmeta.file_type().is_symlink() {
+                bail!("Symlink parent rejected for {label}: {}", parent.display());
+            }
+            let pcanon = fs::canonicalize(parent)?;
+            if !pcanon.starts_with(root_canon) {
+                bail!(
+                    "Parent escapes containment root for {label}: {}",
+                    parent.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn snapshot_for_rollback(install_dir: &Path) -> Result<bool> {
     let manifest_path = install_dir.join("install_manifest.json");
     if !manifest_path.is_file() {
         return Ok(false);
     }
+    let canon_root = fs::canonicalize(install_dir)
+        .with_context(|| format!("canonicalize {}", install_dir.display()))?;
+    ensure_confined_non_symlink(&canon_root, &manifest_path, "install_manifest.json")?;
     let raw = fs::read_to_string(&manifest_path)?;
     let manifest: InstallManifest = serde_json::from_str(&raw)?;
+
+    // Stage into `.rollback.tmp` first so an existing `.rollback` is NEVER deleted before the
+    // replacement snapshot is fully written and verified.
     let rb_dir = install_dir.join(".rollback");
-    let _ = fs::remove_dir_all(&rb_dir);
-    fs::create_dir_all(&rb_dir)?;
+    let rb_tmp = install_dir.join(".rollback.tmp");
+    let _ = fs::remove_dir_all(&rb_tmp);
+    fs::create_dir_all(&rb_tmp)?;
+    let canon_tmp = fs::canonicalize(&rb_tmp)?;
+
     for rel in manifest.files.keys() {
         if !is_safe_relative_path(rel) {
-            continue;
+            let _ = fs::remove_dir_all(&rb_tmp);
+            bail!("Unsafe manifest path blocked during snapshot: {rel}");
         }
         let src = install_dir.join(rel);
         if src.is_file() {
-            let dst = rb_dir.join(rel);
+            ensure_confined_non_symlink(&canon_root, &src, rel)?;
+            let dst = rb_tmp.join(rel);
             if let Some(parent) = dst.parent() {
                 fs::create_dir_all(parent)?;
             }
+            ensure_confined_non_symlink(&canon_tmp, &dst, rel)?;
             fs::copy(&src, &dst)?;
         }
     }
-    fs::write(rb_dir.join("install_manifest.json"), raw)?;
+    fs::write(rb_tmp.join("install_manifest.json"), &raw)?;
+
+    if rb_dir.exists() {
+        fs::remove_dir_all(&rb_dir)?;
+    }
+    fs::rename(&rb_tmp, &rb_dir)?;
     Ok(true)
 }
 
 pub fn rollback_installation(install_dir: &Path) -> Result<usize> {
+    let canon_root = fs::canonicalize(install_dir)
+        .with_context(|| format!("canonicalize {}", install_dir.display()))?;
     let rb_dir = install_dir.join(".rollback");
+    ensure_confined_non_symlink(&canon_root, &rb_dir, ".rollback")?;
+    let canon_rb = fs::canonicalize(&rb_dir)
+        .with_context(|| format!("No rollback snapshot found in {}", rb_dir.display()))?;
     let rb_manifest = rb_dir.join("install_manifest.json");
     if !rb_manifest.is_file() {
         bail!("No rollback snapshot found in {}", rb_dir.display());
     }
+    ensure_confined_non_symlink(&canon_rb, &rb_manifest, "rollback manifest")?;
     let raw = fs::read_to_string(&rb_manifest)?;
     let manifest: InstallManifest = serde_json::from_str(&raw)?;
-    let mut restored = 0usize;
+
+    // Phase 1: Validate containment, reject symlinks/junctions, and verify ALL SHA-256 checksums
+    // BEFORE modifying a single destination file (prevents mixed-version partial restores).
+    let mut verified_pairs: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(manifest.files.len());
     for (rel, expected) in &manifest.files {
         if !is_safe_relative_path(rel) {
             bail!("Unsafe rollback manifest path rejected: {rel}");
@@ -331,14 +391,23 @@ pub fn rollback_installation(install_dir: &Path) -> Result<usize> {
         if !src.is_file() {
             bail!("Rollback file missing: {}", src.display());
         }
+        ensure_confined_non_symlink(&canon_rb, &src, rel)?;
         let actual = sha256_file(&src)?;
         if actual != *expected {
             bail!("Rollback checksum mismatch for {rel}");
         }
         let dst = install_dir.join(rel);
+        ensure_confined_non_symlink(&canon_root, &dst, rel)?;
+        verified_pairs.push((src, dst));
+    }
+
+    // Phase 2: All files verified -> copy into installation directory and restore manifest.
+    let mut restored = 0usize;
+    for (src, dst) in verified_pairs {
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent)?;
         }
+        ensure_confined_non_symlink(&canon_root, &dst, "rollback target")?;
         fs::copy(&src, &dst)?;
         restored += 1;
     }
