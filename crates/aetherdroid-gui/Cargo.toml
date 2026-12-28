@@ -10,6 +10,8 @@ path = "src/main.rs"
 
 [dependencies]
 aetherdroid-core = { path = "../aetherdroid-core" }
+aetherdroid-contracts = { path = "../aetherdroid-contracts" }
+aetherdroid-gaming = { path = "../aetherdroid-gaming" }
 eframe = { version = "0.31", default-features = true }
 egui = "0.31"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }

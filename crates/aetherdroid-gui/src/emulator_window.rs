@@ -12,6 +12,11 @@ use crate::theme::Palette;
 use crate::widgets::{
     accent_btn, handle_frameless_resize, icon_ghost_btn, secondary_btn, win_control_btn,
 };
+use aetherdroid_contracts::{InputCommand, TouchPhase};
+use aetherdroid_gaming::{
+    Control, ControlKind, GenreTemplate, KeymapEngine, KeymapLayout, MacroRecorder,
+    XInputGamepadPoller,
+};
 use egui::{
     Color32, ColorImage, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, Vec2,
 };
@@ -27,14 +32,6 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-
-#[derive(Debug, Clone)]
-pub struct KeyPin {
-    pub label: String,
-    pub is_dpad: bool,
-    pub x: f32,
-    pub y: f32,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolbarSide {
@@ -108,11 +105,20 @@ pub struct EmulatorWindowState {
     pub always_on_top: bool,
     pub show_more_tools: bool,
     pub keymap_mode: bool,
+    pub keymap_active: bool,
+    pub aim_locked: bool,
     pub fullscreen: bool,
     pub sync_all: bool,
     pub muted: bool,
     pub overlay_opacity: f32,
-    pub pins: Vec<KeyPin>,
+    pub keymap_layout: KeymapLayout,
+    pub keymap_engine: KeymapEngine,
+    pub xinput: XInputGamepadPoller,
+    pub last_xinput_buttons: u16,
+    pub last_xinput_axes: (i16, i16, i16, i16),
+    pub last_xinput_triggers: (u8, u8),
+    pub xinput_seq: u32,
+    pub macro_recorder: MacroRecorder,
     pub drag_start: Option<(i32, i32, Instant)>,
     pub tex: Option<TextureHandle>,
     pub stream_buf: Arc<Mutex<LiveStreamBuffer>>,
@@ -127,7 +133,6 @@ impl Drop for EmulatorWindowState {
 }
 
 pub enum EmulatorAction {
-    None,
     CloseWindow,
     OpenSettings(String),
     OpenApksTab,
@@ -160,6 +165,11 @@ impl EmulatorWindowState {
             run_stream_worker(client, id_bg, w, h, buf_bg, stop_bg);
         });
 
+        let mut keymap_layout = KeymapLayout::from_template(GenreTemplate::Shooter);
+        keymap_layout.name = format!("{} Profile", inst.config.name);
+        let mut keymap_engine = KeymapEngine::new();
+        keymap_engine.load_controls(keymap_layout.controls.clone());
+
         Self {
             instance_id: id,
             title: inst.config.name.clone(),
@@ -170,30 +180,20 @@ impl EmulatorWindowState {
             always_on_top: false,
             show_more_tools: false,
             keymap_mode: false,
+            keymap_active: true,
+            aim_locked: false,
             fullscreen: false,
             sync_all: false,
             muted: false,
-            overlay_opacity: 0.75,
-            pins: vec![
-                KeyPin {
-                    label: "WASD".into(),
-                    is_dpad: true,
-                    x: 0.16,
-                    y: 0.72,
-                },
-                KeyPin {
-                    label: "Space".into(),
-                    is_dpad: false,
-                    x: 0.85,
-                    y: 0.78,
-                },
-                KeyPin {
-                    label: "E".into(),
-                    is_dpad: false,
-                    x: 0.80,
-                    y: 0.58,
-                },
-            ],
+            overlay_opacity: 0.65,
+            keymap_layout,
+            keymap_engine,
+            xinput: XInputGamepadPoller::new(),
+            last_xinput_buttons: 0,
+            last_xinput_axes: (0, 0, 0, 0),
+            last_xinput_triggers: (0, 0),
+            xinput_seq: 0,
+            macro_recorder: MacroRecorder::default(),
             drag_start: None,
             tex: None,
             stream_buf,
@@ -203,7 +203,9 @@ impl EmulatorWindowState {
     }
 
     /// Render this instance as a TRUE separate native Win32 OS window!
-    pub fn show_viewport(&mut self, ctx: &egui::Context, p: &Palette) -> EmulatorAction {
+    /// Returns a Vec of ordered actions so focus-loss, Emergency Stop, and simultaneous keymap
+    /// commands can NEVER overwrite or silently discard one another (P1-05/P1-06).
+    pub fn show_viewport(&mut self, ctx: &egui::Context, p: &Palette) -> Vec<EmulatorAction> {
         let vp_id = egui::ViewportId::from_hash_of(("aether_emu_win", &self.instance_id));
         let win_w = if self.width >= self.height {
             1020.0
@@ -221,24 +223,49 @@ impl EmulatorWindowState {
             .with_inner_size([win_w, win_h])
             .with_min_inner_size([420.0, 320.0]);
 
-        let mut action = EmulatorAction::None;
+        let mut actions: Vec<EmulatorAction> = Vec::new();
         ctx.show_viewport_immediate(vp_id, builder, |vctx, _class| {
             handle_frameless_resize(vctx);
+            let mut closing = false;
             if vctx.input(|i| i.viewport().close_requested()) {
-                action = EmulatorAction::CloseWindow;
+                self.drag_start = None;
+                self.aim_locked = false;
+                let _ = self.keymap_engine.release_all(self.width, self.height);
+                actions.push(EmulatorAction::ApiPost(
+                    format!("/api/v1/instances/{}/release-inputs", self.instance_id),
+                    None,
+                    String::new(),
+                ));
+                actions.push(EmulatorAction::CloseWindow);
                 return;
             }
             // Automatically release active touches/keys if window loses OS focus (prevents stuck inputs!)
             let is_focused = vctx.input(|i| i.viewport().focused.unwrap_or(true));
             if self.was_focused && !is_focused {
                 self.drag_start = None;
-                action = EmulatorAction::ApiPost(
+                self.aim_locked = false;
+                let _ = self.keymap_engine.release_all(self.width, self.height);
+                actions.push(EmulatorAction::ApiPost(
                     format!("/api/v1/instances/{}/release-inputs", self.instance_id),
                     None,
                     String::new(),
-                );
+                ));
             }
             self.was_focused = is_focused;
+            // Emergency Stop shortcut (Ctrl+Shift+Escape): release all held keymap slots & inputs!
+            let emergency_triggered = vctx.input(|i| {
+                i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::Escape)
+            });
+            if emergency_triggered {
+                self.drag_start = None;
+                self.aim_locked = false;
+                let _ = self.keymap_engine.release_all(self.width, self.height);
+                actions.push(EmulatorAction::ApiPost(
+                    format!("/api/v1/instances/{}/release-inputs", self.instance_id),
+                    None,
+                    "Emergency Stop: all inputs released".into(),
+                ));
+            }
             if vctx.input(|i| i.key_pressed(egui::Key::F11)) {
                 self.fullscreen = !self.fullscreen;
                 vctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
@@ -312,7 +339,16 @@ impl EmulatorWindowState {
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if win_control_btn(ui, p, Icon::Close, true, "Close window").clicked() {
-                                action = EmulatorAction::CloseWindow;
+                                closing = true;
+                                self.drag_start = None;
+                                self.aim_locked = false;
+                                let _ = self.keymap_engine.release_all(self.width, self.height);
+                                actions.push(EmulatorAction::ApiPost(
+                                    format!("/api/v1/instances/{}/release-inputs", self.instance_id),
+                                    None,
+                                    String::new(),
+                                ));
+                                actions.push(EmulatorAction::CloseWindow);
                             }
                             if win_control_btn(ui, p, Icon::Maximize, false, "Maximize / Restore")
                                 .clicked()
@@ -407,28 +443,28 @@ impl EmulatorWindowState {
                             }
                             if icon_ghost_btn(ui, p, Icon::Rotate, false, "Rotate Display").clicked() {
                                 std::mem::swap(&mut self.width, &mut self.height);
-                                action = EmulatorAction::ApiPost(
+                                actions.push(EmulatorAction::ApiPost(
                                     format!("/api/v1/instances/{}/config", self.instance_id),
                                     Some(json!({ "width": self.width, "height": self.height })),
                                     "Display rotated (restart to apply)".into(),
-                                );
+                                ));
                             }
                             if icon_ghost_btn(ui, p, Icon::Camera, false, "Save screenshot (F9)").clicked() {
-                                action = EmulatorAction::SaveScreenshot(self.instance_id.clone(), self.title.clone());
+                                actions.push(EmulatorAction::SaveScreenshot(self.instance_id.clone(), self.title.clone()));
                             }
                             if icon_ghost_btn(ui, p, Icon::Apk, false, "Install APK").clicked() {
-                                action = EmulatorAction::OpenApksTab;
+                                actions.push(EmulatorAction::OpenApksTab);
                             }
                             if icon_ghost_btn(ui, p, Icon::Volume, self.muted, "Mute / Unmute").clicked() {
                                 self.muted = !self.muted;
-                                action = EmulatorAction::ApiPost(
+                                actions.push(EmulatorAction::ApiPost(
                                     format!("/api/v1/instances/{}/config", self.instance_id),
                                     Some(json!({ "audio_enabled": !self.muted })),
                                     if self.muted { "Audio muted".into() } else { "Audio enabled".into() },
-                                );
+                                ));
                             }
                             if icon_ghost_btn(ui, p, Icon::Folder, false, "Open shared folder").clicked() {
-                                action = EmulatorAction::OpenSharedFolder(self.instance_id.clone());
+                                actions.push(EmulatorAction::OpenSharedFolder(self.instance_id.clone()));
                             }
                             ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
                                 if icon_ghost_btn(ui, p, Icon::More, self.show_more_tools, "More tools").clicked() {
@@ -436,13 +472,13 @@ impl EmulatorWindowState {
                                 }
                                 ui.add_space(4.0);
                                 if icon_ghost_btn(ui, p, Icon::Recents, false, "Android Recents").clicked() {
-                                    action = self.key_action(187, "Recents");
+                                    actions.push(self.key_action(187, "Recents"));
                                 }
                                 if icon_ghost_btn(ui, p, Icon::Home, false, "Android Home (Ctrl+H)").clicked() {
-                                    action = self.key_action(3, "Home");
+                                    actions.push(self.key_action(3, "Home"));
                                 }
                                 if icon_ghost_btn(ui, p, Icon::Back, false, "Android Back").clicked() {
-                                    action = self.key_action(4, "Back");
+                                    actions.push(self.key_action(4, "Back"));
                                 }
                             });
                         });
@@ -467,8 +503,8 @@ impl EmulatorWindowState {
                             Color32::WHITE,
                         );
 
-                        // Real-time low-latency touch Down/Move/Up + Keyboard/WASD injection over gRPC (<5ms!)
-                        if !self.keymap_mode && !self.show_more_tools {
+                        // Real-time low-latency touch Down/Move/Up + Keyboard/WASD/XInput ONLY while focused, open, & not halted (P1-05)
+                        if is_focused && !closing && !emergency_triggered && !self.keymap_mode && !self.show_more_tools {
                             let gw = self.width.max(1) as f32;
                             let gh = self.height.max(1) as f32;
                             let to_guest = |pos: Pos2| -> Option<(i32, i32)> {
@@ -486,124 +522,302 @@ impl EmulatorWindowState {
                             if resp.drag_started() {
                                 if let Some((x, y)) = resp.interact_pointer_pos().and_then(to_guest) {
                                     self.drag_start = Some((x, y, Instant::now()));
-                                    action = EmulatorAction::ApiPost(
+                                    actions.push(EmulatorAction::ApiPost(
                                         format!("/api/v1/instances/{}/touch", self.instance_id),
                                         Some(json!({ "pointer_id": 0, "x": x, "y": y, "action": "down" })),
                                         "TouchDown".into(),
-                                    );
+                                    ));
                                 }
                             } else if resp.dragged() {
                                 if let Some((x, y)) = resp.interact_pointer_pos().and_then(to_guest) {
                                     if self.drag_start.as_ref().is_some_and(|(_, _, t)| t.elapsed().as_millis() >= 16) {
                                         self.drag_start = Some((x, y, Instant::now()));
-                                        action = EmulatorAction::ApiPost(
+                                        actions.push(EmulatorAction::ApiPost(
                                             format!("/api/v1/instances/{}/touch", self.instance_id),
                                             Some(json!({ "pointer_id": 0, "x": x, "y": y, "action": "move" })),
                                             "TouchMove".into(),
-                                        );
+                                        ));
                                     }
                                 }
                             } else if resp.drag_stopped() {
-                                if let Some((lx, ly, _)) = self.drag_start.take() {
+                                if let Some((lx, ly, t0)) = self.drag_start.take() {
                                     let (x, y) = resp
                                         .interact_pointer_pos()
                                         .and_then(to_guest)
                                         .unwrap_or((lx, ly));
-                                    action = EmulatorAction::ApiPost(
+                                    if self.macro_recorder.is_recording() {
+                                        let dur = t0.elapsed().as_millis().clamp(60, 2000) as u32;
+                                        self.macro_recorder.record_swipe(
+                                            lx as f32 / gw,
+                                            ly as f32 / gh,
+                                            x as f32 / gw,
+                                            y as f32 / gh,
+                                            dur,
+                                        );
+                                    }
+                                    actions.push(EmulatorAction::ApiPost(
                                         format!("/api/v1/instances/{}/touch", self.instance_id),
                                         Some(json!({ "pointer_id": 0, "x": x, "y": y, "action": "up" })),
                                         "TouchUp".into(),
-                                    );
+                                    ));
                                 }
                             } else if resp.clicked() {
                                 if let Some((x, y)) = resp.interact_pointer_pos().and_then(to_guest) {
+                                    if self.macro_recorder.is_recording() {
+                                        self.macro_recorder.record_tap(x as f32 / gw, y as f32 / gh);
+                                    }
                                     let ep = if self.sync_all {
                                         "/api/v1/instances/sync/touch".into()
                                     } else {
                                         format!("/api/v1/instances/{}/touch", self.instance_id)
                                     };
-                                    action = EmulatorAction::ApiPost(
+                                    actions.push(EmulatorAction::ApiPost(
                                         ep,
                                         Some(json!({ "pointer_id": 0, "x": x, "y": y, "action": "tap" })),
                                         "Tap".into(),
-                                    );
+                                    ));
                                 }
                             }
 
-                            // Direct physical keyboard -> gRPC key / keymap pin injection!
-                            let pressed_keys: Vec<egui::Key> = vctx.input(|i| {
+                            // Live 10-kind KeymapEngine translation: dispatch EVERY command in order (P1-06)!
+                            let mut km_cmds: Vec<InputCommand> = Vec::new();
+                            if self.keymap_active {
+                                let key_table: &[(egui::Key, &str)] = &[
+                                    (egui::Key::W, "W"),
+                                    (egui::Key::A, "A"),
+                                    (egui::Key::S, "S"),
+                                    (egui::Key::D, "D"),
+                                    (egui::Key::Space, "Space"),
+                                    (egui::Key::E, "E"),
+                                    (egui::Key::F, "F"),
+                                    (egui::Key::Q, "Q"),
+                                    (egui::Key::R, "R"),
+                                    (egui::Key::C, "C"),
+                                    (egui::Key::Tab, "Tab"),
+                                    (egui::Key::Num1, "1"),
+                                    (egui::Key::Num2, "2"),
+                                    (egui::Key::Num3, "3"),
+                                    (egui::Key::Num4, "4"),
+                                ];
+                                let (w_cur, h_cur) = (self.width, self.height);
+                                vctx.input(|i| {
+                                    if i.key_pressed(egui::Key::F1) {
+                                        self.aim_locked = !self.aim_locked;
+                                        if !self.aim_locked {
+                                            if let Some(cmd) =
+                                                self.keymap_engine.stop_mouse_look(w_cur, h_cur)
+                                            {
+                                                km_cmds.push(cmd);
+                                            }
+                                        }
+                                    }
+                                    for &(ek, label) in key_table {
+                                        if i.key_pressed(ek) {
+                                            km_cmds.extend(
+                                                self.keymap_engine.on_key(label, true, w_cur, h_cur),
+                                            );
+                                        }
+                                        if i.key_released(ek) {
+                                            km_cmds.extend(
+                                                self.keymap_engine.on_key(label, false, w_cur, h_cur),
+                                            );
+                                        }
+                                    }
+                                    if self.aim_locked {
+                                        let delta = i.pointer.delta();
+                                        if delta.x.abs() > 0.1 || delta.y.abs() > 0.1 {
+                                            if let Some(cmd) = self.keymap_engine.on_mouse_look(
+                                                delta.x, delta.y, w_cur, h_cur,
+                                            ) {
+                                                km_cmds.push(cmd);
+                                            }
+                                        }
+                                    }
+                                });
+                                for cmd in km_cmds {
+                                    if let Some((ep, payload)) =
+                                        input_command_to_api(&self.instance_id, cmd)
+                                    {
+                                        actions.push(EmulatorAction::ApiPost(
+                                            ep,
+                                            Some(payload),
+                                            String::new(),
+                                        ));
+                                    }
+                                }
+                            }
+
+                            // Native XInput controller polling with overflow-safe i32 diffs & full stick/trigger tracking (P1-07)
+                            if let Some(gp) = self.xinput.poll() {
+                                let mut mask: u16 = 0;
+                                if gp.pressed_buttons.contains("Pad A") {
+                                    mask |= 0x1000;
+                                }
+                                if gp.pressed_buttons.contains("Pad B") {
+                                    mask |= 0x2000;
+                                }
+                                if gp.pressed_buttons.contains("Pad X") {
+                                    mask |= 0x4000;
+                                }
+                                if gp.pressed_buttons.contains("Pad Y") {
+                                    mask |= 0x8000;
+                                }
+                                let lx = (gp.left_stick.0 * 32767.0).round().clamp(-32767.0, 32767.0) as i16;
+                                let ly = (-gp.left_stick.1 * 32767.0).round().clamp(-32767.0, 32767.0) as i16;
+                                let rx = (gp.right_stick.0 * 32767.0).round().clamp(-32767.0, 32767.0) as i16;
+                                let ry = (-gp.right_stick.1 * 32767.0).round().clamp(-32767.0, 32767.0) as i16;
+                                let lt = (gp.left_trigger * 255.0).round().clamp(0.0, 255.0) as u8;
+                                let rt = (gp.right_trigger * 255.0).round().clamp(0.0, 255.0) as u8;
+                                // Always emit when crossing trigger activation threshold (40) or stick deadzone (0.15)
+                                // so subtle release transitions (e.g. 45 -> 35) never leave controls stuck (P1-07).
+                                let prev_l_active = ((self.last_xinput_axes.0 as f32) / 32767.0)
+                                    .hypot((self.last_xinput_axes.1 as f32) / 32767.0)
+                                    > 0.15;
+                                let cur_l_active = ((lx as f32) / 32767.0)
+                                    .hypot((ly as f32) / 32767.0)
+                                    > 0.15;
+                                let prev_r_active = ((self.last_xinput_axes.2 as f32) / 32767.0)
+                                    .hypot((self.last_xinput_axes.3 as f32) / 32767.0)
+                                    > 0.15;
+                                let cur_r_active = ((rx as f32) / 32767.0)
+                                    .hypot((ry as f32) / 32767.0)
+                                    > 0.15;
+                                let lt_crossed = (lt >= 40) != (self.last_xinput_triggers.0 >= 40)
+                                    || (lt == 0 && self.last_xinput_triggers.0 != 0);
+                                let rt_crossed = (rt >= 40) != (self.last_xinput_triggers.1 >= 40)
+                                    || (rt == 0 && self.last_xinput_triggers.1 != 0);
+                                let axes_moved =
+                                    prev_l_active != cur_l_active
+                                        || prev_r_active != cur_r_active
+                                        || lt_crossed
+                                        || rt_crossed
+                                        || ((lx as i32) - (self.last_xinput_axes.0 as i32)).abs() > 1500
+                                        || ((ly as i32) - (self.last_xinput_axes.1 as i32)).abs() > 1500
+                                        || ((rx as i32) - (self.last_xinput_axes.2 as i32)).abs() > 1500
+                                        || ((ry as i32) - (self.last_xinput_axes.3 as i32)).abs() > 1500
+                                        || lt.abs_diff(self.last_xinput_triggers.0) > 15
+                                        || rt.abs_diff(self.last_xinput_triggers.1) > 15;
+                                if mask != self.last_xinput_buttons || axes_moved {
+                                    self.last_xinput_buttons = mask;
+                                    self.last_xinput_axes = (lx, ly, rx, ry);
+                                    self.last_xinput_triggers = (lt, rt);
+                                    self.xinput_seq = self.xinput_seq.wrapping_add(1);
+                                    actions.push(EmulatorAction::ApiPost(
+                                        format!("/api/v1/instances/{}/gamepad", self.instance_id),
+                                        Some(json!({
+                                            "sequence": self.xinput_seq,
+                                            "controller_id": 0,
+                                            "buttons": mask,
+                                            "lx": lx,
+                                            "ly": ly,
+                                            "rx": rx,
+                                            "ry": ry,
+                                            "lt": lt,
+                                            "rt": rt,
+                                            "client_ts_ms": 0,
+                                        })),
+                                        String::new(),
+                                    ));
+                                }
+                            }
+
+                            // Direct physical navigation keys (Enter, Backspace, Arrows)
+                            let nav_key = vctx.input(|i| {
                                 [
-                                    egui::Key::W,
-                                    egui::Key::A,
-                                    egui::Key::S,
-                                    egui::Key::D,
-                                    egui::Key::Space,
-                                    egui::Key::E,
-                                    egui::Key::Enter,
-                                    egui::Key::Backspace,
-                                    egui::Key::ArrowUp,
-                                    egui::Key::ArrowDown,
-                                    egui::Key::ArrowLeft,
-                                    egui::Key::ArrowRight,
+                                    (egui::Key::Enter, "Enter"),
+                                    (egui::Key::Backspace, "Backspace"),
+                                    (egui::Key::ArrowUp, "ArrowUp"),
+                                    (egui::Key::ArrowDown, "ArrowDown"),
+                                    (egui::Key::ArrowLeft, "ArrowLeft"),
+                                    (egui::Key::ArrowRight, "ArrowRight"),
                                 ]
                                 .into_iter()
-                                .filter(|k| i.key_pressed(*k))
-                                .collect()
+                                .find(|(k, _)| i.key_pressed(*k))
+                                .map(|(_, w)| w)
                             });
-                            if let Some(k) = pressed_keys.first() {
-                                let w3c = match k {
-                                    egui::Key::W => "w",
-                                    egui::Key::A => "a",
-                                    egui::Key::S => "s",
-                                    egui::Key::D => "d",
-                                    egui::Key::E => "e",
-                                    egui::Key::Space => " ",
-                                    egui::Key::Enter => "Enter",
-                                    egui::Key::Backspace => "Backspace",
-                                    egui::Key::ArrowUp => "ArrowUp",
-                                    egui::Key::ArrowDown => "ArrowDown",
-                                    egui::Key::ArrowLeft => "ArrowLeft",
-                                    egui::Key::ArrowRight => "ArrowRight",
-                                    _ => "",
-                                };
-                                if !w3c.is_empty() {
-                                    action = EmulatorAction::ApiPost(
-                                        format!("/api/v1/instances/{}/key", self.instance_id),
-                                        Some(json!({ "key": w3c, "event_type": "keypress" })),
-                                        format!("Key {w3c}"),
-                                    );
-                                }
+                            if let Some(w3c) = nav_key {
+                                actions.push(EmulatorAction::ApiPost(
+                                    format!("/api/v1/instances/{}/key", self.instance_id),
+                                    Some(json!({ "key": w3c, "event_type": "keypress" })),
+                                    format!("Key {w3c}"),
+                                ));
                             }
                         }
 
-                        // NoxPlayer-Style Drag-and-Drop Keymapping Overlay
-                        if self.keymap_mode {
-                            for (idx, pin) in self.pins.iter_mut().enumerate() {
+                        // Translucent Active Keymap Hints (when overlay opacity > 0) OR Full 10-Kind Drag-and-Drop Editor
+                        if self.keymap_mode || (self.keymap_active && self.overlay_opacity > 0.05) {
+                            let alpha = if self.keymap_mode {
+                                120
+                            } else {
+                                (self.overlay_opacity * 95.0) as u8
+                            };
+                            let mut remove_idx = None;
+                            let mut changed = false;
+                            let controls = &mut self.keymap_layout.controls;
+                            for (idx, ctrl) in controls.iter_mut().enumerate() {
                                 let center = Pos2::new(
-                                    draw_rect.left() + pin.x * draw_rect.width(),
-                                    draw_rect.top() + pin.y * draw_rect.height(),
+                                    draw_rect.left() + ctrl.x * draw_rect.width(),
+                                    draw_rect.top() + ctrl.y * draw_rect.height(),
                                 );
-                                let radius = if pin.is_dpad { 38.0 } else { 19.0 };
+                                let radius = match ctrl.kind {
+                                    ControlKind::Joystick | ControlKind::Tilt => 38.0,
+                                    ControlKind::Skill | ControlKind::Aim => 24.0,
+                                    _ => 18.0,
+                                };
+                                let label = match ctrl.kind {
+                                    ControlKind::Joystick => ctrl.keys.join(""),
+                                    ControlKind::Aim => format!("Aim({})", ctrl.key),
+                                    ControlKind::Skill => format!("S:{}", ctrl.key),
+                                    ControlKind::Swipe => format!("Sw:{}", ctrl.key),
+                                    _ => ctrl.key.clone(),
+                                };
                                 painter.circle(
                                     center,
                                     radius,
-                                    Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 65),
-                                    Stroke::new(2.0, p.accent),
+                                    Color32::from_rgba_unmultiplied(
+                                        p.accent.r(),
+                                        p.accent.g(),
+                                        p.accent.b(),
+                                        alpha,
+                                    ),
+                                    Stroke::new(if self.keymap_mode { 2.0 } else { 1.2 }, p.accent),
                                 );
                                 painter.text(
                                     center,
                                     egui::Align2::CENTER_CENTER,
-                                    &pin.label,
-                                    egui::FontId::proportional(12.0),
+                                    &label,
+                                    egui::FontId::proportional(11.5),
                                     Color32::WHITE,
                                 );
-                                let pr = Rect::from_center_size(center, Vec2::splat(radius * 2.0));
-                                if ui.interact(pr, egui::Id::new(("ekp", idx)), Sense::drag()).dragged() {
-                                    if let Some(ptr) = ui.ctx().pointer_interact_pos() {
-                                        pin.x = ((ptr.x - draw_rect.left()) / draw_rect.width()).clamp(0.04, 0.96);
-                                        pin.y = ((ptr.y - draw_rect.top()) / draw_rect.height()).clamp(0.04, 0.96);
+                                if self.keymap_mode {
+                                    let pr =
+                                        Rect::from_center_size(center, Vec2::splat(radius * 2.0));
+                                    let pin_resp = ui.interact(
+                                        pr,
+                                        egui::Id::new(("ekp", idx)),
+                                        Sense::click_and_drag(),
+                                    );
+                                    if pin_resp.dragged() {
+                                        if let Some(ptr) = ui.ctx().pointer_interact_pos() {
+                                            ctrl.x = ((ptr.x - draw_rect.left()) / draw_rect.width())
+                                                .clamp(0.04, 0.96);
+                                            ctrl.y = ((ptr.y - draw_rect.top()) / draw_rect.height())
+                                                .clamp(0.04, 0.96);
+                                            changed = true;
+                                        }
+                                    }
+                                    if pin_resp.secondary_clicked() {
+                                        remove_idx = Some(idx);
                                     }
                                 }
+                            }
+                            if let Some(i) = remove_idx {
+                                controls.remove(i);
+                                changed = true;
+                            }
+                            if changed {
+                                self.keymap_engine
+                                    .load_controls(self.keymap_layout.controls.clone());
                             }
                         }
                     } else {
@@ -617,7 +831,7 @@ impl EmulatorWindowState {
                     }
                 });
 
-            // 5. Keymapping Floating Editor Bar (only when keymap_mode active)
+            // 5. Keymapping Floating Editor Bar (10-kind controls + Genre Templates + Macro Recording)
             if self.keymap_mode {
                 egui::Area::new(egui::Id::new(("km_bar", &self.instance_id)))
                     .anchor(egui::Align2::CENTER_TOP, [0.0, 44.0])
@@ -629,30 +843,83 @@ impl EmulatorWindowState {
                             .inner_margin(egui::Margin::symmetric(12, 8))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    ui.label(RichText::new("Keymapping").strong());
+                                    ui.label(RichText::new("Keymap").strong());
                                     if secondary_btn(ui, p, None, "+ Tap").clicked() {
-                                        self.pins.push(KeyPin { label: "F".into(), is_dpad: false, x: 0.5, y: 0.5 });
+                                        self.keymap_layout.controls.push(Control::tap(0.5, 0.5, "F"));
+                                        self.keymap_engine.load_controls(self.keymap_layout.controls.clone());
                                     }
-                                    if secondary_btn(ui, p, None, "+ D-Pad").clicked() {
-                                        self.pins.push(KeyPin { label: "WASD".into(), is_dpad: true, x: 0.2, y: 0.7 });
+                                    if secondary_btn(ui, p, None, "+ WASD").clicked() {
+                                        self.keymap_layout.controls.push(Control::joystick(0.18, 0.72, 0.12));
+                                        self.keymap_engine.load_controls(self.keymap_layout.controls.clone());
                                     }
+                                    if secondary_btn(ui, p, None, "+ Aim").clicked() {
+                                        self.keymap_layout.controls.push(Control::aim(0.58, 0.42, "F1", 1.0));
+                                        self.keymap_engine.load_controls(self.keymap_layout.controls.clone());
+                                    }
+                                    if secondary_btn(ui, p, None, "+ Skill").clicked() {
+                                        self.keymap_layout.controls.push(Control::skill(0.82, 0.62, "Q", 0.10));
+                                        self.keymap_engine.load_controls(self.keymap_layout.controls.clone());
+                                    }
+                                    ui.separator();
+                                    if secondary_btn(ui, p, None, "Shooter").clicked() {
+                                        let mut l = KeymapLayout::from_template(GenreTemplate::Shooter);
+                                        l.name = format!("{} Shooter", self.title);
+                                        self.keymap_engine.load_controls(l.controls.clone());
+                                        self.keymap_layout = l;
+                                    }
+                                    if secondary_btn(ui, p, None, "MOBA").clicked() {
+                                        let mut l = KeymapLayout::from_template(GenreTemplate::Moba);
+                                        l.name = format!("{} MOBA", self.title);
+                                        self.keymap_engine.load_controls(l.controls.clone());
+                                        self.keymap_layout = l;
+                                    }
+                                    ui.separator();
                                     if accent_btn(ui, p, None, "Save").clicked() {
-                                        let bindings: Vec<Value> = self.pins.iter().map(|kp| {
-                                            if kp.is_dpad {
-                                                json!({ "type": "dpad", "up": "W", "down": "S", "left": "A", "right": "D", "center": { "x": kp.x, "y": kp.y }, "radius": 0.12 })
-                                            } else {
-                                                json!({ "type": "tap", "key": kp.label, "pos": { "x": kp.x, "y": kp.y } })
-                                            }
-                                        }).collect();
-                                        action = EmulatorAction::ApiPost(
+                                        let legacy = self.keymap_layout.to_legacy_profile();
+                                        actions.push(EmulatorAction::ApiPost(
                                             "/api/v1/keymaps".into(),
-                                            Some(json!({ "name": format!("{} Profile", self.title), "package_name": null, "mouse_sensitivity": 1.0, "stick_deadzone": 0.12, "vibration_enabled": true, "bindings": bindings, "gamepad_map": {} })),
+                                            Some(serde_json::to_value(legacy).unwrap_or_else(|_| json!({}))),
                                             "Keymap saved".into(),
-                                        );
+                                        ));
                                         self.keymap_mode = false;
                                     }
                                     if secondary_btn(ui, p, None, "Done").clicked() {
                                         self.keymap_mode = false;
+                                    }
+                                });
+                            });
+                    });
+            }
+
+            // Live Macro Recording Banner (when recording)
+            if self.macro_recorder.is_recording() {
+                egui::Area::new(egui::Id::new(("mac_rec_bar", &self.instance_id)))
+                    .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -14.0])
+                    .show(vctx, |ui| {
+                        egui::Frame::new()
+                            .fill(Color32::from_rgb(127, 29, 29))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(12, 6))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    let count = self.macro_recorder.recorded_count();
+                                    ui.label(
+                                        RichText::new(format!("REC · {count} step(s)"))
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    );
+                                    if secondary_btn(ui, p, None, "Stop & Save").clicked() {
+                                        let ts = std::time::SystemTime::now()
+                                            .duration_since(std::time::UNIX_EPOCH)
+                                            .map(|d| d.as_secs() % 10_000)
+                                            .unwrap_or(0);
+                                        let vmac = self.macro_recorder.finish(format!("{} Macro {ts}", self.title));
+                                        let name = vmac.name.clone();
+                                        actions.push(EmulatorAction::ApiPost(
+                                            "/api/v1/visual-macros".into(),
+                                            Some(serde_json::to_value(vmac).unwrap_or_else(|_| json!({}))),
+                                            format!("Saved recorded macro '{name}'"),
+                                        ));
                                     }
                                 });
                             });
@@ -678,28 +945,53 @@ impl EmulatorWindowState {
                                             self.keymap_mode = true;
                                             self.show_more_tools = false;
                                         }
-                                        if flyout_item(ui, p, Icon::Macro, "Macro recorder", None) {
-                                            action = EmulatorAction::OpenMacrosTab;
+                                        let rec_lbl = if self.macro_recorder.is_recording() {
+                                            "Stop recording macro"
+                                        } else {
+                                            "Record live macro"
+                                        };
+                                        if flyout_item(ui, p, Icon::Macro, rec_lbl, None) {
+                                            if self.macro_recorder.is_recording() {
+                                                let ts = std::time::SystemTime::now()
+                                                    .duration_since(std::time::UNIX_EPOCH)
+                                                    .map(|d| d.as_secs() % 10_000)
+                                                    .unwrap_or(0);
+                                                let vmac = self.macro_recorder.finish(
+                                                    format!("{} Macro {ts}", self.title),
+                                                );
+                                                let name = vmac.name.clone();
+                                                actions.push(EmulatorAction::ApiPost(
+                                                    "/api/v1/visual-macros".into(),
+                                                    Some(serde_json::to_value(vmac).unwrap_or_else(|_| json!({}))),
+                                                    format!("Saved recorded macro '{name}'"),
+                                                ));
+                                            } else {
+                                                self.macro_recorder.start();
+                                            }
+                                            self.show_more_tools = false;
+                                        }
+                                        if flyout_item(ui, p, Icon::Macro, "Macros & Agent manager", None) {
+                                            actions.push(EmulatorAction::OpenMacrosTab);
                                             self.show_more_tools = false;
                                         }
                                         if flyout_item(ui, p, Icon::Sync, if self.sync_all { "Synchronizer (On)" } else { "Synchronizer" }, None) {
                                             self.sync_all = !self.sync_all;
                                         }
                                         if flyout_item(ui, p, Icon::Remote, "Remote control", None) {
-                                            action = EmulatorAction::OpenRemoteTab;
+                                            actions.push(EmulatorAction::OpenRemoteTab);
                                             self.show_more_tools = false;
                                         }
                                         ui.separator();
                                         if flyout_item(ui, p, Icon::Settings, "Device settings", None) {
-                                            action = EmulatorAction::OpenSettings(self.instance_id.clone());
+                                            actions.push(EmulatorAction::OpenSettings(self.instance_id.clone()));
                                             self.show_more_tools = false;
                                         }
                                         if flyout_item(ui, p, Icon::Restart, "Restart device", None) {
-                                            action = EmulatorAction::ApiPost(
+                                            actions.push(EmulatorAction::ApiPost(
                                                 format!("/api/v1/instances/{}/restart", self.instance_id),
                                                 None,
                                                 format!("Restarting {}…", self.title),
-                                            );
+                                            ));
                                             self.show_more_tools = false;
                                         }
                                     });
@@ -708,26 +1000,26 @@ impl EmulatorWindowState {
                                     ui.vertical(|ui| {
                                         ui.set_width(196.0);
                                         if flyout_item(ui, p, Icon::Camera, "Screenshot", Some("F9")) {
-                                            action = EmulatorAction::SaveScreenshot(self.instance_id.clone(), self.title.clone());
+                                            actions.push(EmulatorAction::SaveScreenshot(self.instance_id.clone(), self.title.clone()));
                                             self.show_more_tools = false;
                                         }
                                         if flyout_item(ui, p, Icon::Apk, "Install APK", None) {
-                                            action = EmulatorAction::OpenApksTab;
+                                            actions.push(EmulatorAction::OpenApksTab);
                                             self.show_more_tools = false;
                                         }
                                         if flyout_item(ui, p, Icon::Volume, if self.muted { "Unmute volume" } else { "Mute volume" }, None) {
                                             self.muted = !self.muted;
                                         }
                                         if flyout_item(ui, p, Icon::Shake, "Shake device", None) {
-                                            action = EmulatorAction::ApiPost(
+                                            actions.push(EmulatorAction::ApiPost(
                                                 format!("/api/v1/instances/{}/shake", self.instance_id),
                                                 None,
                                                 "Shake event sent".into(),
-                                            );
+                                            ));
                                             self.show_more_tools = false;
                                         }
                                         if flyout_item(ui, p, Icon::Folder, "Shared folder", None) {
-                                            action = EmulatorAction::OpenSharedFolder(self.instance_id.clone());
+                                            actions.push(EmulatorAction::OpenSharedFolder(self.instance_id.clone()));
                                             self.show_more_tools = false;
                                         }
                                     });
@@ -739,7 +1031,7 @@ impl EmulatorWindowState {
             vctx.request_repaint_after(Duration::from_millis(16));
         });
 
-        action
+        actions
     }
 
     fn key_action(&self, keycode: u32, label: &str) -> EmulatorAction {
@@ -749,6 +1041,49 @@ impl EmulatorWindowState {
             format!("/api/v1/instances/{}/key", self.instance_id)
         };
         EmulatorAction::ApiPost(ep, Some(json!({ "keycode": keycode })), label.into())
+    }
+}
+
+fn input_command_to_api(instance_id: &str, cmd: InputCommand) -> Option<(String, Value)> {
+    match cmd {
+        InputCommand::TouchBatch { points } => {
+            let touches: Vec<Value> = points
+                .into_iter()
+                .map(|p| {
+                    let act = match p.phase {
+                        TouchPhase::Down => "down",
+                        TouchPhase::Move => "move",
+                        TouchPhase::Up => "up",
+                    };
+                    json!({
+                        "pointer_id": p.pointer_id,
+                        "x": p.x,
+                        "y": p.y,
+                        "action": act,
+                        "pressure": p.pressure,
+                    })
+                })
+                .collect();
+            Some((
+                format!("/api/v1/instances/{instance_id}/touch"),
+                json!({ "touches": touches }),
+            ))
+        }
+        InputCommand::Swipe {
+            x1,
+            y1,
+            x2,
+            y2,
+            duration_ms,
+        } => Some((
+            format!("/api/v1/instances/{instance_id}/swipe"),
+            json!({ "x1": x1, "y1": y1, "x2": x2, "y2": y2, "duration_ms": duration_ms }),
+        )),
+        InputCommand::ReleaseAll => Some((
+            format!("/api/v1/instances/{instance_id}/release-inputs"),
+            json!({}),
+        )),
+        _ => None,
     }
 }
 
