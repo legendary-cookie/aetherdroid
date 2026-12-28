@@ -233,6 +233,7 @@ version = "0.9.0"
 dependencies = [
  "aetherdroid-automation",
  "aetherdroid-backend",
+ "aetherdroid-catalog",
  "aetherdroid-core",
  "aetherdroid-governor",
  "aetherdroid-storage",
@@ -280,12 +281,17 @@ dependencies = [
 name = "aetherdroid-daemon"
 version = "0.9.0"
 dependencies = [
+ "aetherdroid-agent",
  "aetherdroid-automation",
  "aetherdroid-backend",
+ "aetherdroid-catalog",
+ "aetherdroid-contracts",
  "aetherdroid-core",
+ "aetherdroid-gaming",
  "aetherdroid-governor",
  "aetherdroid-input",
  "aetherdroid-link",
+ "aetherdroid-redroid",
  "aetherdroid-security",
  "aetherdroid-storage",
  "aetherdroid-whpx",
@@ -295,8 +301,10 @@ dependencies = [
  "chrono",
  "clap",
  "directories",
+ "hex",
  "image",
  "parking_lot",
+ "rand 0.8.8",
  "serde",
  "serde_json",
  "sysinfo",
