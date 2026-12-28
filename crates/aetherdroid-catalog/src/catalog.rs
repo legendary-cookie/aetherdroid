@@ -69,8 +69,11 @@ pub struct LaunchValidation {
 pub enum ImageAvailability {
     /// Image is physically present and ready to boot on this machine.
     Installed,
-    /// Downloadable on demand via official Google Android SDK `sdkmanager` (user-accepted license).
+    /// Supported for one-click download via the backend's official Google SDK installer.
     DownloadableOfficialSdk,
+    /// Official Android SDK package exists upstream, but is not wired for one-click download;
+    /// requires manual `sdkmanager` installation or offline ZIP import.
+    ManualSdkDownload,
     /// Manifest & compatibility rules exist, but no hosted binary download is published yet;
     /// requires local source build or offline ZIP import.
     RequiresSourceBuild,
@@ -945,21 +948,28 @@ impl ImageCatalogManager {
         &self,
         installed_aetheros_ids: &[String],
         installed_sdk_packages: &[String],
+        downloadable_sdk_packages: &[String],
     ) -> CatalogResult<Vec<CatalogEntryView>> {
         let local_records = self.list_installed()?;
         let mut out = Vec::with_capacity(self.manifests.len());
         for m in self.manifests.values() {
-            let local_rec = local_records.iter().find(|r| r.manifest.id == m.id);
+            // Verify actual on-disk presence before trusting catalog JSON records (P1-08).
+            let local_rec = local_records
+                .iter()
+                .find(|r| r.manifest.id == m.id && r.install_dir.join("system.img").is_file());
+            // Exact ID match only: generic `aetheros-16` never falsely marks both Gaming and Lite installed.
             let aetheros_present = m.source_kind == ImageSourceKind::AetherOsSourceBuilt
-                && installed_aetheros_ids.iter().any(|id| {
-                    id == &m.id
-                        || (id == "aetheros-16" && m.id.starts_with("aetheros-16"))
-                        || id.eq_ignore_ascii_case(&m.id)
-                });
+                && installed_aetheros_ids
+                    .iter()
+                    .any(|id| id.eq_ignore_ascii_case(&m.id));
             let sdk_present = m
                 .sdk_package
                 .as_ref()
                 .is_some_and(|pkg| installed_sdk_packages.iter().any(|p| p == pkg));
+            let sdk_downloadable = m
+                .sdk_package
+                .as_ref()
+                .is_some_and(|pkg| downloadable_sdk_packages.iter().any(|p| p == pkg));
 
             let (availability, installed, install_dir, installed_size_mb, note) = if let Some(rec) =
                 local_rec
@@ -969,7 +979,7 @@ impl ImageCatalogManager {
                     true,
                     Some(rec.install_dir.clone()),
                     Some(rec.installed_bytes / (1024 * 1024)),
-                    "Installed in local offline catalog store.".into(),
+                    "Installed and verified on disk in local offline catalog store.".into(),
                 )
             } else if aetheros_present {
                 (
@@ -989,13 +999,23 @@ impl ImageCatalogManager {
                 )
             } else {
                 match m.source_kind {
-                        ImageSourceKind::GoogleSdkOfficial => (
+                        ImageSourceKind::GoogleSdkOfficial if sdk_downloadable => (
                             ImageAvailability::DownloadableOfficialSdk,
                             false,
                             None,
                             None,
                             format!(
                                 "Not installed yet. Downloadable via Google SDK package `{}` (requires SDK compatibility backend).",
+                                m.sdk_package.as_deref().unwrap_or("unknown")
+                            ),
+                        ),
+                        ImageSourceKind::GoogleSdkOfficial => (
+                            ImageAvailability::ManualSdkDownload,
+                            false,
+                            None,
+                            None,
+                            format!(
+                                "Compatibility manifest only (`{}`). Not wired in one-click installer; install manually via `sdkmanager` or offline ZIP import.",
                                 m.sdk_package.as_deref().unwrap_or("unknown")
                             ),
                         ),
@@ -1265,8 +1285,10 @@ mod tests {
     fn live_catalog_views_honestly_distinguish_installed_downloadable_source_and_experimental() {
         let tmp = tempdir().unwrap();
         let mgr = ImageCatalogManager::new(tmp.path().to_path_buf()).unwrap();
+        let downloadable =
+            vec!["system-images;android-35;google_apis_playstore_tablet;x86_64".to_string()];
         let views = mgr
-            .live_catalog_views(&["aetheros-16".to_string()], &[])
+            .live_catalog_views(&["aetheros-16-gaming".to_string()], &[], &downloadable)
             .unwrap();
         let a16 = views
             .iter()
@@ -1275,11 +1297,28 @@ mod tests {
         assert_eq!(a16.availability, ImageAvailability::Installed);
         assert!(a16.installed);
 
+        let a16_lite = views
+            .iter()
+            .find(|v| v.manifest.id == "aetheros-16-lite")
+            .unwrap();
+        assert_eq!(
+            a16_lite.availability,
+            ImageAvailability::RequiresSourceBuild
+        );
+        assert!(!a16_lite.installed);
+
+        let a15 = views
+            .iter()
+            .find(|v| v.manifest.id == "sdk-15-play-tablet")
+            .unwrap();
+        assert_eq!(a15.availability, ImageAvailability::DownloadableOfficialSdk);
+        assert!(!a15.installed);
+
         let a11 = views
             .iter()
             .find(|v| v.manifest.id == "sdk-11-play-legacy-arm32")
             .unwrap();
-        assert_eq!(a11.availability, ImageAvailability::DownloadableOfficialSdk);
+        assert_eq!(a11.availability, ImageAvailability::ManualSdkDownload);
         assert!(!a11.installed);
 
         let rd = views
@@ -1289,7 +1328,7 @@ mod tests {
         assert_eq!(rd.availability, ImageAvailability::ExperimentalContainer);
         assert!(!rd.installed);
 
-        let views_empty = mgr.live_catalog_views(&[], &[]).unwrap();
+        let views_empty = mgr.live_catalog_views(&[], &[], &[]).unwrap();
         let a16_missing = views_empty
             .iter()
             .find(|v| v.manifest.id == "aetheros-16-gaming")

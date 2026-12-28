@@ -710,70 +710,83 @@ impl eframe::App for AetherApp {
         let mut emu_switch_tool = None;
 
         for (id, emu) in self.open_emulators.iter_mut() {
-            match emu.show_viewport(ctx, &p) {
-                EmulatorAction::CloseWindow => to_close.push(id.clone()),
-                EmulatorAction::OpenSettings(sid) => emu_open_settings = Some(sid),
-                EmulatorAction::OpenApksTab => {
-                    emu_switch_rail = Some(RailTab::Tools);
-                    emu_switch_tool = Some(ToolSubTab::ImagesApks);
-                }
-                EmulatorAction::OpenRemoteTab => emu_switch_rail = Some(RailTab::Remote),
-                EmulatorAction::OpenMacrosTab => {
-                    emu_switch_rail = Some(RailTab::Tools);
-                    emu_switch_tool = Some(ToolSubTab::Macros);
-                }
-                EmulatorAction::SaveScreenshot(sid, name) => {
-                    let c = self.client.clone();
-                    let s = self.shared.clone();
-                    let out_dir = self.client.data_dir.join("screenshots");
-                    std::thread::spawn(move || {
-                        let _ = std::fs::create_dir_all(&out_dir);
-                        let ts = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs())
-                            .unwrap_or(0);
-                        let out_path = out_dir.join(format!("{name}_{ts}.png"));
-                        let msg = match c
-                            .fetch_image(&format!("/api/v1/instances/{sid}/screen.jpg?q=95"))
-                        {
-                            Ok(img) => {
-                                let rgba: Vec<u8> =
-                                    img.pixels.iter().flat_map(|px| px.to_array()).collect();
-                                match image::save_buffer(
-                                    &out_path,
-                                    &rgba,
-                                    img.size[0] as u32,
-                                    img.size[1] as u32,
-                                    image::ColorType::Rgba8,
-                                ) {
-                                    Ok(()) => format!("Saved screenshot: {}", out_path.display()),
-                                    Err(e) => format!("Screenshot write error: {e}"),
+            for act in emu.show_viewport(ctx, &p) {
+                match act {
+                    EmulatorAction::CloseWindow => to_close.push(id.clone()),
+                    EmulatorAction::OpenSettings(sid) => emu_open_settings = Some(sid),
+                    EmulatorAction::OpenApksTab => {
+                        emu_switch_rail = Some(RailTab::Tools);
+                        emu_switch_tool = Some(ToolSubTab::ImagesApks);
+                    }
+                    EmulatorAction::OpenRemoteTab => emu_switch_rail = Some(RailTab::Remote),
+                    EmulatorAction::OpenMacrosTab => {
+                        emu_switch_rail = Some(RailTab::Tools);
+                        emu_switch_tool = Some(ToolSubTab::Macros);
+                    }
+                    EmulatorAction::SaveScreenshot(sid, name) => {
+                        let c = self.client.clone();
+                        let s = self.shared.clone();
+                        let out_dir = self.client.data_dir.join("screenshots");
+                        std::thread::spawn(move || {
+                            let _ = std::fs::create_dir_all(&out_dir);
+                            let ts = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0);
+                            let out_path = out_dir.join(format!("{name}_{ts}.png"));
+                            let msg = match c
+                                .fetch_image(&format!("/api/v1/instances/{sid}/screen.jpg?q=95"))
+                            {
+                                Ok(img) => {
+                                    let rgba: Vec<u8> =
+                                        img.pixels.iter().flat_map(|px| px.to_array()).collect();
+                                    match image::save_buffer(
+                                        &out_path,
+                                        &rgba,
+                                        img.size[0] as u32,
+                                        img.size[1] as u32,
+                                        image::ColorType::Rgba8,
+                                    ) {
+                                        Ok(()) => {
+                                            format!("Saved screenshot: {}", out_path.display())
+                                        }
+                                        Err(e) => format!("Screenshot write error: {e}"),
+                                    }
                                 }
-                            }
-                            Err(e) => format!("Screenshot failed: {e}"),
-                        };
-                        s.lock().toast = Some((msg, Instant::now()));
-                    });
+                                Err(e) => format!("Screenshot failed: {e}"),
+                            };
+                            s.lock().toast = Some((msg, Instant::now()));
+                        });
+                    }
+                    EmulatorAction::OpenSharedFolder(sid) => {
+                        let dir = self.client.data_dir.join("instances").join(&sid);
+                        let _ = std::fs::create_dir_all(&dir);
+                        let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                    }
+                    EmulatorAction::ApiPost(ep, body, msg) => emu_posts.push((ep, body, msg)),
                 }
-                EmulatorAction::OpenSharedFolder(sid) => {
-                    let dir = self.client.data_dir.join("instances").join(&sid);
-                    let _ = std::fs::create_dir_all(&dir);
-                    let _ = std::process::Command::new("explorer").arg(dir).spawn();
-                }
-                EmulatorAction::ApiPost(ep, body, msg) => emu_posts.push((ep, body, msg)),
-                EmulatorAction::None => {}
             }
         }
         for id in to_close {
             self.open_emulators.remove(&id);
         }
         for (ep, body, msg) in emu_posts {
-            if ep.ends_with("/touch")
+            // High-priority safety release MUST NEVER be dropped even when FIFO queue is saturated (P1-05)
+            if ep.ends_with("/release-inputs") {
+                if self.input_tx.try_send((ep.clone(), body.clone())).is_err() {
+                    let c = self.client.clone();
+                    std::thread::spawn(move || {
+                        let _ = c.post_json(&ep, body);
+                    });
+                }
+                if !msg.is_empty() {
+                    self.shared.lock().toast = Some((msg, Instant::now()));
+                }
+            } else if ep.ends_with("/touch")
                 || ep.ends_with("/swipe")
                 || ep.ends_with("/key")
                 || ep.ends_with("/mouse")
                 || ep.ends_with("/gamepad")
-                || ep.ends_with("/release-inputs")
             {
                 let _ = self.input_tx.try_send((ep, body));
             } else {
@@ -2403,6 +2416,7 @@ impl AetherApp {
                             let (badge_lbl, badge_colors) = match avail {
                                 "installed" => ("Installed", Some((p.online_soft, p.online))),
                                 "downloadable_official_sdk" => ("Downloadable SDK", Some((p.accent_soft, p.accent))),
+                                "manual_sdk_download" => ("Manual SDK", None),
                                 "experimental_container" => ("Experimental", None),
                                 _ => ("Source Build", None),
                             };

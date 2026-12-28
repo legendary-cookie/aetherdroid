@@ -8,7 +8,7 @@
 //! - AetherLink v2 anti-SSRF relay allowlist & binary/JSON gamepad transport
 
 use crate::runtime_adapter::DaemonRuntimeAdapter;
-use crate::DaemonState;
+use crate::{verify_principal_instances, write_owner_only_token, AuthPrincipal, DaemonState};
 use aetherdroid_agent::{AgentScope, AgentTokenGrant};
 use aetherdroid_backend::{aether_os_image_catalog, official_sdk_image_catalog, BackendProbe};
 use aetherdroid_catalog::{inspect_apk_file, ImageCatalogManager};
@@ -24,7 +24,7 @@ use aetherdroid_redroid::ReDroidBackend;
 use axum::{
     extract::{Path as AxumPath, State},
     http::StatusCode,
-    Json,
+    Extension, Json,
 };
 use serde::Deserialize;
 use std::path::PathBuf;
@@ -82,17 +82,23 @@ pub async fn list_catalog_handler(
             .filter(|i| i.installed)
             .map(|i| i.id)
             .collect();
-    let installed_sdk_pkgs: Vec<String> =
-        official_sdk_image_catalog(probe.aosp_sdk_root.as_deref())
-            .into_iter()
-            .filter(|i| i.installed)
-            .map(|i| i.sdk_package)
-            .collect();
+    let sdk_catalog = official_sdk_image_catalog(probe.aosp_sdk_root.as_deref());
+    let installed_sdk_pkgs: Vec<String> = sdk_catalog
+        .iter()
+        .filter(|i| i.installed)
+        .map(|i| i.sdk_package.clone())
+        .collect();
+    let downloadable_sdk_pkgs: Vec<String> =
+        sdk_catalog.iter().map(|i| i.sdk_package.clone()).collect();
 
     let views = state
         .catalog
         .lock()
-        .live_catalog_views(&installed_aetheros, &installed_sdk_pkgs)
+        .live_catalog_views(
+            &installed_aetheros,
+            &installed_sdk_pkgs,
+            &downloadable_sdk_pkgs,
+        )
         .map_err(|e| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -302,8 +308,13 @@ pub struct SyncBatchReq {
 
 pub async fn sync_batch_handler(
     State(state): State<Arc<DaemonState>>,
+    Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<SyncBatchReq>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let mut all_targets = Vec::with_capacity(1 + req.follower_ids.len());
+    all_targets.push(req.leader_id);
+    all_targets.extend_from_slice(&req.follower_ids);
+    verify_principal_instances(&principal, &all_targets)?;
     let (lw, lh, followers) = {
         let map = state.instances.read();
         let (lw, lh) = map
@@ -357,8 +368,13 @@ pub struct SyncReleaseReq {
 
 pub async fn sync_release_all_handler(
     State(state): State<Arc<DaemonState>>,
+    Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<SyncReleaseReq>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let mut all_targets = Vec::with_capacity(1 + req.follower_ids.len());
+    all_targets.push(req.leader_id);
+    all_targets.extend_from_slice(&req.follower_ids);
+    verify_principal_instances(&principal, &all_targets)?;
     let (lw, lh, followers) = {
         let map = state.instances.read();
         let (lw, lh) = map
@@ -429,9 +445,12 @@ pub struct RunVisualMacroReq {
 
 pub async fn run_visual_macro_handler(
     State(state): State<Arc<DaemonState>>,
+    Extension(principal): Extension<AuthPrincipal>,
     AxumPath(macro_name): AxumPath<String>,
     Json(req): Json<RunVisualMacroReq>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    verify_principal_instances(&principal, &[req.instance_id])?;
+
     let mut mac = state
         .visual_macros
         .read()
@@ -454,11 +473,20 @@ pub async fn run_visual_macro_handler(
         mac.gap_ms = g.min(60_000);
     }
 
+    // Atomically reject overlapping runs of the same macro name so stop flags never collide (P1-03).
     let stop_flag = Arc::new(AtomicBool::new(false));
-    state
-        .macro_stops
-        .write()
-        .insert(macro_name.clone(), stop_flag.clone());
+    {
+        let mut stops = state.macro_stops.write();
+        if stops.contains_key(&macro_name) {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(
+                    serde_json::json!({ "error": format!("visual macro `{macro_name}` is already running") }),
+                ),
+            ));
+        }
+        stops.insert(macro_name.clone(), stop_flag.clone());
+    }
 
     let cfg = MacroRunConfig {
         max_total_steps: req.max_actions.unwrap_or(2_000).clamp(1, 20_000),
@@ -468,10 +496,17 @@ pub async fn run_visual_macro_handler(
     let adapter = DaemonRuntimeAdapter::new(state.clone(), rt_handle);
     let st_cleanup = state.clone();
     let name_cleanup = macro_name.clone();
+    let flag_cleanup = stop_flag.clone();
     let report = tokio::task::spawn_blocking(move || {
         let mut player = MacroPlayer::new(&adapter, &adapter, stop_flag);
         let res = player.run(req.instance_id, &mac, &cfg);
-        st_cleanup.macro_stops.write().remove(&name_cleanup);
+        let mut stops = st_cleanup.macro_stops.write();
+        if stops
+            .get(&name_cleanup)
+            .is_some_and(|cur| Arc::ptr_eq(cur, &flag_cleanup))
+        {
+            stops.remove(&name_cleanup);
+        }
         res
     })
     .await
@@ -541,39 +576,34 @@ pub async fn agent_set_config_handler(
         )
     })?;
 
-    coord.set_enabled(req.enabled);
     let token_path = state.config.read().data_dir.join("agent.token");
     if req.enabled {
-        let existing = if token_path.is_file() {
-            std::fs::read_to_string(&token_path)
-                .map(|s| s.trim().to_string())
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
-        let raw_tok = if existing.len() >= 24 {
-            existing
-        } else {
-            let raw_bytes: [u8; 32] = rand::random();
-            let generated = format!("aether_agent_{}", hex::encode(raw_bytes));
-            let _ = std::fs::write(&token_path, &generated);
-            generated
-        };
-        if coord.authenticate(&raw_tok).is_err() {
-            let grant = AgentTokenGrant::from_raw_token(
-                "local-owner-admin",
-                &raw_tok,
-                [
-                    AgentScope::Observe,
-                    AgentScope::Input,
-                    AgentScope::AppManage,
-                    AgentScope::AutomationRun,
-                    AgentScope::Admin,
-                ],
-                vec![],
-            );
-            coord.register_token(&raw_tok, grant);
-        }
+        // Rotate & replace credential atomically with owner-only permissions on enable (P1-01).
+        let raw_bytes: [u8; 32] = rand::random();
+        let raw_tok = format!("aether_agent_{}", hex::encode(raw_bytes));
+        write_owner_only_token(&token_path, &raw_tok).map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("failed to persist owner-only agent token: {e}") })),
+            )
+        })?;
+        let grant = AgentTokenGrant::from_raw_token(
+            "local-owner-admin",
+            &raw_tok,
+            [
+                AgentScope::Observe,
+                AgentScope::Input,
+                AgentScope::AppManage,
+                AgentScope::AutomationRun,
+                AgentScope::Admin,
+            ],
+            vec![],
+        );
+        coord.replace_token(&raw_tok, grant);
+        coord.set_enabled(true);
+    } else {
+        coord.set_enabled(false);
+        let _ = std::fs::remove_file(&token_path);
     }
 
     if let Some(stop) = req.emergency_stop {
@@ -583,10 +613,19 @@ pub async fn agent_set_config_handler(
             [AgentScope::Admin],
             vec![],
         );
-        if stop {
-            let _ = coord.trigger_emergency_stop(&admin_grant, None).await;
+        let res = if stop {
+            coord.trigger_emergency_stop(&admin_grant, None).await
         } else {
-            let _ = coord.reset_emergency_stop(&admin_grant);
+            coord.reset_emergency_stop(&admin_grant)
+        };
+        if let Err(err) = res {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({
+                    "error": format!("emergency stop operation failed: {err}"),
+                    "emergency_stop_active": coord.emergency_stop_active(),
+                })),
+            ));
         }
     }
 
@@ -656,7 +695,7 @@ pub async fn instance_gamepad_handler(
             )
         })?;
 
-    // Map left stick (slot 1) and right stick (slot 2) + primary face buttons A/B/X/Y (slots 3..=6)
+    // Map left stick (slot 1), right stick (slot 2), A/B/X/Y (slots 3..=6), and LT/RT triggers (slots 7..=8) (P1-07).
     let mut points = Vec::new();
     let lx = (pkt.lx as f32 / 32767.0).clamp(-1.0, 1.0);
     let ly = (pkt.ly as f32 / 32767.0).clamp(-1.0, 1.0);
@@ -680,6 +719,28 @@ pub async fn instance_gamepad_handler(
         });
     }
 
+    let rx = (pkt.rx as f32 / 32767.0).clamp(-1.0, 1.0);
+    let ry = (pkt.ry as f32 / 32767.0).clamp(-1.0, 1.0);
+    if rx.hypot(ry) > 0.15 {
+        let cx = ((0.64 + rx * 0.10).clamp(0.02, 0.98) * w).round() as i32;
+        let cy = ((0.48 - ry * 0.14).clamp(0.02, 0.98) * h).round() as i32;
+        points.push(MultiTouchPoint {
+            pointer_id: 2,
+            x: cx,
+            y: cy,
+            pressure: 1024,
+            phase: TouchPhase::Move,
+        });
+    } else {
+        points.push(MultiTouchPoint {
+            pointer_id: 2,
+            x: (0.64 * w) as i32,
+            y: (0.48 * h) as i32,
+            pressure: 0,
+            phase: TouchPhase::Up,
+        });
+    }
+
     // Standard XInput / Android button mask bits: A=0x1000, B=0x2000, X=0x4000, Y=0x8000
     let btn_specs: &[(u16, u8, f32, f32)] = &[
         (0x1000, 3, 0.84, 0.78), // A
@@ -689,6 +750,24 @@ pub async fn instance_gamepad_handler(
     ];
     for &(mask, slot, nx, ny) in btn_specs {
         let down = (pkt.buttons & mask) != 0;
+        points.push(MultiTouchPoint {
+            pointer_id: slot,
+            x: (nx * w) as i32,
+            y: (ny * h) as i32,
+            pressure: if down { 1024 } else { 0 },
+            phase: if down {
+                TouchPhase::Down
+            } else {
+                TouchPhase::Up
+            },
+        });
+    }
+
+    for &(val, slot, nx, ny) in &[
+        (pkt.lt, 7u8, 0.18f32, 0.24f32),
+        (pkt.rt, 8u8, 0.82f32, 0.24f32),
+    ] {
+        let down = val >= 40;
         points.push(MultiTouchPoint {
             pointer_id: slot,
             x: (nx * w) as i32,

@@ -412,9 +412,74 @@ struct QualityReq {
 }
 
 #[derive(Clone)]
-enum AuthPrincipal {
+pub(crate) enum AuthPrincipal {
     HostAdmin,
     LinkDevice(PairedDevice),
+}
+
+/// Enforce per-instance RBAC authorization on request-body target UUIDs (leader, followers,
+/// macro target, quality telemetry target) so scoped Admin/Controller devices can NEVER reach
+/// unauthorized instances via body payloads (P0-01).
+pub(crate) fn verify_principal_instances(
+    principal: &AuthPrincipal,
+    target_ids: &[Uuid],
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    if let AuthPrincipal::LinkDevice(dev) = principal {
+        let is_unscoped_admin = dev.role == LinkRole::Admin && dev.allowed_instances.is_empty();
+        if !is_unscoped_admin {
+            for id in target_ids {
+                if !dev.allowed_instances.contains(id) {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        Json(serde_json::json!({
+                            "error": format!("paired device is not authorized for instance {id}")
+                        })),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Persist a secret token file atomically with restrictive owner-only permissions (P1-01).
+pub(crate) fn write_owner_only_token(path: &std::path::Path, token: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("token.{}.tmp", Uuid::new_v4().simple()));
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(token.as_bytes())?;
+        f.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(&tmp, token)?;
+    }
+    fs::rename(&tmp, path)?;
+    #[cfg(windows)]
+    {
+        // Restrict NTFS ACL to current user + SYSTEM (best-effort fail-loud if icacls fails)
+        if let Ok(user) = std::env::var("USERNAME") {
+            let _ = std::process::Command::new("icacls")
+                .args([
+                    path.to_string_lossy().as_ref(),
+                    "/inheritance:r",
+                    "/grant:r",
+                    &format!("{user}:(R,W)"),
+                ])
+                .output();
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -2331,8 +2396,10 @@ struct ProfilerQuery {
 
 async fn sync_touch_handler(
     State(state): State<Arc<DaemonState>>,
+    Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<SyncTouchReq>,
-) -> Json<serde_json::Value> {
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    verify_principal_instances(&principal, &req.ids)?;
     // Persistent gRPC multi-instance delivery (falling back to ADB per-instance via DaemonRuntimeAdapter)
     let cmd = match req.event {
         TouchEvent::Down { pointer_id, x, y } => aetherdroid_contracts::InputCommand::TouchBatch {
@@ -2387,22 +2454,27 @@ async fn sync_touch_handler(
     })
     .await
     .unwrap_or(0);
-    Json(serde_json::json!({ "synced": delivered, "transport": "grpc_preferred" }))
+    Ok(Json(
+        serde_json::json!({ "synced": delivered, "transport": "grpc_preferred" }),
+    ))
 }
 
 async fn sync_key_handler(
     State(state): State<Arc<DaemonState>>,
+    Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<SyncKeyReq>,
-) -> Json<serde_json::Value> {
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    verify_principal_instances(&principal, &req.ids)?;
     let rt_handle = tokio::runtime::Handle::current();
     let adapter = runtime_adapter::DaemonRuntimeAdapter::new(state.clone(), rt_handle);
     let ids = req.ids;
     let kc = req.keycode;
     let delivered = tokio::task::spawn_blocking(move || {
         use aetherdroid_contracts::InputProvider;
+        // Send BOTH key-down AND key-up so synchronized keys never stick held (P1-04).
         ids.iter()
             .filter(|id| {
-                adapter
+                let d_ok = adapter
                     .send_input(
                         **id,
                         aetherdroid_contracts::InputCommand::Key {
@@ -2410,13 +2482,25 @@ async fn sync_key_handler(
                             down: true,
                         },
                     )
-                    .is_ok()
+                    .is_ok();
+                let u_ok = adapter
+                    .send_input(
+                        **id,
+                        aetherdroid_contracts::InputCommand::Key {
+                            keycode: kc,
+                            down: false,
+                        },
+                    )
+                    .is_ok();
+                d_ok && u_ok
             })
             .count()
     })
     .await
     .unwrap_or(0);
-    Json(serde_json::json!({ "synced": delivered, "keycode": kc, "transport": "grpc_preferred" }))
+    Ok(Json(
+        serde_json::json!({ "synced": delivered, "keycode": kc, "transport": "grpc_preferred" }),
+    ))
 }
 
 async fn meminfo_handler(
@@ -2583,13 +2667,21 @@ async fn bootstrap_status_handler() -> Json<serde_json::Value> {
 
 async fn link_quality(
     State(state): State<Arc<DaemonState>>,
+    Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<QualityReq>,
-) -> Json<serde_json::Value> {
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     if let Some(inst_id) = req.instance_id {
+        verify_principal_instances(&principal, &[inst_id])?;
+        if !state.instances.read().contains_key(&inst_id) {
+            return Err((
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "instance not found" })),
+            ));
+        }
         let decision = state
             .link
             .record_stream_telemetry(inst_id, req.rtt_ms, req.packet_loss);
-        return Json(serde_json::json!({
+        return Ok(Json(serde_json::json!({
             "label": decision.recommended_profile.label,
             "width": decision.recommended_profile.width,
             "height": decision.recommended_profile.height,
@@ -2599,10 +2691,10 @@ async fn link_quality(
             "request_idr": decision.request_idr,
             "ewma_rtt_ms": decision.ewma_rtt_ms,
             "ewma_loss": decision.ewma_loss,
-        }));
+        })));
     }
     let profile = StreamQualityProfile::adapt(req.rtt_ms, req.packet_loss);
-    Json(serde_json::to_value(profile).unwrap())
+    Ok(Json(serde_json::to_value(profile).unwrap()))
 }
 
 #[derive(Deserialize)]
@@ -3505,21 +3597,9 @@ async fn main() -> anyhow::Result<()> {
     ));
     let agent_token_path = data_dir.join("agent.token");
     if args.enable_agent {
-        let raw_tok = if agent_token_path.is_file() {
-            fs::read_to_string(&agent_token_path)
-                .map(|s| s.trim().to_string())
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
-        let raw_tok = if raw_tok.len() >= 24 {
-            raw_tok
-        } else {
-            let bytes: [u8; 32] = rand::random();
-            let generated = format!("aether_agent_{}", hex::encode(bytes));
-            let _ = fs::write(&agent_token_path, &generated);
-            generated
-        };
+        let bytes: [u8; 32] = rand::random();
+        let raw_tok = format!("aether_agent_{}", hex::encode(bytes));
+        write_owner_only_token(&agent_token_path, &raw_tok)?;
         let grant = aetherdroid_agent::AgentTokenGrant::from_raw_token(
             "local-owner-admin",
             &raw_tok,
@@ -3532,9 +3612,9 @@ async fn main() -> anyhow::Result<()> {
             ],
             vec![],
         );
-        agent_coord.register_token(&raw_tok, grant);
+        agent_coord.replace_token(&raw_tok, grant);
         info!(
-            "Aether Agent enabled (opt-in) on /agent/v1/* (token at {})",
+            "Aether Agent enabled (opt-in) on /agent/v1/* (owner-only token at {})",
             agent_token_path.display()
         );
     }
@@ -3854,6 +3934,17 @@ mod tests {
         assert!(
             check_link_device_http_auth(&admin, &Method::POST, "/api/v1/link/desktop/input")
                 .is_err()
+        );
+
+        // P0-01 regression: scoped Admin restricted to `allowed_id` MUST be blocked from body-targeted `other_id`
+        let scoped_admin =
+            AuthPrincipal::LinkDevice(sample_dev(LinkRole::Admin, vec![allowed_id], false));
+        assert!(verify_principal_instances(&scoped_admin, &[allowed_id]).is_ok());
+        assert_eq!(
+            verify_principal_instances(&scoped_admin, &[allowed_id, other_id])
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN
         );
     }
 

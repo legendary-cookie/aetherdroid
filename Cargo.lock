@@ -346,7 +346,9 @@ dependencies = [
 name = "aetherdroid-gui"
 version = "0.9.0"
 dependencies = [
+ "aetherdroid-contracts",
  "aetherdroid-core",
+ "aetherdroid-gaming",
  "directories",
  "eframe",
  "egui",

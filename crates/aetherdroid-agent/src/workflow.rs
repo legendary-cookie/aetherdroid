@@ -224,13 +224,40 @@ impl<B: AgentBackend + 'static> AgentCoordinator<B> {
         self.config.read().enabled
     }
 
+    /// Enable or disable the agent subsystem. Disabling immediately revokes all active grants
+    /// and notifies WebSocket listeners so existing sessions terminate cleanly (P1-01/P1-02).
     pub fn set_enabled(&self, enabled: bool) {
         self.config.write().enabled = enabled;
+        if !enabled {
+            self.revoke_all_tokens();
+            self.emit_event("agent.disabled", None, "host-admin", "agent disabled");
+        }
+    }
+
+    pub fn revoke_all_tokens(&self) {
+        self.tokens.write().clear();
     }
 
     pub fn register_token(&self, raw_token: &str, grant: AgentTokenGrant) {
         self.secret_guard.register_secret(raw_token);
         self.tokens.write().push(grant);
+    }
+
+    /// Replace all existing grants with a single freshly rotated token (prevents credential accumulation).
+    pub fn replace_token(&self, raw_token: &str, grant: AgentTokenGrant) {
+        self.secret_guard.register_secret(raw_token);
+        let mut guard = self.tokens.write();
+        guard.clear();
+        guard.push(grant);
+    }
+
+    pub fn is_token_active(&self, token_sha256: &str) -> bool {
+        if !self.is_enabled() {
+            return false;
+        }
+        self.tokens.read().iter().any(|g| {
+            !g.revoked && constant_time_eq(g.token_sha256.as_bytes(), token_sha256.as_bytes())
+        })
     }
 
     pub fn authenticate(&self, raw_token: &str) -> AgentResult<AgentTokenGrant> {
@@ -512,7 +539,10 @@ impl<B: AgentBackend + 'static> AgentCoordinator<B> {
             .await
             .map_err(|_| AgentError::InvalidInput("coordinator shutting down".into()))?;
 
-        // Detect BOTH active stops AND stop+reset transitions that happened while queued.
+        // Re-check BOTH enabled state AND stop/reset transitions after waiting on locks/permits (P1-02).
+        if !self.is_enabled() {
+            return Err(AgentError::Disabled);
+        }
         if self
             .emergency_stop
             .has_stopped_since(start_snap, instance_id)
@@ -1332,8 +1362,27 @@ fn stage_approved_apk_immutable(
         ));
     }
 
-    // Open ONCE and perform all size, magic, and immutable staging reads on the open handle.
+    // Open ONCE and perform handle-level final-path containment, size, magic, and immutable
+    // staging reads strictly on the opened kernel file handle (closes path-swap TOCTOU, P0-03).
     let mut src = File::open(&canonical_apk)?;
+    let handle_path = final_path_of_open_file(&src)?;
+    let norm_handle = strip_win_verbatim(&handle_path);
+    let norm_root = strip_win_verbatim(&canonical_root);
+    if !norm_handle.starts_with(&norm_root) {
+        return Err(AgentError::PolicyRejected(
+            "opened APK handle resolved outside approved_apk_root (TOCTOU blocked)".into(),
+        ));
+    }
+    let handle_ext_ok = norm_handle
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("apk"));
+    if !handle_ext_ok {
+        return Err(AgentError::PolicyRejected(
+            "opened APK handle does not have `.apk` extension".into(),
+        ));
+    }
+
     let handle_meta = src.metadata()?;
     if !handle_meta.is_file() {
         return Err(AgentError::PolicyRejected(
@@ -1371,6 +1420,72 @@ fn stage_approved_apk_immutable(
     }
     staged.flush()?;
     Ok(StagedApk { temp_file: staged })
+}
+
+/// Resolve the kernel-verified canonical path of an ALREADY-OPEN file handle so a path swap
+/// between canonicalization and `File::open` cannot escape `approved_apk_root` (P0-03).
+fn final_path_of_open_file(file: &File) -> AgentResult<PathBuf> {
+    #[cfg(windows)]
+    {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+        use std::os::windows::io::AsRawHandle;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetFinalPathNameByHandleW(
+                h_file: *mut std::ffi::c_void,
+                lpsz_file_path: *mut u16,
+                cch_file_path: u32,
+                dw_flags: u32,
+            ) -> u32;
+        }
+
+        const FILE_NAME_NORMALIZED: u32 = 0x0;
+        let handle = file.as_raw_handle();
+        let mut buf = vec![0u16; 1024];
+        let len = unsafe {
+            GetFinalPathNameByHandleW(
+                handle,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                FILE_NAME_NORMALIZED,
+            )
+        };
+        if len == 0 {
+            return Err(AgentError::PolicyRejected(
+                "failed to verify final kernel path of opened APK handle".into(),
+            ));
+        }
+        let len_usize = len as usize;
+        if len_usize >= buf.len() {
+            buf.resize(len_usize + 1, 0);
+            let len2 = unsafe {
+                GetFinalPathNameByHandleW(
+                    handle,
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                    FILE_NAME_NORMALIZED,
+                )
+            };
+            if len2 == 0 || (len2 as usize) >= buf.len() {
+                return Err(AgentError::PolicyRejected(
+                    "final kernel path of opened APK handle exceeded buffer".into(),
+                ));
+            }
+            buf.truncate(len2 as usize);
+        } else {
+            buf.truncate(len_usize);
+        }
+        Ok(PathBuf::from(OsString::from_wide(&buf)))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = file;
+        Err(AgentError::PolicyRejected(
+            "handle final-path verification unsupported on this OS".into(),
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -1496,5 +1611,27 @@ mod tests {
         );
         drop(staged);
         assert!(!staged_path.exists());
+    }
+
+    #[tokio::test]
+    async fn disabling_agent_revokes_tokens_and_blocks_subsequent_auth() {
+        let harness = Arc::new(MockRuntimeHarness::new());
+        let coord = AgentCoordinator::new(
+            AgentConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            harness,
+        );
+        let raw = "tok_revoke_test_1234567890abcdef";
+        let grant = AgentTokenGrant::from_raw_token("owner", raw, [AgentScope::Admin], vec![]);
+        coord.replace_token(raw, grant.clone());
+        assert!(coord.authenticate(raw).is_ok());
+        assert!(coord.is_token_active(&grant.token_sha256));
+
+        coord.set_enabled(false);
+        assert!(!coord.is_token_active(&grant.token_sha256));
+        coord.set_enabled(true);
+        assert!(coord.authenticate(raw).is_err());
     }
 }

@@ -261,13 +261,18 @@ private fun AetherTabletHome(
     val widgetProviderCount = remember { widgetController.installedProviders().size }
 
     var apps by remember { mutableStateOf<List<LaunchableApp>>(emptyList()) }
+    var refreshGen by remember { mutableStateOf(0L) }
     fun refreshAppsAsync() {
+        val gen = ++refreshGen
         scope.launch {
-            apps = withContext(Dispatchers.IO) { queryLaunchableApps(pm, ctx.packageName) }
+            val loaded = withContext(Dispatchers.IO) { queryLaunchableApps(pm, ctx.packageName) }
+            if (gen == refreshGen) {
+                apps = loaded
+            }
         }
     }
     LaunchedEffect(Unit) {
-        apps = withContext(Dispatchers.IO) { queryLaunchableApps(pm, ctx.packageName) }
+        refreshAppsAsync()
     }
 
     var showHiddenLegacy by remember { mutableStateOf(prefs.getBoolean("show_hidden_legacy", false)) }

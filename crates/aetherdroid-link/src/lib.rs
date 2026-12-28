@@ -229,7 +229,7 @@ impl AetherLinkService {
         self.relay_allowlist.write().list_active(Instant::now())
     }
 
-    /// Update per-instance AIMD congestion controller with client RTT/loss telemetry.
+    /// Update per-instance AIMD congestion controller with client RTT/loss telemetry (bounded to 64 active entries).
     pub fn record_stream_telemetry(
         &self,
         instance_id: Uuid,
@@ -237,6 +237,11 @@ impl AetherLinkService {
         packet_loss: f32,
     ) -> CongestionDecision {
         let mut map = self.congestion_controllers.write();
+        if !map.contains_key(&instance_id) && map.len() >= 64 {
+            if let Some(evict_key) = map.keys().next().copied() {
+                map.remove(&evict_key);
+            }
+        }
         let ctrl = map
             .entry(instance_id)
             .or_insert_with(|| AdaptiveBitrateController::new(8_000, 1_000, 16_000));

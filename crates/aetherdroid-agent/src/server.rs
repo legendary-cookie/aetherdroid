@@ -367,20 +367,41 @@ async fn handle_ws_events<B: AgentBackend + 'static>(
         ));
     }
     let rx = st.coordinator.subscribe_events();
-    ws.on_upgrade(move |socket| stream_events::<B>(socket, rx, grant))
+    let coord = st.coordinator.clone();
+    ws.on_upgrade(move |socket| stream_events::<B>(socket, rx, coord, grant))
 }
 
 async fn stream_events<B: AgentBackend + 'static>(
     mut socket: WebSocket,
     mut rx: tokio::sync::broadcast::Receiver<crate::workflow::AgentEvent>,
+    coord: Arc<AgentCoordinator<B>>,
     grant: AgentTokenGrant,
 ) {
-    while let Ok(evt) = rx.recv().await {
-        if !AgentCoordinator::<B>::grant_can_view_event(&grant, &evt) {
-            continue;
-        }
-        if let Ok(txt) = serde_json::to_string(&evt) {
-            if socket.send(Message::Text(txt.into())).await.is_err() {
+    loop {
+        match rx.recv().await {
+            Ok(evt) => {
+                // Terminate WebSocket immediately if agent was disabled or token revoked (P1-02).
+                if !coord.is_enabled() || !coord.is_token_active(&grant.token_sha256) {
+                    let _ = socket.send(Message::Close(None)).await;
+                    break;
+                }
+                if !AgentCoordinator::<B>::grant_can_view_event(&grant, &evt) {
+                    continue;
+                }
+                if let Ok(txt) = serde_json::to_string(&evt) {
+                    if socket.send(Message::Text(txt.into())).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                if !coord.is_enabled() || !coord.is_token_active(&grant.token_sha256) {
+                    let _ = socket.send(Message::Close(None)).await;
+                    break;
+                }
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                let _ = socket.send(Message::Close(None)).await;
                 break;
             }
         }

@@ -205,23 +205,74 @@ impl InputProvider for DaemonRuntimeAdapter {
             let grpc_res: Result<(), String> = self.rt_handle.block_on(async {
                 match &cmd {
                     InputCommand::TouchBatch { points } => {
-                        let list: Vec<GrpcTouch> = points
-                            .iter()
-                            .map(|p| {
-                                let is_up = p.phase == TouchPhase::Up;
-                                GrpcTouch {
+                        // Split same-pointer Down+Up tap pairs into ordered gRPC calls so Android
+                        // always registers deterministic press-then-release taps (P2-03).
+                        let has_same_ptr_down_up = points.iter().any(|p| {
+                            p.phase == TouchPhase::Down
+                                && points.iter().any(|q| {
+                                    q.pointer_id == p.pointer_id && q.phase == TouchPhase::Up
+                                })
+                        });
+                        if has_same_ptr_down_up {
+                            let downs: Vec<GrpcTouch> = points
+                                .iter()
+                                .filter(|p| p.phase != TouchPhase::Up)
+                                .map(|p| GrpcTouch {
                                     x: p.x,
                                     y: p.y,
                                     identifier: (p.pointer_id as i32).clamp(0, 9),
-                                    pressure: if is_up { 0 } else { (p.pressure as i32).max(1) },
-                                    touch_major: if is_up { 0 } else { 16 },
-                                    touch_minor: if is_up { 0 } else { 16 },
+                                    pressure: (p.pressure as i32).max(1),
+                                    touch_major: 16,
+                                    touch_minor: 16,
                                     expiration: 0,
                                     orientation: 0,
-                                }
-                            })
-                            .collect();
-                        grpc.send_touch(list).await.map_err(|e| e.to_string())
+                                })
+                                .collect();
+                            let ups: Vec<GrpcTouch> = points
+                                .iter()
+                                .filter(|p| p.phase == TouchPhase::Up)
+                                .map(|p| GrpcTouch {
+                                    x: p.x,
+                                    y: p.y,
+                                    identifier: (p.pointer_id as i32).clamp(0, 9),
+                                    pressure: 0,
+                                    touch_major: 0,
+                                    touch_minor: 0,
+                                    expiration: 0,
+                                    orientation: 0,
+                                })
+                                .collect();
+                            if !downs.is_empty() {
+                                grpc.send_touch(downs).await.map_err(|e| e.to_string())?;
+                                tokio::time::sleep(Duration::from_millis(12)).await;
+                            }
+                            if !ups.is_empty() {
+                                grpc.send_touch(ups).await.map_err(|e| e.to_string())?;
+                            }
+                            Ok(())
+                        } else {
+                            let list: Vec<GrpcTouch> = points
+                                .iter()
+                                .map(|p| {
+                                    let is_up = p.phase == TouchPhase::Up;
+                                    GrpcTouch {
+                                        x: p.x,
+                                        y: p.y,
+                                        identifier: (p.pointer_id as i32).clamp(0, 9),
+                                        pressure: if is_up {
+                                            0
+                                        } else {
+                                            (p.pressure as i32).max(1)
+                                        },
+                                        touch_major: if is_up { 0 } else { 16 },
+                                        touch_minor: if is_up { 0 } else { 16 },
+                                        expiration: 0,
+                                        orientation: 0,
+                                    }
+                                })
+                                .collect();
+                            grpc.send_touch(list).await.map_err(|e| e.to_string())
+                        }
                     }
                     InputCommand::Swipe {
                         x1,
@@ -320,8 +371,10 @@ impl InputProvider for DaemonRuntimeAdapter {
                 Ok(())
             }
             InputCommand::TypeText { text } => {
-                // Safe argv passing without shell metacharacter interpretation
-                Self::run_adb_stdout(&adb_bin, &serial, &["shell", "input", "text", &text])?;
+                // Fail-closed guest-shell injection guard (P0-02): `adb shell` concatenates argv
+                // into a remote shell string, so ONLY strictly safe ASCII characters are permitted.
+                let encoded = encode_adb_safe_input_text(&text)?;
+                Self::run_adb_stdout(&adb_bin, &serial, &["shell", "input", "text", &encoded])?;
                 Ok(())
             }
             InputCommand::MouseClick { x, y, down, .. } => {
@@ -336,10 +389,12 @@ impl InputProvider for DaemonRuntimeAdapter {
                 }
                 Ok(())
             }
+            InputCommand::ReleaseAll => Err(ContractError::Unavailable(
+                "gRPC EmulatorController unavailable; cannot guarantee full input release over ADB fallback".into(),
+            )),
             InputCommand::MouseMove { .. }
             | InputCommand::MouseScroll { .. }
-            | InputCommand::Tilt(_)
-            | InputCommand::ReleaseAll => Ok(()),
+            | InputCommand::Tilt(_) => Ok(()),
         }
     }
 }
@@ -656,4 +711,57 @@ fn android_keycode_to_w3c(keycode: u32) -> Option<&'static str> {
         187 => "AppSwitch",
         _ => return None,
     })
+}
+
+/// Strictly validate and encode `TypeText` for `adb shell input text` fallback (P0-02).
+pub(crate) fn encode_adb_safe_input_text(text: &str) -> ContractResult<String> {
+    if text.is_empty() || text.len() > 512 {
+        return Err(ContractError::InvalidArgument(
+            "ADB TypeText length must be 1..=512 characters".into(),
+        ));
+    }
+    let mut out = String::with_capacity(text.len() + 16);
+    for ch in text.chars() {
+        if ch == ' ' {
+            out.push_str("%s");
+        } else if ch.is_ascii_alphanumeric()
+            || matches!(ch, '.' | '_' | '-' | ':' | '@' | '/' | '+' | ',' | '=')
+        {
+            out.push(ch);
+        } else {
+            return Err(ContractError::InvalidArgument(format!(
+                "ADB TypeText fallback rejected unsafe character `{ch}`; use persistent gRPC transport"
+            )));
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::encode_adb_safe_input_text;
+
+    #[test]
+    fn adb_safe_text_blocks_shell_injection_metacharacters() {
+        assert_eq!(
+            encode_adb_safe_input_text("Hello World_123").unwrap(),
+            "Hello%sWorld_123"
+        );
+        for evil in [
+            "ok; id",
+            "$(whoami)",
+            "`uname -a`",
+            "a|b",
+            "a&&reboot",
+            "a\nb",
+            "\"quote\"",
+            "'single'",
+            "a>out",
+        ] {
+            assert!(
+                encode_adb_safe_input_text(evil).is_err(),
+                "must reject shell metacharacter payload: {evil}"
+            );
+        }
+    }
 }

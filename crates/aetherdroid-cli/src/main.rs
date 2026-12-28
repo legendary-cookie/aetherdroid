@@ -497,17 +497,20 @@ async fn main() -> anyhow::Result<()> {
             .filter(|i| i.installed)
             .map(|i| i.id)
             .collect();
-            let installed_sdk: Vec<String> =
-                official_sdk_image_catalog(probe.aosp_sdk_root.as_deref())
-                    .into_iter()
-                    .filter(|i| i.installed)
-                    .map(|i| i.sdk_package)
-                    .collect();
+            let sdk_cat = official_sdk_image_catalog(probe.aosp_sdk_root.as_deref());
+            let installed_sdk: Vec<String> = sdk_cat
+                .iter()
+                .filter(|i| i.installed)
+                .map(|i| i.sdk_package.clone())
+                .collect();
+            let downloadable_sdk: Vec<String> =
+                sdk_cat.iter().map(|i| i.sdk_package.clone()).collect();
             let store_dir = directories::ProjectDirs::from("dev", "aetherdroid", "AetherDroid")
                 .map(|d| d.data_local_dir().join("catalog"))
                 .unwrap_or_else(|| PathBuf::from(".aetherdroid-data/catalog"));
             let mgr = aetherdroid_catalog::ImageCatalogManager::new(store_dir)?;
-            let views = mgr.live_catalog_views(&installed_aetheros, &installed_sdk)?;
+            let views =
+                mgr.live_catalog_views(&installed_aetheros, &installed_sdk, &downloadable_sdk)?;
             println!("{}", serde_json::to_string_pretty(&views)?);
         }
         Commands::Agent {
