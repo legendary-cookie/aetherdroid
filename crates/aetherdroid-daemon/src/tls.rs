@@ -97,15 +97,55 @@ fn write_owner_only_key(path: &Path, secret: &str) -> Result<()> {
     Ok(())
 }
 
+fn reject_symlink_or_reparse(path: &Path, expect_dir: bool) -> Result<()> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    if meta.file_type().is_symlink() {
+        anyhow::bail!("refusing symlink TLS path: {}", path.display());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            anyhow::bail!("refusing reparse-point TLS path: {}", path.display());
+        }
+    }
+    if expect_dir {
+        if !meta.is_dir() {
+            anyhow::bail!("TLS path is not a directory: {}", path.display());
+        }
+    } else if !meta.is_file() {
+        anyhow::bail!("TLS path is not a regular file: {}", path.display());
+    }
+    Ok(())
+}
+
 impl TlsIdentity {
     /// Load persisted DER cert/key from `tls_dir`, or generate a new ECDSA P-256 identity.
     pub fn load_or_create(tls_dir: &Path) -> Result<Self> {
+        reject_symlink_or_reparse(tls_dir, true)?;
         fs::create_dir_all(tls_dir)
             .with_context(|| format!("create TLS directory {}", tls_dir.display()))?;
+        reject_symlink_or_reparse(tls_dir, true)?;
+        // P2-01: Harden the parent TLS directory before creating or loading key files so
+        // newly created temp files never inherit permissive directory ACLs.
+        aetherdroid_security::harden_secret_file_permissions(tls_dir)
+            .map_err(|e| anyhow::anyhow!("harden TLS directory ACL: {e}"))?;
+
         let cert_path = tls_dir.join("server.cert.der");
         let key_path = tls_dir.join("server.key.hex");
+        reject_symlink_or_reparse(&cert_path, false)?;
+        reject_symlink_or_reparse(&key_path, false)?;
 
         let (cert_der, key_der): (Vec<u8>, Vec<u8>) = if cert_path.is_file() && key_path.is_file() {
+            // P1-04: Always re-verify and enforce restrictive owner-only permissions on any
+            // pre-existing/restored private key BEFORE loading secret bytes (fail closed).
+            aetherdroid_security::harden_secret_file_permissions(&key_path)
+                .map_err(|e| anyhow::anyhow!("harden existing TLS key ACL: {e}"))?;
             let cert = fs::read(&cert_path)?;
             let hex_str = fs::read_to_string(&key_path)?;
             let key = hex::decode(hex_str.trim()).context("decode persisted TLS private key")?;
@@ -238,5 +278,50 @@ mod tests {
         assert!(resp.contains("200 OK"), "unexpected HTTPS response: {resp}");
         assert!(resp.ends_with("pong"), "unexpected HTTPS body: {resp}");
         server.abort();
+    }
+
+    #[test]
+    fn existing_permissive_tls_key_is_hardened_on_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let id1 = TlsIdentity::load_or_create(dir.path()).unwrap();
+        let key_path = dir.path().join("server.key.hex");
+
+        // Deliberately relax permissions on the existing key (simulating restored/copied key)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let _ = std::process::Command::new("icacls")
+                .arg(&key_path)
+                .arg("/grant")
+                .arg("*S-1-5-32-545:(R)")
+                .output();
+        }
+
+        // Reload MUST re-harden permissions before returning the identity
+        let id2 = TlsIdentity::load_or_create(dir.path()).unwrap();
+        assert_eq!(id1.fingerprint_sha256, id2.fingerprint_sha256);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        #[cfg(windows)]
+        {
+            let out = std::process::Command::new("icacls")
+                .arg(&key_path)
+                .output()
+                .unwrap();
+            let txt = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                !txt.contains("BUILTIN\\Users") && !txt.contains("Everyone"),
+                "expected existing TLS key ACL to be re-hardened, got: {txt}"
+            );
+        }
     }
 }

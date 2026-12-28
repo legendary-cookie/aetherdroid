@@ -822,13 +822,22 @@ fn check_link_device_http_auth(
         ));
     }
 
-    // 2. Full Desktop Mode & host monitor enumeration require explicit per-device desktop authorization (DEF-SEC-004)
+    // 2. Full Desktop Mode & host monitor enumeration require explicit per-device desktop authorization (DEF-SEC-004).
+    // P0-01: Host desktop audio additionally requires Admin or Controller role (never Viewer).
     if (path.starts_with("/api/v1/link/desktop/") || path.starts_with("/api/v1/link/monitors"))
         && !dev.desktop_authorized
     {
         return Err((
             StatusCode::FORBIDDEN,
             "paired device is not authorized for Full Desktop Mode",
+        ));
+    }
+    if path == "/api/v1/link/desktop/stream.audio"
+        && !matches!(dev.role, LinkRole::Admin | LinkRole::Controller)
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "host desktop audio requires Admin or Controller role",
         ));
     }
 
@@ -3147,8 +3156,24 @@ async fn link_start_pair(
 
 async fn link_complete_pair(
     State(state): State<Arc<DaemonState>>,
+    headers: axum::http::HeaderMap,
     body: axum::body::Body,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    // P2-02: Enforce JSON media type alongside 4 KiB / 5 s bounded unauthenticated body read.
+    let ct_ok = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| {
+            let media = s.split(';').next().unwrap_or("").trim();
+            media.eq_ignore_ascii_case("application/json")
+        })
+        .unwrap_or(false);
+    if !ct_ok {
+        return Err((
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Json(serde_json::json!({ "error": "Content-Type must be application/json" })),
+        ));
+    }
     // Bound unauthenticated pairing body to 4 KiB / 5 s to prevent slow-POST TLS connection exhaustion.
     let bytes = tokio::time::timeout(
         std::time::Duration::from_secs(5),
@@ -4561,6 +4586,45 @@ async fn desktop_stream_h264(
     }
 }
 
+fn is_runtime_bound_to_generation_and_pid(
+    runtimes: &BTreeMap<Uuid, LiveRuntime>,
+    id: Uuid,
+    expected_generation: u64,
+    expected_pid: u32,
+) -> bool {
+    runtimes
+        .get(&id)
+        .is_some_and(|r| r.generation == expected_generation && r.pid() == Some(expected_pid))
+}
+
+fn can_access_desktop_audio(principal: &AuthPrincipal, cfg: &LinkConfig) -> bool {
+    if !cfg.enabled || !cfg.full_desktop_mode_authorized {
+        return false;
+    }
+    match principal {
+        AuthPrincipal::HostAdmin => true,
+        AuthPrincipal::LinkDevice(dev) => {
+            dev.desktop_authorized && matches!(dev.role, LinkRole::Admin | LinkRole::Controller)
+        }
+    }
+}
+
+fn is_desktop_audio_session_authorized(
+    link: &aetherdroid_link::AetherLinkService,
+    sess_tok: Option<&str>,
+) -> bool {
+    let c = link.config();
+    if !c.enabled || !c.full_desktop_mode_authorized {
+        return false;
+    }
+    match sess_tok {
+        None => true,
+        Some(t) => link.verify_session_token(t).is_some_and(|dev| {
+            dev.desktop_authorized && matches!(dev.role, LinkRole::Admin | LinkRole::Controller)
+        }),
+    }
+}
+
 async fn stream_instance_audio(
     State(state): State<Arc<DaemonState>>,
     Extension(principal): Extension<AuthPrincipal>,
@@ -4571,7 +4635,12 @@ async fn stream_instance_audio(
         return err.into_response();
     }
     state.reconcile_dead_runtimes();
-    let Some(vm_pid) = state.runtimes.read().get(&id).and_then(|r| r.pid()) else {
+    let Some((runtime_gen, vm_pid)) = state
+        .runtimes
+        .read()
+        .get(&id)
+        .and_then(|r| r.pid().map(|pid| (r.generation, pid)))
+    else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "instance not running" })),
@@ -4581,7 +4650,10 @@ async fn stream_instance_audio(
     let st_chk = state.clone();
     let tok_chk = sess_tok.0;
     let is_still_authorized: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
-        if !st_chk.runtimes.read().contains_key(&id) {
+        // P1-05: Bind guest audio capture strictly to the exact runtime generation AND VM PID
+        // selected at admission so restarting/replacing the instance terminates the old stream.
+        if !is_runtime_bound_to_generation_and_pid(&st_chk.runtimes.read(), id, runtime_gen, vm_pid)
+        {
             return false;
         }
         match &tok_chk {
@@ -4650,45 +4722,42 @@ async fn stream_instance_audio(
             })),
         )
             .into_response(),
+        Err(audio::AudioStartError::WorkerUnavailable) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": "Audio capture worker unavailable"
+            })),
+        )
+            .into_response(),
     }
 }
 
 async fn desktop_stream_audio(
     State(state): State<Arc<DaemonState>>,
+    Extension(principal): Extension<AuthPrincipal>,
     Extension(sess_tok): Extension<AuthSessionToken>,
 ) -> Response {
     let cfg = state.link.config();
-    if !cfg.enabled || !cfg.full_desktop_mode_authorized {
+    if !can_access_desktop_audio(&principal, &cfg) {
         state.audit.record(
             "aetherlink",
             "desktop_stream_audio",
             "host",
             false,
-            "full desktop mode not explicitly authorized",
+            "full desktop audio denied (requires explicit desktop authorization and Admin/Controller role)",
         );
         return (
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({
-                "error": "Full Desktop Mode is disabled by default and must be explicitly authorized"
+                "error": "Full Desktop Mode audio requires explicit desktop authorization and Admin or Controller role"
             })),
         )
             .into_response();
     }
     let st_chk = state.clone();
     let tok_chk = sess_tok.0;
-    let is_still_authorized: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
-        let c = st_chk.link.config();
-        if !c.enabled || !c.full_desktop_mode_authorized {
-            return false;
-        }
-        match &tok_chk {
-            None => true,
-            Some(t) => st_chk
-                .link
-                .verify_session_token(t)
-                .is_some_and(|dev| dev.desktop_authorized),
-        }
-    });
+    let is_still_authorized: Arc<dyn Fn() -> bool + Send + Sync> =
+        Arc::new(move || is_desktop_audio_session_authorized(&st_chk.link, tok_chk.as_deref()));
 
     match audio::start_audio_stream(
         "audio-desktop".to_string(),
@@ -4736,6 +4805,13 @@ async fn desktop_stream_audio(
             StatusCode::TOO_MANY_REQUESTS,
             Json(serde_json::json!({
                 "error": "Concurrent desktop audio streaming session limit exceeded"
+            })),
+        )
+            .into_response(),
+        Err(audio::AudioStartError::WorkerUnavailable) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": "Desktop audio capture worker unavailable"
             })),
         )
             .into_response(),
@@ -6328,5 +6404,123 @@ mod tests {
             },
         ];
         assert_eq!(split_grpc_touch_batches(&pts).len(), 2);
+    }
+
+    #[test]
+    fn desktop_audio_authorization_matrix_blocks_viewer_even_when_desktop_authorized() {
+        let cfg_off = LinkConfig {
+            enabled: true,
+            full_desktop_mode_authorized: false,
+            ..Default::default()
+        };
+
+        let cfg_on = LinkConfig {
+            enabled: true,
+            full_desktop_mode_authorized: true,
+            ..Default::default()
+        };
+
+        assert!(!can_access_desktop_audio(
+            &AuthPrincipal::HostAdmin,
+            &cfg_off
+        ));
+        assert!(can_access_desktop_audio(&AuthPrincipal::HostAdmin, &cfg_on));
+
+        let viewer_desk = sample_dev(LinkRole::Viewer, vec![], true);
+        assert!(!can_access_desktop_audio(
+            &AuthPrincipal::LinkDevice(viewer_desk.clone()),
+            &cfg_on
+        ));
+        assert_eq!(
+            check_link_device_http_auth(
+                &viewer_desk,
+                &Method::GET,
+                "/api/v1/link/desktop/stream.audio"
+            )
+            .unwrap_err()
+            .0,
+            StatusCode::FORBIDDEN
+        );
+
+        let ctrl_no = sample_dev(LinkRole::Controller, vec![], false);
+        let ctrl_yes = sample_dev(LinkRole::Controller, vec![], true);
+        let admin_no = sample_dev(LinkRole::Admin, vec![], false);
+        let admin_yes = sample_dev(LinkRole::Admin, vec![], true);
+
+        assert!(!can_access_desktop_audio(
+            &AuthPrincipal::LinkDevice(ctrl_no),
+            &cfg_on
+        ));
+        assert!(can_access_desktop_audio(
+            &AuthPrincipal::LinkDevice(ctrl_yes.clone()),
+            &cfg_on
+        ));
+        assert!(!can_access_desktop_audio(
+            &AuthPrincipal::LinkDevice(admin_no),
+            &cfg_on
+        ));
+        assert!(can_access_desktop_audio(
+            &AuthPrincipal::LinkDevice(admin_yes.clone()),
+            &cfg_on
+        ));
+        assert!(check_link_device_http_auth(
+            &ctrl_yes,
+            &Method::GET,
+            "/api/v1/link/desktop/stream.audio"
+        )
+        .is_ok());
+        assert!(check_link_device_http_auth(
+            &admin_yes,
+            &Method::GET,
+            "/api/v1/link/desktop/stream.audio"
+        )
+        .is_ok());
+
+        let svc = aetherdroid_link::AetherLinkService::new(cfg_on);
+        let p_viewer = svc.start_pairing(LinkRole::Viewer, vec![], true).unwrap();
+        let (_, viewer_tok) = svc
+            .complete_pairing(&p_viewer.code, "ViewerPhone", "android")
+            .unwrap();
+        assert!(!is_desktop_audio_session_authorized(
+            &svc,
+            Some(&viewer_tok)
+        ));
+
+        let p_ctrl = svc
+            .start_pairing(LinkRole::Controller, vec![], true)
+            .unwrap();
+        let (ctrl_dev, ctrl_tok) = svc
+            .complete_pairing(&p_ctrl.code, "CtrlPhone", "android")
+            .unwrap();
+        assert!(is_desktop_audio_session_authorized(&svc, Some(&ctrl_tok)));
+        svc.revoke_device(ctrl_dev.device_id);
+        assert!(!is_desktop_audio_session_authorized(&svc, Some(&ctrl_tok)));
+    }
+
+    #[test]
+    fn instance_audio_binding_rejects_replaced_runtime_generation() {
+        let id = Uuid::new_v4();
+        let mut runtimes = BTreeMap::new();
+        runtimes.insert(
+            id,
+            LiveRuntime {
+                generation: 1,
+                started_at: Instant::now(),
+                effective_policy: GraphicsPolicyMode::SafeSoftwareQa,
+                aether: None,
+                aosp: None,
+                qemu: None,
+                whpx_serial: None,
+                boot_ms: None,
+                state: InstanceState::Running,
+                recovery_count: 0,
+            },
+        );
+        assert!(!is_runtime_bound_to_generation_and_pid(
+            &runtimes, id, 1, 1234
+        ));
+        assert!(!is_runtime_bound_to_generation_and_pid(
+            &runtimes, id, 2, 1234
+        ));
     }
 }

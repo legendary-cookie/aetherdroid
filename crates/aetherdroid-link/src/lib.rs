@@ -179,16 +179,38 @@ pub struct LinkAccessLog {
 }
 
 const NONCE_TTL_SECS: i64 = 300;
-const MAX_TRACKED_NONCES: usize = 4096;
+const MAX_TRACKED_NONCES_PER_DEVICE: usize = 32_768;
+const MAX_TRACKED_NONCE_DEVICES: usize = 128;
 const MAX_PAIR_BURST_PER_10S: usize = 5;
+
+struct DeviceNonceCache {
+    seen: HashSet<String>,
+    order: VecDeque<(DateTime<Utc>, String)>,
+}
+
+impl DeviceNonceCache {
+    fn new() -> Self {
+        Self {
+            seen: HashSet::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn prune_expired(&mut self, cutoff: DateTime<Utc>) {
+        while self.order.front().is_some_and(|(ts, _)| *ts < cutoff) {
+            if let Some((_, old)) = self.order.pop_front() {
+                self.seen.remove(&old);
+            }
+        }
+    }
+}
 
 /// Core AetherLink host state machine (thread-safe).
 pub struct AetherLinkService {
     config: RwLock<LinkConfig>,
     pending: RwLock<Option<PendingPairing>>,
     devices: RwLock<BTreeMap<Uuid, PairedDevice>>,
-    seen_nonces: RwLock<HashSet<String>>,
-    nonce_order: RwLock<VecDeque<(DateTime<Utc>, String)>>,
+    nonce_caches: RwLock<HashMap<Uuid, DeviceNonceCache>>,
     rate_windows: RwLock<HashMap<Uuid, VecDeque<DateTime<Utc>>>>,
     input_rate_windows: RwLock<HashMap<Uuid, VecDeque<DateTime<Utc>>>>,
     logs: RwLock<Vec<LinkAccessLog>>,
@@ -202,8 +224,7 @@ impl AetherLinkService {
             config: RwLock::new(config),
             pending: RwLock::new(None),
             devices: RwLock::new(BTreeMap::new()),
-            seen_nonces: RwLock::new(HashSet::new()),
-            nonce_order: RwLock::new(VecDeque::new()),
+            nonce_caches: RwLock::new(HashMap::new()),
             rate_windows: RwLock::new(HashMap::new()),
             input_rate_windows: RwLock::new(HashMap::new()),
             logs: RwLock::new(Vec::new()),
@@ -436,27 +457,43 @@ impl AetherLinkService {
                 q.push_back(now);
             }
         }
-        // 2. Bounded TTL nonce replay cache (ONLY recorded post-authentication!)
+        // 2. Per-device bounded TTL nonce replay cache (ONLY recorded post-authentication!).
+        // Sized to 32,768 unexpired nonces per device (> 6,000 rpm * 5 min TTL = 30,000) so
+        // sustained interactive traffic never evicts unexpired nonces or degrades other devices;
+        // fails closed with RateLimited if a single device still saturates its full 5-min budget.
         if let Some(raw_nonce) = nonce {
-            let scoped = format!("{device_id}:{raw_nonce}");
             let cutoff = now - Duration::seconds(NONCE_TTL_SECS);
-            let mut seen = self.seen_nonces.write();
-            let mut order = self.nonce_order.write();
-            while order.front().is_some_and(|(ts, _)| *ts < cutoff) {
-                if let Some((_, old)) = order.pop_front() {
-                    seen.remove(&old);
+            let mut caches = self.nonce_caches.write();
+            if !caches.contains_key(&device_id) && caches.len() >= MAX_TRACKED_NONCE_DEVICES {
+                for cache in caches.values_mut() {
+                    cache.prune_expired(cutoff);
+                }
+                caches.retain(|_, c| !c.order.is_empty());
+                if caches.len() >= MAX_TRACKED_NONCE_DEVICES {
+                    self.log(Some(device_id), action, false, "nonce device table full");
+                    return Err(LinkError::RateLimited);
                 }
             }
-            while order.len() >= MAX_TRACKED_NONCES {
-                if let Some((_, old)) = order.pop_front() {
-                    seen.remove(&old);
-                }
-            }
-            if !seen.insert(scoped.clone()) {
+            let cache = caches
+                .entry(device_id)
+                .or_insert_with(DeviceNonceCache::new);
+            cache.prune_expired(cutoff);
+            if cache.seen.contains(raw_nonce) {
                 self.log(Some(device_id), action, false, "replay nonce rejected");
                 return Err(LinkError::ReplayDetected(raw_nonce.to_string()));
             }
-            order.push_back((now, scoped));
+            if cache.order.len() >= MAX_TRACKED_NONCES_PER_DEVICE {
+                self.log(
+                    Some(device_id),
+                    action,
+                    false,
+                    "per-device replay nonce cache saturated",
+                );
+                return Err(LinkError::RateLimited);
+            }
+            let owned = raw_nonce.to_string();
+            cache.seen.insert(owned.clone());
+            cache.order.push_back((now, owned));
         }
         Ok(())
     }
@@ -888,5 +925,64 @@ mod tests {
         assert!(svc
             .check_http_rate_and_nonce(dev.device_id, None, "/api/v1/instances/x/release-inputs")
             .is_ok());
+    }
+
+    #[test]
+    fn replay_cache_retains_unexpired_nonces_under_sustained_input_and_isolates_devices() {
+        let svc = AetherLinkService::new(LinkConfig::default());
+        svc.set_enabled(true, false);
+        let inst_id = Uuid::new_v4();
+
+        let p1 = svc
+            .start_pairing(LinkRole::Controller, vec![inst_id], false)
+            .unwrap();
+        let (dev_a, _) = svc.complete_pairing(&p1.code, "PhoneA", "android").unwrap();
+
+        let p2 = svc
+            .start_pairing(LinkRole::Controller, vec![inst_id], false)
+            .unwrap();
+        let (dev_b, _) = svc.complete_pairing(&p2.code, "PhoneB", "android").unwrap();
+
+        // Device B sends an initial authenticated request
+        assert!(svc
+            .check_http_rate_and_nonce(
+                dev_b.device_id,
+                Some("dev-b-initial-nonce"),
+                "/api/v1/instances/x/touch"
+            )
+            .is_ok());
+
+        // Device A sends 5,000 interactive input requests (exceeding the old global 4,096 cap!)
+        assert!(svc
+            .check_http_rate_and_nonce(
+                dev_a.device_id,
+                Some("dev-a-first-nonce"),
+                "/api/v1/instances/x/touch"
+            )
+            .is_ok());
+        for i in 0..5_000usize {
+            let n = format!("dev-a-burst-{i}");
+            assert!(svc
+                .check_http_rate_and_nonce(dev_a.device_id, Some(&n), "/api/v1/instances/x/touch")
+                .is_ok());
+        }
+
+        // Neither Device A's first nonce nor Device B's nonce was evicted!
+        assert!(matches!(
+            svc.check_http_rate_and_nonce(
+                dev_a.device_id,
+                Some("dev-a-first-nonce"),
+                "/api/v1/instances/x/touch"
+            ),
+            Err(LinkError::ReplayDetected(_))
+        ));
+        assert!(matches!(
+            svc.check_http_rate_and_nonce(
+                dev_b.device_id,
+                Some("dev-b-initial-nonce"),
+                "/api/v1/instances/x/touch"
+            ),
+            Err(LinkError::ReplayDetected(_))
+        ));
     }
 }

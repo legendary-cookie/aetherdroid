@@ -2879,25 +2879,65 @@ impl AetherApp {
             }
         });
 
-        if let Some(code) = pairing_code {
+        let tls_port = link_cfg
+            .as_ref()
+            .and_then(|v| v.get("tls_port"))
+            .and_then(|v| v.as_u64());
+        let tls_fingerprint = link_cfg
+            .as_ref()
+            .and_then(|v| v.get("tls_fingerprint_sha256"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty());
+
+        if pairing_code.is_some() || tls_fingerprint.is_some() {
             ui.add_space(12.0);
             settings_group(ui, p, |ui| {
-                settings_group_row(
-                    ui,
-                    p,
-                    "One-time pairing code",
-                    Some("Enter this 6-digit code in AetherLink on Android"),
-                    true,
-                    |ui| {
-                        ui.label(
-                            RichText::new(code)
-                                .monospace()
-                                .strong()
-                                .size(20.0)
-                                .color(p.accent),
-                        );
-                    },
-                );
+                if let Some(code) = pairing_code {
+                    settings_group_row(
+                        ui,
+                        p,
+                        "One-time pairing code",
+                        Some("Enter this 6-digit code in AetherLink on Android"),
+                        tls_fingerprint.is_none(),
+                        |ui| {
+                            ui.label(
+                                RichText::new(code)
+                                    .monospace()
+                                    .strong()
+                                    .size(20.0)
+                                    .color(p.accent),
+                            );
+                        },
+                    );
+                }
+                if let Some(fp) = tls_fingerprint {
+                    let sub = match tls_port {
+                        Some(port) => {
+                            format!("LAN HTTPS port {port} · paste into AetherLink TLS pin")
+                        }
+                        None => "Paste into AetherLink TLS SHA-256 fingerprint field".to_string(),
+                    };
+                    let short_fp = if fp.len() > 24 {
+                        format!("{}…{}", &fp[..12], &fp[fp.len() - 8..])
+                    } else {
+                        fp.to_string()
+                    };
+                    settings_group_row(ui, p, "TLS SHA-256 fingerprint", Some(&sub), true, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(short_fp)
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(p.muted),
+                            );
+                            if secondary_btn(ui, p, None, "Copy").clicked() {
+                                ui.ctx().copy_text(fp.to_string());
+                                self.shared.lock().toast =
+                                    Some(("TLS SHA-256 fingerprint copied".into(), Instant::now()));
+                            }
+                        });
+                    });
+                }
             });
         }
 
