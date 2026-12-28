@@ -1990,20 +1990,56 @@ impl RunningAetherInstance {
 /// Recover from an interrupted userdata snapshot restore before any VM launch or snapshot op (P0-01).
 /// Tracks QCOW2 (`.qcow2.bak`) and raw (`.bak`) backups independently so a surviving raw base image
 /// NEVER causes a stranded QCOW2 overlay backup to be deleted!
-/// Fails closed if `.aether-quickboot-recovery-needed` is present so retained Quickboot rollback
-/// backups are NEVER deleted automatically before explicit operator recovery (R4-P1-02).
+/// Uses fallible `symlink_metadata` checks (never `Path::exists()` / `Path::is_dir()`) so any
+/// metadata inspection error fails closed and NEVER proceeds to automatic backup deletion (R4-P1-02 / R5-P1-01).
 pub fn recover_interrupted_userdata_restore(avd_dir: &Path) -> Result<()> {
-    if !avd_dir.is_dir() {
-        return Ok(());
+    recover_interrupted_userdata_restore_inner(avd_dir, |marker| {
+        match fs::symlink_metadata(marker) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    })
+}
+
+fn recover_interrupted_userdata_restore_inner<F>(avd_dir: &Path, probe_marker: F) -> Result<()>
+where
+    F: FnOnce(&Path) -> std::io::Result<bool>,
+{
+    match fs::symlink_metadata(avd_dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return Err(BackendError::Unavailable(format!(
+                "AVD path {} exists but is not a directory; refusing userdata recovery",
+                avd_dir.display()
+            )));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(BackendError::Unavailable(format!(
+                "failed to inspect AVD directory {} before userdata recovery: {e}",
+                avd_dir.display()
+            )));
+        }
     }
+
     let recovery_marker = avd_dir.join(QUICKBOOT_RECOVERY_MARKER);
-    if recovery_marker.exists() {
-        let detail = fs::read_to_string(&recovery_marker)
-            .unwrap_or_else(|_| "incomplete Quickboot rollback marker present".into());
-        return Err(BackendError::Unavailable(format!(
-            "AVD at {} requires explicit Quickboot recovery before startup or backup cleanup ({detail})",
-            avd_dir.display()
-        )));
+    match probe_marker(&recovery_marker) {
+        Ok(true) => {
+            let detail = fs::read_to_string(&recovery_marker)
+                .unwrap_or_else(|_| "incomplete Quickboot rollback marker present".into());
+            return Err(BackendError::Unavailable(format!(
+                "AVD at {} requires explicit Quickboot recovery before startup or backup cleanup ({detail})",
+                avd_dir.display()
+            )));
+        }
+        Ok(false) => {}
+        Err(e) => {
+            return Err(BackendError::Unavailable(format!(
+                "cannot inspect Quickboot recovery marker {}: {e}; refusing automatic backup cleanup",
+                recovery_marker.display()
+            )));
+        }
     }
     let qcow2_live = avd_dir.join("userdata-qemu.img.qcow2");
     let raw_live = avd_dir.join("userdata-qemu.img");
@@ -2995,6 +3031,15 @@ mod tests {
             assert!(avd.join(QUICKBOOT_RECOVERY_MARKER).is_file());
             // Startup recovery MUST fail closed and NEVER delete retained raw backup while recovery marker exists (R4-P1-02)!
             assert!(recover_interrupted_userdata_restore(&avd).is_err());
+            assert!(retained_bak.is_file());
+            // Fault-injection: when marker metadata inspection fails with PermissionDenied, recovery MUST fail closed and preserve retained backup (R5-P1-01)!
+            assert!(recover_interrupted_userdata_restore_inner(&avd, |_| Err(
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "simulated marker metadata error"
+                )
+            ))
+            .is_err());
             assert!(retained_bak.is_file());
             fs::remove_dir_all(avd.join(QUICKBOOT_FINGERPRINT_FILE)).unwrap();
             let _ = fs::remove_file(&retained_bak);

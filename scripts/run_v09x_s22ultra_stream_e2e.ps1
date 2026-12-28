@@ -73,11 +73,18 @@ function Test-HasAnnexBStartCode([byte[]]$Buf, [int]$Len) {
     return $false
 }
 
+$vmStarted = $false
+$reverseAdded = $false
+$client = $null; $respMsg = $null; $netStream = $null
+$revocationError = $null
+
+try {
 Write-Host "=== 1. Boot dedicated AetherOS 16 test instance on daemon PID $myDaemonPid ==="
 try { Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/stop" -Method Post -Headers $hdr -TimeoutSec 15 | Out-Null } catch {}
 Start-Sleep -Seconds 1
 $null = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/config" -Method Post -Headers $hdr -ContentType "application/json" -Body '{"graphics":"auto","ram_mb":2048,"vcpus":4,"quickboot_enabled":false}'
 $st = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/start" -Method Post -Headers $hdr
+$vmStarted = $true
 $vmPid = [int]$st.pid
 $booted = $false
 for ($i = 0; $i -lt 60; $i++) {
@@ -108,8 +115,9 @@ $battTempC = if ($battRaw -match "temperature:\s*(\d+)") { [math]::Round([int]$M
 Start-Sleep -Seconds 2
 $compPid = (& $adb -s $PhoneSerial shell pidof dev.aetherdroid.link 2>$null | Out-String).Trim()
 
-# Wire adb reverse tcp:47290
+# Wire adb reverse tcp:47290 (tracked for outer finally cleanup, R5-P2-02)
 & $adb -s $PhoneSerial reverse tcp:47290 tcp:47290 | Out-Null
+$reverseAdded = ($LASTEXITCODE -eq 0)
 
 # S22 Ultra -> health
 $swH = [System.Diagnostics.Stopwatch]::StartNew()
@@ -219,9 +227,9 @@ $totalStarts += $tailNals.start_codes
 $totalSps += $tailNals.sps
 $totalIdr += $tailNals.idr
 $sustainedSec = [math]::Round($swS.Elapsed.TotalSeconds, 2)
-$netStream.Dispose()
-$respMsg.Dispose()
-$client.Dispose()
+$netStream.Dispose(); $netStream = $null
+$respMsg.Dispose(); $respMsg = $null
+$client.Dispose(); $client = $null
 
 Start-Sleep -Seconds 2
 $ffmpegAfterDisconnect = Count-DaemonFfmpegChildren -DaemonPid $myDaemonPid
@@ -273,25 +281,32 @@ try {
     $revocationAnnexBVerified = Test-HasAnnexBStartCode -Buf $b2 -Len $firstN
     if (-not $revocationAnnexBVerified) { throw "Paired device initial payload lacked H.264 Annex-B start code ($firstN bytes)" }
 
-    # Revoke paired device WHILE verified H.264 stream is open, assert API `revoked == true`, and time EOF teardown!
+    # Revoke paired device WHILE verified H.264 stream is open, assert API `revoked == true`, and time EOF teardown with a SINGLE exact remaining-time deadline (R5-P2-01)!
     $swRev = [System.Diagnostics.Stopwatch]::StartNew()
-    $revResp = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/link/devices/$devId/revoke" -Method Post -Headers $hdr
+    $revResp = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/link/devices/$devId/revoke" -Method Post -Headers $hdr -TimeoutSec 5
     $revocationApiConfirmed = [bool]($revResp -and $revResp.revoked)
     if (-not $revocationApiConfirmed) { throw "Revoke endpoint did not return revoked=true for device $devId" }
     $devRevoked = $true
 
-    # Drain until server-initiated EOF (must close promptly; timeout produces null EOF timing and fails!)
-    while ($swRev.Elapsed.TotalSeconds -lt 5) {
+    $revokeDeadlineMs = 5000
+    while ($true) {
+        $remMs = [int]($revokeDeadlineMs - $swRev.ElapsedMilliseconds)
+        if ($remMs -le 0) { break }
         $rt = $s2.ReadAsync($b2, 0, $b2.Length)
-        if (-not $rt.Wait(2000)) { break }
-        if ($rt.Result -le 0) { $revocationStreamClosed = $true; break }
+        if (-not $rt.Wait($remMs)) { break }
+        if ($rt.Result -le 0) {
+            if ($swRev.ElapsedMilliseconds -le $revokeDeadlineMs) { $revocationStreamClosed = $true }
+            break
+        }
     }
     $swRev.Stop()
     if (-not $revocationStreamClosed) {
         $revocationTeardownMs = $null
-        throw "Paired device H.264 stream did not close within 5s after confirmed revocation"
+        $revocationError = "Paired device H.264 stream did not close within ${revokeDeadlineMs}ms after confirmed revocation"
+        Write-Warning $revocationError
+    } else {
+        $revocationTeardownMs = [math]::Round($swRev.Elapsed.TotalMilliseconds, 1)
     }
-    $revocationTeardownMs = [math]::Round($swRev.Elapsed.TotalMilliseconds, 1)
     # Sample residual FFmpeg children BEFORE disposing client socket so client disconnect cannot confound revocation teardown (R3-P1-06).
     Start-Sleep -Milliseconds 500
     $ffmpegAfterRevoke = Count-DaemonFfmpegChildren -DaemonPid $myDaemonPid
@@ -300,7 +315,7 @@ try {
     if ($s2) { try { $s2.Dispose() } catch {} }
     if ($r2) { try { $r2.Dispose() } catch {} }
     if ($c2) { try { $c2.Dispose() } catch {} }
-    # Always revoke any paired test controller even if stream prechecks threw early (R4-P1-04).
+    # Best-effort revoke of any temporary paired controller if stream prechecks threw early (R4-P1-04).
     if ($devId -and -not $devRevoked) {
         try {
             $finRev = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/link/devices/$devId/revoke" -Method Post -Headers $hdr -TimeoutSec 5
@@ -310,12 +325,8 @@ try {
         }
     }
     $restoreBody = @{ enabled = [bool]$origLinkCfg.enabled; full_desktop_mode_authorized = [bool]$origLinkCfg.full_desktop_mode_authorized; port = $origLinkCfg.port; max_bitrate_mbps = $origLinkCfg.max_bitrate_mbps; lan_bind = [bool]$origLinkCfg.lan_bind } | ConvertTo-Json
-    try { Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/link/config" -Method Post -Headers $hdr -ContentType "application/json" -Body $restoreBody | Out-Null } catch {}
+    try { Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/link/config" -Method Post -Headers $hdr -ContentType "application/json" -Body $restoreBody -TimeoutSec 5 | Out-Null } catch {}
 }
-
-# Cleanly stop our test VM & remove temporary reverse tunnel
-try { Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/stop" -Method Post -Headers $hdr -TimeoutSec 15 | Out-Null } catch {}
-& $adb -s $PhoneSerial reverse --remove tcp:47290 2>$null | Out-Null
 
 $report = [ordered]@{
     timestamp_utc = (Get-Date).ToUniversalTime().ToString("o")
@@ -370,8 +381,24 @@ $report = [ordered]@{
         stream_closed_on_revoke = $revocationStreamClosed
         teardown_eof_ms = $revocationTeardownMs
         ffmpeg_children_after_revoke_500ms = $ffmpegAfterRevoke
+        error = $revocationError
     }
 }
 
 $report | ConvertTo-Json -Depth 6 | Set-Content -Path $OutJson -Encoding UTF8
 Write-Host "`nSaved complete S22 Ultra + >180s SHM->AMF E2E report to $OutJson"
+if ($revocationError) {
+    throw $revocationError
+}
+} finally {
+    # Outer finally guarantees sustained HTTP handles, temporary adb reverse, and test VM are cleaned up on ANY failure (R5-P2-02).
+    if ($netStream) { try { $netStream.Dispose() } catch {} }
+    if ($respMsg)   { try { $respMsg.Dispose() } catch {} }
+    if ($client)    { try { $client.Dispose() } catch {} }
+    if ($reverseAdded) {
+        try { & $adb -s $PhoneSerial reverse --remove tcp:47290 2>$null | Out-Null } catch {}
+    }
+    if ($vmStarted) {
+        try { Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/stop" -Method Post -Headers $hdr -TimeoutSec 15 | Out-Null } catch {}
+    }
+}

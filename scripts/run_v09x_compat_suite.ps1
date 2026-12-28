@@ -1,6 +1,6 @@
 param(
     [string]$InstanceId = "4e92409e-366c-4ac3-b20d-379a01412f95",
-    [string]$Serial = "emulator-5562",
+    [string]$Serial = "",
     [string]$ApkDir = "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\test-apks",
     [string]$OutJson = "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\benchmarks\v09x_compat_results.json",
     [string]$ShotsDir = "C:\Users\Zhen Li\.gemini\antigravity\brain\fc340eb5-fbe9-4227-af91-eff391db5b2c\screenshots\v09x_compat",
@@ -15,16 +15,17 @@ $aapt = Get-ChildItem "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\
 $tok = (Get-Content "$env:LOCALAPPDATA\aetherdroid\AetherDroid\data\api.token" -Raw).Trim()
 $hdr = @{ Authorization = "Bearer $tok" }
 
-# Authoritatively bind `$Serial` and `$TargetAdbPort` from daemon configuration for `$InstanceId`
-# so caller-supplied `$Serial` can never target an unrelated emulator instance (R3-P1-02).
+# Authoritatively bind `$Serial` and `$TargetAdbPort` from daemon `InstanceView` response
+# (`config.id` / `config.network.adb_host_port`) so caller-supplied `$Serial` can never target
+# an unrelated emulator instance (R3-P1-02).
 $allInsts = @(Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances" -Headers $hdr -TimeoutSec 8)
-$targetInst = $allInsts | Where-Object { $_.id -eq $InstanceId } | Select-Object -First 1
-if (-not $targetInst -or -not $targetInst.network -or -not $targetInst.network.adb_host_port) {
+$targetInst = $allInsts | Where-Object { $_.config -and $_.config.id -eq $InstanceId } | Select-Object -First 1
+if (-not $targetInst -or -not $targetInst.config.network -or -not $targetInst.config.network.adb_host_port) {
     throw "Instance $InstanceId not found in daemon configuration; refusing to target unverified serial '$Serial'."
 }
-$TargetAdbPort = [int]$targetInst.network.adb_host_port
+$TargetAdbPort = [int]$targetInst.config.network.adb_host_port
 $DerivedSerial = "emulator-$TargetAdbPort"
-if ($Serial -and $Serial -ne $DerivedSerial) {
+if (-not [string]::IsNullOrWhiteSpace($Serial) -and $Serial -ne $DerivedSerial) {
     throw "Supplied -Serial '$Serial' does not match daemon-configured serial '$DerivedSerial' for instance $InstanceId."
 }
 $Serial = $DerivedSerial
