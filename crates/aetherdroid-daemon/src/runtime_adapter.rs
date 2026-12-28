@@ -112,9 +112,9 @@ impl RuntimeBackend for DaemonRuntimeAdapter {
             .state
             .try_lock_instance(instance_id)
             .map_err(|(_, body)| ContractError::Unavailable(body.0.to_string()))?;
+        let rt = self.state.runtimes.write().remove(&instance_id);
         self.rt_handle
             .block_on(self.state.drop_grpc_client(instance_id));
-        let rt = self.state.runtimes.write().remove(&instance_id);
         if let Some(mut rt) = rt {
             if let Err(e) = rt.stop() {
                 if rt.is_alive() {

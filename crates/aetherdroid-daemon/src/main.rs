@@ -413,9 +413,10 @@ impl DaemonState {
         };
         let mut cache = self.grpc_clients.write().await;
         // Lock order: `grpc_clients` -> `runtimes` (never held across `.await`).
-        let still_current = self
-            .runtimes
-            .read()
+        // Keep `runtimes` read guard held across `cache.insert` so stop/reap cannot remove the
+        // runtime between the generation check and publication (P2-6).
+        let runtimes = self.runtimes.read();
+        let still_current = runtimes
             .get(&id)
             .is_some_and(|r| r.generation == current_gen);
         if !still_current {
@@ -423,6 +424,7 @@ impl DaemonState {
             return None;
         }
         cache.insert(id, (current_gen, client.clone()));
+        drop(runtimes);
         Some(client)
     }
 
@@ -1250,8 +1252,10 @@ async fn delete_instance(
     let guard = state
         .try_lock_instance(id)
         .map_err(|_| StatusCode::CONFLICT)?;
-    state.drop_grpc_client(id).await;
+    // Remove from `runtimes` BEFORE invalidating `grpc_clients` so concurrent `get_or_connect_grpc`
+    // (which locks `grpc_clients` -> `runtimes`) can never publish a stale client after removal (P2-6).
     let rt = state.runtimes.write().remove(&id);
+    state.drop_grpc_client(id).await;
     let st = state.clone();
     // Keep the SAME owned LifecycleGuard continuously held across stop + disk/config removal
     // with zero release-and-reacquire gap (resolves P1-04 / P2-5).
@@ -2116,8 +2120,8 @@ async fn stop_instance_with_guard(
     id: Uuid,
     guard: LifecycleGuard,
 ) -> Result<LifecycleGuard, (StatusCode, Json<serde_json::Value>)> {
-    state.drop_grpc_client(id).await;
     let rt = state.runtimes.write().remove(&id);
+    state.drop_grpc_client(id).await;
     if let Some(mut rt) = rt {
         let st = state.clone();
         // Move owned LifecycleGuard into spawn_blocking so HTTP cancellation cannot release
@@ -2717,8 +2721,8 @@ async fn batch_stop(
             failed += 1;
             continue;
         };
-        state.drop_grpc_client(*id).await;
         let rt = state.runtimes.write().remove(id);
+        state.drop_grpc_client(*id).await;
         if let Some(mut rt) = rt {
             let st = state.clone();
             let target_id = *id;
@@ -5241,6 +5245,13 @@ async fn main() -> anyhow::Result<()> {
 
     let inst_file = data_dir.join("instances.json");
     let loaded_instances = load_instances_fail_closed(&inst_file)?;
+    // P0-NEW: Reconcile any interrupted `.deleting-{uuid}-{nonce}` tombstones against the loaded
+    // registry while holding the exclusive `data_dir` OS lock (restores registered data / purges committed deletes).
+    let registered_ids: HashSet<Uuid> = loaded_instances.keys().copied().collect();
+    let recovered_deletions = storage.recover_interrupted_deletions(&registered_ids)?;
+    if recovered_deletions > 0 {
+        info!("Reconciled {recovered_deletions} interrupted deletion tombstone(s) at startup");
+    }
 
     let catalog = integrated_api::init_catalog(&data_dir)?;
     let state = Arc::new(DaemonState {

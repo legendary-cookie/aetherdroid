@@ -82,7 +82,14 @@ function Invoke-AetherLabDaemonHandshake {
     if (-not (Test-Path -LiteralPath $TokenPath)) {
         throw "[AetherLab FAIL-CLOSED] Daemon listening on port $DaemonPort (PID $listeningPid) but API token missing at $TokenPath."
     }
-    # Re-confirm exact (pid, creation_filetime, path) immediately before sending Bearer token (P0-1)
+    # Re-confirm BOTH current IPv4 TCP port ownership AND exact (pid, creation_filetime, path)
+    # immediately before sending the HostAdmin Bearer token (P0-1).
+    $recheckConns = @(Get-NetTCPConnection -LocalPort $DaemonPort -State Listen -ErrorAction Stop |
+        Where-Object { $_.LocalAddress -eq "127.0.0.1" -or $_.LocalAddress -eq "0.0.0.0" })
+    $recheckPids = @($recheckConns | Select-Object -ExpandProperty OwningProcess -Unique)
+    if ($recheckPids.Count -ne 1 -or [int]$recheckPids[0] -ne $listeningPid) {
+        throw "[AetherLab FAIL-CLOSED] Port $DaemonPort ownership changed prior to handshake (expected PID $listeningPid, found: $($recheckPids -join ', ')); refusing credential transmission."
+    }
     $recheckProc = Get-Process -Id $listeningPid -ErrorAction Stop
     if ($recheckProc.StartTime.ToFileTimeUtc() -ne $creationFiletime -or $recheckProc.Path -ine $daemonExe) {
         throw "[AetherLab FAIL-CLOSED] Listening daemon PID $listeningPid identity changed prior to handshake; refusing credential transmission."
@@ -386,27 +393,81 @@ function Assert-AetherVmNoHwVulkan {
     return ($out -join "`n" | ConvertFrom-Json)
 }
 
+function Invoke-AetherLabVerifiedRestMethod {
+    <#
+    .SYNOPSIS
+        Authenticated daemon HTTP helper that re-verifies unique IPv4 loopback port ownership AND
+        exact `(pid, creation_filetime, executable_path)` against the pinned verified session
+        IMMEDIATELY before every REST request carrying HostAdmin credentials (P0-1).
+    #>
+    param(
+        [Parameter(Mandatory)][string]$Uri,
+        [string]$Method = "Get",
+        [Parameter(Mandatory)][hashtable]$Headers,
+        [string]$ContentType = "",
+        [string]$Body = "",
+        [int]$TimeoutSec = 15,
+        [int]$DaemonPort = 47290,
+        [string]$PolicyMode = "safe_software_qa",
+        [string]$TokenPath = "",
+        [string]$RepoRoot = (Split-Path $PSScriptRoot -Parent)
+    )
+    if (-not $script:AetherLabVerifiedSession -or [int]$script:AetherLabVerifiedSession.Port -ne $DaemonPort) {
+        $null = Invoke-AetherLabDaemonHandshake -PolicyMode $PolicyMode -DaemonPort $DaemonPort -TokenPath $TokenPath -RepoRoot $RepoRoot
+    }
+    $s = $script:AetherLabVerifiedSession
+    $conns = @(Get-NetTCPConnection -LocalPort $DaemonPort -State Listen -ErrorAction Stop |
+        Where-Object { $_.LocalAddress -eq "127.0.0.1" -or $_.LocalAddress -eq "0.0.0.0" })
+    $pids = @($conns | Select-Object -ExpandProperty OwningProcess -Unique)
+    if ($pids.Count -ne 1 -or [int]$pids[0] -ne [int]$s.Pid) {
+        throw "[AetherLab FAIL-CLOSED] Port $DaemonPort listener changed before authenticated request (expected PID $($s.Pid), found: $($pids -join ', ')); refusing to send HostAdmin token."
+    }
+    $proc = Get-Process -Id ([int]$s.Pid) -ErrorAction Stop
+    if ($proc.StartTime.ToFileTimeUtc() -ne [int64]$s.CreationFiletime -or $proc.Path -ine [string]$s.DaemonExe) {
+        throw "[AetherLab FAIL-CLOSED] Listening daemon PID $($s.Pid) identity changed before authenticated request; refusing to send HostAdmin token."
+    }
+    $invokeParams = @{
+        Uri         = $Uri
+        Method      = $Method
+        Headers     = $Headers
+        TimeoutSec  = $TimeoutSec
+        ErrorAction = "Stop"
+    }
+    if (-not [string]::IsNullOrEmpty($ContentType)) { $invokeParams["ContentType"] = $ContentType }
+    if (-not [string]::IsNullOrEmpty($Body)) { $invokeParams["Body"] = $Body }
+    return (Invoke-RestMethod @invokeParams)
+}
+
 function Invoke-AetherLabEmergencyStop {
     param(
         [Parameter(Mandatory)][string]$Reason,
         [string]$By = "agent-1",
         [string]$RepoRoot = (Split-Path $PSScriptRoot -Parent)
     )
-    $cli = Resolve-AetherLabCli -RepoRoot $RepoRoot
-    $out = & $cli emergency-stop --reason $Reason --by $By --json 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        # P1-13: Fail-closed fallback sentinel creation before raising an error!
-        $progData = [Environment]::GetFolderPath('CommonApplicationData')
-        $sentinel = Join-Path $progData "aetherdroid\lab-coordinator\EMERGENCY_STOP"
-        try {
-            New-Item -ItemType Directory -Force -Path (Split-Path $sentinel) | Out-Null
-            Set-Content -LiteralPath $sentinel -Value "$By : $Reason" -Encoding UTF8 -ErrorAction Stop
-        } catch {
-            throw "[AetherLab FAIL-CLOSED] emergency-stop CLI failed (exit=$($LASTEXITCODE): $($out -join ' ')) AND fallback sentinel write failed: $($_.Exception.Message)"
+    # P1-13: Wrap CLI resolution AND invocation in try/catch so ANY failure always writes the
+    # durable machine-wide `EMERGENCY_STOP` sentinel on disk (which persists across process exit).
+    $cliErr = $null
+    try {
+        $cli = Resolve-AetherLabCli -RepoRoot $RepoRoot
+        $out = & $cli emergency-stop --reason $Reason --by $By --json 2>&1
+        if ($LASTEXITCODE -eq 0) {
+            return $out
         }
-        throw "[AetherLab FAIL-CLOSED] emergency-stop CLI failed (exit=$($LASTEXITCODE): $($out -join ' ')); fallback sentinel written at $sentinel"
+        $cliErr = "exit=$($LASTEXITCODE): $($out -join ' ')"
+    } catch {
+        $cliErr = $_.Exception.Message
     }
-    return $out
+
+    $progData = [Environment]::GetFolderPath('CommonApplicationData')
+    $sentinel = Join-Path $progData "aetherdroid\lab-coordinator\EMERGENCY_STOP"
+    try {
+        New-Item -ItemType Directory -Force -Path (Split-Path $sentinel) | Out-Null
+        Set-Content -LiteralPath $sentinel -Value "$By : $Reason" -Encoding UTF8 -ErrorAction Stop
+    } catch {
+        throw "[AetherLab FAIL-CLOSED] emergency-stop CLI failed ($cliErr) AND durable fallback sentinel write failed: $($_.Exception.Message)"
+    }
+    Write-Warning "[AetherLab FAIL-CLOSED] emergency-stop CLI failed ($cliErr); wrote durable machine-wide EMERGENCY_STOP sentinel at $sentinel"
+    return [pscustomobject]@{ emergency_stop = $true; fallback_sentinel = $sentinel }
 }
 
-Export-ModuleMember -Function Resolve-AetherLabCli, Invoke-AetherLabDaemonHandshake, Assert-AetherLabQaPreflight, Invoke-AetherLabStartInstance, Assert-AetherLabExistingVmPolicy, Assert-AetherLabStillSafe, Enter-AetherLabHwReservation, Assert-AetherLabHwReservationReady, Exit-AetherLabHwReservation, Assert-AetherVmNoHwVulkan, Invoke-AetherLabEmergencyStop
+Export-ModuleMember -Function Resolve-AetherLabCli, Invoke-AetherLabDaemonHandshake, Invoke-AetherLabVerifiedRestMethod, Assert-AetherLabQaPreflight, Invoke-AetherLabStartInstance, Assert-AetherLabExistingVmPolicy, Assert-AetherLabStillSafe, Enter-AetherLabHwReservation, Assert-AetherLabHwReservationReady, Exit-AetherLabHwReservation, Assert-AetherVmNoHwVulkan, Invoke-AetherLabEmergencyStop

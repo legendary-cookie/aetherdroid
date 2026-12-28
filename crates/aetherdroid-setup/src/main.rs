@@ -581,9 +581,40 @@ pub fn install_from_payload_transaction(
     }
 
     // Snapshot any existing verified installation into `.rollback/` BEFORE mutating live files (P1-12).
-    let had_existing_manifest = dest_dir.join("install_manifest.json").exists();
+    let manifest_path = dest_dir.join("install_manifest.json");
+    let had_existing_manifest = match fs::symlink_metadata(&manifest_path) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(e).with_context(|| format!("inspect {}", manifest_path.display()));
+        }
+    };
+    // P1-12: Refuse to overwrite pre-existing unmanaged target binaries when no manifest exists
+    // (unless explicit `repair` was requested), because no rollback snapshot can protect them.
+    if !had_existing_manifest && !is_repair {
+        for rel in files.keys() {
+            let dst = dest_dir.join(rel);
+            match fs::symlink_metadata(&dst) {
+                Ok(_) => {
+                    let _ = fs::remove_dir_all(&staging_dir);
+                    bail!(
+                        "Destination {} already contains unmanaged file `{rel}` without install_manifest.json; refusing unbacked overwrite (run `AetherDroid-Setup repair` explicitly or install into a clean directory, P1-12)",
+                        dest_dir.display()
+                    );
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    let _ = fs::remove_dir_all(&staging_dir);
+                    return Err(e)
+                        .with_context(|| format!("inspect existing target {}", dst.display()));
+                }
+            }
+        }
+    }
+
     let prior_manifest_files: std::collections::BTreeSet<String> =
-        fs::read_to_string(dest_dir.join("install_manifest.json"))
+        fs::read_to_string(&manifest_path)
             .ok()
             .and_then(|r| serde_json::from_str::<InstallManifest>(&r).ok())
             .map(|m| m.files.into_keys().collect())
@@ -608,6 +639,16 @@ pub fn install_from_payload_transaction(
         );
     }
 
+    let marker_path = dest_dir.join(".portable");
+    let had_portable_marker = match fs::symlink_metadata(&marker_path) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(e).with_context(|| format!("inspect {}", marker_path.display()));
+        }
+    };
+    let mut created_portable_marker = false;
     let mut written_new_files: Vec<String> = Vec::new();
     let commit_res: Result<InstallManifest> = (|| {
         for (rel, expected_sha) in &files {
@@ -623,13 +664,15 @@ pub fn install_from_payload_transaction(
                 rel == "AetherDroid-Setup.exe"
                     && fs::canonicalize(cur).ok() == fs::canonicalize(&dst).ok()
             });
+            // P1-12: Record newly introduced file BEFORE `fs::copy` so partial files from mid-copy
+            // failures are ALWAYS tracked and cleaned up on rollback!
+            if was_new {
+                written_new_files.push(rel.clone());
+            }
             if !same_file_running {
                 fs::copy(&staged_src, &dst).with_context(|| {
                     format!("commit {} -> {}", staged_src.display(), dst.display())
                 })?;
-            }
-            if was_new {
-                written_new_files.push(rel.clone());
             }
             let committed_sha = sha256_file(&dst)?;
             if committed_sha != *expected_sha {
@@ -637,8 +680,10 @@ pub fn install_from_payload_transaction(
             }
         }
         if portable {
-            let marker_path = dest_dir.join(".portable");
             ensure_confined_non_symlink(&canon_dest, &marker_path, ".portable")?;
+            if !had_portable_marker {
+                created_portable_marker = true;
+            }
             let mut marker = File::create(&marker_path)?;
             writeln!(marker, "AetherDroid Portable {APP_VERSION}")?;
         }
@@ -649,7 +694,6 @@ pub fn install_from_payload_transaction(
             portable,
             files,
         };
-        let manifest_path = dest_dir.join("install_manifest.json");
         ensure_confined_non_symlink(&canon_dest, &manifest_path, "install_manifest.json")?;
         fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
         Ok(manifest)
@@ -659,20 +703,56 @@ pub fn install_from_payload_transaction(
     match commit_res {
         Ok(m) => Ok(m),
         Err(commit_err) => {
+            let mut cleanup_errors: Vec<String> = Vec::new();
             for rel in &written_new_files {
                 let p = dest_dir.join(rel);
-                if ensure_confined_non_symlink(&canon_dest, &p, rel).is_ok() && p.is_file() {
-                    let _ = fs::remove_file(&p);
+                match fs::symlink_metadata(&p) {
+                    Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
+                        if let Err(e) = ensure_confined_non_symlink(&canon_dest, &p, rel)
+                            .and_then(|()| fs::remove_file(&p).map_err(Into::into))
+                        {
+                            cleanup_errors.push(format!("{rel}: {e}"));
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => cleanup_errors.push(format!("{rel}: {e}")),
+                }
+            }
+            if created_portable_marker {
+                match fs::symlink_metadata(&marker_path) {
+                    Ok(_) => {
+                        if let Err(e) =
+                            ensure_confined_non_symlink(&canon_dest, &marker_path, ".portable")
+                                .and_then(|()| fs::remove_file(&marker_path).map_err(Into::into))
+                        {
+                            cleanup_errors.push(format!(".portable: {e}"));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => cleanup_errors.push(format!(".portable: {e}")),
                 }
             }
             if snapshot_taken || has_valid_rollback_dir {
                 if let Err(rb_err) = rollback_installation(dest_dir) {
                     bail!(
-                        "Installation commit failed ({commit_err}) AND automatic rollback failed ({rb_err})"
+                        "Installation commit failed ({commit_err}); cleanup_errors={cleanup_errors:?}; AND automatic rollback failed ({rb_err})"
+                    );
+                }
+                if !cleanup_errors.is_empty() {
+                    bail!(
+                        "Installation commit failed ({commit_err}); rolled back previous snapshot, but partial-file cleanup errors occurred: {}",
+                        cleanup_errors.join(", ")
                     );
                 }
                 bail!(
                     "Installation commit failed ({commit_err}); automatically rolled back to previous verified snapshot"
+                );
+            }
+            if !cleanup_errors.is_empty() {
+                bail!(
+                    "Installation commit failed ({commit_err}) AND partial-file cleanup failed: {}",
+                    cleanup_errors.join(", ")
                 );
             }
             Err(commit_err)
@@ -977,53 +1057,70 @@ pub fn uninstall_files(install_dir: &Path) -> Result<usize> {
         .with_context(|| format!("canonicalize {}", install_dir.display()))?;
     let mut removed = 0usize;
     let mut undeleted: Vec<String> = Vec::new();
-    // P2-9: Fail closed if `install_manifest.json` exists but is unreadable or malformed
-    // (never silently skip it and report success while retaining installed artifacts).
-    if fs::symlink_metadata(&manifest_path).is_ok() {
-        ensure_confined_non_symlink(&canon_root, &manifest_path, "install_manifest.json")?;
-        let raw = fs::read_to_string(&manifest_path)
-            .with_context(|| format!("read {}", manifest_path.display()))?;
-        let manifest: InstallManifest = serde_json::from_str(&raw)
-            .with_context(|| format!("parse {}", manifest_path.display()))?;
-        for rel in manifest.files.keys() {
-            if !is_safe_relative_path(rel) {
-                bail!("Unsafe manifest path blocked during uninstall: {rel}");
-            }
-            let p = install_dir.join(rel);
-            if fs::symlink_metadata(&p).is_ok() {
-                ensure_confined_non_symlink(&canon_root, &p, rel)?;
-                let canon_target = fs::canonicalize(&p)?;
-                if !canon_target.starts_with(&canon_root) {
-                    bail!("Manifest path escapes install directory: {rel}");
+    // P2-9: Fail closed on ANY metadata inspection, read, or JSON parse failure on `install_manifest.json`
+    // (only `ErrorKind::NotFound` means absent — never treat permission/I/O errors as absent).
+    match fs::symlink_metadata(&manifest_path) {
+        Ok(_) => {
+            ensure_confined_non_symlink(&canon_root, &manifest_path, "install_manifest.json")?;
+            let raw = fs::read_to_string(&manifest_path)
+                .with_context(|| format!("read {}", manifest_path.display()))?;
+            let manifest: InstallManifest = serde_json::from_str(&raw)
+                .with_context(|| format!("parse {}", manifest_path.display()))?;
+            for rel in manifest.files.keys() {
+                if !is_safe_relative_path(rel) {
+                    bail!("Unsafe manifest path blocked during uninstall: {rel}");
                 }
-                if canon_target.is_file() {
-                    match fs::remove_file(&canon_target) {
-                        Ok(()) => removed += 1,
-                        Err(e) => undeleted.push(format!("{rel} ({e})")),
+                let p = install_dir.join(rel);
+                match fs::symlink_metadata(&p) {
+                    Ok(_) => {
+                        ensure_confined_non_symlink(&canon_root, &p, rel)?;
+                        let canon_target = fs::canonicalize(&p)?;
+                        if !canon_target.starts_with(&canon_root) {
+                            bail!("Manifest path escapes install directory: {rel}");
+                        }
+                        if canon_target.is_file() {
+                            match fs::remove_file(&canon_target) {
+                                Ok(()) => removed += 1,
+                                Err(e) => undeleted.push(format!("{rel} ({e})")),
+                            }
+                        }
                     }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => undeleted.push(format!("{rel} (metadata error: {e})")),
                 }
+            }
+            if let Err(e) = fs::remove_file(&manifest_path) {
+                undeleted.push(format!("install_manifest.json ({e})"));
             }
         }
-    }
-    if manifest_path.exists() {
-        if let Err(e) = fs::remove_file(&manifest_path) {
-            undeleted.push(format!("install_manifest.json ({e})"));
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e).with_context(|| format!("inspect {}", manifest_path.display()));
         }
     }
     let portable_marker = install_dir.join(".portable");
-    if portable_marker.exists() {
-        if let Err(e) = fs::remove_file(&portable_marker) {
-            undeleted.push(format!(".portable ({e})"));
-        }
-    }
-    let rb_dir = install_dir.join(".rollback");
-    if fs::symlink_metadata(&rb_dir).is_ok() {
-        ensure_confined_non_symlink(&canon_root, &rb_dir, ".rollback")?;
-        if rb_dir.is_dir() {
-            if let Err(e) = fs::remove_dir_all(&rb_dir) {
-                undeleted.push(format!(".rollback ({e})"));
+    match fs::symlink_metadata(&portable_marker) {
+        Ok(_) => {
+            ensure_confined_non_symlink(&canon_root, &portable_marker, ".portable")?;
+            if let Err(e) = fs::remove_file(&portable_marker) {
+                undeleted.push(format!(".portable ({e})"));
             }
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => undeleted.push(format!(".portable (metadata error: {e})")),
+    }
+    let rb_dir = install_dir.join(".rollback");
+    match fs::symlink_metadata(&rb_dir) {
+        Ok(meta) => {
+            ensure_confined_non_symlink(&canon_root, &rb_dir, ".rollback")?;
+            if meta.is_dir() {
+                if let Err(e) = fs::remove_dir_all(&rb_dir) {
+                    undeleted.push(format!(".rollback ({e})"));
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => undeleted.push(format!(".rollback (metadata error: {e})")),
     }
     if !undeleted.is_empty() {
         bail!(
@@ -1231,22 +1328,33 @@ fn main() -> Result<()> {
                 remove_windows_shortcuts();
             }
             if purge_data {
-                if let Ok(local) = std::env::var("LOCALAPPDATA") {
-                    // Match `directories::ProjectDirs::from("dev", "aetherdroid", "AetherDroid")` (DEF-PKG-004 / P2-9)
-                    let proj_root = PathBuf::from(&local).join("aetherdroid").join(APP_NAME);
-                    if proj_root.exists() {
-                        fs::remove_dir_all(&proj_root).with_context(|| {
-                            format!("failed to purge data directory {}", proj_root.display())
-                        })?;
-                    }
-                    let legacy_root = PathBuf::from(&local).join(APP_NAME);
-                    if legacy_root.exists() {
-                        fs::remove_dir_all(&legacy_root).with_context(|| {
-                            format!(
-                                "failed to purge legacy data directory {}",
-                                legacy_root.display()
-                            )
-                        })?;
+                // P2-9: Fail closed if LOCALAPPDATA is unavailable or metadata inspection fails.
+                let local = std::env::var("LOCALAPPDATA").context(
+                    "LOCALAPPDATA is not set; cannot verify/purge user data directories",
+                )?;
+                // Match `directories::ProjectDirs::from("dev", "aetherdroid", "AetherDroid")` (DEF-PKG-004 / P2-9)
+                for target_dir in [
+                    PathBuf::from(&local).join("aetherdroid").join(APP_NAME),
+                    PathBuf::from(&local).join(APP_NAME),
+                ] {
+                    match fs::symlink_metadata(&target_dir) {
+                        Ok(meta) => {
+                            if meta.file_type().is_symlink() {
+                                bail!(
+                                    "Refusing to purge symlinked data directory {}",
+                                    target_dir.display()
+                                );
+                            }
+                            fs::remove_dir_all(&target_dir).with_context(|| {
+                                format!("failed to purge data directory {}", target_dir.display())
+                            })?;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            return Err(e).with_context(|| {
+                                format!("failed inspecting data directory {}", target_dir.display())
+                            });
+                        }
                     }
                 }
             }
@@ -1601,6 +1709,69 @@ mod tests {
         assert_eq!(
             fs::read(dest_dir.path().join("AetherDroid.exe")).unwrap(),
             b"gui-v1"
+        );
+
+        // P1-12: Mid-commit failure (second file blocked by read-only directory obstacle) MUST
+        // automatically roll back first file (`AetherDroid.exe`) to v1 AND remove newly introduced files!
+        let v3_dir = tempdir().unwrap();
+        fs::write(v3_dir.path().join("AetherDroid.exe"), b"gui-v3").unwrap();
+        fs::write(v3_dir.path().join("AetherLink.apk"), b"apk-v3-new").unwrap();
+        fs::write(v3_dir.path().join("aetherdroidd.exe"), b"daemon-v3").unwrap();
+        // Inject an existing directory at a NEW target `z_obstacle.bin` so `AetherDroid.exe` and
+        // `AetherLink.apk` are committed FIRST (sorted BTreeMap order), then `z_obstacle.bin` fails `fs::copy`!
+        fs::write(v3_dir.path().join("z_obstacle.bin"), b"payload").unwrap();
+        fs::create_dir_all(dest_dir.path().join("z_obstacle.bin")).unwrap();
+        let v3_sums = meta_dir.path().join("v3.sums");
+        fs::write(
+            &v3_sums,
+            format!(
+                "{}  AetherDroid.exe\n{}  AetherLink.apk\n{}  aetherdroidd.exe\n{}  z_obstacle.bin\n",
+                sha256_file(&v3_dir.path().join("AetherDroid.exe")).unwrap(),
+                sha256_file(&v3_dir.path().join("AetherLink.apk")).unwrap(),
+                sha256_file(&v3_dir.path().join("aetherdroidd.exe")).unwrap(),
+                sha256_file(&v3_dir.path().join("z_obstacle.bin")).unwrap(),
+            ),
+        )
+        .unwrap();
+        let mid_err = install_from_payload_with_policy(
+            v3_dir.path(),
+            dest_dir.path(),
+            true,
+            Some(&v3_sums),
+            false,
+            true,
+        )
+        .expect_err("mid-commit copy onto directory obstacle must fail and auto-rollback");
+        assert!(mid_err.to_string().contains("automatically rolled back"));
+        assert_eq!(
+            fs::read(dest_dir.path().join("AetherDroid.exe")).unwrap(),
+            b"gui-v1"
+        );
+        assert!(
+            !dest_dir.path().join("AetherLink.apk").exists(),
+            "newly added file from failed commit must be removed"
+        );
+        fs::remove_dir(dest_dir.path().join("z_obstacle.bin")).unwrap();
+
+        // P1-12: Unmanaged binaries without manifest MUST refuse silent overwrite on non-repair install
+        let unmanaged_dir = tempdir().unwrap();
+        fs::write(
+            unmanaged_dir.path().join("AetherDroid.exe"),
+            b"preexisting-unmanaged",
+        )
+        .unwrap();
+        assert!(install_from_payload_with_policy(
+            payload_dir.path(),
+            unmanaged_dir.path(),
+            true,
+            Some(&full_sums),
+            false,
+            true
+        )
+        .is_err());
+        assert_eq!(
+            fs::read(unmanaged_dir.path().join("AetherDroid.exe")).unwrap(),
+            b"preexisting-unmanaged"
         );
 
         // P2-9: Malformed install_manifest.json MUST cause uninstall_files to fail closed!

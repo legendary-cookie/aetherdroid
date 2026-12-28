@@ -41,19 +41,32 @@ pub struct BackupManifest {
     pub files: BTreeMap<String, BackupFileEntry>,
 }
 
-/// Strictly self-bound restore transaction journal (P1-9): stores ONLY validated identity fields
-/// (`instance_id` + 32-hex `txn_nonce`) so all recovery paths are deterministically derived from
+/// Strictly self-bound restore transaction journal (P1-9): stores validated identity fields
+/// (`instance_id` + `txn_nonce`) so all recovery paths are deterministically derived from
 /// `instances_dir` and can never be redirected by crafted journal paths.
+/// Accepts optional `txn_nonce` / legacy path fields so interrupted journals from prior v0.9.2-rc
+/// commits can still be verified and recovered safely on upgrade.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct RestoreTxnJournal {
     instance_id: Uuid,
-    txn_nonce: String,
+    #[serde(default)]
+    txn_nonce: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    live_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    staging_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backup_prev: Option<PathBuf>,
     had_live: bool,
     created_utc: String,
 }
 
 fn is_valid_txn_nonce(nonce: &str) -> bool {
-    nonce.len() == 32 && nonce.bytes().all(|b| b.is_ascii_hexdigit())
+    !nonce.is_empty()
+        && nonce.len() <= 64
+        && nonce
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 fn derive_restore_txn_paths(
@@ -196,15 +209,47 @@ fn recover_interrupted_restores_scoped(
                 path.display()
             ))
         })?;
-        if txn.instance_id != file_uuid || txn.txn_nonce != nonce_str {
+        if txn.instance_id != file_uuid {
             return Err(StorageError::OverlayError(format!(
-                "restore transaction journal {} metadata mismatch (expected id={file_uuid} nonce={nonce_str})",
+                "restore transaction journal {} instance_id mismatch (expected {file_uuid})",
                 path.display()
             )));
         }
-
+        if let Some(ref recorded_nonce) = txn.txn_nonce {
+            if recorded_nonce != nonce_str {
+                return Err(StorageError::OverlayError(format!(
+                    "restore transaction journal {} nonce mismatch (expected {nonce_str})",
+                    path.display()
+                )));
+            }
+        }
         let (live_dir, staging_dir, backup_prev) =
-            derive_restore_txn_paths(instances_dir, txn.instance_id, &txn.txn_nonce);
+            derive_restore_txn_paths(instances_dir, txn.instance_id, nonce_str);
+        // If a legacy journal recorded explicit paths, verify they match our deterministic paths!
+        if let Some(ref legacy_live) = txn.live_dir {
+            if legacy_live != &live_dir {
+                return Err(StorageError::OverlayError(format!(
+                    "legacy restore journal {} live_dir mismatch",
+                    path.display()
+                )));
+            }
+        }
+        if let Some(ref legacy_staging) = txn.staging_dir {
+            if legacy_staging != &staging_dir {
+                return Err(StorageError::OverlayError(format!(
+                    "legacy restore journal {} staging_dir mismatch",
+                    path.display()
+                )));
+            }
+        }
+        if let Some(ref legacy_prev) = txn.backup_prev {
+            if legacy_prev != &backup_prev {
+                return Err(StorageError::OverlayError(format!(
+                    "legacy restore journal {} backup_prev mismatch",
+                    path.display()
+                )));
+            }
+        }
         let live_exists = ensure_non_symlink_if_exists(&live_dir, "live_dir")?;
         let prev_exists = ensure_non_symlink_if_exists(&backup_prev, "backup_prev")?;
         let stage_exists = ensure_non_symlink_if_exists(&staging_dir, "staging_dir")?;
@@ -331,6 +376,61 @@ impl StorageManager {
 
     pub fn instance_dir(&self, instance_id: Uuid) -> PathBuf {
         self.instances_dir.join(instance_id.to_string())
+    }
+
+    /// Startup crash recovery for interrupted `.deleting-{uuid}-{nonce}` tombstones (P0-NEW):
+    /// - If `uuid` is STILL in `registered_ids`, the daemon crashed between staging rename and
+    ///   registry commit -> restore `tombstone -> live_dir` so registered user data is NEVER stranded!
+    /// - If `uuid` is NOT in `registered_ids`, registry removal already committed -> finish deleting
+    ///   the tombstone directory so orphaned disk space is reclaimed cleanly.
+    pub fn recover_interrupted_deletions(&self, registered_ids: &HashSet<Uuid>) -> Result<usize> {
+        let mut reconciled = 0usize;
+        let mut entries: Vec<_> =
+            fs::read_dir(&self.instances_dir)?.collect::<std::io::Result<Vec<_>>>()?;
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some(rest) = name.strip_prefix(".deleting-") else {
+                continue;
+            };
+            let Some((uuid_str, nonce_str)) = rest.rsplit_once('-') else {
+                return Err(StorageError::OverlayError(format!(
+                    "malformed deletion tombstone directory name: {name}"
+                )));
+            };
+            let inst_id = Uuid::parse_str(uuid_str).map_err(|e| {
+                StorageError::OverlayError(format!(
+                    "invalid UUID in deletion tombstone {name}: {e}"
+                ))
+            })?;
+            if !is_valid_txn_nonce(nonce_str) {
+                return Err(StorageError::OverlayError(format!(
+                    "invalid nonce in deletion tombstone: {name}"
+                )));
+            }
+            ensure_non_symlink_if_exists(&path, "deletion tombstone")?;
+            let live_dir = self.instance_dir(inst_id);
+            let live_exists = ensure_non_symlink_if_exists(&live_dir, "live_dir")?;
+            if registered_ids.contains(&inst_id) {
+                if !live_exists {
+                    fs::rename(&path, &live_dir)?;
+                    reconciled += 1;
+                } else {
+                    return Err(StorageError::OverlayError(format!(
+                        "both live directory {} and deletion tombstone {} exist for registered instance {inst_id}",
+                        live_dir.display(),
+                        path.display()
+                    )));
+                }
+            } else {
+                fs::remove_dir_all(&path)?;
+                reconciled += 1;
+            }
+        }
+        Ok(reconciled)
     }
 
     /// Create a Copy-on-Write overlay for an instance referencing a shared read-only base image.
@@ -804,7 +904,10 @@ impl StorageManager {
         let had_live = live_dir.exists();
         let txn = RestoreTxnJournal {
             instance_id,
-            txn_nonce,
+            txn_nonce: Some(txn_nonce),
+            live_dir: None,
+            staging_dir: None,
+            backup_prev: None,
             had_live,
             created_utc: Utc::now().to_rfc3339(),
         };
@@ -1100,7 +1203,10 @@ mod tests {
 
         let txn = RestoreTxnJournal {
             instance_id: id,
-            txn_nonce: nonce.clone(),
+            txn_nonce: Some(nonce.clone()),
+            live_dir: None,
+            staging_dir: None,
+            backup_prev: None,
             had_live: true,
             created_utc: Utc::now().to_rfc3339(),
         };
@@ -1114,15 +1220,68 @@ mod tests {
         assert!(backup_prev.exists());
         assert!(staging_dir.exists());
 
-        // StorageManager::new startup recovery MUST detect the interrupted swap and restore backup_prev -> live_dir!
+        // P1-9: Legacy journal (missing `txn_nonce` field from earlier v0.9.2-rc commit) MUST also recover cleanly!
+        let legacy_id = Uuid::new_v4();
+        let legacy_nonce = "legacycrash01";
+        let (leg_live, leg_stage, leg_prev) =
+            derive_restore_txn_paths(&instances_dir, legacy_id, legacy_nonce);
+        fs::create_dir_all(&leg_prev).unwrap();
+        fs::write(leg_prev.join("userdata-qemu.img"), b"LEGACY-RECOVERED").unwrap();
+        let legacy_json = serde_json::json!({
+            "instance_id": legacy_id,
+            "live_dir": leg_live,
+            "staging_dir": leg_stage,
+            "backup_prev": leg_prev,
+            "had_live": true,
+            "created_utc": Utc::now().to_rfc3339(),
+        });
+        let legacy_txn =
+            instances_dir.join(format!(".restore-txn-{legacy_id}-{legacy_nonce}.json"));
+        fs::write(
+            &legacy_txn,
+            serde_json::to_vec_pretty(&legacy_json).unwrap(),
+        )
+        .unwrap();
+
+        // P0-NEW: Deletion tombstone crash recovery restores registered instance & purges unregistered one!
+        let del_reg_id = Uuid::new_v4();
+        let del_unreg_id = Uuid::new_v4();
+        let tomb_reg = instances_dir.join(format!(
+            ".deleting-{del_reg_id}-{}",
+            Uuid::new_v4().simple()
+        ));
+        let tomb_unreg = instances_dir.join(format!(
+            ".deleting-{del_unreg_id}-{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&tomb_reg).unwrap();
+        fs::create_dir_all(&tomb_unreg).unwrap();
+        fs::write(tomb_reg.join("userdata-qemu.img"), b"RESTORED-AFTER-CRASH").unwrap();
+        fs::write(tomb_unreg.join("userdata-qemu.img"), b"COMMITTED-DELETE").unwrap();
+
+        // StorageManager::new startup recovery MUST detect BOTH current & legacy interrupted swaps!
         let mgr = StorageManager::new(images_dir, instances_dir).unwrap();
         assert_eq!(
             fs::read(live_dir.join("userdata-qemu.img")).unwrap(),
             b"SAVED-BEFORE-CRASH"
         );
+        assert_eq!(
+            fs::read(leg_live.join("userdata-qemu.img")).unwrap(),
+            b"LEGACY-RECOVERED"
+        );
         assert!(!backup_prev.exists());
         assert!(!staging_dir.exists());
         assert!(!txn_path.exists());
+        assert!(!legacy_txn.exists());
+
+        let registered = HashSet::from([id, legacy_id, del_reg_id]);
+        assert_eq!(mgr.recover_interrupted_deletions(&registered).unwrap(), 2);
+        assert_eq!(
+            fs::read(mgr.instance_dir(del_reg_id).join("userdata-qemu.img")).unwrap(),
+            b"RESTORED-AFTER-CRASH"
+        );
+        assert!(!tomb_reg.exists());
+        assert!(!tomb_unreg.exists());
 
         // P0-3: Case-colliding ZIP entries targeting same Windows file MUST fail closed!
         let collide_zip = tmp.path().join("collide.zip");

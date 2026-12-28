@@ -221,8 +221,9 @@ $report.disk_footprint_mb | ConvertTo-Json | Out-Host
 
 # 1. AetherDroid v0.9.x (2 cold boot trials + idle RAM/CPU + 1024MB AFK comparison)
 Write-Host "`n=== 1. Benchmarking AetherDroid v0.9.x (3072MB Gaming + 1024MB AFK) ==="
-$myDaemonPid = (Get-NetTCPConnection -LocalPort 47290 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty OwningProcess)
-try { Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$aetherId/stop" -Method Post -Headers $hdr -TimeoutSec 15 | Out-Null } catch {}
+$verifiedSession = Invoke-AetherLabDaemonHandshake -PolicyMode $PolicyMode -DaemonPort 47290
+$myDaemonPid = [int]$verifiedSession.Pid
+try { Invoke-AetherLabVerifiedRestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$aetherId/stop" -Method Post -Headers $hdr -TimeoutSec 15 -PolicyMode $PolicyMode | Out-Null } catch {}
 Start-Sleep -Seconds 2
 
 # Record ALL AetherDroid boot trials (never discard failed trials, R3-P2-03)
@@ -231,7 +232,7 @@ $aetherBoots = @()
 $aetherIdle3g = $null
 for ($trial = 1; $trial -le 2; $trial++) {
     $null = Assert-AetherLabHwReservationReady -Resource "primary-rx9070xt" -Token $gpuToken -PolicyMode $PolicyMode -ErrorAction Stop
-    $null = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$aetherId/config" -Method Post -Headers $hdr -ContentType "application/json" -Body '{"graphics":"auto","ram_mb":3072,"vcpus":4,"quickboot_enabled":false}' -ErrorAction Stop
+    $null = Invoke-AetherLabVerifiedRestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$aetherId/config" -Method Post -Headers $hdr -ContentType "application/json" -Body '{"graphics":"auto","ram_mb":3072,"vcpus":4,"quickboot_enabled":false}' -PolicyMode $PolicyMode
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $stA = Invoke-AetherLabStartInstance -InstanceId $aetherId -Headers $hdr -PolicyMode $PolicyMode -HwReservationToken $gpuToken -ErrorAction Stop
     $vmPidA = [int]$stA.pid
@@ -280,10 +281,10 @@ for ($trial = 1; $trial -le 2; $trial++) {
         & $adb -s emulator-5562 shell am force-stop io.anuke.mindustry 2>$null
     }
     # Require confirmed AetherDroid shutdown (never suppress /stop failures before competitor launch, P1-15)
-    $null = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$aetherId/stop" -Method Post -Headers $hdr -TimeoutSec 25 -ErrorAction Stop
+    $null = Invoke-AetherLabVerifiedRestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$aetherId/stop" -Method Post -Headers $hdr -TimeoutSec 25 -PolicyMode $PolicyMode
     $aetherStopped = $false
     for ($w = 0; $w -lt 25; $w++) {
-        $allInsts = @(Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances" -Headers $hdr -TimeoutSec 5 -ErrorAction Stop)
+        $allInsts = @(Invoke-AetherLabVerifiedRestMethod -Uri "http://127.0.0.1:47290/api/v1/instances" -Headers $hdr -TimeoutSec 5 -PolicyMode $PolicyMode)
         $mineA = $allInsts | Where-Object { $_.config.id -eq $aetherId } | Select-Object -First 1
         if ($mineA -and [string]$mineA.metrics.state -eq "stopped" -and -not (Get-Process -Id $vmPidA -ErrorAction SilentlyContinue)) {
             $aetherStopped = $true
