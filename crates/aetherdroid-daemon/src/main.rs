@@ -249,6 +249,20 @@ fn host_console_slot_free(port: u16) -> bool {
         && std::net::TcpListener::bind(("127.0.0.1", grpc_port)).is_ok()
 }
 
+fn ensure_host_console_slot_free(port: u16) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    if !host_console_slot_free(port) {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": format!(
+                    "console/ADB/gRPC port slot {port} is already bound on 127.0.0.1 by another process; configure a disjoint AETHERDROID_CONSOLE_PORT_MIN..MAX range"
+                )
+            })),
+        ));
+    }
+    Ok(())
+}
+
 fn allocate_console_port_range(
     instances: &BTreeMap<Uuid, InstanceConfig>,
     start_port: u16,
@@ -1153,18 +1167,6 @@ async fn start_instance(
             ));
         }
     }
-    // Fail closed if another independent host daemon/emulator already bound this console/ADB/gRPC slot (P1-04).
-    if !host_console_slot_free(cfg.network.adb_host_port) {
-        return Err((
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({
-                "error": format!(
-                    "console/ADB/gRPC port slot {} is already bound on 127.0.0.1 by another process; configure a disjoint AETHERDROID_CONSOLE_PORT_MIN..MAX range",
-                    cfg.network.adb_host_port
-                )
-            })),
-        ));
-    }
 
     let start = Instant::now();
     let probe = BackendProbe::detect();
@@ -1191,6 +1193,7 @@ async fn start_instance(
                     )
                 })?;
             let inst_dir = state.storage.instance_dir(id);
+            ensure_host_console_slot_free(cfg.network.adb_host_port)?;
             let running = RunningAetherInstance::spawn(
                 &rt,
                 &os_img.image_dir,
@@ -1292,6 +1295,7 @@ async fn start_instance(
                 )
             })?;
             let inst_dir = state.storage.instance_dir(id);
+            ensure_host_console_slot_free(cfg.network.adb_host_port)?;
             let running = RunningAospInstance::spawn(&sdk_root, &inst_dir, &cfg).map_err(|e| {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
