@@ -1,0 +1,25 @@
+[package]
+name = "aetherdroid-catalog"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Unified multi-version Android (9-16) image manifest catalog, compatibility validator, offline importer, and pure-Rust APK/ELF ABI compatibility test suite."
+
+[dependencies]
+aetherdroid-contracts = { path = "../aetherdroid-contracts" }
+aetherdroid-core = { path = "../aetherdroid-core" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+thiserror = { workspace = true }
+zip = { workspace = true }
+chrono = { workspace = true }
+tempfile = { workspace = true }
+
+[dev-dependencies]
+
+[[bin]]
+name = "aetherdroid-abi-audit"
+path = "src/bin/aetherdroid_abi_audit.rs"

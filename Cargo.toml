@@ -8,6 +8,7 @@ members = [
     "crates/aetherdroid-governor",
     "crates/aetherdroid-security",
     "crates/aetherdroid-input",
+    "crates/aetherdroid-catalog",
     "crates/aetherdroid-automation",
     "crates/aetherdroid-backend",
     "crates/aetherdroid-link",
