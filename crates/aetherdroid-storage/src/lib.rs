@@ -427,9 +427,9 @@ struct BackupManifest {
     files: std::collections::BTreeMap<String, String>,
 }
 
-/// P1-06: Require a valid `.aetherdroid-backup.json` manifest with matching SHA-256 checksums for
-/// every restored file AND at least one non-empty recognized instance disk/userdata image so
-/// tampered, empty, or arbitrary archives can never overwrite live instance userdata.
+/// P1-06: Require an exact 1-to-1 correspondence between extracted files and `.aetherdroid-backup.json`
+/// manifest entries (zero unlisted files), safe confined relative paths, matching SHA-256 digests
+/// for every file, AND that the recognized non-empty disk/userdata image itself is verified in the manifest.
 fn verify_staged_backup(stage_dir: &Path) -> bool {
     let manifest_path = stage_dir.join(".aetherdroid-backup.json");
     let Ok(raw) = fs::read_to_string(&manifest_path) else {
@@ -441,27 +441,94 @@ fn verify_staged_backup(stage_dir: &Path) -> bool {
     if manifest.format != BACKUP_MANIFEST_FORMAT || manifest.files.is_empty() {
         return false;
     }
+
+    fn collect_staged_files(
+        root: &Path,
+        cur: &Path,
+        out: &mut std::collections::BTreeSet<String>,
+    ) -> std::io::Result<()> {
+        for entry in fs::read_dir(cur)? {
+            let entry = entry?;
+            let meta = fs::symlink_metadata(entry.path())?;
+            if meta.file_type().is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "symlink in staged backup rejected",
+                ));
+            }
+            let p = entry.path();
+            if meta.is_dir() {
+                collect_staged_files(root, &p, out)?;
+            } else if meta.is_file() {
+                let rel = p
+                    .strip_prefix(root)
+                    .unwrap_or(&p)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if rel != ".aetherdroid-backup.json" {
+                    out.insert(rel);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    let mut actual_files = std::collections::BTreeSet::new();
+    if collect_staged_files(stage_dir, stage_dir, &mut actual_files).is_err() {
+        return false;
+    }
+    let expected_files: std::collections::BTreeSet<String> =
+        manifest.files.keys().cloned().collect();
+    if actual_files != expected_files {
+        return false;
+    }
+
+    let Ok(canon_stage) = fs::canonicalize(stage_dir) else {
+        return false;
+    };
     for (rel, expected_sha) in &manifest.files {
-        let p = stage_dir.join(rel);
-        let Ok(actual_sha) = sha256_file(&p) else {
+        let rp = Path::new(rel);
+        if rp.is_absolute()
+            || rel.contains('\\')
+            || rp.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            })
+        {
+            return false;
+        }
+        let p = stage_dir.join(rp);
+        let Ok(canon_p) = fs::canonicalize(&p) else {
+            return false;
+        };
+        if !canon_p.starts_with(&canon_stage) {
+            return false;
+        }
+        let Ok(actual_sha) = sha256_file(&canon_p) else {
             return false;
         };
         if actual_sha != *expected_sha {
             return false;
         }
     }
-    let disk_candidates = [
-        stage_dir.join("overlay.qcow2"),
-        stage_dir.join("userdata-qemu.img"),
-        stage_dir.join("userdata-qemu.img.qcow2"),
-        stage_dir.join("userdata.img"),
-        stage_dir.join("avd").join("userdata-qemu.img"),
-        stage_dir.join("avd").join("userdata-qemu.img.qcow2"),
-        stage_dir.join("avd").join("userdata.img"),
+
+    const RECOGNIZED_DISKS: &[&str] = &[
+        "overlay.qcow2",
+        "userdata-qemu.img",
+        "userdata-qemu.img.qcow2",
+        "userdata.img",
+        "avd/userdata-qemu.img",
+        "avd/userdata-qemu.img.qcow2",
+        "avd/userdata.img",
     ];
-    disk_candidates
-        .iter()
-        .any(|p| fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0))
+    RECOGNIZED_DISKS.iter().any(|&rel| {
+        manifest.files.contains_key(rel)
+            && fs::metadata(stage_dir.join(rel)).is_ok_and(|m| m.is_file() && m.len() > 0)
+    })
 }
 
 /// Atomically replace `dst` with `src` without pre-deleting `dst` (P1-07).

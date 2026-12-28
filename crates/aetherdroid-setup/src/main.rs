@@ -380,16 +380,30 @@ pub fn install_from_payload_checked(
                 restore_errs.push(format!("{}: {e}", dst.display()));
             }
         }
+        let mut orphan_errs = Vec::new();
         for orphan in &newly_created {
-            let _ = fs::remove_file(orphan);
+            if let Err(e) = fs::remove_file(orphan) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    orphan_errs.push(format!("{}: {e}", orphan.display()));
+                }
+            }
         }
-        let _ = fs::remove_dir_all(&precommit_dir);
-        if !restore_errs.is_empty() {
+        // P1-09: Only remove `.precommit-<pid>` when every overwritten file was restored cleanly;
+        // retain recovery copies and report their exact path if restoration failed.
+        if !restore_errs.is_empty() || !orphan_errs.is_empty() {
+            let retention_note = if restore_errs.is_empty() {
+                let _ = fs::remove_dir_all(&precommit_dir);
+                String::new()
+            } else {
+                format!("; recovery backups retained at {}", precommit_dir.display())
+            };
             bail!(
-                "Install commit failed ({commit_err}); pre-commit restore failed ({})",
-                restore_errs.join("; ")
+                "Install commit failed ({commit_err}); rollback errors: [{}]; orphan cleanup errors: [{}]{retention_note}",
+                restore_errs.join("; "),
+                orphan_errs.join("; "),
             );
         }
+        let _ = fs::remove_dir_all(&precommit_dir);
         return Err(commit_err);
     }
     let _ = fs::remove_dir_all(&precommit_dir);

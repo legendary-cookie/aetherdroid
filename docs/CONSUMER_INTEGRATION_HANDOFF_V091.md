@@ -42,8 +42,9 @@
    - `cargo clippy --workspace --all-targets -j 2 -- -D warnings`: **PASS (0 warnings)**
    - `cargo test --workspace -j 2`: **PASS (all workspace unit tests pass)**
    - `scripts/test_v091_hardening_live.ps1` (isolated HTTP + HTTPS daemon, zero host-Vulkan VMs): **PASS (8/8 live gates including `Tls13` pin match, NTFS protected DACL, `wasapi_desktop_loopback` framed audio, RBAC `403`/`404`, replay `409`, `AetherDroid-Setup.exe` fail-closed zip rejection)**
-2. **Android Quality Gates (`aetherlink-android`):**
-   - Gradle `:app:testDebugUnitTest :app:assembleDebug --no-daemon`: **PASS (0 warnings, all unit tests pass, APK built)**
+   - Live `SafeSoftwareQa` single-VM guest audio probe (`aether-vm-x86_64.exe`, `amdvlk64.dll` NOT loaded, `libvulkan_lvp.dll` loaded): **PASS (`GET /api/v1/instances/{id}/stream.audio` returned HTTP 200, `X-Aether-Audio-Source: wasapi_process_loopback`, 24-byte `AETH` header + `3840 B` PCM)**
+2. **Android Quality Gates (`aetherlink-android` @ `9998f42`):**
+   - Gradle `:app:testDebugUnitTest :app:assembleDebug --no-daemon`: **PASS (0 warnings, all unit tests pass including decoupled `AudioStreamPlayer` + non-dropping `InputPriority.ESSENTIAL_RELEASE` in `BoundedInputQueueTest`)**
 3. **Security Scanners:**
    - `gitleaks dir . --redact --no-banner` (both repos): **0 leaks**
    - `osv-scanner scan source -r .`: **0 Critical / 0 High / 0 Medium / 0 Low**
