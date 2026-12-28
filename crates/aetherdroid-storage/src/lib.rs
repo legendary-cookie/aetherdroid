@@ -380,27 +380,21 @@ impl StorageManager {
     }
 }
 
+/// P1-06: Require at least one non-empty recognized instance disk/userdata image so empty or
+/// unrelated archives can never replace and wipe live instance userdata.
 fn has_valid_instance_artifact(stage_dir: &Path) -> bool {
-    let direct_markers = [
-        "overlay.qcow2",
-        "instance.json",
-        "config.ini",
-        "userdata-qemu.img",
-        "userdata-qemu.img.qcow2",
-        "userdata.img",
+    let disk_candidates = [
+        stage_dir.join("overlay.qcow2"),
+        stage_dir.join("userdata-qemu.img"),
+        stage_dir.join("userdata-qemu.img.qcow2"),
+        stage_dir.join("userdata.img"),
+        stage_dir.join("avd").join("userdata-qemu.img"),
+        stage_dir.join("avd").join("userdata-qemu.img.qcow2"),
+        stage_dir.join("avd").join("userdata.img"),
     ];
-    if direct_markers.iter().any(|m| stage_dir.join(m).is_file()) {
-        return true;
-    }
-    let avd = stage_dir.join("avd");
-    if avd.is_dir() {
-        if let Ok(rd) = fs::read_dir(&avd) {
-            if rd.flatten().next().is_some() {
-                return true;
-            }
-        }
-    }
-    false
+    disk_candidates
+        .iter()
+        .any(|p| fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0))
 }
 
 /// Atomically replace `dst` with `src` without pre-deleting `dst` (P1-07).

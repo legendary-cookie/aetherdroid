@@ -314,37 +314,65 @@ pub fn install_from_payload_checked(
         }
     };
 
-    // Commit verified staged files into `dest_dir` and clean up staging directory.
-    for rel in files.keys() {
-        let src = stage_dir.join(rel);
-        let dst = dest_dir.join(rel);
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        if let Err(e) = fs::copy(&src, &dst) {
-            let _ = fs::remove_dir_all(&stage_dir);
-            let _ = rollback_installation(dest_dir);
-            return Err(e).with_context(|| format!("commit staged payload {rel}"));
-        }
-    }
-    let _ = fs::remove_dir_all(&stage_dir);
-
-    if portable {
-        let mut marker = File::create(dest_dir.join(".portable"))?;
-        writeln!(marker, "AetherDroid Portable {APP_VERSION}")?;
-    }
-
+    // P1-09: Transactional commit — track newly introduced files so any failure during copy,
+    // portable-marker creation, or manifest write cleanly removes orphans AND rolls back to
+    // `.rollback/` (propagating rollback errors if restoration fails).
+    let mut newly_created: Vec<PathBuf> = Vec::new();
     let manifest = InstallManifest {
         app: APP_NAME.into(),
         version: APP_VERSION.into(),
         install_dir: dest_dir.to_string_lossy().into_owned(),
         portable,
-        files,
+        files: files.clone(),
     };
-    fs::write(
-        dest_dir.join("install_manifest.json"),
-        serde_json::to_string_pretty(&manifest)?,
-    )?;
+    let manifest_json = serde_json::to_string_pretty(&manifest)?;
+
+    let commit_res: Result<()> = (|| {
+        for rel in files.keys() {
+            let src = stage_dir.join(rel);
+            let dst = dest_dir.join(rel);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            if !dst.exists() {
+                newly_created.push(dst.clone());
+            }
+            fs::copy(&src, &dst).with_context(|| format!("commit staged payload {rel}"))?;
+        }
+        if portable {
+            let marker_path = dest_dir.join(".portable");
+            if !marker_path.exists() {
+                newly_created.push(marker_path.clone());
+            }
+            let mut marker = File::create(&marker_path)?;
+            writeln!(marker, "AetherDroid Portable {APP_VERSION}")?;
+        }
+        let manifest_tmp = dest_dir.join(format!(".install_manifest.{}.tmp", std::process::id()));
+        fs::write(&manifest_tmp, &manifest_json)?;
+        let manifest_dst = dest_dir.join("install_manifest.json");
+        if manifest_dst.exists() {
+            let _ = fs::remove_file(&manifest_dst);
+        }
+        fs::rename(&manifest_tmp, &manifest_dst)?;
+        Ok(())
+    })();
+
+    let _ = fs::remove_dir_all(&stage_dir);
+    if let Err(commit_err) = commit_res {
+        for orphan in &newly_created {
+            let _ = fs::remove_file(orphan);
+        }
+        if dest_dir
+            .join(".rollback")
+            .join("install_manifest.json")
+            .is_file()
+        {
+            if let Err(rb_err) = rollback_installation(dest_dir) {
+                bail!("Install commit failed ({commit_err}); rollback also failed ({rb_err})");
+            }
+        }
+        return Err(commit_err);
+    }
     Ok(manifest)
 }
 
@@ -710,9 +738,16 @@ pub fn uninstall_files(install_dir: &Path) -> Result<usize> {
     let _ = fs::remove_file(&manifest_path);
     let _ = fs::remove_file(install_dir.join(".portable"));
     let rb_dir = install_dir.join(".rollback");
-    // P2-11: Only remove `.rollback` if it contains an AetherDroid manifest.
-    if rb_dir.is_dir() && rb_dir.join("install_manifest.json").is_file() {
-        let _ = fs::remove_dir_all(&rb_dir);
+    // P2-11: Verify `.rollback/install_manifest.json` parses as an AetherDroid manifest before deleting `.rollback`.
+    if rb_dir.is_dir() {
+        let rb_m = rb_dir.join("install_manifest.json");
+        let is_ours = fs::read_to_string(&rb_m)
+            .ok()
+            .and_then(|s| serde_json::from_str::<InstallManifest>(&s).ok())
+            .is_some_and(|m| m.app == APP_NAME);
+        if is_ours {
+            let _ = fs::remove_dir_all(&rb_dir);
+        }
     }
     let _ = fs::remove_dir(install_dir);
     #[cfg(windows)]

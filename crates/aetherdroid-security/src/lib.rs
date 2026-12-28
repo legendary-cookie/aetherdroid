@@ -133,36 +133,86 @@ pub fn write_owner_only_secret(path: &Path, secret: &str) -> Result<()> {
 fn harden_token_acl(path: &Path) -> Result<()> {
     #[cfg(windows)]
     {
-        let user = std::env::var("USERNAME").map_err(|_| {
-            SecurityError::Io(std::io::Error::other(
-                "USERNAME env var missing; refusing to write unprotected token",
-            ))
-        })?;
-        let path_s = path.to_string_lossy();
-        // P1-02: First `/reset` clears any pre-existing explicit grants for other principals,
-        // then `/inheritance:r /grant:r` establishes an exclusively owner-only protected DACL.
-        let reset = std::process::Command::new("icacls")
-            .args([path_s.as_ref(), "/reset"])
-            .output()?;
-        if !reset.status.success() {
-            return Err(SecurityError::Io(std::io::Error::other(format!(
-                "icacls /reset failed on token ACL: {}",
-                String::from_utf8_lossy(&reset.stderr).trim()
-            ))));
+        // P1-02: Single atomic kernel DACL replacement (`D:P(A;;GA;;;OW)` — protected owner-only
+        // full access, zero inheritance, zero pre-existing ACEs, zero exposed intermediate window).
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStrExt;
+
+        const SDDL_REVISION_1: u32 = 1;
+        const SE_FILE_OBJECT: u32 = 1;
+        const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+        const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                string_sd: *const u16,
+                revision: u32,
+                sd: *mut *mut c_void,
+                sd_size: *mut u32,
+            ) -> i32;
+            fn GetSecurityDescriptorDacl(
+                sd: *mut c_void,
+                dacl_present: *mut i32,
+                dacl: *mut *mut c_void,
+                dacl_defaulted: *mut i32,
+            ) -> i32;
+            fn SetNamedSecurityInfoW(
+                object_name: *const u16,
+                object_type: u32,
+                security_info: u32,
+                owner: *mut c_void,
+                group: *mut c_void,
+                dacl: *mut c_void,
+                sacl: *mut c_void,
+            ) -> u32;
         }
-        let out = std::process::Command::new("icacls")
-            .args([
-                path_s.as_ref(),
-                "/inheritance:r",
-                "/grant:r",
-                &format!("{user}:(R,W)"),
-            ])
-            .output()?;
-        if !out.status.success() {
-            return Err(SecurityError::Io(std::io::Error::other(format!(
-                "icacls failed hardening token ACL: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ))));
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LocalFree(hmem: *mut c_void) -> *mut c_void;
+        }
+
+        let sddl: Vec<u16> = "D:P(A;;GA;;;OW)".encode_utf16().chain(Some(0)).collect();
+        let wide_path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+
+        unsafe {
+            let mut sd: *mut c_void = std::ptr::null_mut();
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                std::ptr::null_mut(),
+            ) == 0
+                || sd.is_null()
+            {
+                return Err(SecurityError::Io(std::io::Error::last_os_error()));
+            }
+            let mut dacl_present: i32 = 0;
+            let mut dacl: *mut c_void = std::ptr::null_mut();
+            let mut dacl_defaulted: i32 = 0;
+            let got =
+                GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted);
+            if got == 0 || dacl_present == 0 || dacl.is_null() {
+                LocalFree(sd);
+                return Err(SecurityError::Io(std::io::Error::other(
+                    "failed to extract owner-only DACL from SDDL",
+                )));
+            }
+            let err_code = SetNamedSecurityInfoW(
+                wide_path.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                dacl,
+                std::ptr::null_mut(),
+            );
+            LocalFree(sd);
+            if err_code != 0 {
+                return Err(SecurityError::Io(std::io::Error::from_raw_os_error(
+                    err_code as i32,
+                )));
+            }
         }
     }
     #[cfg(unix)]
@@ -219,12 +269,16 @@ pub fn validate_push_file_with_blocked_roots(
             "file push target must be a regular file, not a directory".into(),
         ));
     }
-    if let Ok(meta) = fs::symlink_metadata(&grant.host_path) {
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(SecurityError::UnsafeSharedFolder(
-                "file push target must be a regular non-symlink file".into(),
-            ));
-        }
+    // P1-01: Fail closed — require metadata lookup to succeed and prove a regular non-symlink file.
+    let meta = fs::symlink_metadata(&grant.host_path).map_err(|e| {
+        SecurityError::UnsafeSharedFolder(format!(
+            "file push target cannot be inspected (`{raw}`): {e}"
+        ))
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(SecurityError::UnsafeSharedFolder(
+            "file push target must be a regular non-symlink file".into(),
+        ));
     }
     Ok(())
 }

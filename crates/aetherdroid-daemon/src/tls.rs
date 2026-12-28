@@ -8,8 +8,7 @@
 use anyhow::{Context, Result};
 use axum::Router;
 use hyper::body::Incoming;
-use hyper_util::rt::{TokioExecutor, TokioIo};
-use hyper_util::server::conn::auto::Builder as AutoBuilder;
+use hyper_util::rt::TokioIo;
 use rcgen::{CertificateParams, KeyPair, SanType};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use sha2::{Digest, Sha256};
@@ -101,28 +100,37 @@ impl TlsIdentity {
     }
 }
 
-/// Serve an Axum router over TLS (`tokio-rustls` + `hyper-util`) with bounded concurrency
-/// and strict TLS handshake deadlines to prevent unauthenticated connection exhaustion (P1-10).
+/// Serve an Axum router over TLS (`tokio-rustls` + `hyper::server::conn::http1`) with bounded
+/// handshake & connection concurrency and strict header-read deadlines to prevent slowloris or
+/// post-handshake idle connection exhaustion while keeping long-running streams alive (P1-10).
 pub async fn serve_https(listener: TcpListener, acceptor: TlsAcceptor, app: Router) {
-    const MAX_CONCURRENT_TLS_CONNS: usize = 64;
+    const MAX_CONCURRENT_HANDSHAKES: usize = 32;
+    const MAX_CONCURRENT_CONNS: usize = 128;
     const TLS_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-    let conn_limit = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TLS_CONNS));
+    const HTTP_HEADER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    let handshake_limit = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
+    let conn_limit = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CONNS));
 
     loop {
-        let Ok(permit) = conn_limit.clone().acquire_owned().await else {
+        let Ok(conn_permit) = conn_limit.clone().acquire_owned().await else {
             break;
         };
         let Ok((stream, _peer)) = listener.accept().await else {
-            drop(permit);
+            drop(conn_permit);
             continue;
         };
         let acceptor = acceptor.clone();
         let router = app.clone();
+        let hs_limit = handshake_limit.clone();
         tokio::spawn(async move {
-            let _permit = permit;
-            let Ok(Ok(tls_stream)) =
-                tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await
-            else {
+            let _conn_permit = conn_permit;
+            let Ok(hs_permit) = hs_limit.acquire_owned().await else {
+                return;
+            };
+            let hs_res = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await;
+            drop(hs_permit);
+            let Ok(Ok(tls_stream)) = hs_res else {
                 return;
             };
             let io = TokioIo::new(tls_stream);
@@ -133,7 +141,10 @@ pub async fn serve_https(listener: TcpListener, acceptor: TlsAcceptor, app: Rout
                     svc.call(req).await
                 }
             });
-            let _ = AutoBuilder::new(TokioExecutor::new())
+            let _ = hyper::server::conn::http1::Builder::new()
+                .timer(hyper_util::rt::TokioTimer::new())
+                .header_read_timeout(HTTP_HEADER_READ_TIMEOUT)
+                .keep_alive(false)
                 .serve_connection(io, hyper_svc)
                 .await;
         });
