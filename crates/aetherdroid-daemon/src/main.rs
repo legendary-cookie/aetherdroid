@@ -262,8 +262,7 @@ impl DaemonState {
     fn save_instances(&self) -> anyhow::Result<()> {
         let map = self.instances.read();
         let list: Vec<&InstanceConfig> = map.values().collect();
-        fs::write(self.instances_file(), serde_json::to_string_pretty(&list)?)?;
-        Ok(())
+        save_instances_list(&self.instances_file(), &list)
     }
 
     /// Return a persistent pooled gRPC client for `id`, connecting lazily on first call.
@@ -280,6 +279,17 @@ impl DaemonState {
     async fn drop_grpc_client(&self, id: Uuid) {
         self.grpc_clients.write().await.remove(&id);
     }
+}
+
+fn save_instances_list(path: &PathBuf, list: &[&InstanceConfig]) -> anyhow::Result<()> {
+    let body = serde_json::to_string_pretty(list)?;
+    let tmp = path.with_extension(format!("json.{}.tmp", Uuid::new_v4().simple()));
+    fs::write(&tmp, body)?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
 }
 
 fn find_aether_home_apk() -> Option<PathBuf> {
@@ -884,18 +894,21 @@ async fn clone_instance(
                 c.network.adb_host_port = port;
                 c.created_at = chrono::Utc::now();
                 c.updated_at = c.created_at;
+
+                // Persist candidate map while STILL holding the write lock BEFORE inserting `c` (P1-05).
+                let mut candidate_list: Vec<&InstanceConfig> = map.values().collect();
+                candidate_list.push(&c);
+                if let Err(e) = save_instances_list(&st.instances_file(), &candidate_list) {
+                    let _ = fs::remove_dir_all(&dst_dir);
+                    return Err((
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({ "error": format!("persist cloned instance failed: {e}") })),
+                    ));
+                }
                 map.insert(c.id, c.clone());
                 c
             };
 
-            if let Err(e) = st.save_instances() {
-                st.instances.write().remove(&cloned.id);
-                let _ = fs::remove_dir_all(&dst_dir);
-                return Err((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({ "error": format!("persist cloned instance failed: {e}") })),
-                ));
-            }
             st.audit.record(
                 "api",
                 "instance_clone",
