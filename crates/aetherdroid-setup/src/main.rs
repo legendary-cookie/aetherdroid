@@ -288,6 +288,7 @@ pub fn install_from_payload_checked(
 }
 
 fn ensure_confined_non_symlink(root_canon: &Path, candidate: &Path, label: &str) -> Result<()> {
+    let mut reached_root = false;
     match fs::symlink_metadata(candidate) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -301,42 +302,56 @@ fn ensure_confined_non_symlink(root_canon: &Path, candidate: &Path, label: &str)
                     candidate.display()
                 );
             }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // Walk up to the nearest existing ancestor using symlink_metadata so dangling symlinks
-            // anywhere in the parent chain are rejected before creating/writing files.
-            let mut cur = candidate.parent();
-            while let Some(anc) = cur {
-                match fs::symlink_metadata(anc) {
-                    Ok(ameta) => {
-                        if ameta.file_type().is_symlink() {
-                            bail!("Symlink parent rejected for {label}: {}", anc.display());
-                        }
-                        let acanon = fs::canonicalize(anc).with_context(|| {
-                            format!("canonicalize ancestor of {label} {}", anc.display())
-                        })?;
-                        if !acanon.starts_with(root_canon) {
-                            bail!(
-                                "Parent escapes containment root for {label}: {}",
-                                anc.display()
-                            );
-                        }
-                        break;
-                    }
-                    Err(ae) if ae.kind() == std::io::ErrorKind::NotFound => {
-                        cur = anc.parent();
-                    }
-                    Err(ae) => {
-                        return Err(ae).with_context(|| {
-                            format!("stat ancestor of {label} {}", anc.display())
-                        });
-                    }
-                }
+            if canon == root_canon {
+                reached_root = true;
             }
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
             return Err(e).with_context(|| format!("stat {label} {}", candidate.display()));
         }
+    }
+
+    // Walk EVERY ancestor component up to `root_canon` using symlink_metadata so neither dangling
+    // symlinks nor higher-level internal/external symlinks in the path chain can slip past.
+    if !reached_root {
+        let mut cur = candidate.parent();
+        while let Some(anc) = cur {
+            match fs::symlink_metadata(anc) {
+                Ok(ameta) => {
+                    if ameta.file_type().is_symlink() {
+                        bail!("Symlink ancestor rejected for {label}: {}", anc.display());
+                    }
+                    let acanon = fs::canonicalize(anc).with_context(|| {
+                        format!("canonicalize ancestor of {label} {}", anc.display())
+                    })?;
+                    if !acanon.starts_with(root_canon) {
+                        bail!(
+                            "Ancestor escapes containment root for {label}: {}",
+                            anc.display()
+                        );
+                    }
+                    if acanon == root_canon {
+                        reached_root = true;
+                        break;
+                    }
+                    cur = anc.parent();
+                }
+                Err(ae) if ae.kind() == std::io::ErrorKind::NotFound => {
+                    cur = anc.parent();
+                }
+                Err(ae) => {
+                    return Err(ae)
+                        .with_context(|| format!("stat ancestor of {label} {}", anc.display()));
+                }
+            }
+        }
+    }
+    if !reached_root {
+        bail!(
+            "Path is outside containment root for {label}: {}",
+            candidate.display()
+        );
     }
     Ok(())
 }
@@ -354,6 +369,10 @@ pub fn snapshot_for_rollback(install_dir: &Path) -> Result<bool> {
     }
     let raw = fs::read_to_string(&manifest_path)?;
     let manifest: InstallManifest = serde_json::from_str(&raw)?;
+    if manifest.files.is_empty() {
+        // Never overwrite an existing verified rollback snapshot with an empty manifest.
+        return Ok(false);
+    }
 
     // Stage into `.rollback.tmp` first, verify every manifest entry & SHA-256 checksum, then swap
     // via `.rollback.prev` so an existing `.rollback` is NEVER destroyed before the replacement
@@ -412,10 +431,15 @@ pub fn snapshot_for_rollback(install_dir: &Path) -> Result<bool> {
         false
     };
     if let Err(e) = fs::rename(&rb_tmp, &rb_dir) {
-        if moved_prev {
-            let _ = fs::rename(&rb_prev, &rb_dir);
-        }
         let _ = fs::remove_dir_all(&rb_tmp);
+        if moved_prev {
+            if let Err(restore_err) = fs::rename(&rb_prev, &rb_dir) {
+                bail!(
+                    "atomic swap of .rollback.tmp into .rollback failed: {e}; \
+                     additionally failed to restore previous snapshot from .rollback.prev: {restore_err}"
+                );
+            }
+        }
         return Err(e).context("atomic swap of .rollback.tmp into .rollback failed");
     }
     if moved_prev {

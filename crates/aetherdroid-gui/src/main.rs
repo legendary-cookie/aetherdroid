@@ -841,6 +841,29 @@ impl eframe::App for AetherApp {
                     Ok(g) => g,
                     Err(poisoned) => poisoned.into_inner(),
                 };
+                // Strip target_id from multi-instance sync payloads in-place so we NEVER drop
+                // pending Up/key events belonging to other instances; if a sync batch still needs
+                // to run for followers, this release-inputs stays queued AFTER it on the FIFO.
+                for (queued_ep, queued_body) in q.iter_mut() {
+                    if target_id.is_empty() {
+                        break;
+                    }
+                    if queued_ep.ends_with("/sync/batch") {
+                        if let Some(b) = queued_body.as_mut() {
+                            if let Some(arr) =
+                                b.get_mut("follower_ids").and_then(|v| v.as_array_mut())
+                            {
+                                arr.retain(|x| x.as_str() != Some(target_id));
+                            }
+                        }
+                    } else if queued_ep.ends_with("/sync/key") {
+                        if let Some(b) = queued_body.as_mut() {
+                            if let Some(arr) = b.get_mut("ids").and_then(|v| v.as_array_mut()) {
+                                arr.retain(|x| x.as_str() != Some(target_id));
+                            }
+                        }
+                    }
+                }
                 q.retain(|(queued_ep, queued_body)| {
                     if queued_ep.ends_with("/release-inputs") {
                         return true;
@@ -849,25 +872,23 @@ impl eframe::App for AetherApp {
                         return false;
                     }
                     if !target_id.is_empty() && queued_ep.ends_with("/sync/batch") {
-                        let involves_target = queued_body.as_ref().is_some_and(|b| {
+                        let only_target = queued_body.as_ref().is_some_and(|b| {
                             b.get("leader_id").and_then(|v| v.as_str()) == Some(target_id)
-                                || b.get("follower_ids")
+                                && b.get("follower_ids")
                                     .and_then(|v| v.as_array())
-                                    .is_some_and(|arr| {
-                                        arr.iter().any(|x| x.as_str() == Some(target_id))
-                                    })
+                                    .is_none_or(|arr| arr.is_empty())
                         });
-                        if involves_target {
+                        if only_target {
                             return false;
                         }
                     }
                     if !target_id.is_empty() && queued_ep.ends_with("/sync/key") {
-                        let involves_target = queued_body.as_ref().is_some_and(|b| {
-                            b.get("ids").and_then(|v| v.as_array()).is_some_and(|arr| {
-                                arr.iter().any(|x| x.as_str() == Some(target_id))
-                            })
+                        let empty_ids = queued_body.as_ref().is_some_and(|b| {
+                            b.get("ids")
+                                .and_then(|v| v.as_array())
+                                .is_some_and(|arr| arr.is_empty())
                         });
-                        if involves_target {
+                        if empty_ids {
                             return false;
                         }
                     }
