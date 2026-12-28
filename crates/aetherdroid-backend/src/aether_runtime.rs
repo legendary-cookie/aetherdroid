@@ -865,7 +865,7 @@ impl RunningAetherInstance {
             &rt.root_dir,
             encrypt_userdata,
         )?;
-        let coordinator = crate::lab_safety::LabCoordinator::default_machine_wide();
+        let coordinator = crate::lab_safety::LabCoordinator::default_machine_wide()?;
         let integrity = coordinator.verify_runtime_integrity(rt, gfx_launch.uses_host_vulkan)?;
         let workspace_label = std::env::current_dir()
             .map(|p| p.to_string_lossy().into_owned())
@@ -1203,7 +1203,7 @@ pub fn create_avd_userdata_snapshot(
     snap_name: &str,
     qemu_img_bin: Option<&Path>,
 ) -> Result<SnapshotRecord> {
-    let _snap_lease = crate::lab_safety::LabCoordinator::default_machine_wide()
+    let _snap_lease = crate::lab_safety::LabCoordinator::default_machine_wide()?
         .acquire_snapshot_lease(&instance_dir.to_string_lossy())?;
     let qimg = qemu_img_bin.filter(|p| p.is_file()).ok_or_else(|| {
         BackendError::Unavailable(
@@ -1297,7 +1297,7 @@ pub fn restore_avd_userdata_snapshot(
     snapshot_id_or_name: &str,
     qemu_img_bin: Option<&Path>,
 ) -> Result<SnapshotRecord> {
-    let _snap_lease = crate::lab_safety::LabCoordinator::default_machine_wide()
+    let _snap_lease = crate::lab_safety::LabCoordinator::default_machine_wide()?
         .acquire_snapshot_lease(&instance_dir.to_string_lossy())?;
     let qimg = qemu_img_bin.filter(|p| p.is_file()).ok_or_else(|| {
         BackendError::Unavailable(

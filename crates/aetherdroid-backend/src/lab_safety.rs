@@ -346,24 +346,28 @@ impl LabCoordinator {
     /// Resolve the non-overridable machine-wide coordinator directory (shared across ALL Git
     /// worktrees, clones, and workspaces on this workstation; ignores env-var redirection so no
     /// script or stale workspace can split the registry to bypass GPU exclusivity or emergency stop).
-    pub fn default_machine_wide() -> Self {
-        let root_dir = Self::canonical_machine_dir();
-        Self::with_dir_internal(root_dir)
+    pub fn default_machine_wide() -> Result<Self> {
+        let root_dir = Self::canonical_machine_dir()?;
+        Ok(Self::with_dir_internal(root_dir))
     }
 
-    fn canonical_machine_dir() -> PathBuf {
+    fn canonical_machine_dir() -> Result<PathBuf> {
         #[cfg(windows)]
         {
             // Query OS-authoritative FOLDERID_ProgramData directly via Shell32 (not mutable env
-            // vars!) so all workspaces, sessions, and scripts agree on ONE machine-wide directory.
-            if let Some(pd) = known_folder_program_data() {
-                return pd.join("AetherDroid").join("lab-coordinator");
-            }
-            PathBuf::from(r"C:\ProgramData\AetherDroid\lab-coordinator")
+            // vars!) and fail closed if resolution fails so coordinator state can never split.
+            let pd = known_folder_program_data().ok_or_else(|| {
+                BackendError::Unavailable(
+                    "Failed to resolve OS FOLDERID_ProgramData for Aether Lab Coordinator \
+                     (fail-closed)"
+                        .into(),
+                )
+            })?;
+            Ok(pd.join("AetherDroid").join("lab-coordinator"))
         }
         #[cfg(not(windows))]
         {
-            PathBuf::from("/var/tmp/aetherdroid-lab-coordinator")
+            Ok(PathBuf::from("/var/tmp/aetherdroid-lab-coordinator"))
         }
     }
 
