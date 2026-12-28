@@ -52,7 +52,6 @@ mod win_job {
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
     const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
     const THREAD_SUSPEND_RESUME: u32 = 0x0002;
-    const REPLACEFILE_WRITE_THROUGH: u32 = 0x0000_0001;
     const INVALID_HANDLE_VALUE: HANDLE = (-1isize) as HANDLE;
 
     #[repr(C)]
@@ -293,7 +292,7 @@ mod win_job {
                 t.as_ptr(),
                 r.as_ptr(),
                 b.as_ptr(),
-                REPLACEFILE_WRITE_THROUGH,
+                0, // Microsoft docs mark REPLACEFILE_WRITE_THROUGH as unsupported (P0-01)
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
             )
@@ -1071,16 +1070,19 @@ impl RunningAetherInstance {
 }
 
 /// Recover from an interrupted userdata snapshot restore before any VM launch or snapshot op (P0-01).
-/// If live userdata is missing while a `.userdata.backup.*.bak` file exists, restores the newest backup
-/// so a subsequent VM launch never silently initializes blank userdata over a stranded original.
+/// Tracks QCOW2 (`.qcow2.bak`) and raw (`.bak`) backups independently so a surviving raw base image
+/// NEVER causes a stranded QCOW2 overlay backup to be deleted!
 pub fn recover_interrupted_userdata_restore(avd_dir: &Path) -> Result<()> {
     if !avd_dir.is_dir() {
         return Ok(());
     }
-    let has_live = avd_dir.join("userdata-qemu.img.qcow2").is_file()
-        || avd_dir.join("userdata-qemu.img").is_file();
+    let qcow2_live = avd_dir.join("userdata-qemu.img.qcow2");
+    let raw_live = avd_dir.join("userdata-qemu.img");
+    let mut has_qcow2 = qcow2_live.is_file();
+    let mut has_raw = raw_live.is_file();
 
-    let mut backups: Vec<PathBuf> = Vec::new();
+    let mut qcow2_backups: Vec<PathBuf> = Vec::new();
+    let mut raw_backups: Vec<PathBuf> = Vec::new();
     let mut temps: Vec<PathBuf> = Vec::new();
     for entry in fs::read_dir(avd_dir)?.flatten() {
         let p = entry.path();
@@ -1088,48 +1090,62 @@ pub fn recover_interrupted_userdata_restore(avd_dir: &Path) -> Result<()> {
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with(".userdata.backup.") && name.ends_with(".bak") {
-            backups.push(p);
+        if name.starts_with(".userdata.backup.") && name.ends_with(".qcow2.bak") {
+            qcow2_backups.push(p);
+        } else if name.starts_with(".userdata.backup.") && name.ends_with(".bak") {
+            raw_backups.push(p);
         } else if name.starts_with(".userdata.restore.") && name.ends_with(".tmp") {
             temps.push(p);
         }
     }
 
-    if !has_live && !backups.is_empty() {
-        backups.sort_by_key(|p| {
+    let sort_by_mtime = |list: &mut Vec<PathBuf>| {
+        list.sort_by_key(|p| {
             fs::metadata(p)
                 .and_then(|m| m.modified())
                 .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
         });
-        let newest = backups.pop().unwrap();
-        let restore_name = if newest
-            .file_name()
-            .is_some_and(|n| n.to_string_lossy().contains(".qcow2."))
-        {
-            "userdata-qemu.img.qcow2"
-        } else {
-            "userdata-qemu.img"
-        };
-        let target = avd_dir.join(restore_name);
-        fs::rename(&newest, &target).map_err(|e| {
+    };
+
+    if !has_qcow2 && !qcow2_backups.is_empty() {
+        sort_by_mtime(&mut qcow2_backups);
+        let newest = qcow2_backups.pop().unwrap();
+        fs::rename(&newest, &qcow2_live).map_err(|e| {
             BackendError::Unavailable(format!(
-                "interrupted snapshot restore detected and backup recovery failed ({} -> {}): {e}",
+                "interrupted QCOW2 snapshot restore detected and backup recovery failed ({} -> {}): {e}",
                 newest.display(),
-                target.display()
+                qcow2_live.display()
             ))
         })?;
-        for t in temps {
-            let _ = fs::remove_file(t);
-        }
-        return Ok(());
+        has_qcow2 = true;
     }
 
-    if has_live {
+    if !has_raw && !raw_backups.is_empty() {
+        sort_by_mtime(&mut raw_backups);
+        let newest = raw_backups.pop().unwrap();
+        fs::rename(&newest, &raw_live).map_err(|e| {
+            BackendError::Unavailable(format!(
+                "interrupted raw snapshot restore detected and backup recovery failed ({} -> {}): {e}",
+                newest.display(),
+                raw_live.display()
+            ))
+        })?;
+        has_raw = true;
+    }
+
+    if has_qcow2 {
+        for b in qcow2_backups {
+            let _ = fs::remove_file(b);
+        }
+    }
+    if has_raw {
+        for b in raw_backups {
+            let _ = fs::remove_file(b);
+        }
+    }
+    if has_qcow2 || has_raw {
         for t in temps {
             let _ = fs::remove_file(t);
-        }
-        for b in backups {
-            let _ = fs::remove_file(b);
         }
     }
     Ok(())
@@ -1349,15 +1365,43 @@ pub fn restore_avd_userdata_snapshot(
             "AVD directory must be a regular non-symlink directory".into(),
         ));
     }
-    if let Some(avd_dir) = find_avd_dir(&avd_root) {
-        recover_interrupted_userdata_restore(&avd_dir)?;
+    let canon_avd_root = fs::canonicalize(&avd_root)?;
+    if !canon_avd_root.starts_with(&canon_inst) {
+        return Err(BackendError::Unavailable(
+            "AVD root resolved outside instance root".into(),
+        ));
     }
-    let target = find_avd_userdata_disk(&avd_root).ok_or_else(|| {
+    // Validate non-symlink AVD directory containment BEFORE running recovery (P1-06).
+    let avd_dir = find_avd_dir(&canon_avd_root).ok_or_else(|| {
         BackendError::Unavailable(format!(
-            "no target AVD userdata disk under {}",
-            avd_root.display()
+            "no AVD directory under {}",
+            canon_avd_root.display()
         ))
     })?;
+    let avd_dir_sym = fs::symlink_metadata(&avd_dir)?;
+    if !avd_dir_sym.file_type().is_dir() {
+        return Err(BackendError::Unavailable(
+            "AVD instance folder must be a regular non-symlink directory".into(),
+        ));
+    }
+    let canon_avd_dir = fs::canonicalize(&avd_dir)?;
+    if !canon_avd_dir.starts_with(&canon_avd_root) {
+        return Err(BackendError::Unavailable(
+            "AVD instance folder resolved outside instance AVD root".into(),
+        ));
+    }
+    recover_interrupted_userdata_restore(&canon_avd_dir)?;
+
+    let target = ["userdata-qemu.img.qcow2", "userdata-qemu.img"]
+        .into_iter()
+        .map(|f| canon_avd_dir.join(f))
+        .find(|p| p.is_file())
+        .ok_or_else(|| {
+            BackendError::Unavailable(format!(
+                "no target AVD userdata disk under {}",
+                canon_avd_dir.display()
+            ))
+        })?;
     let target_sym = fs::symlink_metadata(&target)?;
     if !target_sym.file_type().is_file() {
         return Err(BackendError::Unavailable(
@@ -1365,14 +1409,12 @@ pub fn restore_avd_userdata_snapshot(
         ));
     }
     let canon_target = fs::canonicalize(&target)?;
-    if !canon_target.starts_with(&canon_inst) {
+    if !canon_target.starts_with(&canon_avd_dir) {
         return Err(BackendError::Unavailable(
-            "target userdata disk resolved outside instance root".into(),
+            "target userdata disk resolved outside instance AVD directory".into(),
         ));
     }
-    let parent = target
-        .parent()
-        .ok_or_else(|| BackendError::Unavailable("invalid userdata target path".into()))?;
+    let parent = canon_avd_dir.as_path();
     let target_is_qcow2 = target
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("qcow2"));
@@ -1383,6 +1425,30 @@ pub fn restore_avd_userdata_snapshot(
         format!(".userdata.backup.{}.bak", Uuid::new_v4().simple())
     });
 
+    // Require authoritative positive virtual-size from `qemu-img info` on BOTH QCOW2 and raw paths (P1-06).
+    let info_out = Command::new(qimg)
+        .args(["info", "--output=json", snap_arg_clean])
+        .stdin(Stdio::null())
+        .output()?;
+    if !info_out.status.success() {
+        return Err(BackendError::Unavailable(format!(
+            "qemu-img info failed on snapshot: {}",
+            String::from_utf8_lossy(&info_out.stderr).trim()
+        )));
+    }
+    let virt_size = serde_json::from_slice::<serde_json::Value>(&info_out.stdout)
+        .ok()
+        .and_then(|v| v.get("virtual-size").and_then(|n| n.as_u64()))
+        .filter(|&sz| sz > 0)
+        .ok_or_else(|| {
+            BackendError::Unavailable(
+                "qemu-img info JSON did not report a positive virtual-size".into(),
+            )
+        })?;
+
+    let tmp_arg = tmp_restore.to_string_lossy();
+    let tmp_arg_clean = tmp_arg.strip_prefix(r"\\?\").unwrap_or(&tmp_arg);
+
     let conv = if target_is_qcow2 {
         Command::new(qimg)
             .args([
@@ -1392,32 +1458,11 @@ pub fn restore_avd_userdata_snapshot(
                 "-O",
                 "qcow2",
                 snap_arg_clean,
-                &tmp_restore.to_string_lossy(),
+                tmp_arg_clean,
             ])
             .stdin(Stdio::null())
             .output()?
     } else {
-        // Require authoritative virtual-size from `qemu-img info`; never fall back to target size (P1-06).
-        let info_out = Command::new(qimg)
-            .args(["info", "--output=json", snap_arg_clean])
-            .stdin(Stdio::null())
-            .output()?;
-        if !info_out.status.success() {
-            return Err(BackendError::Unavailable(format!(
-                "qemu-img info failed on snapshot: {}",
-                String::from_utf8_lossy(&info_out.stderr).trim()
-            )));
-        }
-        let virt_size = serde_json::from_slice::<serde_json::Value>(&info_out.stdout)
-            .ok()
-            .and_then(|v| v.get("virtual-size").and_then(|n| n.as_u64()))
-            .filter(|&sz| sz > 0)
-            .ok_or_else(|| {
-                BackendError::Unavailable(
-                    "qemu-img info JSON did not report a positive virtual-size".into(),
-                )
-            })?;
-
         let f = fs::File::create(&tmp_restore)?;
         #[cfg(windows)]
         if let Err(e) = win_job::set_file_sparse(f.as_raw_handle()) {
@@ -1443,7 +1488,7 @@ pub fn restore_avd_userdata_snapshot(
                 "-O",
                 "raw",
                 snap_arg_clean,
-                &tmp_restore.to_string_lossy(),
+                tmp_arg_clean,
             ])
             .stdin(Stdio::null())
             .output()?
@@ -1660,6 +1705,17 @@ mod tests {
             assert_eq!(fs::read(&bak2).unwrap(), payload);
             let _ = fs::remove_file(&bak2);
         }
+
+        // Simulate interrupted QCOW2 restore while raw base still exists (P0-01):
+        // surviving raw base must NOT delete stranded QCOW2 backup!
+        let qcow2_bak = avd.join(".userdata.backup.overlay99.qcow2.bak");
+        let qcow2_payload = b"AETHER_QCOW2_OVERLAY_BACKUP_77";
+        fs::write(&qcow2_bak, qcow2_payload).unwrap();
+        recover_interrupted_userdata_restore(&avd).unwrap();
+        let qcow2_live = avd.join("userdata-qemu.img.qcow2");
+        assert!(qcow2_live.is_file());
+        assert_eq!(fs::read(&qcow2_live).unwrap(), qcow2_payload);
+        let _ = fs::remove_file(&qcow2_live);
 
         // Offline AVD userdata cloning test (P1-05)
         let dst_inst = tmp.join("dst");

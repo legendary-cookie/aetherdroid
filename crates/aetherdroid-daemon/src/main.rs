@@ -785,46 +785,32 @@ async fn delete_instance(
         .map_err(|_| StatusCode::CONFLICT)?;
     state.drop_grpc_client(id).await;
     let rt = state.runtimes.write().remove(&id);
-    if let Some(mut rt) = rt {
-        let st = state.clone();
-        let stop_res = tokio::task::spawn_blocking(move || {
-            let _guard = guard;
-            let res = rt.stop();
-            if res.is_err() && rt.is_alive() {
-                st.runtimes.write().insert(id, rt);
+    let st = state.clone();
+    // Keep the SAME owned LifecycleGuard continuously held across stop + config/disk removal
+    // with zero release-and-reacquire gap (resolves P1-04).
+    let del_res = tokio::task::spawn_blocking(move || -> Result<StatusCode, StatusCode> {
+        let _guard = guard;
+        if let Some(mut rt) = rt {
+            if rt.stop().is_err() {
+                if rt.is_alive() {
+                    st.runtimes.write().insert(id, rt);
+                }
+                return Err(StatusCode::INTERNAL_SERVER_ERROR);
             }
-            res
-        })
-        .await;
-        match stop_res {
-            Ok(Ok(())) => {}
-            _ => return Err(StatusCode::INTERNAL_SERVER_ERROR),
         }
-        // Re-acquire guard for directory removal after confirmed stop
-        let _guard2 = state
-            .try_lock_instance(id)
-            .map_err(|_| StatusCode::CONFLICT)?;
-        let removed = state.instances.write().remove(&id);
+        let removed = st.instances.write().remove(&id);
         if removed.is_none() {
             return Err(StatusCode::NOT_FOUND);
         }
-        let _ = fs::remove_dir_all(state.storage.instance_dir(id));
-        let _ = state.save_instances();
-        state
-            .audit
+        let _ = fs::remove_dir_all(st.storage.instance_dir(id));
+        let _ = st.save_instances();
+        st.audit
             .record("api", "instance_delete", &id.to_string(), true, "deleted");
-        return Ok(StatusCode::NO_CONTENT);
-    }
-    let removed = state.instances.write().remove(&id);
-    if removed.is_none() {
-        return Err(StatusCode::NOT_FOUND);
-    }
-    let _ = fs::remove_dir_all(state.storage.instance_dir(id));
-    let _ = state.save_instances();
-    state
-        .audit
-        .record("api", "instance_delete", &id.to_string(), true, "deleted");
-    Ok(StatusCode::NO_CONTENT)
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    del_res
 }
 
 async fn clone_instance(
@@ -832,7 +818,7 @@ async fn clone_instance(
     AxumPath(id): AxumPath<Uuid>,
     Json(req): Json<CloneReq>,
 ) -> Result<(StatusCode, Json<InstanceConfig>), (StatusCode, Json<serde_json::Value>)> {
-    let _guard = state.try_lock_instance(id)?;
+    let guard = state.try_lock_instance(id)?;
     state.reconcile_dead_runtimes();
     if state.runtimes.read().contains_key(&id) {
         return Err((
@@ -848,61 +834,85 @@ async fn clone_instance(
             Json(serde_json::json!({ "error": e.to_string() })),
         )
     })?;
-    let mut cloned = {
-        let mut map = state.instances.write();
-        let source = map.get(&id).cloned().ok_or_else(|| {
-            (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({ "error": "not found" })),
-            )
-        })?;
-        let port = allocate_console_port_locked(&map)?;
-        let mut c = source;
-        c.id = Uuid::new_v4();
-        c.name = req.name;
-        c.network.adb_host_port = port;
-        c.created_at = chrono::Utc::now();
-        c.updated_at = c.created_at;
-        map.insert(c.id, c.clone());
-        c
-    };
+    let source = state.instances.read().get(&id).cloned().ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "not found" })),
+        )
+    })?;
 
-    // Verified offline disk cloning with rollback registration on failure (P1-05).
-    let src_dir = state.storage.instance_dir(id);
-    let dst_dir = state.storage.instance_dir(cloned.id);
-    let clone_result: anyhow::Result<()> =
-        if cloned.backend != BackendKind::QemuWhpx || src_dir.join("avd").is_dir() {
-            let dst_id = cloned.id;
-            tokio::task::spawn_blocking(move || clone_avd_userdata(&src_dir, &dst_dir, dst_id))
-                .await
-                .map_err(|e| anyhow::anyhow!("clone task panicked: {e}"))
-                .and_then(|r| r.map_err(|e| anyhow::anyhow!(e)))
-        } else {
-            state
-                .storage
-                .clone_overlay(id, cloned.id)
-                .map(|_| ())
-                .map_err(|e| anyhow::anyhow!(e))
-        };
+    // Cancellation-safe offline cloning: hold owned `guard` inside spawn_blocking AND only register
+    // the destination instance AFTER disk cloning succeeds (resolves P1-05).
+    let dst_id = Uuid::new_v4();
+    let dst_name = req.name;
+    let st = state.clone();
+    let cloned = tokio::task::spawn_blocking(
+        move || -> Result<InstanceConfig, (StatusCode, Json<serde_json::Value>)> {
+            let _guard = guard;
+            let src_dir = st.storage.instance_dir(id);
+            let dst_dir = st.storage.instance_dir(dst_id);
 
-    if let Err(e) = clone_result {
-        state.instances.write().remove(&cloned.id);
-        let _ = fs::remove_dir_all(state.storage.instance_dir(cloned.id));
-        return Err((
+            let copy_res: anyhow::Result<()> =
+                if source.backend != BackendKind::QemuWhpx || src_dir.join("avd").is_dir() {
+                    clone_avd_userdata(&src_dir, &dst_dir, dst_id).map_err(|e| anyhow::anyhow!(e))
+                } else {
+                    st.storage
+                        .clone_overlay(id, dst_id)
+                        .map(|_| ())
+                        .map_err(|e| anyhow::anyhow!(e))
+                };
+            if let Err(e) = copy_res {
+                let _ = fs::remove_dir_all(&dst_dir);
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": format!("clone userdata failed: {e}") })),
+                ));
+            }
+
+            let cloned = {
+                let mut map = st.instances.write();
+                let port = match allocate_console_port_locked(&map) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        let _ = fs::remove_dir_all(&dst_dir);
+                        return Err(err);
+                    }
+                };
+                let mut c = source;
+                c.id = dst_id;
+                c.name = dst_name;
+                c.network.adb_host_port = port;
+                c.created_at = chrono::Utc::now();
+                c.updated_at = c.created_at;
+                map.insert(c.id, c.clone());
+                c
+            };
+
+            if let Err(e) = st.save_instances() {
+                st.instances.write().remove(&cloned.id);
+                let _ = fs::remove_dir_all(&dst_dir);
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": format!("persist cloned instance failed: {e}") })),
+                ));
+            }
+            st.audit.record(
+                "api",
+                "instance_clone",
+                &cloned.id.to_string(),
+                true,
+                &id.to_string(),
+            );
+            Ok(cloned)
+        },
+    )
+    .await
+    .map_err(|e| {
+        (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("clone userdata failed: {e}") })),
-        ));
-    }
-
-    cloned.updated_at = chrono::Utc::now();
-    let _ = state.save_instances();
-    state.audit.record(
-        "api",
-        "instance_clone",
-        &cloned.id.to_string(),
-        true,
-        &id.to_string(),
-    );
+            Json(serde_json::json!({ "error": format!("clone task failed: {e}") })),
+        )
+    })??;
     Ok((StatusCode::CREATED, Json(cloned)))
 }
 
