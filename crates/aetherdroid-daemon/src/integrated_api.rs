@@ -695,104 +695,11 @@ pub async fn instance_gamepad_handler(
             )
         })?;
 
-    // Reserve pointer slots `6..=9` exclusively for gamepad virtual touch overlay so they NEVER
-    // collide with slot `0` (direct mouse) or slots `1..=5` (keymap engine), and only emit `Up`
-    // for controls that were previously active in this instance's gamepad slot table (P1-06).
-    const GP_SLOT_MIN: u8 = 6;
-    const GP_SLOT_MAX: u8 = 9;
-
-    let mut desired: Vec<(u8, i32, i32)> = Vec::new();
-    let lx = (pkt.lx as f32 / 32767.0).clamp(-1.0, 1.0);
-    let ly = (pkt.ly as f32 / 32767.0).clamp(-1.0, 1.0);
-    if lx.hypot(ly) > 0.15 {
-        let cx = ((0.16 + lx * 0.08).clamp(0.02, 0.98) * w).round() as i32;
-        let cy = ((0.74 - ly * 0.12).clamp(0.02, 0.98) * h).round() as i32;
-        desired.push((1, cx, cy)); // control 1 = left stick
-    }
-
-    let rx = (pkt.rx as f32 / 32767.0).clamp(-1.0, 1.0);
-    let ry = (pkt.ry as f32 / 32767.0).clamp(-1.0, 1.0);
-    if rx.hypot(ry) > 0.15 {
-        let cx = ((0.64 + rx * 0.10).clamp(0.02, 0.98) * w).round() as i32;
-        let cy = ((0.48 - ry * 0.14).clamp(0.02, 0.98) * h).round() as i32;
-        desired.push((2, cx, cy)); // control 2 = right stick
-    }
-
-    // Standard XInput / Android button mask bits: A=0x1000, B=0x2000, X=0x4000, Y=0x8000
-    let btn_specs: &[(u16, u8, f32, f32)] = &[
-        (0x1000, 3, 0.84, 0.78), // A
-        (0x2000, 4, 0.91, 0.68), // B
-        (0x4000, 5, 0.77, 0.68), // X
-        (0x8000, 6, 0.84, 0.58), // Y
-    ];
-    for &(mask, ctrl_id, nx, ny) in btn_specs {
-        if (pkt.buttons & mask) != 0 {
-            desired.push((ctrl_id, (nx * w) as i32, (ny * h) as i32));
-        }
-    }
-
-    for &(val, ctrl_id, nx, ny) in &[
-        (pkt.lt, 7u8, 0.18f32, 0.24f32),
-        (pkt.rt, 8u8, 0.82f32, 0.24f32),
-    ] {
-        if val >= 40 {
-            desired.push((ctrl_id, (nx * w) as i32, (ny * h) as i32));
-        }
-    }
-
-    let mut points = Vec::new();
-    {
+    let points = {
         let mut all_slots = state.gamepad_slots.lock();
         let active = all_slots.entry(id).or_default();
-
-        // 1. Emit `Up` ONLY for previously active gamepad controls that are now released.
-        let desired_ids: std::collections::BTreeSet<u8> =
-            desired.iter().map(|(cid, _, _)| *cid).collect();
-        let released: Vec<u8> = active
-            .keys()
-            .copied()
-            .filter(|cid| !desired_ids.contains(cid))
-            .collect();
-        for cid in released {
-            if let Some((slot, lx_prev, ly_prev)) = active.remove(&cid) {
-                points.push(MultiTouchPoint {
-                    pointer_id: slot,
-                    x: lx_prev,
-                    y: ly_prev,
-                    pressure: 0,
-                    phase: TouchPhase::Up,
-                });
-            }
-        }
-
-        // 2. Emit `Down` for newly activated controls (allocating from slots `6..=9`) and `Move` for held ones.
-        for (cid, cx, cy) in desired {
-            if let Some(entry) = active.get_mut(&cid) {
-                entry.1 = cx;
-                entry.2 = cy;
-                points.push(MultiTouchPoint {
-                    pointer_id: entry.0,
-                    x: cx,
-                    y: cy,
-                    pressure: 1024,
-                    phase: TouchPhase::Move,
-                });
-            } else {
-                let used: std::collections::BTreeSet<u8> =
-                    active.values().map(|(slot, _, _)| *slot).collect();
-                if let Some(free_slot) = (GP_SLOT_MIN..=GP_SLOT_MAX).find(|s| !used.contains(s)) {
-                    active.insert(cid, (free_slot, cx, cy));
-                    points.push(MultiTouchPoint {
-                        pointer_id: free_slot,
-                        x: cx,
-                        y: cy,
-                        pressure: 1024,
-                        phase: TouchPhase::Down,
-                    });
-                }
-            }
-        }
-    }
+        compute_gamepad_touch_points(active, &pkt, w, h)
+    };
 
     if points.is_empty() {
         return Ok(Json(serde_json::json!({
@@ -828,6 +735,194 @@ pub async fn instance_gamepad_handler(
     })))
 }
 
+/// Pure gamepad-to-multitouch translator reserving pointer slots `6..=9` exclusively for
+/// gamepad virtual touches and emitting `Up` ONLY on active-to-inactive transitions (P1-06).
+pub(crate) fn compute_gamepad_touch_points(
+    active: &mut crate::GamepadSlotTable,
+    pkt: &BinaryGamepadPacket,
+    w: f32,
+    h: f32,
+) -> Vec<MultiTouchPoint> {
+    const GP_SLOT_MIN: u8 = 6;
+    const GP_SLOT_MAX: u8 = 9;
+
+    let mut desired: Vec<(u8, i32, i32)> = Vec::new();
+    let lx = (pkt.lx as f32 / 32767.0).clamp(-1.0, 1.0);
+    let ly = (pkt.ly as f32 / 32767.0).clamp(-1.0, 1.0);
+    if lx.hypot(ly) > 0.15 {
+        let cx = ((0.16 + lx * 0.08).clamp(0.02, 0.98) * w).round() as i32;
+        let cy = ((0.74 - ly * 0.12).clamp(0.02, 0.98) * h).round() as i32;
+        desired.push((1, cx, cy));
+    }
+
+    let rx = (pkt.rx as f32 / 32767.0).clamp(-1.0, 1.0);
+    let ry = (pkt.ry as f32 / 32767.0).clamp(-1.0, 1.0);
+    if rx.hypot(ry) > 0.15 {
+        let cx = ((0.64 + rx * 0.10).clamp(0.02, 0.98) * w).round() as i32;
+        let cy = ((0.48 - ry * 0.14).clamp(0.02, 0.98) * h).round() as i32;
+        desired.push((2, cx, cy));
+    }
+
+    let btn_specs: &[(u16, u8, f32, f32)] = &[
+        (0x1000, 3, 0.84, 0.78),
+        (0x2000, 4, 0.91, 0.68),
+        (0x4000, 5, 0.77, 0.68),
+        (0x8000, 6, 0.84, 0.58),
+    ];
+    for &(mask, ctrl_id, nx, ny) in btn_specs {
+        if (pkt.buttons & mask) != 0 {
+            desired.push((ctrl_id, (nx * w) as i32, (ny * h) as i32));
+        }
+    }
+
+    for &(val, ctrl_id, nx, ny) in &[
+        (pkt.lt, 7u8, 0.18f32, 0.24f32),
+        (pkt.rt, 8u8, 0.82f32, 0.24f32),
+    ] {
+        if val >= 40 {
+            desired.push((ctrl_id, (nx * w) as i32, (ny * h) as i32));
+        }
+    }
+
+    let mut points = Vec::new();
+    let desired_ids: std::collections::BTreeSet<u8> =
+        desired.iter().map(|(cid, _, _)| *cid).collect();
+    let released: Vec<u8> = active
+        .keys()
+        .copied()
+        .filter(|cid| !desired_ids.contains(cid))
+        .collect();
+    for cid in released {
+        if let Some((slot, lx_prev, ly_prev)) = active.remove(&cid) {
+            points.push(MultiTouchPoint {
+                pointer_id: slot,
+                x: lx_prev,
+                y: ly_prev,
+                pressure: 0,
+                phase: TouchPhase::Up,
+            });
+        }
+    }
+
+    for (cid, cx, cy) in desired {
+        if let Some(entry) = active.get_mut(&cid) {
+            entry.1 = cx;
+            entry.2 = cy;
+            points.push(MultiTouchPoint {
+                pointer_id: entry.0,
+                x: cx,
+                y: cy,
+                pressure: 1024,
+                phase: TouchPhase::Move,
+            });
+        } else {
+            let used: std::collections::BTreeSet<u8> =
+                active.values().map(|(slot, _, _)| *slot).collect();
+            if let Some(free_slot) = (GP_SLOT_MIN..=GP_SLOT_MAX).find(|s| !used.contains(s)) {
+                active.insert(cid, (free_slot, cx, cy));
+                points.push(MultiTouchPoint {
+                    pointer_id: free_slot,
+                    x: cx,
+                    y: cy,
+                    pressure: 1024,
+                    phase: TouchPhase::Down,
+                });
+            }
+        }
+    }
+    points
+}
+
 pub fn init_catalog(data_dir: &std::path::Path) -> anyhow::Result<ImageCatalogManager> {
     Ok(ImageCatalogManager::new(data_dir.join("catalog"))?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gamepad_slots_stay_in_6_to_9_and_emit_transition_only_up() {
+        let mut slots = crate::GamepadSlotTable::new();
+        let idle = BinaryGamepadPacket {
+            sequence: 1,
+            controller_id: 0,
+            buttons: 0,
+            lx: 0,
+            ly: 0,
+            rx: 0,
+            ry: 0,
+            lt: 0,
+            rt: 0,
+            client_ts_ms: 0,
+        };
+        // Neutral gamepad MUST NOT emit phantom Up events that could cancel keymap slots!
+        assert!(compute_gamepad_touch_points(&mut slots, &idle, 1280.0, 720.0).is_empty());
+
+        // Press Left Stick + Right Stick + A + RT simultaneously (4 controls -> slots 6..=9)
+        let active_pkt = BinaryGamepadPacket {
+            sequence: 2,
+            controller_id: 0,
+            buttons: 0x1000,
+            lx: 20_000,
+            ly: 0,
+            rx: -18_000,
+            ry: 8_000,
+            lt: 0,
+            rt: 45,
+            client_ts_ms: 10,
+        };
+        let pts = compute_gamepad_touch_points(&mut slots, &active_pkt, 1280.0, 720.0);
+        assert_eq!(pts.len(), 4);
+        assert!(pts
+            .iter()
+            .all(|p| (6..=9).contains(&p.pointer_id) && p.phase == TouchPhase::Down));
+
+        // Subtle trigger release 45 -> 35 releases ONLY RT's slot while keeping other 3 moving!
+        let rel_rt = BinaryGamepadPacket {
+            rt: 35,
+            sequence: 3,
+            ..active_pkt
+        };
+        let pts2 = compute_gamepad_touch_points(&mut slots, &rel_rt, 1280.0, 720.0);
+        let ups: Vec<_> = pts2.iter().filter(|p| p.phase == TouchPhase::Up).collect();
+        let moves: Vec<_> = pts2
+            .iter()
+            .filter(|p| p.phase == TouchPhase::Move)
+            .collect();
+        assert_eq!(ups.len(), 1);
+        assert_eq!(moves.len(), 3);
+        assert!((6..=9).contains(&ups[0].pointer_id));
+    }
+
+    #[test]
+    fn sdk_image_installed_requires_system_img_not_source_properties() {
+        let tmp = std::env::temp_dir().join(format!("aetherdroid-sdk-test-{}", Uuid::new_v4()));
+        let img_dir = tmp
+            .join("system-images")
+            .join("android-34")
+            .join("google_apis_playstore")
+            .join("x86_64");
+        std::fs::create_dir_all(&img_dir).unwrap();
+        std::fs::write(img_dir.join("source.properties"), "Pkg.Revision=1\n").unwrap();
+
+        let specs_incomplete = aetherdroid_backend::official_sdk_image_catalog(Some(&tmp));
+        let a14_inc = specs_incomplete
+            .iter()
+            .find(|s| s.api_level == 34 && s.play_store_enabled)
+            .expect("android 14 play store spec present");
+        assert!(
+            !a14_inc.installed,
+            "source.properties alone must NOT mark SDK image installed (P1-08)"
+        );
+
+        std::fs::write(img_dir.join("system.img"), b"stub-img").unwrap();
+        let specs_ready = aetherdroid_backend::official_sdk_image_catalog(Some(&tmp));
+        let a14_ok = specs_ready
+            .iter()
+            .find(|s| s.api_level == 34 && s.play_store_enabled)
+            .unwrap();
+        assert!(a14_ok.installed);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

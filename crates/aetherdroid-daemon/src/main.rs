@@ -4051,4 +4051,38 @@ mod tests {
         drop(g);
         assert!(set.lock().insert(id));
     }
+
+    #[test]
+    fn verify_principal_instances_enforces_paired_device_ownership() {
+        let owned = Uuid::new_v4();
+        let other = Uuid::new_v4();
+
+        // Host admin may target any instance.
+        assert!(verify_principal_instances(&AuthPrincipal::HostAdmin, &[owned, other]).is_ok());
+
+        // Scoped paired device may target only its own allowed instances (P0-01).
+        let scoped = AuthPrincipal::LinkDevice(sample_dev(LinkRole::Controller, vec![owned], true));
+        assert!(verify_principal_instances(&scoped, &[owned]).is_ok());
+        let err = verify_principal_instances(&scoped, &[owned, other])
+            .expect_err("unowned follower must be rejected");
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn write_owner_only_token_creates_and_atomically_replaces_token_file() {
+        let tmp = std::env::temp_dir().join(format!("aetherdroid-tok-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let tok_path = tmp.join("agent.token");
+        write_owner_only_token(&tok_path, "tok_first_secret_1234567890").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&tok_path).unwrap(),
+            "tok_first_secret_1234567890"
+        );
+        write_owner_only_token(&tok_path, "tok_rotated_secret_0987654321").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&tok_path).unwrap(),
+            "tok_rotated_secret_0987654321"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
