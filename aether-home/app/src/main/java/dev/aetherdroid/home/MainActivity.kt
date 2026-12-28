@@ -59,7 +59,15 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.aetherdroid.home.model.AppEntry
+import dev.aetherdroid.home.model.IconShapeStyle
+import dev.aetherdroid.home.shortcuts.AppShortcutProvider
+import dev.aetherdroid.home.state.WorkspaceRepository
+import dev.aetherdroid.home.widgets.WidgetHostController
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -206,9 +214,11 @@ private fun queryLaunchableApps(pm: PackageManager, selfPkg: String): List<Launc
                 pkg.contains("minetest", ignoreCase = true) ||
                 pkg.contains("supertux", ignoreCase = true)
             val isUtility = isSystem && SYSTEM_UTILITY_KEYWORDS.any { k -> pkg.contains(k, ignoreCase = true) }
+            val rawLabel = runCatching { ri.loadLabel(pm).toString() }.getOrDefault("")
+            val safeLabel = AppEntry(packageName = pkg, rawLabel = rawLabel).displayLabel
             LaunchableApp(
                 packageName = pkg,
-                label = ri.loadLabel(pm).toString(),
+                label = safeLabel,
                 isGame = isGame,
                 isSystem = isSystem,
                 isUtility = isUtility,
@@ -232,8 +242,20 @@ private fun AetherTabletHome(
     val ctx = LocalContext.current
     val pm = ctx.packageManager
     val prefs = remember { ctx.getSharedPreferences("aether_home_v6", Context.MODE_PRIVATE) }
+    val scope = rememberCoroutineScope()
+    val widgetController = remember { WidgetHostController(ctx) }
+    val widgetProviderCount = remember { widgetController.installedProviders().size }
 
-    var apps by remember { mutableStateOf(queryLaunchableApps(pm, ctx.packageName)) }
+    var apps by remember { mutableStateOf<List<LaunchableApp>>(emptyList()) }
+    fun refreshAppsAsync() {
+        scope.launch {
+            apps = withContext(Dispatchers.IO) { queryLaunchableApps(pm, ctx.packageName) }
+        }
+    }
+    LaunchedEffect(Unit) {
+        apps = withContext(Dispatchers.IO) { queryLaunchableApps(pm, ctx.packageName) }
+    }
+
     var showHiddenLegacy by remember { mutableStateOf(prefs.getBoolean("show_hidden_legacy", false)) }
     var wallpaper by remember {
         val saved = prefs.getString("wallpaper", WallpaperStyle.ObsidianSilk.id)
@@ -247,17 +269,21 @@ private fun AetherTabletHome(
         val saved = prefs.getString("icon_scale", IconScale.Medium.id)
         mutableStateOf(IconScale.entries.find { it.id == saved } ?: IconScale.Medium)
     }
+    var iconShape by remember {
+        val saved = prefs.getString("icon_shape", IconShapeStyle.Squircle.id)
+        mutableStateOf(IconShapeStyle.entries.find { it.id == saved } ?: IconShapeStyle.Squircle)
+    }
     var customOrder by remember {
         val saved = prefs.getString("app_order", "") ?: ""
         mutableStateOf(saved.split(",").filter { it.isNotBlank() })
     }
     var dockPkgs by remember {
         val saved = prefs.getString("dock_pkgs", null)
-        val initial = if (saved != null) {
-            saved.split(",").filter { it.isNotBlank() }
-        } else {
-            // Default clean tablet dock: Play Store (Gaming Edition), Chrome/Browser, Files, Settings
-            listOf("com.android.vending", "chrome", "browser", "documentsui", "files", "settings")
+        mutableStateOf(saved?.split(",")?.filter { it.isNotBlank() } ?: emptyList())
+    }
+    LaunchedEffect(apps) {
+        if (dockPkgs.isEmpty() && apps.isNotEmpty() && prefs.getString("dock_pkgs", null) == null) {
+            dockPkgs = listOf("com.android.vending", "chrome", "browser", "documentsui", "files", "settings")
                 .mapNotNull { kw ->
                     apps.firstOrNull {
                         it.packageName == kw ||
@@ -267,7 +293,6 @@ private fun AetherTabletHome(
                 .distinct()
                 .take(4)
         }
-        mutableStateOf(initial)
     }
     var recentPkgs by remember { mutableStateOf(listOf<String>()) }
     var showDrawer by drawerTrigger
@@ -384,7 +409,7 @@ private fun AetherTabletHome(
             .pointerInput(Unit) {
                 detectVerticalDragGestures { _, dragAmount ->
                     if (dragAmount < -36f && !showDrawer && !showSystemFolder && !showCustomize) {
-                        apps = queryLaunchableApps(pm, ctx.packageName)
+                        refreshAppsAsync()
                         drawerFilter = "All"
                         showDrawer = true
                     }
@@ -455,7 +480,7 @@ private fun AetherTabletHome(
                         shape = RoundedCornerShape(10.dp),
                         border = BorderStroke(1.dp, BorderSubtle),
                         modifier = Modifier.clickable {
-                            apps = queryLaunchableApps(pm, ctx.packageName)
+                            refreshAppsAsync()
                             drawerFilter = "All"
                             showDrawer = true
                         },
@@ -527,6 +552,7 @@ private fun AetherTabletHome(
                                 TabletAppIcon(
                                     app = item,
                                     iconSize = iconScale.sizeDp,
+                                    iconShape = iconShape,
                                     onClick = { launchPkg(item.packageName) },
                                     onLongClick = { contextMenuApp = item },
                                 )
@@ -589,7 +615,7 @@ private fun AetherTabletHome(
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(Color(0x28FFFFFF))
                                 .clickable {
-                                    apps = queryLaunchableApps(pm, ctx.packageName)
+                                    refreshAppsAsync()
                                     drawerFilter = "All"
                                     showDrawer = true
                                 },
@@ -635,21 +661,8 @@ private fun AetherTabletHome(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text("System", color = TextPrimary, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                TextButton(
-                                    onClick = {
-                                        runCatching {
-                                            ctx.startActivity(
-                                                Intent(Settings.ACTION_HOME_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                            )
-                                        }
-                                    }
-                                ) {
-                                    Text("Switch Launcher", color = AccentBlue, fontSize = 12.sp)
-                                }
-                                IconButton(onClick = { showSystemFolder = false }, modifier = Modifier.size(32.dp)) {
-                                    Icon(Icons.Rounded.Close, contentDescription = "Close folder", tint = TextMuted)
-                                }
+                            IconButton(onClick = { showSystemFolder = false }, modifier = Modifier.size(32.dp)) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Close folder", tint = TextMuted)
                             }
                         }
 
@@ -663,6 +676,7 @@ private fun AetherTabletHome(
                                 TabletAppIcon(
                                     app = app,
                                     iconSize = 46.dp,
+                                    iconShape = iconShape,
                                     onClick = { launchPkg(app.packageName) },
                                     onLongClick = { contextMenuApp = app },
                                 )
@@ -736,9 +750,10 @@ private fun AetherTabletHome(
                             else -> visibleApps
                         }
                         if (searchQuery.isBlank()) base
-                        else base.filter {
-                            it.label.contains(searchQuery, ignoreCase = true) ||
-                                it.packageName.contains(searchQuery, ignoreCase = true)
+                        else {
+                            val entries = base.map { AppEntry(it.packageName, it.label, isGame = it.isGame, isSystem = it.isSystem, isUtility = it.isUtility) }
+                            val byPkg = base.associateBy { it.packageName }
+                            WorkspaceRepository.searchApps(entries, searchQuery).mapNotNull { byPkg[it.packageName] }
                         }
                     }
 
@@ -762,6 +777,7 @@ private fun AetherTabletHome(
                                 TabletAppIcon(
                                     app = app,
                                     iconSize = iconScale.sizeDp,
+                                    iconShape = iconShape,
                                     onClick = { launchPkg(app.packageName) },
                                     onLongClick = { contextMenuApp = app },
                                 )
@@ -904,6 +920,36 @@ private fun AetherTabletHome(
                             }
                         }
 
+                        // Icon shape (Squircle / Rounded / Circle / Soft Tile)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text("Icon shape", color = TextPrimary, fontSize = 13.5.sp)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                IconShapeStyle.entries.forEach { sh ->
+                                    val active = iconShape == sh
+                                    Surface(
+                                        color = if (active) AccentBlue else BgDark,
+                                        shape = RoundedCornerShape(7.dp),
+                                        border = BorderStroke(1.dp, if (active) AccentBlue else BorderDark),
+                                        modifier = Modifier.clickable {
+                                            iconShape = sh
+                                            prefs.edit().putString("icon_shape", sh.id).apply()
+                                        },
+                                    ) {
+                                        Text(
+                                            sh.label,
+                                            color = if (active) Color(0xFF0A1016) else TextPrimary,
+                                            fontSize = 11.5.sp,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
                         HorizontalDivider(color = BorderDark)
 
                         // Show/hide legacy telephony & search clutter
@@ -932,9 +978,10 @@ private fun AetherTabletHome(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
-                                if (hasPlayStore) "AetherOS · Gaming Edition" else "Default home app",
+                                if (hasPlayStore) "AetherOS · Gaming Edition ($widgetProviderCount widgets)"
+                                else "Aether Home v0.9.0 ($widgetProviderCount widgets)",
                                 color = TextMuted,
-                                fontSize = 13.sp,
+                                fontSize = 12.5.sp,
                             )
                             OutlinedButton(
                                 onClick = {
@@ -955,9 +1002,12 @@ private fun AetherTabletHome(
             }
         }
 
-        // 6. Long-Press App Context Menu (Open, Pin/Unpin Dock, Rearrange, App Info, Uninstall)
+        // 6. Long-Press App Context Menu (Open, Deep App Shortcuts, Pin/Unpin Dock, Rearrange, App Info, Uninstall)
         contextMenuApp?.let { app ->
             val inDock = app.packageName in dockSet
+            val deepShortcuts = remember(app.packageName) {
+                AppShortcutProvider.queryShortcuts(ctx, app.packageName, limit = 3)
+            }
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -989,10 +1039,46 @@ private fun AetherTabletHome(
                                 Text(app.packageName, color = TextMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
+                        // Icon shape (Squircle / Rounded / Circle / Soft Tile)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text("Icon shape", color = TextPrimary, fontSize = 13.5.sp)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                IconShapeStyle.entries.forEach { sh ->
+                                    val active = iconShape == sh
+                                    Surface(
+                                        color = if (active) AccentBlue else BgDark,
+                                        shape = RoundedCornerShape(7.dp),
+                                        border = BorderStroke(1.dp, if (active) AccentBlue else BorderDark),
+                                        modifier = Modifier.clickable {
+                                            iconShape = sh
+                                            prefs.edit().putString("icon_shape", sh.id).apply()
+                                        },
+                                    ) {
+                                        Text(
+                                            sh.label,
+                                            color = if (active) Color(0xFF0A1016) else TextPrimary,
+                                            fontSize = 11.5.sp,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
                         HorizontalDivider(color = BorderDark)
                         ContextMenuRow(Icons.Rounded.PlayArrow, "Open") {
                             contextMenuApp = null
                             launchPkg(app.packageName)
+                        }
+                        deepShortcuts.forEach { sc ->
+                            ContextMenuRow(Icons.Rounded.Bolt, sc.shortLabel, AccentBlue) {
+                                contextMenuApp = null
+                                AppShortcutProvider.launchShortcut(ctx, sc)
+                            }
                         }
                         ContextMenuRow(
                             if (inDock) Icons.Rounded.BookmarkRemove else Icons.Rounded.PushPin,
@@ -1135,9 +1221,11 @@ private fun ModernAppIconContent(app: LaunchableApp, iconSize: Dp) {
 private fun TabletAppIcon(
     app: LaunchableApp,
     iconSize: Dp,
+    iconShape: IconShapeStyle = IconShapeStyle.Squircle,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
 ) {
+    val tileShape = RoundedCornerShape(iconSize * iconShape.cornerFraction)
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -1149,8 +1237,8 @@ private fun TabletAppIcon(
         Box(
             modifier = Modifier
                 .size(iconSize)
-                .clip(RoundedCornerShape(14.dp))
-                .background(Color(0x30202632)),
+                .clip(tileShape)
+                .background(Color(0x381E2430)),
             contentAlignment = Alignment.Center,
         ) {
             ModernAppIconContent(app = app, iconSize = iconSize)
