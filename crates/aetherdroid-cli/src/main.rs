@@ -79,6 +79,47 @@ enum Commands {
         #[arg(long)]
         list: bool,
     },
+    /// Inspect an APK's native ELF32/ELF64 libraries and report Android 9–16 & Digitalis ABI compatibility.
+    AbiAudit {
+        /// Path to `.apk` file
+        apk: PathBuf,
+    },
+    /// Display the unified Android 9–16 image catalog with honest local availability status.
+    Catalog,
+    /// Interact with the opt-in Aether Agent subsystem (`/agent/v1/*`).
+    Agent {
+        /// Path to `agent.token` file (defaults to data_dir/agent.token)
+        #[arg(long)]
+        agent_token_file: Option<PathBuf>,
+        #[command(subcommand)]
+        action: AgentAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum AgentAction {
+    /// Query Aether Agent status & emergency-stop state.
+    Status,
+    /// List running instances visible to the agent token.
+    Instances,
+    /// Dump structured UI accessibility tree for a running instance.
+    Tree { instance_id: uuid::Uuid },
+    /// Send a single tap via Aether Agent.
+    Tap {
+        instance_id: uuid::Uuid,
+        x: i32,
+        y: i32,
+    },
+    /// Check foreground/background/stopped health of an Android package.
+    Health {
+        instance_id: uuid::Uuid,
+        package: String,
+    },
+    /// Trigger Aether Agent emergency stop (global or single instance).
+    EmergencyStop {
+        #[arg(long)]
+        instance_id: Option<uuid::Uuid>,
+    },
 }
 
 #[tokio::main]
@@ -443,8 +484,133 @@ async fn main() -> anyhow::Result<()> {
                 println!("{}", serde_json::to_string_pretty(&installed)?);
             }
         }
+        Commands::AbiAudit { apk } => {
+            let report = aetherdroid_catalog::inspect_apk_file(&apk)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Commands::Catalog => {
+            let probe = BackendProbe::detect();
+            let installed_aetheros: Vec<String> = aether_os_image_catalog(
+                probe.aether_runtime.as_ref().map(|r| r.root_dir.as_path()),
+            )
+            .into_iter()
+            .filter(|i| i.installed)
+            .map(|i| i.id)
+            .collect();
+            let installed_sdk: Vec<String> =
+                official_sdk_image_catalog(probe.aosp_sdk_root.as_deref())
+                    .into_iter()
+                    .filter(|i| i.installed)
+                    .map(|i| i.sdk_package)
+                    .collect();
+            let store_dir = directories::ProjectDirs::from("dev", "aetherdroid", "AetherDroid")
+                .map(|d| d.data_local_dir().join("catalog"))
+                .unwrap_or_else(|| PathBuf::from(".aetherdroid-data/catalog"));
+            let mgr = aetherdroid_catalog::ImageCatalogManager::new(store_dir)?;
+            let views = mgr.live_catalog_views(&installed_aetheros, &installed_sdk)?;
+            println!("{}", serde_json::to_string_pretty(&views)?);
+        }
+        Commands::Agent {
+            agent_token_file,
+            action,
+        } => {
+            let client = reqwest::Client::new();
+            match action {
+                AgentAction::Status => {
+                    let res: serde_json::Value = client
+                        .get(format!("{}/agent/v1/status", cli.daemon))
+                        .send()
+                        .await?
+                        .json()
+                        .await?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+                other => {
+                    let tok = load_agent_token(agent_token_file)?;
+                    let res: serde_json::Value = match other {
+                        AgentAction::Instances => {
+                            client
+                                .get(format!("{}/agent/v1/instances", cli.daemon))
+                                .bearer_auth(tok)
+                                .send()
+                                .await?
+                                .json()
+                                .await?
+                        }
+                        AgentAction::Tree { instance_id } => {
+                            client
+                                .get(format!(
+                                    "{}/agent/v1/instances/{instance_id}/accessibility",
+                                    cli.daemon
+                                ))
+                                .bearer_auth(tok)
+                                .send()
+                                .await?
+                                .json()
+                                .await?
+                        }
+                        AgentAction::Tap { instance_id, x, y } => {
+                            client
+                                .post(format!(
+                                    "{}/agent/v1/instances/{instance_id}/input",
+                                    cli.daemon
+                                ))
+                                .bearer_auth(tok)
+                                .json(&serde_json::json!({
+                                    "kind": "touch_batch",
+                                    "points": [
+                                        { "pointer_id": 0, "x": x, "y": y, "pressure": 1024, "phase": "down" },
+                                        { "pointer_id": 0, "x": x, "y": y, "pressure": 0, "phase": "up" }
+                                    ]
+                                }))
+                                .send()
+                                .await?
+                                .json()
+                                .await?
+                        }
+                        AgentAction::Health {
+                            instance_id,
+                            package,
+                        } => {
+                            client
+                                .get(format!(
+                                    "{}/agent/v1/instances/{instance_id}/health",
+                                    cli.daemon
+                                ))
+                                .query(&[("package_name", package)])
+                                .bearer_auth(tok)
+                                .send()
+                                .await?
+                                .json()
+                                .await?
+                        }
+                        AgentAction::EmergencyStop { instance_id } => {
+                            client
+                                .post(format!("{}/agent/v1/emergency-stop", cli.daemon))
+                                .bearer_auth(tok)
+                                .json(&serde_json::json!({ "instance_id": instance_id }))
+                                .send()
+                                .await?
+                                .json()
+                                .await?
+                        }
+                        AgentAction::Status => unreachable!(),
+                    };
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+            }
+        }
     }
     Ok(())
+}
+
+fn load_agent_token(override_path: Option<PathBuf>) -> anyhow::Result<String> {
+    let p = override_path.unwrap_or_else(|| {
+        directories::ProjectDirs::from("dev", "aetherdroid", "AetherDroid")
+            .map(|d| d.data_local_dir().join("agent.token"))
+            .unwrap_or_else(|| PathBuf::from(".aetherdroid-data/agent.token"))
+    });
+    Ok(std::fs::read_to_string(p)?.trim().to_string())
 }
 
 fn load_token(override_path: Option<PathBuf>) -> anyhow::Result<String> {
