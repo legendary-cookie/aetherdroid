@@ -1,5 +1,7 @@
 //! Core domain types, instance schemas, operating modes, and configuration for AetherDroid.
 
+pub mod shm_fb;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -25,14 +27,16 @@ pub type Result<T> = std::result::Result<T, CoreError>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum BackendKind {
-    /// Automatically choose the best available backend for the requested workload.
+    /// Automatically choose the best available backend (prefers independent `AetherRuntime`).
     #[default]
     Auto,
-    /// Native Rust Windows Hypervisor Platform (`WinHvPlatform.dll`) VMM.
+    /// Independent source-built Qt-free Aether Runtime (`aether-vm-x86_64.exe`, WHPX + gfxstream + virtio-balloon + direct SHM framebuffer).
+    AetherRuntime,
+    /// Experimental native Rust Windows Hypervisor Platform (`WinHvPlatform.dll`) VMM research crate (cannot boot Android).
     WhpxNative,
-    /// Official AOSP Android Emulator engine with WHPX + gfxstream Vulkan/ANGLE GPU acceleration.
+    /// Legacy SDK Compatibility Backend: Google's prebuilt Android SDK `emulator.exe` (opt-in / developer compatibility only).
     AospWhpx,
-    /// Upstream QEMU with WHPX hardware acceleration + VirtIO + QMP + ADB.
+    /// Upstream generic QEMU with WHPX hardware acceleration + VirtIO + QMP + ADB.
     QemuWhpx,
     /// Linux KVM backend (reserved for future Linux portability).
     Kvm,

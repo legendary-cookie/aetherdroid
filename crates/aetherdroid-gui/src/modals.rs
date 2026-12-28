@@ -14,6 +14,34 @@ use egui::{Align, CornerRadius, Layout, Pos2, Rect, RichText, Sense, Stroke, Str
 use serde_json::{json, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineChoice {
+    /// Independent source-built Qt-free Aether Runtime (`aether-vm-x86_64.exe` + AetherOS 16 + Digitalis ARM64).
+    AetherRuntime,
+    /// Optional legacy compatibility backend (Google prebuilt Android SDK `emulator.exe` + Google Play images).
+    SdkCompatibility,
+}
+
+impl EngineChoice {
+    pub fn summary(self) -> &'static str {
+        match self {
+            EngineChoice::AetherRuntime => {
+                "Source-built Aether Runtime + AetherOS 16 (Digitalis ARM64, virtio-balloon, SHM)"
+            }
+            EngineChoice::SdkCompatibility => {
+                "Legacy Google SDK Compatibility backend (opt-in Play Store / SDK testing)"
+            }
+        }
+    }
+
+    pub fn backend_str(self) -> &'static str {
+        match self {
+            EngineChoice::AetherRuntime => "aether_runtime",
+            EngineChoice::SdkCompatibility => "aosp_whpx",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AndroidEdition {
     Gaming,
     Lite,
@@ -21,11 +49,26 @@ pub enum AndroidEdition {
 }
 
 impl AndroidEdition {
-    pub fn summary(self) -> &'static str {
-        match self {
-            AndroidEdition::Gaming => "Google Play Store + ARM64 games",
-            AndroidEdition::Lite => "Minimal AOSP · lowest RAM (no Play)",
-            AndroidEdition::Developer => "Google APIs + ARM64 + ADB root",
+    pub fn summary_for(self, engine: EngineChoice) -> &'static str {
+        match (engine, self) {
+            (EngineChoice::AetherRuntime, AndroidEdition::Gaming) => {
+                "AetherOS 16 · Digitalis ARM64 + ANGLE/Vulkan + Aether Home"
+            }
+            (EngineChoice::AetherRuntime, AndroidEdition::Lite) => {
+                "AetherOS 16 Lite · Minimal AOSP + Digitalis + virtio-balloon (AFK)"
+            }
+            (EngineChoice::AetherRuntime, AndroidEdition::Developer) => {
+                "AetherOS 16 Developer · Digitalis ARM64 + ADB root & profiling"
+            }
+            (EngineChoice::SdkCompatibility, AndroidEdition::Gaming) => {
+                "Google Play Store + libndk_translation (SDK Compatibility)"
+            }
+            (EngineChoice::SdkCompatibility, AndroidEdition::Lite) => {
+                "Minimal AOSP SDK image · lowest RAM (no Play)"
+            }
+            (EngineChoice::SdkCompatibility, AndroidEdition::Developer) => {
+                "Google APIs + ARM64 + ADB root (SDK Compatibility)"
+            }
         }
     }
 }
@@ -44,6 +87,23 @@ impl AndroidVer {
             AndroidVer::A15 => "Android 15",
             AndroidVer::A16 => "Android 16",
         }
+    }
+}
+
+/// Resolve canonical image ID for an (EngineChoice, AndroidVer, AndroidEdition, landscape) selection.
+pub fn resolve_image_id_for_engine(
+    engine: EngineChoice,
+    ver: AndroidVer,
+    edition: AndroidEdition,
+    landscape: bool,
+) -> &'static str {
+    match engine {
+        EngineChoice::AetherRuntime => match edition {
+            AndroidEdition::Gaming => "aetheros-16-gaming",
+            AndroidEdition::Lite => "aetheros-16-lite",
+            AndroidEdition::Developer => "aetheros-16-dev",
+        },
+        EngineChoice::SdkCompatibility => resolve_image_id(ver, edition, landscape),
     }
 }
 
@@ -67,6 +127,7 @@ pub fn resolve_image_id(ver: AndroidVer, edition: AndroidEdition, landscape: boo
 pub struct CreateDeviceState {
     pub open: bool,
     pub name: String,
+    pub engine: EngineChoice,
     pub edition: AndroidEdition,
     pub android_ver: AndroidVer,
     pub landscape: bool,
@@ -89,9 +150,10 @@ impl Default for CreateDeviceState {
     fn default() -> Self {
         Self {
             open: false,
-            name: "Android-Gaming".into(),
+            name: "AetherOS-Gaming".into(),
+            engine: EngineChoice::AetherRuntime,
             edition: AndroidEdition::Gaming,
-            android_ver: AndroidVer::A15,
+            android_ver: AndroidVer::A16,
             landscape: true,
             count: 1,
             mode: "balanced".into(),
@@ -333,10 +395,11 @@ pub fn create_payload_json(st: &CreateDeviceState, name: String) -> Value {
     } else {
         (st.width.min(st.height), st.width.max(st.height))
     };
-    let image_id = resolve_image_id(st.android_ver, st.edition, st.landscape);
+    let image_id = resolve_image_id_for_engine(st.engine, st.android_ver, st.edition, st.landscape);
     let root = st.edition != AndroidEdition::Gaming && st.root_enabled;
     json!({
         "name": name,
+        "backend": st.engine.backend_str(),
         "image_id": image_id,
         "mode": st.mode,
         "vcpus": st.vcpus,
@@ -388,7 +451,8 @@ pub fn show_create_device_modal(
     let mut action = ModalAction::None;
     let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
 
-    let target_img_id = resolve_image_id(st.android_ver, st.edition, st.landscape);
+    let target_img_id =
+        resolve_image_id_for_engine(st.engine, st.android_ver, st.edition, st.landscape);
     let img_meta = images
         .iter()
         .find(|v| v.get("id").and_then(|x| x.as_str()) == Some(target_img_id));
@@ -403,29 +467,48 @@ pub fn show_create_device_modal(
     let is_downloading = installing_image == Some(target_img_id);
 
     egui::Modal::new(egui::Id::new("create_device_modal")).show(ctx, |ui| {
-        ui.set_width(510.0);
+        ui.set_width(520.0);
         if dialog_header(
             ui,
             p,
             "Create Android device",
-            Some("Choose an edition, Android version, and operating profile."),
+            Some("Choose Aether Runtime (independent AetherOS 16) or SDK Compatibility."),
         ) {
             close = true;
         }
 
         egui::ScrollArea::vertical()
-            .max_height(385.0)
+            .max_height(395.0)
             .show(ui, |ui| {
                 settings_group(ui, p, |ui| {
                     settings_group_row(ui, p, "Device name", None, false, |ui| {
-                        fluent_text_field(ui, p, &mut st.name, "Android-Gaming", 220.0);
+                        fluent_text_field(ui, p, &mut st.name, "AetherOS-Gaming", 220.0);
                     });
 
                     settings_group_row(
                         ui,
                         p,
+                        "Engine runtime",
+                        Some(st.engine.summary()),
+                        false,
+                        |ui| {
+                            segmented_control(
+                                ui,
+                                p,
+                                &mut st.engine,
+                                &[
+                                    (EngineChoice::AetherRuntime, "Aether Runtime"),
+                                    (EngineChoice::SdkCompatibility, "SDK Compat"),
+                                ],
+                            );
+                        },
+                    );
+
+                    settings_group_row(
+                        ui,
+                        p,
                         "Android edition",
-                        Some(st.edition.summary()),
+                        Some(st.edition.summary_for(st.engine)),
                         false,
                         |ui| {
                             if segmented_control(
@@ -444,24 +527,35 @@ pub fn show_create_device_modal(
                         },
                     );
 
-                    settings_group_row(ui, p, "Android version", None, false, |ui| {
-                        segmented_control(
-                            ui,
-                            p,
-                            &mut st.android_ver,
-                            &[
-                                (AndroidVer::A14, "Android 14"),
-                                (AndroidVer::A15, "Android 15"),
-                                (AndroidVer::A16, "Android 16"),
-                            ],
-                        );
-                    });
+                    if st.engine == EngineChoice::SdkCompatibility {
+                        settings_group_row(ui, p, "Android version", None, false, |ui| {
+                            segmented_control(
+                                ui,
+                                p,
+                                &mut st.android_ver,
+                                &[
+                                    (AndroidVer::A14, "Android 14"),
+                                    (AndroidVer::A15, "Android 15"),
+                                    (AndroidVer::A16, "Android 16"),
+                                ],
+                            );
+                        });
+                    }
 
                     // Live image availability + download action
                     let img_sub = if is_installed {
-                        format!("Ready locally · ~{:.1} GB base image", size_mb as f32 / 1024.0)
+                        if st.engine == EngineChoice::AetherRuntime {
+                            format!(
+                                "Source-built AetherOS 16 ready · Digitalis ARM64 · ~{:.1} GB",
+                                size_mb as f32 / 1024.0
+                            )
+                        } else {
+                            format!("Ready locally · ~{:.1} GB SDK base image", size_mb as f32 / 1024.0)
+                        }
                     } else if is_downloading {
                         "Downloading official Android SDK image…".into()
+                    } else if st.engine == EngineChoice::AetherRuntime {
+                        "Build or install AetherOS 16 image via aether-os (or switch to SDK Compat)".into()
                     } else {
                         format!(
                             "Official SDK download required (~{:.1} GB)",
@@ -474,10 +568,14 @@ pub fn show_create_device_modal(
                         } else if is_downloading {
                             ui.label(RichText::new("Downloading…").size(12.0).color(p.accent));
                             loading_spinner(ui, p, 16.0);
-                        } else if secondary_button(ui, p, Some(Icon::Download), "Download", true)
-                            .clicked()
-                        {
-                            action = ModalAction::DownloadImage(target_img_id.into());
+                        } else if st.engine == EngineChoice::SdkCompatibility {
+                            if secondary_button(ui, p, Some(Icon::Download), "Download", true)
+                                .clicked()
+                            {
+                                action = ModalAction::DownloadImage(target_img_id.into());
+                            }
+                        } else {
+                            metadata_tag(ui, p, "Build required", Some((p.surface_hover, p.muted)));
                         }
                     });
 
@@ -1497,7 +1595,8 @@ mod tests {
 
     #[test]
     fn create_payload_swaps_dimensions_for_portrait_and_resolves_editions() {
-        let st = CreateDeviceState {
+        let st_sdk = CreateDeviceState {
+            engine: EngineChoice::SdkCompatibility,
             edition: AndroidEdition::Gaming,
             android_ver: AndroidVer::A15,
             landscape: false,
@@ -1508,13 +1607,23 @@ mod tests {
             root_enabled: true, // Gaming Edition must never enable root
             ..Default::default()
         };
-        let payload = create_payload_json(&st, "AFK-1".into());
+        let payload = create_payload_json(&st_sdk, "AFK-1".into());
         assert_eq!(payload["width"], 720);
         assert_eq!(payload["height"], 1280);
         assert_eq!(payload["ram_mb"], 3072);
         assert_eq!(payload["headless"], true);
+        assert_eq!(payload["backend"], "aosp_whpx");
         assert_eq!(payload["image_id"], "google-play-15-arm64");
         assert_eq!(payload["root_enabled"], false);
+
+        let st_aether = CreateDeviceState {
+            engine: EngineChoice::AetherRuntime,
+            edition: AndroidEdition::Lite,
+            ..Default::default()
+        };
+        let p2 = create_payload_json(&st_aether, "Aether-Lite".into());
+        assert_eq!(p2["backend"], "aether_runtime");
+        assert_eq!(p2["image_id"], "aetheros-16-lite");
     }
 
     #[test]

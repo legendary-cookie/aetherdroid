@@ -18,11 +18,11 @@ members = [
 ]
 
 [workspace.package]
-version = "0.8.0"
+version = "0.9.0"
 edition = "2021"
 license = "Apache-2.0"
 authors = ["AetherDroid Engineering"]
-repository = "https://github.com/aetherdroid/aetherdroid"
+repository = "https://github.com/legendary-cookie/aetherdroid"
 
 [workspace.dependencies]
 anyhow = "1.0"

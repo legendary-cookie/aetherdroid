@@ -12,9 +12,12 @@ use aetherdroid_automation::{
 use aetherdroid_backend::{
     adb_gfxinfo, adb_gpu_info, adb_guest_meminfo, adb_launch_package, adb_list_packages,
     adb_push_file, adb_screencap_png, adb_send_key, adb_send_touch, adb_set_clipboard, adb_swipe,
-    adb_vulkan_vkjson, capture_windows_desktop_png, install_android_package, install_sdk_image,
-    official_sdk_image_catalog, provision_aether_home, uninstall_sdk_image, BackendProbe,
-    EmulatorGrpcClient, GrpcTouch, RunningAospInstance, RunningQemuInstance,
+    adb_vulkan_vkjson, aether_os_image_catalog, capture_windows_desktop_png, clone_avd_userdata,
+    create_avd_userdata_snapshot, install_android_package, install_sdk_image, list_avd_snapshots,
+    official_sdk_image_catalog, provision_aether_home, resolve_aether_os_image,
+    restore_avd_userdata_snapshot, uninstall_sdk_image, BackendProbe, EmulatorGrpcClient,
+    GrpcTouch, RunningAetherInstance, RunningAospInstance, RunningQemuInstance, CONSOLE_PORT_MAX,
+    CONSOLE_PORT_MIN,
 };
 use aetherdroid_core::{
     BackendKind, GlobalConfig, GraphicsBackend, InstanceConfig, InstanceMetrics, InstanceState,
@@ -40,7 +43,7 @@ use axum::{
 use clap::Parser;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -77,6 +80,7 @@ struct Args {
 
 struct LiveRuntime {
     started_at: Instant,
+    aether: Option<RunningAetherInstance>,
     aosp: Option<RunningAospInstance>,
     qemu: Option<RunningQemuInstance>,
     #[allow(dead_code)]
@@ -88,29 +92,93 @@ struct LiveRuntime {
 
 impl LiveRuntime {
     fn pid(&self) -> Option<u32> {
-        self.aosp
+        self.aether
             .as_ref()
             .map(|a| a.pid())
+            .or_else(|| self.aosp.as_ref().map(|a| a.pid()))
             .or_else(|| self.qemu.as_ref().map(|q| q.pid()))
     }
 
     fn adb_pair(&self) -> Option<(PathBuf, String)> {
-        self.aosp
+        self.aether
             .as_ref()
             .map(|a| (a.adb_bin.clone(), a.adb_serial.clone()))
+            .or_else(|| {
+                self.aosp
+                    .as_ref()
+                    .map(|a| (a.adb_bin.clone(), a.adb_serial.clone()))
+            })
     }
 
     fn grpc_port(&self) -> Option<u16> {
-        self.aosp.as_ref().map(|a| a.grpc_port)
+        self.aether
+            .as_ref()
+            .map(|a| a.grpc_port)
+            .or_else(|| self.aosp.as_ref().map(|a| a.grpc_port))
     }
 
-    fn stop(&mut self) {
+    fn shm_names(&self) -> Option<(String, String)> {
+        self.aether
+            .as_ref()
+            .map(|a| (a.shm_mapping_name.clone(), a.shm_event_name.clone()))
+    }
+
+    fn console_port(&self) -> Option<u16> {
+        self.aether
+            .as_ref()
+            .map(|a| a.console_port)
+            .or_else(|| self.aosp.as_ref().map(|a| a.console_port))
+    }
+
+    fn is_alive(&mut self) -> bool {
+        if let Some(ref mut a) = self.aether {
+            return a.is_alive();
+        }
         if let Some(ref mut a) = self.aosp {
-            let _ = a.stop();
+            return matches!(a.child.try_wait(), Ok(None));
         }
         if let Some(ref mut q) = self.qemu {
-            let _ = q.stop();
+            return matches!(q.child.try_wait(), Ok(None));
         }
+        true
+    }
+
+    fn backend_label(&self) -> &'static str {
+        if self.aether.is_some() {
+            "aether_runtime"
+        } else if self.aosp.is_some() {
+            "sdk_compatibility"
+        } else if self.qemu.is_some() {
+            "qemu_whpx"
+        } else {
+            "whpx_native"
+        }
+    }
+
+    fn stop(&mut self) -> anyhow::Result<()> {
+        if let Some(ref mut a) = self.aether {
+            a.stop()?;
+        }
+        if let Some(ref mut a) = self.aosp {
+            a.stop()?;
+        }
+        if let Some(ref mut q) = self.qemu {
+            q.stop()?;
+        }
+        Ok(())
+    }
+}
+
+/// Owned `'static` per-instance lifecycle reservation that can be moved into blocking stop tasks
+/// so HTTP cancellation can NEVER release the lock while a VM is still terminating (P1-04).
+struct LifecycleGuard {
+    set: Arc<parking_lot::Mutex<HashSet<Uuid>>>,
+    id: Uuid,
+}
+
+impl Drop for LifecycleGuard {
+    fn drop(&mut self) {
+        self.set.lock().remove(&self.id);
     }
 }
 
@@ -122,6 +190,7 @@ struct DaemonState {
     link: AetherLinkService,
     instances: RwLock<BTreeMap<Uuid, InstanceConfig>>,
     runtimes: RwLock<BTreeMap<Uuid, LiveRuntime>>,
+    mutating: Arc<parking_lot::Mutex<HashSet<Uuid>>>,
     grpc_clients: tokio::sync::RwLock<BTreeMap<Uuid, EmulatorGrpcClient>>,
     keymaps: RwLock<Vec<KeymapProfile>>,
     macros: RwLock<Vec<MacroScript>>,
@@ -129,7 +198,63 @@ struct DaemonState {
     sys: parking_lot::Mutex<System>,
 }
 
+/// Atomically select an unused even console port strictly inside `5554..=5682` (65 slots max).
+/// Rejects exhausted port pools instead of colliding on 5682 (resolves P0-03).
+fn allocate_console_port_locked(
+    instances: &BTreeMap<Uuid, InstanceConfig>,
+) -> Result<u16, (StatusCode, Json<serde_json::Value>)> {
+    let mut port = CONSOLE_PORT_MIN;
+    while port <= CONSOLE_PORT_MAX {
+        if !instances.values().any(|i| i.network.adb_host_port == port) {
+            return Ok(port);
+        }
+        port = port.saturating_add(2);
+    }
+    Err((
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({
+            "error": format!(
+                "console port pool exhausted ({CONSOLE_PORT_MIN}..={CONSOLE_PORT_MAX}, max 65 instances); delete an unused instance first"
+            )
+        })),
+    ))
+}
+
 impl DaemonState {
+    fn try_lock_instance(
+        &self,
+        id: Uuid,
+    ) -> Result<LifecycleGuard, (StatusCode, Json<serde_json::Value>)> {
+        let mut set = self.mutating.lock();
+        if !set.insert(id) {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": "another lifecycle operation (start/stop/snapshot/restore/delete/clone) is already in progress for this instance"
+                })),
+            ));
+        }
+        Ok(LifecycleGuard {
+            set: Arc::clone(&self.mutating),
+            id,
+        })
+    }
+
+    /// Reap any VM runtimes whose child process exited unexpectedly so daemon state stays accurate (P1-05).
+    fn reconcile_dead_runtimes(&self) {
+        let mut runtimes = self.runtimes.write();
+        let mut dead = Vec::new();
+        for (id, rt) in runtimes.iter_mut() {
+            if !rt.is_alive() {
+                dead.push(*id);
+            }
+        }
+        for id in dead {
+            warn!("reaping exited VM runtime for instance {id}");
+            runtimes.remove(&id);
+        }
+    }
+
     fn instances_file(&self) -> PathBuf {
         self.config.read().data_dir.join("instances.json")
     }
@@ -137,17 +262,7 @@ impl DaemonState {
     fn save_instances(&self) -> anyhow::Result<()> {
         let map = self.instances.read();
         let list: Vec<&InstanceConfig> = map.values().collect();
-        fs::write(self.instances_file(), serde_json::to_string_pretty(&list)?)?;
-        Ok(())
-    }
-
-    fn next_adb_port(&self) -> u16 {
-        let map = self.instances.read();
-        let mut port = 5554u16;
-        while map.values().any(|i| i.network.adb_host_port == port) {
-            port += 2;
-        }
-        port
+        save_instances_list(&self.instances_file(), &list)
     }
 
     /// Return a persistent pooled gRPC client for `id`, connecting lazily on first call.
@@ -164,6 +279,17 @@ impl DaemonState {
     async fn drop_grpc_client(&self, id: Uuid) {
         self.grpc_clients.write().await.remove(&id);
     }
+}
+
+fn save_instances_list(path: &PathBuf, list: &[&InstanceConfig]) -> anyhow::Result<()> {
+    let body = serde_json::to_string_pretty(list)?;
+    let tmp = path.with_extension(format!("json.{}.tmp", Uuid::new_v4().simple()));
+    fs::write(&tmp, body)?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
 }
 
 fn find_aether_home_apk() -> Option<PathBuf> {
@@ -503,7 +629,7 @@ fn measure_process_tree(sys: &System, root_pid: u32, adb_port: u16) -> (f32, f64
         let console_port = adb_port.saturating_sub(1).to_string();
         for (pid, proc_info) in sys.processes() {
             let name = proc_info.name().to_string_lossy().to_ascii_lowercase();
-            if name.contains("qemu-system") {
+            if name.contains("aether-vm") || name.contains("qemu-system") {
                 let cmd_has_port = proc_info
                     .cmd()
                     .iter()
@@ -529,6 +655,7 @@ async fn list_instances(
     State(state): State<Arc<DaemonState>>,
     Extension(principal): Extension<AuthPrincipal>,
 ) -> Json<Vec<InstanceView>> {
+    state.reconcile_dead_runtimes();
     let instances = state.instances.read();
     let runtimes = state.runtimes.read();
     let has_running = runtimes.values().any(|rt| rt.pid().is_some());
@@ -573,11 +700,10 @@ async fn create_instance(
     State(state): State<Arc<DaemonState>>,
     Json(req): Json<CreateInstanceReq>,
 ) -> Result<(StatusCode, Json<InstanceConfig>), (StatusCode, Json<serde_json::Value>)> {
-    let port = state.next_adb_port();
     let mut cfg = InstanceConfig::new(
         req.name,
         req.image_id.unwrap_or_else(|| "aosp-14-x86_64".into()),
-        port,
+        CONSOLE_PORT_MIN,
     );
     if let Some(m) = req.mode {
         cfg.apply_mode_preset(m);
@@ -624,6 +750,19 @@ async fn create_instance(
             Json(serde_json::json!({ "error": e.to_string() })),
         )
     })?;
+    aetherdroid_backend::validate_ini_value("instance.name", &cfg.name).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
+
+    // Atomic port reservation + insertion under write lock (P0-03).
+    {
+        let mut map = state.instances.write();
+        cfg.network.adb_host_port = allocate_console_port_locked(&map)?;
+        map.insert(cfg.id, cfg.clone());
+    }
 
     if let Ok(images) = state.storage.list_images() {
         if let Some(base) = images.iter().find(|i| i.id == cfg.image_id) {
@@ -636,7 +775,6 @@ async fn create_instance(
         }
     }
 
-    state.instances.write().insert(cfg.id, cfg.clone());
     let _ = state.save_instances();
     state.audit.record(
         "api",
@@ -652,19 +790,37 @@ async fn delete_instance(
     State(state): State<Arc<DaemonState>>,
     AxumPath(id): AxumPath<Uuid>,
 ) -> Result<StatusCode, StatusCode> {
-    if let Some(mut rt) = state.runtimes.write().remove(&id) {
-        rt.stop();
-    }
-    let removed = state.instances.write().remove(&id);
-    if removed.is_none() {
-        return Err(StatusCode::NOT_FOUND);
-    }
-    let _ = fs::remove_dir_all(state.storage.instance_dir(id));
-    let _ = state.save_instances();
-    state
-        .audit
-        .record("api", "instance_delete", &id.to_string(), true, "deleted");
-    Ok(StatusCode::NO_CONTENT)
+    let guard = state
+        .try_lock_instance(id)
+        .map_err(|_| StatusCode::CONFLICT)?;
+    state.drop_grpc_client(id).await;
+    let rt = state.runtimes.write().remove(&id);
+    let st = state.clone();
+    // Keep the SAME owned LifecycleGuard continuously held across stop + config/disk removal
+    // with zero release-and-reacquire gap (resolves P1-04).
+    let del_res = tokio::task::spawn_blocking(move || -> Result<StatusCode, StatusCode> {
+        let _guard = guard;
+        if let Some(mut rt) = rt {
+            if rt.stop().is_err() {
+                if rt.is_alive() {
+                    st.runtimes.write().insert(id, rt);
+                }
+                return Err(StatusCode::INTERNAL_SERVER_ERROR);
+            }
+        }
+        let removed = st.instances.write().remove(&id);
+        if removed.is_none() {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        let _ = fs::remove_dir_all(st.storage.instance_dir(id));
+        let _ = st.save_instances();
+        st.audit
+            .record("api", "instance_delete", &id.to_string(), true, "deleted");
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    del_res
 }
 
 async fn clone_instance(
@@ -672,6 +828,22 @@ async fn clone_instance(
     AxumPath(id): AxumPath<Uuid>,
     Json(req): Json<CloneReq>,
 ) -> Result<(StatusCode, Json<InstanceConfig>), (StatusCode, Json<serde_json::Value>)> {
+    let guard = state.try_lock_instance(id)?;
+    state.reconcile_dead_runtimes();
+    if state.runtimes.read().contains_key(&id) {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": "stop the source instance before cloning its disk"
+            })),
+        ));
+    }
+    aetherdroid_backend::validate_ini_value("instance.name", &req.name).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
     let source = state.instances.read().get(&id).cloned().ok_or_else(|| {
         (
             StatusCode::NOT_FOUND,
@@ -679,23 +851,81 @@ async fn clone_instance(
         )
     })?;
 
-    let mut cloned = source;
-    cloned.id = Uuid::new_v4();
-    cloned.name = req.name;
-    cloned.network.adb_host_port = state.next_adb_port();
-    cloned.created_at = chrono::Utc::now();
-    cloned.updated_at = cloned.created_at;
+    // Cancellation-safe offline cloning: hold owned `guard` inside spawn_blocking AND only register
+    // the destination instance AFTER disk cloning succeeds (resolves P1-05).
+    let dst_id = Uuid::new_v4();
+    let dst_name = req.name;
+    let st = state.clone();
+    let cloned = tokio::task::spawn_blocking(
+        move || -> Result<InstanceConfig, (StatusCode, Json<serde_json::Value>)> {
+            let _guard = guard;
+            let src_dir = st.storage.instance_dir(id);
+            let dst_dir = st.storage.instance_dir(dst_id);
 
-    let _ = state.storage.clone_overlay(id, cloned.id);
-    state.instances.write().insert(cloned.id, cloned.clone());
-    let _ = state.save_instances();
-    state.audit.record(
-        "api",
-        "instance_clone",
-        &cloned.id.to_string(),
-        true,
-        &id.to_string(),
-    );
+            let copy_res: anyhow::Result<()> =
+                if source.backend != BackendKind::QemuWhpx || src_dir.join("avd").is_dir() {
+                    clone_avd_userdata(&src_dir, &dst_dir, dst_id).map_err(|e| anyhow::anyhow!(e))
+                } else {
+                    st.storage
+                        .clone_overlay(id, dst_id)
+                        .map(|_| ())
+                        .map_err(|e| anyhow::anyhow!(e))
+                };
+            if let Err(e) = copy_res {
+                let _ = fs::remove_dir_all(&dst_dir);
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": format!("clone userdata failed: {e}") })),
+                ));
+            }
+
+            let cloned = {
+                let mut map = st.instances.write();
+                let port = match allocate_console_port_locked(&map) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        let _ = fs::remove_dir_all(&dst_dir);
+                        return Err(err);
+                    }
+                };
+                let mut c = source;
+                c.id = dst_id;
+                c.name = dst_name;
+                c.network.adb_host_port = port;
+                c.created_at = chrono::Utc::now();
+                c.updated_at = c.created_at;
+
+                // Persist candidate map while STILL holding the write lock BEFORE inserting `c` (P1-05).
+                let mut candidate_list: Vec<&InstanceConfig> = map.values().collect();
+                candidate_list.push(&c);
+                if let Err(e) = save_instances_list(&st.instances_file(), &candidate_list) {
+                    let _ = fs::remove_dir_all(&dst_dir);
+                    return Err((
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({ "error": format!("persist cloned instance failed: {e}") })),
+                    ));
+                }
+                map.insert(c.id, c.clone());
+                c
+            };
+
+            st.audit.record(
+                "api",
+                "instance_clone",
+                &cloned.id.to_string(),
+                true,
+                &id.to_string(),
+            );
+            Ok(cloned)
+        },
+    )
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("clone task failed: {e}") })),
+        )
+    })??;
     Ok((StatusCode::CREATED, Json(cloned)))
 }
 
@@ -703,12 +933,37 @@ async fn start_instance(
     State(state): State<Arc<DaemonState>>,
     AxumPath(id): AxumPath<Uuid>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let _guard = state.try_lock_instance(id)?;
+    state.reconcile_dead_runtimes();
+
     let cfg = state.instances.read().get(&id).cloned().ok_or_else(|| {
         (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "not found" })),
         )
     })?;
+
+    // Reject duplicate starts and console-port collisions against live VMs (P0-03, P1-05).
+    {
+        let runtimes = state.runtimes.read();
+        if runtimes.contains_key(&id) {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({ "error": "instance is already running" })),
+            ));
+        }
+        if runtimes
+            .values()
+            .any(|rt| rt.console_port() == Some(cfg.network.adb_host_port))
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": format!("console port {} is already active on another running instance", cfg.network.adb_host_port)
+                })),
+            ));
+        }
+    }
 
     let start = Instant::now();
     let probe = BackendProbe::detect();
@@ -718,6 +973,116 @@ async fn start_instance(
     };
 
     match chosen {
+        BackendKind::AetherRuntime => {
+            let rt = probe.aether_runtime.ok_or_else(|| {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({
+                        "error": "Independent source-built Aether Runtime (aether-vm-x86_64.exe) is not installed"
+                    })),
+                )
+            })?;
+            let os_img =
+                resolve_aether_os_image(Some(&rt.root_dir), &cfg.image_id).map_err(|e| {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(serde_json::json!({ "error": e.to_string() })),
+                    )
+                })?;
+            let inst_dir = state.storage.instance_dir(id);
+            let running = RunningAetherInstance::spawn(
+                &rt,
+                &os_img.image_dir,
+                os_img.api_level,
+                &os_img.edition,
+                &inst_dir,
+                &cfg,
+            )
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": e.to_string() })),
+                )
+            })?;
+            let pid = running.pid();
+            let serial = running.adb_serial.clone();
+            let grpc_port = running.grpc_port;
+            let shm_map = running.shm_mapping_name.clone();
+            let shm_evt = running.shm_event_name.clone();
+            let adb_bin_bg = running.adb_bin.clone();
+            let serial_bg = serial.clone();
+            let launch_ms = start.elapsed().as_millis() as u64;
+            let live_state = if cfg.display.headless {
+                InstanceState::AfkHeadless
+            } else {
+                InstanceState::Running
+            };
+            state.runtimes.write().insert(
+                id,
+                LiveRuntime {
+                    started_at: Instant::now(),
+                    aether: Some(running),
+                    aosp: None,
+                    qemu: None,
+                    whpx_serial: None,
+                    boot_ms: Some(launch_ms),
+                    state: live_state,
+                    recovery_count: 0,
+                },
+            );
+            let st_bg = state.clone();
+            tokio::spawn(async move {
+                for _ in 0..90 {
+                    if !st_bg.runtimes.read().contains_key(&id) {
+                        return;
+                    }
+                    let _ = st_bg.get_or_connect_grpc(id).await;
+                    let adb_c = adb_bin_bg.clone();
+                    let ser_c = serial_bg.clone();
+                    let booted = tokio::task::spawn_blocking(move || {
+                        std::process::Command::new(&adb_c)
+                            .args(["-s", &ser_c, "shell", "getprop", "sys.boot_completed"])
+                            .output()
+                            .ok()
+                            .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "1")
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if booted {
+                        let _ = st_bg.get_or_connect_grpc(id).await;
+                        if let Some(apk) = find_aether_home_apk() {
+                            let adb_p = adb_bin_bg.clone();
+                            let ser_p = serial_bg.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                provision_aether_home(&adb_p, &ser_p, &apk)
+                            })
+                            .await;
+                        }
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+            });
+            state.audit.record(
+                "api",
+                "instance_start",
+                &id.to_string(),
+                true,
+                "aether_runtime",
+            );
+            Ok(Json(serde_json::json!({
+                "status": "started",
+                "backend": "aether_runtime",
+                "image": os_img.id,
+                "native_bridge": os_img.native_bridge,
+                "pid": pid,
+                "adb_serial": serial,
+                "grpc_port": grpc_port,
+                "shm_mapping": shm_map,
+                "shm_event": shm_evt,
+                "launch_ms": launch_ms,
+            })))
+        }
         BackendKind::AospWhpx => {
             let sdk_root = probe.aosp_sdk_root.ok_or_else(|| {
                 (
@@ -747,6 +1112,7 @@ async fn start_instance(
                 id,
                 LiveRuntime {
                     started_at: Instant::now(),
+                    aether: None,
                     aosp: Some(running),
                     qemu: None,
                     whpx_serial: None,
@@ -847,6 +1213,7 @@ async fn start_instance(
                 id,
                 LiveRuntime {
                     started_at: Instant::now(),
+                    aether: None,
                     aosp: None,
                     qemu: Some(running),
                     whpx_serial: None,
@@ -882,6 +1249,7 @@ async fn start_instance(
                     id,
                     LiveRuntime {
                         started_at: Instant::now(),
+                        aether: None,
                         aosp: None,
                         qemu: None,
                         whpx_serial: Some(report.serial_output.clone()),
@@ -911,12 +1279,37 @@ async fn start_instance(
 async fn stop_instance(
     State(state): State<Arc<DaemonState>>,
     AxumPath(id): AxumPath<Uuid>,
-) -> Json<serde_json::Value> {
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let guard = state.try_lock_instance(id)?;
     state.drop_grpc_client(id).await;
-    if let Some(mut rt) = state.runtimes.write().remove(&id) {
-        rt.stop();
+    let rt = state.runtimes.write().remove(&id);
+    if let Some(mut rt) = rt {
+        let st = state.clone();
+        // Move owned LifecycleGuard into spawn_blocking so HTTP cancellation cannot release
+        // the reservation while the VM is still terminating (resolves P1-04).
+        let res = tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            let stop_res = rt.stop();
+            if stop_res.is_err() && rt.is_alive() {
+                st.runtimes.write().insert(id, rt);
+            }
+            stop_res
+        })
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("stop task failed: {e}") })),
+            )
+        })?;
+        if let Err(e) = res {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("failed to stop VM cleanly: {e}") })),
+            ));
+        }
     }
-    Json(serde_json::json!({ "status": "stopped", "id": id }))
+    Ok(Json(serde_json::json!({ "status": "stopped", "id": id })))
 }
 
 async fn screen_png(
@@ -1171,6 +1564,57 @@ async fn snapshot_instance(
     AxumPath(id): AxumPath<Uuid>,
     Json(req): Json<SnapshotReq>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let _guard = state.try_lock_instance(id)?;
+    state.reconcile_dead_runtimes();
+
+    let cfg = state.instances.read().get(&id).cloned().ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "instance not found" })),
+        )
+    })?;
+    if state.runtimes.read().contains_key(&id) {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": "stop the instance before creating an offline QCOW2 disk snapshot"
+            })),
+        ));
+    }
+
+    let inst_dir = state.storage.instance_dir(id);
+    let qimg = BackendProbe::detect()
+        .aether_runtime
+        .and_then(|r| r.qemu_img);
+
+    // Fail closed for AetherRuntime / AOSP AVD instances: NEVER fall back to stub overlay.qcow2 (P0-05).
+    if cfg.backend != BackendKind::QemuWhpx || inst_dir.join("avd").is_dir() {
+        let rec =
+            create_avd_userdata_snapshot(&inst_dir, &req.name, qimg.as_deref()).map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": e.to_string() })),
+                )
+            })?;
+        state.audit.record(
+            "api",
+            "snapshot_create",
+            &id.to_string(),
+            true,
+            &rec.id.to_string(),
+        );
+        return Ok(Json(serde_json::json!({
+            "id": rec.id,
+            "instance_id": id,
+            "name": rec.name,
+            "filename": rec.filename,
+            "format": rec.format,
+            "size_bytes": rec.size_bytes,
+            "created_at": rec.created_utc,
+            "kind": "avd_qcow2_userdata",
+        })));
+    }
+
     let rec = state.storage.create_snapshot(id, req.name).map_err(|e| {
         (
             StatusCode::BAD_REQUEST,
@@ -1178,6 +1622,135 @@ async fn snapshot_instance(
         )
     })?;
     Ok(Json(serde_json::to_value(rec).unwrap()))
+}
+
+async fn list_snapshots_handler(
+    State(state): State<Arc<DaemonState>>,
+    AxumPath(id): AxumPath<Uuid>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    if !state.instances.read().contains_key(&id) {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "instance not found" })),
+        ));
+    }
+    let inst_dir = state.storage.instance_dir(id);
+    let list = list_avd_snapshots(&inst_dir).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
+    Ok(Json(
+        serde_json::json!({ "instance_id": id, "snapshots": list }),
+    ))
+}
+
+#[derive(Deserialize)]
+struct RestoreSnapshotReq {
+    /// Preferred: registered snapshot UUID from `GET /api/v1/instances/{id}/snapshots`.
+    snapshot_id: Option<String>,
+    /// Legacy alias: matched strictly against registered manifest filename/name (never arbitrary paths).
+    path: Option<String>,
+}
+
+async fn restore_snapshot_instance(
+    State(state): State<Arc<DaemonState>>,
+    AxumPath(id): AxumPath<Uuid>,
+    Json(req): Json<RestoreSnapshotReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let _guard = state.try_lock_instance(id)?;
+    state.reconcile_dead_runtimes();
+
+    if !state.instances.read().contains_key(&id) {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "instance not found" })),
+        ));
+    }
+    if state.runtimes.read().contains_key(&id) {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": "stop instance before restoring snapshot" })),
+        ));
+    }
+    let snap_key = req
+        .snapshot_id
+        .or_else(|| {
+            req.path.and_then(|p| {
+                PathBuf::from(&p)
+                    .file_name()
+                    .map(|f| f.to_string_lossy().into_owned())
+            })
+        })
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "snapshot_id is required" })),
+            )
+        })?;
+    let inst_dir = state.storage.instance_dir(id);
+    let qimg = BackendProbe::detect()
+        .aether_runtime
+        .and_then(|r| r.qemu_img);
+    let rec =
+        restore_avd_userdata_snapshot(&inst_dir, &snap_key, qimg.as_deref()).map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
+    state.audit.record(
+        "api",
+        "snapshot_restore",
+        &id.to_string(),
+        true,
+        &rec.id.to_string(),
+    );
+    Ok(Json(serde_json::json!({
+        "restored": true,
+        "snapshot_id": rec.id,
+        "name": rec.name,
+        "filename": rec.filename,
+    })))
+}
+
+async fn display_transport_handler(
+    State(state): State<Arc<DaemonState>>,
+    AxumPath(id): AxumPath<Uuid>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    state.reconcile_dead_runtimes();
+    let runtimes = state.runtimes.read();
+    let Some(rt) = runtimes.get(&id) else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "instance not running" })),
+        ));
+    };
+    let (shm_mapping, shm_event) = match rt.shm_names() {
+        Some((m, e)) => (Some(m), Some(e)),
+        None => (None, None),
+    };
+    Ok(Json(serde_json::json!({
+        "backend": rt.backend_label(),
+        "pid": rt.pid(),
+        "grpc_port": rt.grpc_port(),
+        "shm_mapping": shm_mapping,
+        "shm_event": shm_event,
+    })))
+}
+
+async fn runtime_images_handler() -> Json<serde_json::Value> {
+    let probe = BackendProbe::detect();
+    let aether_os =
+        aether_os_image_catalog(probe.aether_runtime.as_ref().map(|r| r.root_dir.as_path()));
+    let sdk_compat = official_sdk_image_catalog(probe.aosp_sdk_root.as_deref());
+    Json(serde_json::json!({
+        "aether_runtime_installed": probe.aether_runtime.is_some(),
+        "recommended_backend": probe.recommended_backend,
+        "aether_os_images": aether_os,
+        "sdk_compatibility_images": sdk_compat,
+    }))
 }
 
 async fn trim_instance(
@@ -1204,14 +1777,34 @@ async fn batch_stop(
     Json(req): Json<BatchReq>,
 ) -> Json<serde_json::Value> {
     let mut stopped = 0usize;
-    let mut runtimes = state.runtimes.write();
+    let mut failed = 0usize;
     for id in &req.ids {
-        if let Some(mut rt) = runtimes.remove(id) {
-            rt.stop();
-            stopped += 1;
+        let Ok(guard) = state.try_lock_instance(*id) else {
+            failed += 1;
+            continue;
+        };
+        state.drop_grpc_client(*id).await;
+        let rt = state.runtimes.write().remove(id);
+        if let Some(mut rt) = rt {
+            let st = state.clone();
+            let target_id = *id;
+            let res = tokio::task::spawn_blocking(move || {
+                let _guard = guard;
+                let stop_res = rt.stop();
+                if stop_res.is_err() && rt.is_alive() {
+                    st.runtimes.write().insert(target_id, rt);
+                }
+                stop_res
+            })
+            .await;
+            if matches!(res, Ok(Ok(()))) {
+                stopped += 1;
+            } else {
+                failed += 1;
+            }
         }
     }
-    Json(serde_json::json!({ "stopped": stopped }))
+    Json(serde_json::json!({ "stopped": stopped, "failed": failed }))
 }
 
 async fn whpx_selftest() -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
@@ -1254,12 +1847,36 @@ fn run_whpx_selftest_payload() -> aetherdroid_whpx::Result<aetherdroid_whpx::VmR
 
 async fn list_images(State(state): State<Arc<DaemonState>>) -> Json<serde_json::Value> {
     let probe = BackendProbe::detect();
+    let mut out: Vec<serde_json::Value> = Vec::new();
+    // 1. Primary source-built AetherOS 16 + Digitalis ARM64 editions first
+    for os_img in
+        aether_os_image_catalog(probe.aether_runtime.as_ref().map(|r| r.root_dir.as_path()))
+    {
+        let mut v = serde_json::to_value(&os_img).unwrap();
+        if let Some(obj) = v.as_object_mut() {
+            obj.insert("runtime".into(), serde_json::json!("aether_runtime"));
+            obj.insert(
+                "download_size_mb".into(),
+                serde_json::json!(os_img.size_mb.max(1200)),
+            );
+            obj.insert("play_store_enabled".into(), serde_json::json!(false));
+            obj.insert(
+                "arm64_translation".into(),
+                serde_json::json!(os_img.arm64_digitalis),
+            );
+        }
+        out.push(v);
+    }
+    // 2. Explicitly labeled SDK Compatibility images (optional Google SDK prebuilts)
     let sdk_catalog = official_sdk_image_catalog(probe.aosp_sdk_root.as_deref());
+    for s in sdk_catalog {
+        let mut v = serde_json::to_value(s).unwrap();
+        if let Some(obj) = v.as_object_mut() {
+            obj.insert("runtime".into(), serde_json::json!("sdk_compatibility"));
+        }
+        out.push(v);
+    }
     let registered = state.storage.list_images().unwrap_or_default();
-    let mut out: Vec<serde_json::Value> = sdk_catalog
-        .into_iter()
-        .map(|s| serde_json::to_value(s).unwrap())
-        .collect();
     for img in registered {
         if !out
             .iter()
@@ -1885,8 +2502,10 @@ async fn bootstrap_status_handler() -> Json<serde_json::Value> {
     let probe = BackendProbe::detect();
     Json(serde_json::json!({
         "whpx_available": probe.whpx_available,
+        "aether_runtime_installed": probe.aether_runtime.is_some(),
+        "aether_os_installed": probe.aether_os_installed,
         "aosp_sdk_installed": probe.aosp_sdk_root.is_some(),
-        "emulator_ready": probe.aosp_emulator_path.is_some(),
+        "emulator_ready": probe.aether_runtime.is_some() || probe.aosp_emulator_path.is_some(),
         "adb_ready": probe.adb_path.is_some(),
         "estimated_full_download_mb": 1450,
         "recommended_backend": probe.recommended_backend,
@@ -1900,6 +2519,7 @@ async fn link_quality(Json(req): Json<QualityReq>) -> Json<StreamQualityProfile>
 #[derive(Deserialize)]
 struct UpdateConfigReq {
     name: Option<String>,
+    backend: Option<BackendKind>,
     vcpus: Option<u32>,
     ram_mb: Option<u32>,
     disk_size_gb: Option<u32>,
@@ -1926,6 +2546,9 @@ async fn update_instance_config(
         if !n.trim().is_empty() {
             cfg.name = n.trim().to_string();
         }
+    }
+    if let Some(b) = req.backend {
+        cfg.backend = b;
     }
     if let Some(v) = req.vcpus {
         cfg.vcpus = v.clamp(1, 16);
@@ -2277,7 +2900,43 @@ async fn screen_jpg(
     AxumPath(id): AxumPath<Uuid>,
     Query(q): Query<StreamQuery>,
 ) -> Response {
+    state.reconcile_dead_runtimes();
     let quality = q.q.unwrap_or(75);
+    // 0. Fastest path: direct Win32 SHM v2 framebuffer snapshot (checks producer liveness + generation, P1-04)
+    #[cfg(windows)]
+    {
+        let shm_pair = state.runtimes.read().get(&id).and_then(|r| r.shm_names());
+        if let Some((shm_map, shm_evt)) = shm_pair {
+            if let Some(jpg) = tokio::task::spawn_blocking(move || {
+                let mut reader =
+                    aetherdroid_core::shm_fb::AetherShmReader::open(&shm_map, &shm_evt).ok()?;
+                if !reader.is_producer_alive() {
+                    return None;
+                }
+                let mut rgba = Vec::new();
+                match reader.wait_and_read_outcome(&mut rgba, std::time::Duration::from_millis(25))
+                {
+                    aetherdroid_core::shm_fb::ShmReadOutcome::Frame(meta) => {
+                        stream::rgba_to_jpeg(&rgba, meta.width, meta.height, quality)
+                    }
+                    _ => None,
+                }
+            })
+            .await
+            .ok()
+            .flatten()
+            {
+                return (
+                    [
+                        (header::CONTENT_TYPE, "image/jpeg"),
+                        (header::CACHE_CONTROL, "no-store"),
+                    ],
+                    jpg,
+                )
+                    .into_response();
+            }
+        }
+    }
     // 1. Primary path: zero-PNG gRPC RGBA screenshot -> JPEG (~5x faster than adb screencap!)
     if let Some(mut grpc) = state.get_or_connect_grpc(id).await {
         if let Ok(frame) = grpc.get_screenshot_rgba(640, 360).await {
@@ -2727,6 +3386,7 @@ async fn main() -> anyhow::Result<()> {
         link: AetherLinkService::new(LinkConfig::default()),
         instances: RwLock::new(loaded_instances),
         runtimes: RwLock::new(BTreeMap::new()),
+        mutating: Arc::new(parking_lot::Mutex::new(HashSet::new())),
         grpc_clients: tokio::sync::RwLock::new(BTreeMap::new()),
         keymaps: RwLock::new(vec![KeymapProfile::default_fps_profile()]),
         macros: RwLock::new(Vec::new()),
@@ -2778,6 +3438,19 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/v1/instances/{id}/group", post(set_instance_group))
         .route("/api/v1/instances/{id}/mode", post(set_mode))
         .route("/api/v1/instances/{id}/snapshot", post(snapshot_instance))
+        .route(
+            "/api/v1/instances/{id}/snapshots",
+            get(list_snapshots_handler),
+        )
+        .route(
+            "/api/v1/instances/{id}/snapshot/restore",
+            post(restore_snapshot_instance),
+        )
+        .route(
+            "/api/v1/instances/{id}/display-transport",
+            get(display_transport_handler),
+        )
+        .route("/api/v1/runtime/images", get(runtime_images_handler))
         .route(
             "/api/v1/instances/{id}/backup",
             post(backup_instance_handler),
@@ -2996,5 +3669,32 @@ mod tests {
             .0,
             StatusCode::FORBIDDEN
         );
+    }
+
+    #[test]
+    fn console_port_pool_rejects_exhaustion_after_65_slots() {
+        let mut map = BTreeMap::new();
+        for idx in 0..65usize {
+            let port = allocate_console_port_locked(&map).expect("slot available");
+            assert_eq!(port, CONSOLE_PORT_MIN + (idx as u16) * 2);
+            let cfg = InstanceConfig::new(format!("inst-{idx}"), "aetheros-16-gaming", port);
+            map.insert(cfg.id, cfg);
+        }
+        let err = allocate_console_port_locked(&map).expect_err("66th slot must be rejected");
+        assert_eq!(err.0, StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn lifecycle_guard_prevents_concurrent_mutations() {
+        let set = Arc::new(parking_lot::Mutex::new(HashSet::new()));
+        let id = Uuid::new_v4();
+        assert!(set.lock().insert(id));
+        let g = LifecycleGuard {
+            set: Arc::clone(&set),
+            id,
+        };
+        assert!(!set.lock().insert(id));
+        drop(g);
+        assert!(set.lock().insert(id));
     }
 }
