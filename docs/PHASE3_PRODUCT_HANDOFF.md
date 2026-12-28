@@ -30,3 +30,20 @@ All Section 1 hardening items were landed, live-verified in a single unbroken ru
 | **Optional ReDroid Backend (Section 10)** | Experimental Linux container backend disabled by default; honest host kernel probe | 2/2 Rust unit tests; read-only WSL2 probe confirmed `CONFIG_ANDROID_BINDER_IPC` unset & `/dev/binderfs` absent | Remains experimental/unvalidated on live Linux host (no TrueNAS/Proxmox mutations performed) |
 | **Installer & Onboarding (Section 11)** | Upgraded `AetherDroid-Setup`: added `preflight` (hardware/WHPX/FFmpeg/ADB/instance-migration discovery + licensing gate note) and automatic `.rollback/` snapshot + `rollback` command with SHA-256 verification | **5/5** `aetherdroid-setup` unit tests PASS + live `AetherDroid-Setup.exe preflight` verified (`windows/x86_64`, `whpx_dll_present=true`, `ffmpeg_detected=true`, `adb_detected=true`) | Runtime binary distribution remains intentionally decoupled pending Agent 1's licensing/provenance sign-off |
 | **Maintenance User Journey (Section 12)** | Full offline QCOW2 userdata snapshot + restore cycle verified live against real AetherOS 16 instance | Live `POST /snapshot` (`382.5 MB` QCOW2) -> `POST /snapshot/restore` (`restored: true`) | Unattended auto-updater UI remains CLI-backed via `AetherDroid-Setup` |
+
+---
+
+## 3. Cross-Family Risk-Gate Audit, Final Commits & Draft PRs
+
+- **Draft PRs (stacked on PR #1; nothing merged to `main`):**
+  - `aetherdroid` PR #1 (`feat/v090-parallel-integration` @ `3a4212a`): https://github.com/legendary-cookie/aetherdroid/pull/1
+  - `aetherlink-android` PR #1 (`feat/v090-parallel-integration` @ `1535e0f`): https://github.com/legendary-cookie/aetherlink-android/pull/1
+  - `aetherdroid` PR #3 (`feat/phase3-consumer-completion`, code HEAD `effdcaa`): https://github.com/legendary-cookie/aetherdroid/pull/3
+  - `aetherlink-android` PR #3 (`feat/phase3-consumer-completion`, code HEAD `8f18cf4`): https://github.com/legendary-cookie/aetherlink-android/pull/3
+- **Cross-Family Review (`codex gpt-6.3-astra`, 3 rounds on Phase 3):**
+  - Closed all Rust & Android P1 findings (`b37fe22` -> `ef96dd3` -> `effdcaa` and `65447dd` -> `5acad95` -> `8f18cf4`): full-ancestor `symlink_metadata()` rollback containment, empty-manifest guard, repair-safe `.rollback` preservation, `.rollback.prev` swap error propagation, XInput deadzone zeroing, `pulse_turbo()` frame updates, FIFO `/sync/batch` + `/sync/key` with peer-safe `target_id` stripping on `release-inputs`, and single-consumer `Channel<suspend () -> Unit>(Channel.UNLIMITED)` across all 14 `ImmersiveAndroidStreamScreen` input call sites with ordered non-cancellable `releaseInputs` on `onDispose`.
+  - Final Round 3 verdict: **PASS (4/4 verified, 0 remaining P0/P1 findings)**.
+- **Final Automated Gates:**
+  - Rust (`effdcaa`): `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -j 2 -- -D warnings`, **109/109 workspace tests PASS**.
+  - Android (`8f18cf4`): `:app:testDebugUnitTest :app:assembleDebug` **BUILD SUCCESSFUL**.
+  - Security scanners: `osv-scanner` (**0 Critical/High/Medium/Low**), `gitleaks` (**0 leaks** on both repos), `cargo metadata --locked` (**0 mandatory GPL/AGPL/LGPL crates**).
