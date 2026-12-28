@@ -212,7 +212,7 @@ function Invoke-AetherLabStartInstance {
         $payload["hw_reservation_token"] = $HwReservationToken
     }
     $body = $payload | ConvertTo-Json -Compress
-    $res = Invoke-RestMethod -Uri "http://127.0.0.1:$DaemonPort/api/v1/lab/instances/$InstanceId/start" -Method Post -Headers $Headers -ContentType "application/json" -Body $body -ErrorAction Stop
+    $res = Invoke-AetherLabVerifiedRestMethod -Uri "http://127.0.0.1:$DaemonPort/api/v1/lab/instances/$InstanceId/start" -Method Post -Headers $Headers -ContentType "application/json" -Body $body -TimeoutSec 60 -DaemonPort $DaemonPort -PolicyMode $PolicyMode -TokenPath $TokenPath
     if ([string]$res.graphics_policy -ne $PolicyMode) {
         throw "[AetherLab FAIL-CLOSED] Daemon start response graphics_policy='$($res.graphics_policy)' != expected '$PolicyMode'."
     }
@@ -259,7 +259,7 @@ function Assert-AetherLabExistingVmPolicy {
     }
     $body = $payload | ConvertTo-Json -Compress
     try {
-        $res = Invoke-RestMethod -Uri "http://127.0.0.1:$DaemonPort/api/v1/lab/instances/$InstanceId/adopt" -Method Post -Headers $Headers -ContentType "application/json" -Body $body -TimeoutSec 10 -ErrorAction Stop
+        $res = Invoke-AetherLabVerifiedRestMethod -Uri "http://127.0.0.1:$DaemonPort/api/v1/lab/instances/$InstanceId/adopt" -Method Post -Headers $Headers -ContentType "application/json" -Body $body -TimeoutSec 10 -DaemonPort $DaemonPort -PolicyMode $PolicyMode -TokenPath $TokenPath -RepoRoot $RepoRoot
     } catch {
         $statusCode = $null
         if ($_.Exception.Response -and $_.Exception.Response.StatusCode) {

@@ -590,8 +590,9 @@ pub fn install_from_payload_transaction(
             return Err(e).with_context(|| format!("inspect {}", manifest_path.display()));
         }
     };
-    // P1-12: Refuse to overwrite pre-existing unmanaged target binaries when no manifest exists
-    // (unless explicit `repair` was requested), because no rollback snapshot can protect them.
+    // P1-12: Refuse to overwrite pre-existing unmanaged target binaries OR `.portable` marker when
+    // no manifest exists (unless explicit `repair` was requested), because no rollback snapshot protects them.
+    let marker_path = dest_dir.join(".portable");
     if !had_existing_manifest && !is_repair {
         for rel in files.keys() {
             let dst = dest_dir.join(rel);
@@ -608,6 +609,22 @@ pub fn install_from_payload_transaction(
                     let _ = fs::remove_dir_all(&staging_dir);
                     return Err(e)
                         .with_context(|| format!("inspect existing target {}", dst.display()));
+                }
+            }
+        }
+        if portable {
+            match fs::symlink_metadata(&marker_path) {
+                Ok(_) => {
+                    let _ = fs::remove_dir_all(&staging_dir);
+                    bail!(
+                        "Destination {} already contains unmanaged `.portable` marker without install_manifest.json; refusing unbacked overwrite (P1-12)",
+                        dest_dir.display()
+                    );
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    let _ = fs::remove_dir_all(&staging_dir);
+                    return Err(e).with_context(|| format!("inspect {}", marker_path.display()));
                 }
             }
         }
@@ -639,16 +656,27 @@ pub fn install_from_payload_transaction(
         );
     }
 
-    let marker_path = dest_dir.join(".portable");
-    let had_portable_marker = match fs::symlink_metadata(&marker_path) {
-        Ok(_) => true,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+    let prior_portable_bytes: Option<Vec<u8>> = match fs::symlink_metadata(&marker_path) {
+        Ok(_) => {
+            if let Err(e) = ensure_confined_non_symlink(&canon_dest, &marker_path, ".portable") {
+                let _ = fs::remove_dir_all(&staging_dir);
+                return Err(e);
+            }
+            match fs::read(&marker_path) {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    let _ = fs::remove_dir_all(&staging_dir);
+                    return Err(e).with_context(|| format!("read {}", marker_path.display()));
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => {
             let _ = fs::remove_dir_all(&staging_dir);
             return Err(e).with_context(|| format!("inspect {}", marker_path.display()));
         }
     };
-    let mut created_portable_marker = false;
+    let mut touched_portable_marker = false;
     let mut written_new_files: Vec<String> = Vec::new();
     let commit_res: Result<InstallManifest> = (|| {
         for (rel, expected_sha) in &files {
@@ -681,9 +709,7 @@ pub fn install_from_payload_transaction(
         }
         if portable {
             ensure_confined_non_symlink(&canon_dest, &marker_path, ".portable")?;
-            if !had_portable_marker {
-                created_portable_marker = true;
-            }
+            touched_portable_marker = true;
             let mut marker = File::create(&marker_path)?;
             writeln!(marker, "AetherDroid Portable {APP_VERSION}")?;
         }
@@ -719,18 +745,30 @@ pub fn install_from_payload_transaction(
                     Err(e) => cleanup_errors.push(format!("{rel}: {e}")),
                 }
             }
-            if created_portable_marker {
-                match fs::symlink_metadata(&marker_path) {
-                    Ok(_) => {
+            if touched_portable_marker {
+                match prior_portable_bytes {
+                    Some(ref orig) => {
                         if let Err(e) =
                             ensure_confined_non_symlink(&canon_dest, &marker_path, ".portable")
-                                .and_then(|()| fs::remove_file(&marker_path).map_err(Into::into))
+                                .and_then(|()| fs::write(&marker_path, orig).map_err(Into::into))
                         {
-                            cleanup_errors.push(format!(".portable: {e}"));
+                            cleanup_errors.push(format!(".portable restore: {e}"));
                         }
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => cleanup_errors.push(format!(".portable: {e}")),
+                    None => match fs::symlink_metadata(&marker_path) {
+                        Ok(_) => {
+                            if let Err(e) =
+                                ensure_confined_non_symlink(&canon_dest, &marker_path, ".portable")
+                                    .and_then(|()| {
+                                        fs::remove_file(&marker_path).map_err(Into::into)
+                                    })
+                            {
+                                cleanup_errors.push(format!(".portable: {e}"));
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => cleanup_errors.push(format!(".portable: {e}")),
+                    },
                 }
             }
             if snapshot_taken || has_valid_rollback_dir {
@@ -1072,17 +1110,19 @@ pub fn uninstall_files(install_dir: &Path) -> Result<usize> {
                 }
                 let p = install_dir.join(rel);
                 match fs::symlink_metadata(&p) {
-                    Ok(_) => {
+                    Ok(meta) => {
                         ensure_confined_non_symlink(&canon_root, &p, rel)?;
                         let canon_target = fs::canonicalize(&p)?;
                         if !canon_target.starts_with(&canon_root) {
                             bail!("Manifest path escapes install directory: {rel}");
                         }
-                        if canon_target.is_file() {
+                        if meta.is_file() {
                             match fs::remove_file(&canon_target) {
                                 Ok(()) => removed += 1,
                                 Err(e) => undeleted.push(format!("{rel} ({e})")),
                             }
+                        } else {
+                            undeleted.push(format!("{rel} (unexpected non-file artifact)"));
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

@@ -379,11 +379,15 @@ impl StorageManager {
     }
 
     /// Startup crash recovery for interrupted `.deleting-{uuid}-{nonce}` tombstones (P0-NEW):
-    /// - If `uuid` is STILL in `registered_ids`, the daemon crashed between staging rename and
-    ///   registry commit -> restore `tombstone -> live_dir` so registered user data is NEVER stranded!
-    /// - If `uuid` is NOT in `registered_ids`, registry removal already committed -> finish deleting
-    ///   the tombstone directory so orphaned disk space is reclaimed cleanly.
-    pub fn recover_interrupted_deletions(&self, registered_ids: &HashSet<Uuid>) -> Result<usize> {
+    /// - If `registry_present == false` and ANY `.deleting-*` tombstone exists, FAILS CLOSED so a
+    ///   missing/deleted `instances.json` can NEVER cause automatic purging of recoverable user data!
+    /// - If `uuid` is STILL in `registered_ids`, restores `tombstone -> live_dir`.
+    /// - If `registry_present == true` and `uuid` is NOT in `registered_ids`, purges the tombstone.
+    pub fn recover_interrupted_deletions(
+        &self,
+        registered_ids: &HashSet<Uuid>,
+        registry_present: bool,
+    ) -> Result<usize> {
         let mut reconciled = 0usize;
         let mut entries: Vec<_> =
             fs::read_dir(&self.instances_dir)?.collect::<std::io::Result<Vec<_>>>()?;
@@ -396,6 +400,11 @@ impl StorageManager {
             let Some(rest) = name.strip_prefix(".deleting-") else {
                 continue;
             };
+            if !registry_present {
+                return Err(StorageError::OverlayError(format!(
+                    "found interrupted deletion tombstone `{name}` while instances.json is missing; failing closed instead of purging potentially recoverable data"
+                )));
+            }
             let Some((uuid_str, nonce_str)) = rest.rsplit_once('-') else {
                 return Err(StorageError::OverlayError(format!(
                     "malformed deletion tombstone directory name: {name}"
@@ -1275,7 +1284,18 @@ mod tests {
         assert!(!legacy_txn.exists());
 
         let registered = HashSet::from([id, legacy_id, del_reg_id]);
-        assert_eq!(mgr.recover_interrupted_deletions(&registered).unwrap(), 2);
+        // P0-NEW: Missing instances.json MUST fail closed when deletion tombstones exist!
+        assert!(mgr
+            .recover_interrupted_deletions(&HashSet::new(), false)
+            .is_err());
+        assert!(tomb_reg.exists());
+        assert!(tomb_unreg.exists());
+
+        assert_eq!(
+            mgr.recover_interrupted_deletions(&registered, true)
+                .unwrap(),
+            2
+        );
         assert_eq!(
             fs::read(mgr.instance_dir(del_reg_id).join("userdata-qemu.img")).unwrap(),
             b"RESTORED-AFTER-CRASH"

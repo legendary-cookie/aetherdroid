@@ -5244,11 +5244,22 @@ async fn main() -> anyhow::Result<()> {
     let storage = StorageManager::new(cfg.images_dir.clone(), cfg.instances_dir.clone())?;
 
     let inst_file = data_dir.join("instances.json");
+    let registry_present = match fs::symlink_metadata(&inst_file) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            anyhow::bail!(
+                "failed to stat instances registry {}: {e}",
+                inst_file.display()
+            );
+        }
+    };
     let loaded_instances = load_instances_fail_closed(&inst_file)?;
     // P0-NEW: Reconcile any interrupted `.deleting-{uuid}-{nonce}` tombstones against the loaded
-    // registry while holding the exclusive `data_dir` OS lock (restores registered data / purges committed deletes).
+    // registry while holding the exclusive `data_dir` OS lock (fails closed if instances.json is missing!).
     let registered_ids: HashSet<Uuid> = loaded_instances.keys().copied().collect();
-    let recovered_deletions = storage.recover_interrupted_deletions(&registered_ids)?;
+    let recovered_deletions =
+        storage.recover_interrupted_deletions(&registered_ids, registry_present)?;
     if recovered_deletions > 0 {
         info!("Reconciled {recovered_deletions} interrupted deletion tombstone(s) at startup");
     }
