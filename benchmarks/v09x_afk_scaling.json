@@ -1,0 +1,184 @@
+{
+  "timestamp_utc": "2026-12-28T06:36:52.1597016Z",
+  "guest_ram_mb": 1024,
+  "guest_vcpus": 2,
+  "guest_resolution": "960x540@160dpi (15fps AFK, audio off, -lowram)",
+  "baseline": {
+    "host_ram_total_mb": 31862.3,
+    "host_ram_used_mb": 18666.8,
+    "host_ram_free_mb": 13195.5,
+    "host_commit_used_mb": 25397.3,
+    "vm_count": 0,
+    "vm_ws_total_mb": 0.0,
+    "vm_pm_total_mb": 0.0,
+    "vm_ws_per_instance_mb": 0,
+    "vm_pm_per_instance_mb": 0,
+    "daemon_ws_mb": 23.6,
+    "host_cpu_pct": 28.8
+  },
+  "tiers": [
+    {
+      "target_instances": 1,
+      "booted_instances": 1,
+      "all_booted": true,
+      "tier_boot_sec": 53.0,
+      "host_snapshot": {
+        "host_ram_total_mb": 31862.3,
+        "host_ram_used_mb": 22053.6,
+        "host_ram_free_mb": 9808.7,
+        "host_commit_used_mb": 33241.3,
+        "vm_count": 1,
+        "vm_ws_total_mb": 2557.2,
+        "vm_pm_total_mb": 3149.2,
+        "vm_ws_per_instance_mb": 2557.2,
+        "vm_pm_per_instance_mb": 3149.2,
+        "daemon_ws_mb": 23.6,
+        "host_cpu_pct": 38.6
+      },
+      "delta_host_ram_mb": 3386.8,
+      "guest_samples": [
+        {
+          "serial": "emulator-5564",
+          "meminfo": "MemTotal:         991524 kB; MemAvailable:     232996 kB",
+          "balloon_loaded": true
+        }
+      ]
+    },
+    {
+      "target_instances": 2,
+      "booted_instances": 2,
+      "all_booted": true,
+      "tier_boot_sec": 27.2,
+      "host_snapshot": {
+        "host_ram_total_mb": 31862.3,
+        "host_ram_used_mb": 22512.3,
+        "host_ram_free_mb": 9350.0,
+        "host_commit_used_mb": 33340.3,
+        "vm_count": 2,
+        "vm_ws_total_mb": 5144.7,
+        "vm_pm_total_mb": 6317.4,
+        "vm_ws_per_instance_mb": 2572.4,
+        "vm_pm_per_instance_mb": 3158.7,
+        "daemon_ws_mb": 23.9,
+        "host_cpu_pct": 4.3
+      },
+      "delta_host_ram_mb": 3845.5,
+      "guest_samples": [
+        {
+          "serial": "emulator-5564",
+          "meminfo": "MemTotal:         991524 kB; MemAvailable:     247864 kB",
+          "balloon_loaded": true
+        },
+        {
+          "serial": "emulator-5566",
+          "meminfo": "MemTotal:         991524 kB; MemAvailable:     217312 kB",
+          "balloon_loaded": true
+        }
+      ]
+    },
+    {
+      "target_instances": 4,
+      "booted_instances": 4,
+      "all_booted": true,
+      "tier_boot_sec": 36.3,
+      "host_snapshot": {
+        "host_ram_total_mb": 31862.3,
+        "host_ram_used_mb": 24726.5,
+        "host_ram_free_mb": 7135.8,
+        "host_commit_used_mb": 35094.7,
+        "vm_count": 4,
+        "vm_ws_total_mb": 10461.7,
+        "vm_pm_total_mb": 12985.8,
+        "vm_ws_per_instance_mb": 2615.4,
+        "vm_pm_per_instance_mb": 3246.4,
+        "daemon_ws_mb": 23.9,
+        "host_cpu_pct": 14.3
+      },
+      "delta_host_ram_mb": 6059.7,
+      "guest_samples": [
+        {
+          "serial": "emulator-5564",
+          "meminfo": "MemTotal:         991524 kB; MemAvailable:     247032 kB",
+          "balloon_loaded": true
+        },
+        {
+          "serial": "emulator-5566",
+          "meminfo": "MemTotal:         991524 kB; MemAvailable:     255412 kB",
+          "balloon_loaded": true
+        },
+        {
+          "serial": "emulator-5568",
+          "meminfo": "MemTotal:         991524 kB; MemAvailable:     234156 kB",
+          "balloon_loaded": true
+        },
+        {
+          "serial": "emulator-5570",
+          "meminfo": "MemTotal:         991524 kB; MemAvailable:     201148 kB",
+          "balloon_loaded": true
+        }
+      ]
+    },
+    {
+      "target_instances": 8,
+      "booted_instances": 8,
+      "all_booted": true,
+      "tier_boot_sec": 53.1,
+      "host_snapshot": {
+        "host_ram_total_mb": 31862.3,
+        "host_ram_used_mb": 31496.4,
+        "host_ram_free_mb": 365.9,
+        "host_commit_used_mb": 53809.0,
+        "vm_count": 8,
+        "vm_ws_total_mb": 17853.2,
+        "vm_pm_total_mb": 25792.1,
+        "vm_ws_per_instance_mb": 2231.6,
+        "vm_pm_per_instance_mb": 3224.0,
+        "daemon_ws_mb": 17.8,
+        "host_cpu_pct": 34.7
+      },
+      "delta_host_ram_mb": 12829.6,
+      "guest_samples": [
+        {
+          "serial": "emulator-5564",
+          "meminfo": "MemTotal:         991524 kB; MemAvailable:     254932 kB",
+          "balloon_loaded": true
+        },
+        {
+          "serial": "emulator-5566",
+          "meminfo": "MemTotal:         991524 kB; MemAvailable:     260344 kB",
+          "balloon_loaded": true
+        },
+        {
+          "serial": "emulator-5568",
+          "meminfo": "MemTotal:         991524 kB; MemAvailable:     265252 kB",
+          "balloon_loaded": true
+        },
+        {
+          "serial": "emulator-5570",
+          "meminfo": "MemTotal:         991524 kB; MemAvailable:     242172 kB",
+          "balloon_loaded": true
+        },
+        {
+          "serial": "emulator-5572",
+          "meminfo": "MemTotal:         991524 kB; MemAvailable:     211744 kB",
+          "balloon_loaded": true
+        },
+        {
+          "serial": "emulator-5574",
+          "meminfo": "MemTotal:         991524 kB; MemAvailable:     203948 kB",
+          "balloon_loaded": true
+        },
+        {
+          "serial": "emulator-5576",
+          "meminfo": "MemTotal:         991524 kB; MemAvailable:     221160 kB",
+          "balloon_loaded": true
+        },
+        {
+          "serial": "emulator-5578",
+          "meminfo": "MemTotal:         991524 kB; MemAvailable:     226384 kB",
+          "balloon_loaded": true
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,262 @@
+param(
+    [string]$OutJson = "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\benchmarks\v09x_competitor_bench.json"
+)
+
+$ErrorActionPreference = "Continue"
+$adb = "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\runtime\platform-tools\adb.exe"
+$tok = (Get-Content "$env:LOCALAPPDATA\aetherdroid\AetherDroid\data\api.token" -Raw).Trim()
+$hdr = @{ Authorization = "Bearer $tok" }
+$aetherId = "4e92409e-366c-4ac3-b20d-379a01412f95"
+
+function Measure-DirMb([string[]]$Paths) {
+    $sum = 0L
+    foreach ($p in $Paths) {
+        if (Test-Path $p) {
+            $sum += ((Get-ChildItem $p -Recurse -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum)
+        }
+    }
+    return [math]::Round($sum / 1MB, 1)
+}
+
+function Sample-ProcTree([string[]]$Patterns) {
+    $procs = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
+        $n = $_.Name
+        foreach ($pat in $Patterns) { if ($n -like $pat) { return $true } }
+        return $false
+    })
+    $ws = [math]::Round((($procs | Measure-Object WorkingSet64 -Sum).Sum) / 1MB, 1)
+    $pm = [math]::Round((($procs | Measure-Object PrivateMemorySize64 -Sum).Sum) / 1MB, 1)
+    $cpu1 = (($procs | Measure-Object CPU -Sum).Sum)
+    Start-Sleep -Seconds 3
+    $procs2 = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
+        $n = $_.Name
+        foreach ($pat in $Patterns) { if ($n -like $pat) { return $true } }
+        return $false
+    })
+    $cpu2 = (($procs2 | Measure-Object CPU -Sum).Sum)
+    $cpuPct = [math]::Round((($cpu2 - $cpu1) / (3.0 * [Environment]::ProcessorCount)) * 100.0, 2)
+    return [ordered]@{
+        process_count = $procs2.Count
+        process_names = @($procs2 | Select-Object -ExpandProperty Name -Unique)
+        total_ws_mb = $ws
+        total_private_mb = $pm
+        idle_cpu_pct = [math]::Max(0.0, $cpuPct)
+    }
+}
+
+# Measure exact canonical deduplicated native Rust workspace binaries (never double-count case-insensitive paths, R3-P2-02)
+$aetherBinCandidates = @(
+    "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\target\release\aetherdroidd.exe",
+    "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\target\release\AetherDroid.exe",
+    "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\target\release\aetherdroid-cli.exe",
+    "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\target\release\AetherDroid-Setup.exe"
+)
+$seenBinPaths = New-Object System.Collections.Generic.HashSet[string] ([StringComparer]::OrdinalIgnoreCase)
+$aetherBinPaths = @()
+$aetherBinBreakdown = [ordered]@{}
+foreach ($bp in $aetherBinCandidates) {
+    if (Test-Path -LiteralPath $bp) {
+        $canon = [IO.Path]::GetFullPath($bp)
+        if ($seenBinPaths.Add($canon)) {
+            $aetherBinPaths += $canon
+            $aetherBinBreakdown[(Split-Path $canon -Leaf)] = [math]::Round((Get-Item -LiteralPath $canon).Length / 1MB, 2)
+        }
+    }
+}
+$aetherBinsMb = Measure-DirMb $aetherBinPaths
+$aetherRtMb   = Measure-DirMb @("C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\runtime\aether-runtime")
+$aetherOsMb   = Measure-DirMb @("C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\runtime\aether-os\aetheros-16")
+
+$report = [ordered]@{
+    timestamp_utc = (Get-Date).ToUniversalTime().ToString("o")
+    host = "AMD Ryzen 7 9700X (8C/16T) | AMD Radeon RX 9070 XT 16 GB | 32 GB DDR5 | Windows 11"
+    disk_footprint_mb = [ordered]@{
+        aetherdroid_complete = [math]::Round($aetherBinsMb + $aetherRtMb + $aetherOsMb, 1)
+        aetherdroid_binaries = $aetherBinsMb
+        aetherdroid_binary_breakdown_mb = $aetherBinBreakdown
+        aetherdroid_runtime = $aetherRtMb
+        aetherdroid_os_image = $aetherOsMb
+        ldplayer14_complete = Measure-DirMb @("C:\LDPlayer\LDPlayer14", "C:\LDPlayer\ldmutiplayer")
+        mumuplayer_complete = Measure-DirMb @("C:\Program Files\Netease\MuMuPlayer")
+    }
+    aetherdroid = [ordered]@{}
+    mumuplayer = [ordered]@{}
+    ldplayer14 = [ordered]@{}
+}
+
+Write-Host "=== Complete Disk Footprints (MB) ==="
+$report.disk_footprint_mb | ConvertTo-Json | Out-Host
+
+# 1. AetherDroid v0.9.x (2 cold boot trials + idle RAM/CPU + 1024MB AFK comparison)
+Write-Host "`n=== 1. Benchmarking AetherDroid v0.9.x (3072MB Gaming + 1024MB AFK) ==="
+$myDaemonPid = (Get-NetTCPConnection -LocalPort 47290 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty OwningProcess)
+try { Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$aetherId/stop" -Method Post -Headers $hdr -TimeoutSec 12 | Out-Null } catch {}
+Start-Sleep -Seconds 2
+
+# Record ALL AetherDroid boot trials (never discard failed trials, R3-P2-03)
+$aetherTrials = @()
+$aetherBoots = @()
+$aetherIdle3g = $null
+for ($trial = 1; $trial -le 2; $trial++) {
+    $null = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$aetherId/config" -Method Post -Headers $hdr -ContentType "application/json" -Body '{"graphics":"auto","ram_mb":3072,"vcpus":4,"quickboot_enabled":false}'
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $stA = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$aetherId/start" -Method Post -Headers $hdr
+    $vmPidA = [int]$stA.pid
+    $aetherBooted = $false
+    for ($i = 0; $i -lt 60; $i++) {
+        $bc = (& $adb -s emulator-5562 shell getprop sys.boot_completed 2>$null | Out-String).Trim()
+        if ($bc -eq "1") { $aetherBooted = $true; break }
+        Start-Sleep -Milliseconds 500
+    }
+    $sw.Stop()
+    $sec = if ($aetherBooted) { [math]::Round($sw.Elapsed.TotalSeconds, 2) } else { $null }
+    $aetherTrials += [ordered]@{ trial = $trial; booted = $aetherBooted; cold_boot_sec = $sec; vm_pid = $vmPidA }
+    if ($null -ne $sec) { $aetherBoots += $sec }
+    Write-Host "  AetherDroid 3GB Trial ${trial}: booted=$aetherBooted cold_boot=${sec}s (pid=$vmPidA)"
+    if ($trial -eq 2 -and $aetherBooted) {
+        Start-Sleep -Seconds 6
+        $pList = @($vmPidA)
+        if ($myDaemonPid) { $pList += $myDaemonPid }
+        $procsA = @(Get-Process -Id $pList -ErrorAction SilentlyContinue)
+        $c1 = (($procsA | Measure-Object CPU -Sum).Sum)
+        Start-Sleep -Seconds 3
+        $procsA2 = @(Get-Process -Id $pList -ErrorAction SilentlyContinue)
+        $c2 = (($procsA2 | Measure-Object CPU -Sum).Sum)
+        $aetherIdle3g = [ordered]@{
+            process_count = $procsA2.Count
+            process_names = @($procsA2 | Select-Object -ExpandProperty Name -Unique)
+            total_ws_mb = [math]::Round((($procsA2 | Measure-Object WorkingSet64 -Sum).Sum) / 1MB, 1)
+            total_private_mb = [math]::Round((($procsA2 | Measure-Object PrivateMemorySize64 -Sum).Sum) / 1MB, 1)
+            idle_cpu_pct = [math]::Max(0.0, [math]::Round((($c2 - $c1) / (3.0 * [Environment]::ProcessorCount)) * 100.0, 2))
+        }
+        $guestMem = (& $adb -s emulator-5562 shell "grep -E 'MemTotal|MemAvailable' /proc/meminfo" 2>$null | Out-String).Trim()
+        $aetherIdle3g.guest_meminfo = ($guestMem -replace "`r?`n", "; ")
+        # Measure Mindustry gfxinfo p50/p95 on AetherDroid
+        & $adb -s emulator-5562 shell dumpsys gfxinfo io.anuke.mindustry reset 2>$null | Out-Null
+        & $adb -s emulator-5562 shell monkey -p io.anuke.mindustry -c android.intent.category.LAUNCHER 1 2>&1 | Out-Null
+        Start-Sleep -Seconds 5
+        & $adb -s emulator-5562 shell input tap 640 360 2>$null
+        Start-Sleep -Seconds 2
+        $gfx = (& $adb -s emulator-5562 shell dumpsys gfxinfo io.anuke.mindustry 2>$null | Out-String)
+        $p50 = if ($gfx -match "50th percentile:\s*(\d+)ms") { [int]$Matches[1] } else { $null }
+        $p95 = if ($gfx -match "95th percentile:\s*(\d+)ms") { [int]$Matches[1] } else { $null }
+        $p99 = if ($gfx -match "99th percentile:\s*(\d+)ms") { [int]$Matches[1] } else { $null }
+        $aetherIdle3g.mindustry_p50_ms = $p50
+        $aetherIdle3g.mindustry_p95_ms = $p95
+        $aetherIdle3g.mindustry_p99_ms = $p99
+        & $adb -s emulator-5562 shell am force-stop io.anuke.mindustry 2>$null
+    }
+    try { Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$aetherId/stop" -Method Post -Headers $hdr -TimeoutSec 12 | Out-Null } catch {}
+    if ($vmPidA -gt 0) { Stop-Process -Id $vmPidA -Force -ErrorAction SilentlyContinue }
+    Start-Sleep -Seconds 2
+}
+$report.aetherdroid = [ordered]@{
+    android_version = "Android 16 (AetherOS 16, Linux 6.12.38 source-built)"
+    total_trials = $aetherTrials.Count
+    booted_trials = $aetherBoots.Count
+    cold_boot_trials = $aetherTrials
+    cold_boot_trials_sec = $aetherBoots
+    cold_boot_avg_sec = if ($aetherBoots.Count -gt 0) { [math]::Round(($aetherBoots | Measure-Object -Average).Average, 2) } else { $null }
+    idle_3gb_profile = $aetherIdle3g
+}
+
+# 2. MuMuPlayer live benchmark (via MuMuManager.exe, cleanly stopped afterwards)
+Write-Host "`n=== 2. Benchmarking installed MuMuPlayer ==="
+$mumuMgr = "C:\Program Files\Netease\MuMuPlayer\nx_main\MuMuManager.exe"
+if (Test-Path $mumuMgr) {
+    $mumuInfo = (& $mumuMgr info -v all 2>&1 | Out-String).Trim()
+    Write-Host "  MuMu info: $($mumuInfo.Substring(0, [Math]::Min(240, $mumuInfo.Length)))"
+    # Stop any existing MuMu VM first
+    & $mumuMgr control -v 0 shutdown 2>&1 | Out-Null
+    Start-Sleep -Seconds 3
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    & $mumuMgr control -v 0 launch 2>&1 | Out-Null
+    $mumuPort = 16384
+    if ($mumuInfo -match '"adb_port"\s*:\s*(\d+)') { $mumuPort = [int]$Matches[1] }
+    $mumuBooted = $false
+    for ($i = 0; $i -lt 90; $i++) {
+        & $adb connect "127.0.0.1:$mumuPort" 2>&1 | Out-Null
+        $bc = (& $adb -s "127.0.0.1:$mumuPort" shell getprop sys.boot_completed 2>$null | Out-String).Trim()
+        if ($bc -eq "1") { $mumuBooted = $true; break }
+        Start-Sleep -Seconds 1
+    }
+    $sw.Stop()
+    $mumuBootSec = if ($mumuBooted) { [math]::Round($sw.Elapsed.TotalSeconds, 2) } else { $null }
+    Start-Sleep -Seconds 6
+    $mumuSample = Sample-ProcTree @("MuMu*", "Nemu*")
+    $mumuVer = if ($mumuBooted) { (& $adb -s "127.0.0.1:$mumuPort" shell getprop ro.build.version.release 2>$null | Out-String).Trim() } else { "unknown" }
+    $mumuMem = if ($mumuBooted) { ((& $adb -s "127.0.0.1:$mumuPort" shell "grep -E 'MemTotal|MemAvailable' /proc/meminfo" 2>$null | Out-String).Trim() -replace "`r?`n", "; ") } else { "" }
+    Write-Host ("  MuMuPlayer: booted={0} in {1}s | Android {2} | WS={3} MB | PM={4} MB | CPU={5}%" -f $mumuBooted, $mumuBootSec, $mumuVer, $mumuSample.total_ws_mb, $mumuSample.total_private_mb, $mumuSample.idle_cpu_pct)
+    $report.mumuplayer = [ordered]@{
+        booted = $mumuBooted
+        android_version = $mumuVer
+        adb_port = $mumuPort
+        cold_boot_sec = $mumuBootSec
+        idle_metrics = $mumuSample
+        guest_meminfo = $mumuMem
+    }
+    & $mumuMgr control -v 0 shutdown 2>&1 | Out-Null
+    Start-Sleep -Seconds 3
+    & $adb disconnect "127.0.0.1:$mumuPort" 2>&1 | Out-Null
+} else {
+    $report.mumuplayer = [ordered]@{ installed = $false }
+}
+
+# 3. LDPlayer 14 live benchmark (via ldconsole.exe, cleanly stopped afterwards)
+Write-Host "`n=== 3. Benchmarking installed LDPlayer 14 ==="
+$ldCon = "C:\LDPlayer\LDPlayer14\ldconsole.exe"
+if (Test-Path $ldCon) {
+    $ldList = (& $ldCon list2 2>&1 | Out-String).Trim()
+    Write-Host "  LDPlayer list2: $ldList"
+    & $ldCon quit --index 0 2>&1 | Out-Null
+    Start-Sleep -Seconds 3
+    # Snapshot pre-existing ADB serials BEFORE launch (requiring exit code 0) so LDPlayer cannot claim an unrelated guest (R3-P2-03).
+    $preAdbLines = @(& $adb devices 2>&1)
+    $preAdbOk = ($LASTEXITCODE -eq 0 -and ($preAdbLines -join "`n") -match 'List of devices attached')
+    $preLdSerials = if ($preAdbOk) {
+        @($preAdbLines | ForEach-Object { if ($_ -match '^(\S+)\s+(device|offline|unauthorized)\b') { $Matches[1] } })
+    } else { @() }
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    & $ldCon launch --index 0 2>&1 | Out-Null
+    $ldBooted = $false
+    $ldSerial = $null
+    for ($i = 0; $i -lt 90; $i++) {
+        if (-not $preAdbOk) { break }
+        $running = (& $ldCon isrunning --index 0 2>&1 | Out-String).Trim()
+        $ldRow0 = (@(& $ldCon list2 2>&1) | Where-Object { $_ -match '^0,' } | Select-Object -First 1)
+        if ($running -eq "running" -and $ldRow0 -match '^0,[^,]*,\d+,\d+,1,') {
+            $curAdbLines = @(& $adb devices 2>&1)
+            if ($LASTEXITCODE -eq 0) {
+                $curSerials = @($curAdbLines | ForEach-Object { if ($_ -match '^(\S+)\s+device\b') { $Matches[1] } })
+                $newCandidates = @($curSerials | Where-Object { $preLdSerials -notcontains $_ -and $_ -match '^(emulator-5554|127\.0\.0\.1:5555)$' })
+                if ($newCandidates.Count -gt 0) {
+                    $cand = $newCandidates[0]
+                    $bc = (& $adb -s $cand shell getprop sys.boot_completed 2>$null | Out-String).Trim()
+                    if ($LASTEXITCODE -eq 0 -and $bc -eq "1") { $ldSerial = $cand; $ldBooted = $true; break }
+                }
+            }
+        }
+        Start-Sleep -Seconds 1
+    }
+    $sw.Stop()
+    $ldBootSec = if ($ldBooted) { [math]::Round($sw.Elapsed.TotalSeconds, 2) } else { $null }
+    Start-Sleep -Seconds 6
+    $ldSample = Sample-ProcTree @("dnplayer*", "Ld9Box*", "LdVBox*", "ld*", "VirtualBox*")
+    $ldVer = if ($ldBooted) { (& $adb -s $ldSerial shell getprop ro.build.version.release 2>$null | Out-String).Trim() } else { "unknown" }
+    $ldMem = if ($ldBooted) { ((& $adb -s $ldSerial shell "grep -E 'MemTotal|MemAvailable' /proc/meminfo" 2>$null | Out-String).Trim() -replace "`r?`n", "; ") } else { "" }
+    Write-Host ("  LDPlayer 14: booted={0} in {1}s | Android {2} | WS={3} MB | PM={4} MB | CPU={5}%" -f $ldBooted, $ldBootSec, $ldVer, $ldSample.total_ws_mb, $ldSample.total_private_mb, $ldSample.idle_cpu_pct)
+    $report.ldplayer14 = [ordered]@{
+        booted = $ldBooted
+        android_version = $ldVer
+        cold_boot_sec = $ldBootSec
+        idle_metrics = $ldSample
+        guest_meminfo = $ldMem
+    }
+    & $ldCon quit --index 0 2>&1 | Out-Null
+    Start-Sleep -Seconds 3
+} else {
+    $report.ldplayer14 = [ordered]@{ installed = $false }
+}
+
+$report | ConvertTo-Json -Depth 6 | Set-Content -Path $OutJson -Encoding UTF8
+Write-Host "`nSaved fair competitor benchmark to $OutJson"

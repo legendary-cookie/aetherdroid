@@ -1,0 +1,244 @@
+{
+  "started_utc": "2026-12-28T06:42:07.4695987Z",
+  "finished_utc": "2026-12-28T06:47:47.8598603Z",
+  "measured_elapsed_sec": 331.3,
+  "measured_elapsed_min": 5.52,
+  "cycles_completed": 22,
+  "app_launches": 22,
+  "app_passed": 20,
+  "stream_checks": 22,
+  "stream_passed": 22,
+  "mid_soak_restart_exercised": true,
+  "vm_ws_start_mb": 4021.4,
+  "vm_ws_end_mb": 3994.8,
+  "vm_ws_delta_mb": -26.6,
+  "daemon_ws_start_mb": 17.4,
+  "daemon_ws_end_mb": 18.6,
+  "daemon_ws_delta_mb": 1.2,
+  "errors": [
+    "Cycle 13: com.artifex.mupdf.viewer.app exited",
+    "Cycle 18: com.artifex.mupdf.viewer.app exited"
+  ],
+  "samples": [
+    {
+      "cycle": 1,
+      "elapsed_sec": 25.8,
+      "app": "io.anuke.mindustry",
+      "app_alive": true,
+      "vm_ws_mb": 4021.4,
+      "vm_pm_mb": 4838.4,
+      "daemon_ws_mb": 17.4,
+      "daemon_pm_mb": 14.9
+    },
+    {
+      "cycle": 2,
+      "elapsed_sec": 38.9,
+      "app": "com.uberspot.a2048",
+      "app_alive": true,
+      "vm_ws_mb": 3772.1,
+      "vm_pm_mb": 4481.4,
+      "daemon_ws_mb": 17.4,
+      "daemon_pm_mb": 14.9
+    },
+    {
+      "cycle": 3,
+      "elapsed_sec": 51.9,
+      "app": "com.artifex.mupdf.viewer.app",
+      "app_alive": true,
+      "vm_ws_mb": 3737.5,
+      "vm_pm_mb": 4411.2,
+      "daemon_ws_mb": 17.4,
+      "daemon_pm_mb": 14.9
+    },
+    {
+      "cycle": 4,
+      "elapsed_sec": 64.9,
+      "app": "com.agateau.tinywheels.android",
+      "app_alive": true,
+      "vm_ws_mb": 3924.2,
+      "vm_pm_mb": 4643.8,
+      "daemon_ws_mb": 17.4,
+      "daemon_pm_mb": 14.9
+    },
+    {
+      "cycle": 5,
+      "elapsed_sec": 78.0,
+      "app": "com.unciv.app",
+      "app_alive": true,
+      "vm_ws_mb": 3921.1,
+      "vm_pm_mb": 4780.5,
+      "daemon_ws_mb": 17.4,
+      "daemon_pm_mb": 14.9
+    },
+    {
+      "cycle": 6,
+      "elapsed_sec": 91.0,
+      "app": "io.anuke.mindustry",
+      "app_alive": true,
+      "vm_ws_mb": 4706.4,
+      "vm_pm_mb": 5049.2,
+      "daemon_ws_mb": 17.4,
+      "daemon_pm_mb": 14.9
+    },
+    {
+      "cycle": 7,
+      "elapsed_sec": 123.3,
+      "app": "com.uberspot.a2048",
+      "app_alive": true,
+      "vm_ws_mb": 3786.2,
+      "vm_pm_mb": 4455.5,
+      "daemon_ws_mb": 17.3,
+      "daemon_pm_mb": 14.9
+    },
+    {
+      "cycle": 8,
+      "elapsed_sec": 136.3,
+      "app": "com.artifex.mupdf.viewer.app",
+      "app_alive": true,
+      "vm_ws_mb": 3735.0,
+      "vm_pm_mb": 4391.6,
+      "daemon_ws_mb": 17.3,
+      "daemon_pm_mb": 15.0
+    },
+    {
+      "cycle": 9,
+      "elapsed_sec": 149.3,
+      "app": "com.agateau.tinywheels.android",
+      "app_alive": true,
+      "vm_ws_mb": 3896.5,
+      "vm_pm_mb": 4629.8,
+      "daemon_ws_mb": 17.3,
+      "daemon_pm_mb": 14.9
+    },
+    {
+      "cycle": 10,
+      "elapsed_sec": 162.3,
+      "app": "com.unciv.app",
+      "app_alive": true,
+      "vm_ws_mb": 3946.6,
+      "vm_pm_mb": 4765.5,
+      "daemon_ws_mb": 17.3,
+      "daemon_pm_mb": 14.9
+    },
+    {
+      "cycle": 11,
+      "elapsed_sec": 175.3,
+      "app": "io.anuke.mindustry",
+      "app_alive": true,
+      "vm_ws_mb": 4205.0,
+      "vm_pm_mb": 5031.5,
+      "daemon_ws_mb": 17.4,
+      "daemon_pm_mb": 15.0
+    },
+    {
+      "cycle": 12,
+      "elapsed_sec": 188.3,
+      "app": "com.uberspot.a2048",
+      "app_alive": true,
+      "vm_ws_mb": 3921.3,
+      "vm_pm_mb": 4622.7,
+      "daemon_ws_mb": 17.4,
+      "daemon_pm_mb": 15.0
+    },
+    {
+      "cycle": 13,
+      "elapsed_sec": 201.3,
+      "app": "com.artifex.mupdf.viewer.app",
+      "app_alive": false,
+      "vm_ws_mb": 3791.2,
+      "vm_pm_mb": 4461.2,
+      "daemon_ws_mb": 17.4,
+      "daemon_pm_mb": 15.0
+    },
+    {
+      "cycle": 14,
+      "elapsed_sec": 220.7,
+      "app": "com.agateau.tinywheels.android",
+      "app_alive": true,
+      "vm_ws_mb": 3977.2,
+      "vm_pm_mb": 4647.3,
+      "daemon_ws_mb": 17.4,
+      "daemon_pm_mb": 15.0
+    },
+    {
+      "cycle": 15,
+      "elapsed_sec": 233.8,
+      "app": "com.unciv.app",
+      "app_alive": true,
+      "vm_ws_mb": 3976.9,
+      "vm_pm_mb": 4759.2,
+      "daemon_ws_mb": 17.4,
+      "daemon_pm_mb": 15.0
+    },
+    {
+      "cycle": 16,
+      "elapsed_sec": 246.9,
+      "app": "io.anuke.mindustry",
+      "app_alive": true,
+      "vm_ws_mb": 4255.4,
+      "vm_pm_mb": 5128.8,
+      "daemon_ws_mb": 17.4,
+      "daemon_pm_mb": 15.0
+    },
+    {
+      "cycle": 17,
+      "elapsed_sec": 259.9,
+      "app": "com.uberspot.a2048",
+      "app_alive": true,
+      "vm_ws_mb": 3973.7,
+      "vm_pm_mb": 4645.5,
+      "daemon_ws_mb": 17.4,
+      "daemon_pm_mb": 14.9
+    },
+    {
+      "cycle": 18,
+      "elapsed_sec": 273.2,
+      "app": "com.artifex.mupdf.viewer.app",
+      "app_alive": false,
+      "vm_ws_mb": 3838.5,
+      "vm_pm_mb": 4463.3,
+      "daemon_ws_mb": 18.3,
+      "daemon_pm_mb": 16.3
+    },
+    {
+      "cycle": 19,
+      "elapsed_sec": 286.2,
+      "app": "com.agateau.tinywheels.android",
+      "app_alive": true,
+      "vm_ws_mb": 3971.1,
+      "vm_pm_mb": 4626.1,
+      "daemon_ws_mb": 18.4,
+      "daemon_pm_mb": 16.3
+    },
+    {
+      "cycle": 20,
+      "elapsed_sec": 299.2,
+      "app": "com.unciv.app",
+      "app_alive": true,
+      "vm_ws_mb": 4015.9,
+      "vm_pm_mb": 4768.0,
+      "daemon_ws_mb": 18.4,
+      "daemon_pm_mb": 16.3
+    },
+    {
+      "cycle": 21,
+      "elapsed_sec": 312.2,
+      "app": "io.anuke.mindustry",
+      "app_alive": true,
+      "vm_ws_mb": 4266.1,
+      "vm_pm_mb": 5048.5,
+      "daemon_ws_mb": 18.6,
+      "daemon_pm_mb": 16.6
+    },
+    {
+      "cycle": 22,
+      "elapsed_sec": 325.2,
+      "app": "com.uberspot.a2048",
+      "app_alive": true,
+      "vm_ws_mb": 3994.8,
+      "vm_pm_mb": 4633.9,
+      "daemon_ws_mb": 18.6,
+      "daemon_pm_mb": 16.6
+    }
+  ]
+}

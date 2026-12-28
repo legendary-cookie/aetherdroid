@@ -436,7 +436,7 @@ impl AetherShmReader {
             return ShmReadOutcome::Closed;
         }
         let mut gseq = hdr.global_seq.load(Ordering::Acquire);
-        if gseq == self.last_global_seq {
+        if gseq <= self.last_global_seq {
             if !self.event.is_null() {
                 let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
                 unsafe {
@@ -451,7 +451,7 @@ impl AetherShmReader {
                 return ShmReadOutcome::Closed;
             }
             gseq = hdr.global_seq.load(Ordering::Acquire);
-            if gseq == self.last_global_seq {
+            if gseq <= self.last_global_seq {
                 if !win32::is_pid_alive(self.cached_producer_pid) {
                     return ShmReadOutcome::Closed;
                 }
@@ -485,6 +485,22 @@ impl AetherShmReader {
             let timestamp_us = slot.timestamp_us.load(Ordering::Acquire);
             let slot_gen = slot.generation.load(Ordering::Acquire);
             let pub_global_seq = slot.pub_global_seq.load(Ordering::Acquire);
+
+            // Strictly enforce monotonic publication sequence BEFORE copying pixels (P1-08):
+            // If producer updated `active_slot` before `global_seq`, or slot carries a zero /
+            // duplicate / regressive sequence, never emit a duplicate or older `Frame`.
+            let ack_seq = if pub_global_seq > 0 {
+                pub_global_seq
+            } else {
+                gseq
+            };
+            if ack_seq == 0 || ack_seq <= self.last_global_seq {
+                let s_chk = slot.slot_seq.load(Ordering::Acquire);
+                if s_chk != s1 {
+                    continue;
+                }
+                return ShmReadOutcome::NoNewFrame;
+            }
 
             if slot_gen != self.cached_generation
                 || (format != AETHER_SHM_FORMAT_RGBA8888 && format != AETHER_SHM_FORMAT_BGRA8888)
@@ -551,15 +567,12 @@ impl AetherShmReader {
                     }
                 }
                 // Acknowledge only the exact publication sequence belonging to THIS slot so a
-                // newer frame published during our copy is never skipped (resolves P1-01).
-                let ack_seq = if pub_global_seq > 0 {
-                    pub_global_seq
-                } else {
-                    gseq
-                };
-                if ack_seq > self.last_global_seq {
-                    self.last_global_seq = ack_seq;
+                // newer frame published during our copy is never skipped, and strictly reject
+                // zero / duplicate / regressive sequences before returning `Frame` (P1-08).
+                if ack_seq == 0 || ack_seq <= self.last_global_seq {
+                    return ShmReadOutcome::NoNewFrame;
                 }
+                self.last_global_seq = ack_seq;
                 return ShmReadOutcome::Frame(ShmFrameMeta {
                     width,
                     height,
@@ -992,6 +1005,275 @@ mod tests {
             .unwrap();
         assert_eq!(m3.seq, 3);
         assert_eq!(buf, f3);
+    }
+
+    /// Deterministic regression test for P1-08:
+    /// Pauses producer publication right between storing `active_slot` and storing `global_seq`,
+    /// proving the reader NEVER returns a duplicate or regressive `Frame` sequence and also
+    /// rejects zero/regressive `pub_global_seq` values.
+    #[test]
+    fn strict_monotonicity_under_active_slot_before_global_seq_interleaving() {
+        let (m_name, e_name) = unique_names("p1_08_interleave");
+        let slot_bytes = 16 * 16 * 4;
+        let mut writer = AetherShmWriter::create(&m_name, &e_name, slot_bytes).unwrap();
+        let my_pid = std::process::id();
+        let mut reader = AetherShmReader::open_for_pid(&m_name, &e_name, Some(my_pid)).unwrap();
+
+        // Publish frame 1 normally (`active_slot = 0`, `global_seq = 1`), leaving reader unpolled.
+        let f1 = [0x11, 0x11, 0x11, 0xFF].repeat(4);
+        assert!(writer.publish_frame(2, 2, AETHER_SHM_FORMAT_RGBA8888, &f1, 10));
+
+        // Simulate producer publishing frame 2 into slot 1, storing `active_slot = 1`,
+        // and PAUSING BEFORE updating `hdr.global_seq` (which stays 1!).
+        let f2 = [0x22, 0x22, 0x22, 0xFF].repeat(4);
+        unsafe {
+            let hdr = &*(writer.ptr as *const ShmGlobalHeader);
+            let slot_idx = 1usize;
+            let sh_off = AETHER_SHM_GLOBAL_HEADER_SIZE + slot_idx * AETHER_SHM_SLOT_HEADER_SIZE;
+            let slot = &*(writer.ptr.add(sh_off) as *const ShmSlotHeader);
+            let data_off = AETHER_SHM_HEADER_TOTAL_SIZE + slot_idx * writer.slot_size;
+            std::ptr::copy_nonoverlapping(f2.as_ptr(), writer.ptr.add(data_off), f2.len());
+            slot.width.store(2, Ordering::Relaxed);
+            slot.height.store(2, Ordering::Relaxed);
+            slot.stride.store(8, Ordering::Relaxed);
+            slot.format
+                .store(AETHER_SHM_FORMAT_RGBA8888, Ordering::Relaxed);
+            slot.timestamp_us.store(20, Ordering::Relaxed);
+            slot.generation.store(writer.generation, Ordering::Relaxed);
+            slot.pub_global_seq.store(2, Ordering::Relaxed);
+            slot.slot_seq.store(2, Ordering::Release);
+            hdr.active_slot.store(slot_idx as u32, Ordering::Release);
+            // Intentionally NOT storing hdr.global_seq = 2 yet!
+        }
+
+        let mut buf = Vec::new();
+        // Call 1 sees gseq=1 > last=0, pins active_slot=1, reads pub_global_seq=2.
+        match reader.wait_and_read_outcome(&mut buf, Duration::from_millis(20)) {
+            ShmReadOutcome::Frame(m) => {
+                assert_eq!(m.seq, 2);
+                assert_eq!(buf, f2);
+            }
+            other => panic!("expected Frame(seq=2), got {other:?}"),
+        }
+
+        // Call 2 while hdr.global_seq is STILL 1 (lagging behind last_global_seq=2):
+        // MUST return NoNewFrame, NEVER duplicate Frame(seq=2)!
+        assert_eq!(
+            reader.wait_and_read_outcome(&mut buf, Duration::from_millis(5)),
+            ShmReadOutcome::NoNewFrame
+        );
+
+        // Producer resumes and stores hdr.global_seq = 2 + signals event:
+        // STILL must return NoNewFrame because seq=2 was already acknowledged!
+        unsafe {
+            let hdr = &*(writer.ptr as *const ShmGlobalHeader);
+            hdr.global_seq.store(2, Ordering::Release);
+            win32::SetEvent(writer.event);
+        }
+        assert_eq!(
+            reader.wait_and_read_outcome(&mut buf, Duration::from_millis(5)),
+            ShmReadOutcome::NoNewFrame
+        );
+
+        // Simulate a regressive slot (pub_global_seq = 1 < last_global_seq = 2) with bumped global_seq=3:
+        unsafe {
+            let hdr = &*(writer.ptr as *const ShmGlobalHeader);
+            let sh_off = AETHER_SHM_GLOBAL_HEADER_SIZE + AETHER_SHM_SLOT_HEADER_SIZE;
+            let slot = &*(writer.ptr.add(sh_off) as *const ShmSlotHeader);
+            slot.pub_global_seq.store(1, Ordering::Release);
+            hdr.global_seq.store(3, Ordering::Release);
+            win32::SetEvent(writer.event);
+        }
+        assert_eq!(
+            reader.wait_and_read_outcome(&mut buf, Duration::from_millis(5)),
+            ShmReadOutcome::NoNewFrame
+        );
+
+        // Normal next publish (`seq = 4`) advances cleanly and strictly monotonically.
+        let f4 = [0x44, 0x44, 0x44, 0xFF].repeat(4);
+        assert!(writer.publish_frame(2, 2, AETHER_SHM_FORMAT_RGBA8888, &f4, 40));
+        match reader.wait_and_read_outcome(&mut buf, Duration::from_millis(50)) {
+            ShmReadOutcome::Frame(m) => {
+                assert_eq!(m.seq, 4);
+                assert_eq!(buf, f4);
+            }
+            other => panic!("expected Frame(seq=4), got {other:?}"),
+        }
+    }
+
+    /// Targeted regression test for parallel-workstream advisory P1-14 (synchronized via Barrier &
+    /// deterministic final-frame acknowledgement rather than scheduler-dependent sleeps, P2-01):
+    /// Verifies that under high-contention rapid resolution/format flips with 3 concurrent readers
+    /// (exceeding a naive 3-slot ring), per-slot `ShmSlotHeader` metadata + odd/even `slot_seq`
+    /// seqlock + `ReaderPin` + per-slot `pub_global_seq` guarantee:
+    ///   1. Zero torn pixels and zero metadata/pixel dimension mismatch,
+    ///   2. Strictly monotonic observed `pub_global_seq`,
+    ///   3. Final published frame (#400) is never permanently skipped by a concurrent copy race.
+    #[test]
+    fn p1_14_high_contention_resolution_flip_and_final_frame_consistency() {
+        use std::sync::{atomic::AtomicUsize, Barrier, Condvar, Mutex};
+        use std::time::Instant;
+
+        let (m_name, e_name) = unique_names("p1_14");
+        let slot_bytes = 64 * 64 * 4;
+        let mut writer = AetherShmWriter::create(&m_name, &e_name, slot_bytes).unwrap();
+        let my_pid = std::process::id();
+        let total_frames: u32 = 400;
+        let start_barrier = Arc::new(Barrier::new(4));
+        let ack_state = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let ack_count = Arc::new(AtomicUsize::new(0));
+
+        let spawn_reader = |delay_us: u64| {
+            let m = m_name.clone();
+            let e = e_name.clone();
+            let barrier = start_barrier.clone();
+            let acks = ack_state.clone();
+            let ack_n = ack_count.clone();
+            std::thread::spawn(move || {
+                let mut reader = AetherShmReader::open_for_pid(&m, &e, Some(my_pid)).unwrap();
+                barrier.wait();
+                let mut buf = Vec::new();
+                let mut last_seq = 0u64;
+                let mut last_tag = 0u32;
+                let mut frames_seen = 0u32;
+
+                loop {
+                    match reader.wait_and_read_outcome(&mut buf, Duration::from_millis(15)) {
+                        ShmReadOutcome::Frame(meta) => {
+                            assert!(
+                                meta.seq > last_seq,
+                                "pub_global_seq must be strictly monotonic ({} <= {})",
+                                meta.seq,
+                                last_seq
+                            );
+                            let expected_len = (meta.width as usize) * (meta.height as usize) * 4;
+                            assert_eq!(
+                                buf.len(),
+                                expected_len,
+                                "metadata/buffer length mismatch on seq={}",
+                                meta.seq
+                            );
+                            let n = meta.timestamp_us as u32;
+                            let (ew, eh) = match n % 4 {
+                                0 => (32u32, 16u32),
+                                1 => (16u32, 32u32),
+                                2 => (48u32, 24u32),
+                                _ => (24u32, 48u32),
+                            };
+                            assert_eq!(
+                                (meta.width, meta.height),
+                                (ew, eh),
+                                "dimension/timestamp metadata tear on frame n={n}"
+                            );
+                            let r = (n & 0xFF) as u8;
+                            let g = ((n >> 1) & 0xFF) as u8;
+                            let b = ((n.wrapping_mul(3)) & 0xFF) as u8;
+                            assert!(
+                                buf.chunks_exact(4).all(|px| px == [r, g, b, 0xFF]),
+                                "pixel tear detected on frame n={n} seq={}",
+                                meta.seq
+                            );
+                            last_seq = meta.seq;
+                            last_tag = n;
+                            frames_seen += 1;
+                            if last_tag == total_frames {
+                                let (lock, cvar) = &*acks;
+                                let mut guard = lock.lock().unwrap();
+                                *guard += 1;
+                                ack_n.fetch_add(1, AO::Release);
+                                cvar.notify_all();
+                                break;
+                            }
+                            if delay_us > 0 {
+                                std::thread::sleep(Duration::from_micros(delay_us));
+                            }
+                        }
+                        ShmReadOutcome::Closed => break,
+                        ShmReadOutcome::NoNewFrame => {}
+                    }
+                }
+                (frames_seen, last_tag, last_seq)
+            })
+        };
+
+        let r1 = spawn_reader(0);
+        let r2 = spawn_reader(100);
+        let r3 = spawn_reader(250);
+
+        // Synchronize until all 3 readers have opened SHM before publishing frame 1.
+        start_barrier.wait();
+
+        let mut published = 0u32;
+        for n in 1..=total_frames {
+            let (w, h) = match n % 4 {
+                0 => (32u32, 16u32),
+                1 => (16u32, 32u32),
+                2 => (48u32, 24u32),
+                _ => (24u32, 48u32),
+            };
+            let r = (n & 0xFF) as u8;
+            let g = ((n >> 1) & 0xFF) as u8;
+            let b = ((n.wrapping_mul(3)) & 0xFF) as u8;
+            let is_bgra = n % 2 == 1;
+            let px = if is_bgra {
+                [b, g, r, 0xFF].repeat((w * h) as usize)
+            } else {
+                [r, g, b, 0xFF].repeat((w * h) as usize)
+            };
+            let fmt = if is_bgra {
+                AETHER_SHM_FORMAT_BGRA8888
+            } else {
+                AETHER_SHM_FORMAT_RGBA8888
+            };
+            let deadline =
+                Instant::now() + Duration::from_millis(if n == total_frames { 500 } else { 5 });
+            let mut ok = false;
+            loop {
+                if writer.publish_frame(w, h, fmt, &px, n as u64) {
+                    ok = true;
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            if ok {
+                published += 1;
+            }
+            if n == total_frames {
+                assert!(
+                    ok,
+                    "final frame #{total_frames} must publish cleanly within 500ms"
+                );
+            }
+        }
+        assert!(published >= 150, "published={published} too low");
+
+        // Deterministically wait for all 3 readers to acknowledge the final frame (bounded 2s timeout).
+        {
+            let (lock, cvar) = &*ack_state;
+            let mut guard = lock.lock().unwrap();
+            let wait_deadline = Instant::now() + Duration::from_secs(2);
+            while *guard < 3 {
+                let rem = wait_deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let (g, _) = cvar.wait_timeout(guard, rem).unwrap();
+                guard = g;
+            }
+        }
+        writer.signal_shutdown();
+
+        for (idx, h) in [r1, r2, r3].into_iter().enumerate() {
+            let (seen, last_tag, last_seq) = h.join().unwrap();
+            assert!(
+                seen >= 1 && last_tag == total_frames && last_seq == published as u64,
+                "reader {idx} missed final frame (seen={seen}, last_tag={last_tag}, last_seq={last_seq}, published={published}, acked={})",
+                ack_count.load(AO::Acquire)
+            );
+        }
     }
 
     #[test]

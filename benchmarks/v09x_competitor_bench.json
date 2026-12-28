@@ -1,0 +1,72 @@
+{
+  "timestamp_utc": "2026-12-28T06:37:27.1316214Z",
+  "host": "AMD Ryzen 7 9700X (8C/16T) | AMD Radeon RX 9070 XT 16 GB | 32 GB DDR5 | Windows 11",
+  "disk_footprint_mb": {
+    "aetherdroid_complete": 2783.1,
+    "aetherdroid_binaries": 19.5,
+    "aetherdroid_runtime": 357.5,
+    "aetherdroid_os_image": 2406.1,
+    "ldplayer14_complete": 5034.7,
+    "mumuplayer_complete": 7189.1
+  },
+  "aetherdroid": {
+    "android_version": "Android 16 (AetherOS 16, Linux 6.12.38 source-built)",
+    "cold_boot_trials_sec": [
+      17.25,
+      15.48
+    ],
+    "cold_boot_avg_sec": 16.37,
+    "idle_3gb_profile": {
+      "process_count": 2,
+      "process_names": [
+        "aether-vm-x86_64",
+        "aetherdroidd"
+      ],
+      "total_ws_mb": 3745.7,
+      "total_private_mb": 5262.1,
+      "idle_cpu_pct": 0.72,
+      "guest_meminfo": "MemTotal:        3050436 kB; MemAvailable:    1831704 kB",
+      "mindustry_p50_ms": 17,
+      "mindustry_p95_ms": 105,
+      "mindustry_p99_ms": 150
+    }
+  },
+  "mumuplayer": {
+    "booted": true,
+    "android_version": "15",
+    "adb_port": 16384,
+    "cold_boot_sec": 87.5,
+    "idle_metrics": {
+      "process_count": 6,
+      "process_names": [
+        "MuMuNxDevice",
+        "MuMuNxMain",
+        "MuMuNxSVC",
+        "MuMuPlayerRemoteBackend",
+        "MuMuPlayerRemoteHealthd",
+        "MuMuPlayerRemoteService"
+      ],
+      "total_ws_mb": 1980.2,
+      "total_private_mb": 6128.1,
+      "idle_cpu_pct": 0.65
+    },
+    "guest_meminfo": "MemTotal:        5052968 kB; MemAvailable:    4299476 kB"
+  },
+  "ldplayer14": {
+    "booted": false,
+    "android_version": "unknown",
+    "cold_boot_sec": null,
+    "idle_metrics": {
+      "process_count": 3,
+      "process_names": [
+        "dnplayer",
+        "Ld9BoxHeadless",
+        "Ld9BoxSVC"
+      ],
+      "total_ws_mb": 2631.7,
+      "total_private_mb": 7481.8,
+      "idle_cpu_pct": 2.8
+    },
+    "guest_meminfo": ""
+  }
+}

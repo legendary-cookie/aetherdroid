@@ -12,12 +12,12 @@ use aetherdroid_automation::{
 use aetherdroid_backend::{
     adb_gfxinfo, adb_gpu_info, adb_guest_meminfo, adb_launch_package, adb_list_packages,
     adb_push_file, adb_screencap_png, adb_send_key, adb_send_touch, adb_set_clipboard, adb_swipe,
-    adb_vulkan_vkjson, aether_os_image_catalog, capture_windows_desktop_png, clone_avd_userdata,
-    create_avd_userdata_snapshot, install_android_package, install_sdk_image, list_avd_snapshots,
-    official_sdk_image_catalog, provision_aether_home, resolve_aether_os_image,
-    restore_avd_userdata_snapshot, uninstall_sdk_image, BackendProbe, EmulatorGrpcClient,
-    GrpcTouch, RunningAetherInstance, RunningAospInstance, RunningQemuInstance, CONSOLE_PORT_MAX,
-    CONSOLE_PORT_MIN,
+    adb_vulkan_vkjson, aether_os_image_catalog, begin_quickboot_mode_transition,
+    capture_windows_desktop_png, clone_avd_userdata, create_avd_userdata_snapshot,
+    install_android_package, install_sdk_image, list_avd_snapshots, official_sdk_image_catalog,
+    provision_aether_home, resolve_aether_os_image, restore_avd_userdata_snapshot,
+    uninstall_sdk_image, BackendProbe, EmulatorGrpcClient, GrpcTouch, RunningAetherInstance,
+    RunningAospInstance, RunningQemuInstance, CONSOLE_PORT_MAX, CONSOLE_PORT_MIN,
 };
 use aetherdroid_core::{
     BackendKind, GlobalConfig, GraphicsBackend, InstanceConfig, InstanceMetrics, InstanceState,
@@ -189,6 +189,7 @@ struct DaemonState {
     storage: StorageManager,
     link: AetherLinkService,
     instances: RwLock<BTreeMap<Uuid, InstanceConfig>>,
+    persist_lock: parking_lot::Mutex<()>,
     runtimes: RwLock<BTreeMap<Uuid, LiveRuntime>>,
     mutating: Arc<parking_lot::Mutex<HashSet<Uuid>>>,
     grpc_clients: tokio::sync::RwLock<BTreeMap<Uuid, EmulatorGrpcClient>>,
@@ -260,6 +261,7 @@ impl DaemonState {
     }
 
     fn save_instances(&self) -> anyhow::Result<()> {
+        let _persist = self.persist_lock.lock();
         let map = self.instances.read();
         let list: Vec<&InstanceConfig> = map.values().collect();
         save_instances_list(&self.instances_file(), &list)
@@ -880,6 +882,8 @@ async fn clone_instance(
             }
 
             let cloned = {
+                // Global lock order: ALWAYS `persist_lock` -> `instances` to prevent AB-BA deadlocks (R3-P1-05).
+                let _persist = st.persist_lock.lock();
                 let mut map = st.instances.write();
                 let port = match allocate_console_port_locked(&map) {
                     Ok(p) => p,
@@ -895,7 +899,7 @@ async fn clone_instance(
                 c.created_at = chrono::Utc::now();
                 c.updated_at = c.created_at;
 
-                // Persist candidate map while STILL holding the write lock BEFORE inserting `c` (P1-05).
+                // Persist candidate map while STILL holding persist_lock + write lock BEFORE inserting `c` (P1-05 / R3-P1-05).
                 let mut candidate_list: Vec<&InstanceConfig> = map.values().collect();
                 candidate_list.push(&c);
                 if let Err(e) = save_instances_list(&st.instances_file(), &candidate_list) {
@@ -1544,18 +1548,29 @@ async fn set_mode(
     AxumPath(id): AxumPath<Uuid>,
     Json(req): Json<ModeReq>,
 ) -> Result<Json<InstanceConfig>, StatusCode> {
-    let mut instances = state.instances.write();
-    let cfg = instances.get_mut(&id).ok_or(StatusCode::NOT_FOUND)?;
-    cfg.apply_mode_preset(req.mode);
-    let updated = cfg.clone();
-    drop(instances);
+    // Serialize with update_instance_config / set_instance_group via per-instance LifecycleGuard
+    // and candidate-first persist_lock -> instances write lock to prevent lost updates (R4-P1-01).
+    let _lifecycle_guard = state.try_lock_instance(id).map_err(|(st, _)| st)?;
+    let updated = {
+        let _persist = state.persist_lock.lock();
+        let mut instances = state.instances.write();
+        let mut candidate = instances.get(&id).cloned().ok_or(StatusCode::NOT_FOUND)?;
+        candidate.apply_mode_preset(req.mode);
+        let candidate_list: Vec<&InstanceConfig> = instances
+            .iter()
+            .map(|(k, v)| if *k == id { &candidate } else { v })
+            .collect();
+        save_instances_list(&state.instances_file(), &candidate_list)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        instances.insert(id, candidate.clone());
+        candidate
+    };
 
     if let Some(pid) = state.runtimes.read().get(&id).and_then(|r| r.pid()) {
         let trim = matches!(req.mode, OperatingMode::Eco | OperatingMode::Afk);
         let _ =
             aetherdroid_governor::apply_to_process(pid, updated.mode, updated.cpu_affinity, trim);
     }
-    let _ = state.save_instances();
     Ok(Json(updated))
 }
 
@@ -2531,6 +2546,7 @@ struct UpdateConfigReq {
     dpi: Option<u32>,
     fps_limit: Option<u32>,
     headless: Option<bool>,
+    quickboot_enabled: Option<bool>,
     manufacturer: Option<String>,
     model: Option<String>,
 }
@@ -2540,58 +2556,160 @@ async fn update_instance_config(
     AxumPath(id): AxumPath<Uuid>,
     Json(req): Json<UpdateConfigReq>,
 ) -> Result<Json<InstanceConfig>, StatusCode> {
-    let mut instances = state.instances.write();
-    let cfg = instances.get_mut(&id).ok_or(StatusCode::NOT_FOUND)?;
-    if let Some(n) = req.name {
-        if !n.trim().is_empty() {
-            cfg.name = n.trim().to_string();
+    // Serialize config updates with start/stop/clone lifecycle guard so Quickboot transitions
+    // can never overlap an active stop() or concurrent update rollback (P1-03 / P2-04).
+    let _lifecycle_guard = state.try_lock_instance(id).map_err(|(st, _)| st)?;
+
+    let prev_cfg = state
+        .instances
+        .read()
+        .get(&id)
+        .cloned()
+        .ok_or(StatusCode::NOT_FOUND)?;
+
+    // Explicit offline Quickboot mode transition gate (P1-03):
+    // Refuse toggling Quickboot while running; when offline, start a recoverable transaction that
+    // invalidates RAM snapshots and flattens QCOW2 userdata back to sparse raw (committed ONLY
+    // after `save_instances()` succeeds).
+    let mut qb_txn = None;
+    if let Some(new_qb) = req.quickboot_enabled {
+        if new_qb != prev_cfg.quickboot_enabled {
+            if state.runtimes.read().contains_key(&id) {
+                state.audit.record(
+                    "api",
+                    "update_config",
+                    &id.to_string(),
+                    false,
+                    "cannot toggle quickboot while instance is running",
+                );
+                return Err(StatusCode::CONFLICT);
+            }
+            let inst_dir = state.storage.instance_dir(id);
+            let qimg = BackendProbe::detect()
+                .aether_runtime
+                .and_then(|r| r.qemu_img);
+            match begin_quickboot_mode_transition(&inst_dir, new_qb, qimg.as_deref()) {
+                Ok(txn) => qb_txn = Some(txn),
+                Err(e) => {
+                    tracing::error!(instance = %id, error = %e, "quickboot mode transition rejected");
+                    state.audit.record(
+                        "api",
+                        "update_config",
+                        &id.to_string(),
+                        false,
+                        &format!("quickboot transition failed: {e}"),
+                    );
+                    return Err(StatusCode::CONFLICT);
+                }
+            }
         }
     }
-    if let Some(b) = req.backend {
-        cfg.backend = b;
+
+    // Serialize instances.json persistence across all instances, merge requested fields against the
+    // latest live config under persist_lock -> instances write lock (verifying no concurrent Quickboot
+    // mode conflict), and persist the candidate snapshot BEFORE mutating memory (R3-P1-05 / R4-P1-01).
+    let persist_res: Result<InstanceConfig, (StatusCode, String)> = {
+        let _persist = state.persist_lock.lock();
+        let mut instances = state.instances.write();
+        match instances.get(&id).cloned() {
+            None => Err((StatusCode::NOT_FOUND, "instance not found".into())),
+            Some(cur) if cur.quickboot_enabled != prev_cfg.quickboot_enabled => Err((
+                StatusCode::CONFLICT,
+                "quickboot_enabled changed concurrently during transition".into(),
+            )),
+            Some(mut merged) => {
+                if let Some(n) = req.name {
+                    if !n.trim().is_empty() {
+                        merged.name = n.trim().to_string();
+                    }
+                }
+                if let Some(b) = req.backend {
+                    merged.backend = b;
+                }
+                if let Some(v) = req.vcpus {
+                    merged.vcpus = v.clamp(1, 16);
+                }
+                if let Some(r) = req.ram_mb {
+                    merged.ram_mb = r.clamp(1024, 16384);
+                }
+                if let Some(d) = req.disk_size_gb {
+                    merged.disk_size_gb = d.clamp(2, 128);
+                }
+                if let Some(g) = req.graphics {
+                    merged.graphics = g;
+                }
+                if let Some(a) = req.audio_enabled {
+                    merged.audio_enabled = a;
+                }
+                if let Some(rt) = req.root_enabled {
+                    merged.root_enabled = rt;
+                }
+                if let Some(w) = req.width {
+                    merged.display.width = w.clamp(480, 3840);
+                }
+                if let Some(h) = req.height {
+                    merged.display.height = h.clamp(480, 3840);
+                }
+                if let Some(dpi) = req.dpi {
+                    merged.display.dpi = dpi.clamp(120, 640);
+                }
+                if let Some(fps) = req.fps_limit {
+                    merged.display.fps_limit = fps.clamp(5, 240);
+                }
+                if let Some(hl) = req.headless {
+                    merged.display.headless = hl;
+                }
+                if let Some(qb) = req.quickboot_enabled {
+                    merged.quickboot_enabled = qb;
+                }
+                if let Some(mfg) = req.manufacturer {
+                    merged.device.manufacturer = mfg;
+                }
+                if let Some(mdl) = req.model {
+                    merged.device.model = mdl;
+                }
+                let candidate_list: Vec<&InstanceConfig> = instances
+                    .iter()
+                    .map(|(k, v)| if *k == id { &merged } else { v })
+                    .collect();
+                match save_instances_list(&state.instances_file(), &candidate_list) {
+                    Ok(()) => {
+                        instances.insert(id, merged.clone());
+                        Ok(merged)
+                    }
+                    Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+                }
+            }
+        }
+    };
+
+    let updated = match persist_res {
+        Ok(u) => u,
+        Err((status, e)) => {
+            // Live `state.instances` was never mutated; explicitly roll back any staged disk transition
+            // and surface rollback errors loudly in logs and audit records (P1-03 / P2-04 / R3-P1-05).
+            let mut audit_detail = format!("persist failed: {e}");
+            if let Some(txn) = qb_txn {
+                if let Err(rb_err) = txn.rollback() {
+                    tracing::error!(instance = %id, error = %rb_err, "disk rollback failed after config persistence error");
+                    audit_detail =
+                        format!("persist failed: {e}; disk rollback ALSO failed: {rb_err}");
+                }
+            }
+            tracing::error!(instance = %id, error = %e, "failed to persist instance config update");
+            state.audit.record(
+                "api",
+                "update_config",
+                &id.to_string(),
+                false,
+                &audit_detail,
+            );
+            return Err(status);
+        }
+    };
+    if let Some(txn) = qb_txn {
+        txn.commit();
     }
-    if let Some(v) = req.vcpus {
-        cfg.vcpus = v.clamp(1, 16);
-    }
-    if let Some(r) = req.ram_mb {
-        cfg.ram_mb = r.clamp(1024, 16384);
-    }
-    if let Some(d) = req.disk_size_gb {
-        cfg.disk_size_gb = d.clamp(2, 128);
-    }
-    if let Some(g) = req.graphics {
-        cfg.graphics = g;
-    }
-    if let Some(a) = req.audio_enabled {
-        cfg.audio_enabled = a;
-    }
-    if let Some(rt) = req.root_enabled {
-        cfg.root_enabled = rt;
-    }
-    if let Some(w) = req.width {
-        cfg.display.width = w.clamp(480, 3840);
-    }
-    if let Some(h) = req.height {
-        cfg.display.height = h.clamp(480, 3840);
-    }
-    if let Some(dpi) = req.dpi {
-        cfg.display.dpi = dpi.clamp(120, 640);
-    }
-    if let Some(fps) = req.fps_limit {
-        cfg.display.fps_limit = fps.clamp(5, 240);
-    }
-    if let Some(hl) = req.headless {
-        cfg.display.headless = hl;
-    }
-    if let Some(mfg) = req.manufacturer {
-        cfg.device.manufacturer = mfg;
-    }
-    if let Some(mdl) = req.model {
-        cfg.device.model = mdl;
-    }
-    let updated = cfg.clone();
-    drop(instances);
-    let _ = state.save_instances();
     state
         .audit
         .record("api", "update_config", &id.to_string(), true, "saved");
@@ -2838,39 +2956,124 @@ async fn stream_instance_h264(
         }
     });
 
-    // 1. Primary path: hitch-free host-GPU H.264 fed directly by EmulatorController gRPC RGBA stream!
-    if let Some(port) = grpc_port {
-        let (def_w, def_h) = state
-            .instances
+    let (def_w, def_h) = state
+        .instances
+        .read()
+        .get(&id)
+        .map(|c| (c.display.width, c.display.height))
+        .unwrap_or((1280, 720));
+    let (req_w, req_h) = q
+        .size
+        .as_deref()
+        .and_then(|s| s.split_once('x'))
+        .and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)))
+        .unwrap_or((q.width.unwrap_or(def_w), q.height.unwrap_or(def_h)));
+    let bitrate = q.bitrate.unwrap_or(6_000_000);
+
+    let session_key = format!("inst:{id}");
+
+    // 0. Fastest path (independent AetherRuntime): direct Win32 SHM v2 -> host GPU H.264 encoder!
+    // Awaits verified startup handshake before committing HTTP 200 so failures fall through cleanly (P1-07).
+    #[cfg(windows)]
+    {
+        let shm_info = state
+            .runtimes
             .read()
             .get(&id)
-            .map(|c| (c.display.width, c.display.height))
-            .unwrap_or((1280, 720));
-        let (req_w, req_h) = q
-            .size
-            .as_deref()
-            .and_then(|s| s.split_once('x'))
-            .and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)))
-            .unwrap_or((q.width.unwrap_or(def_w), q.height.unwrap_or(def_h)));
-        if let Some(body) = stream::stream_android_h264_from_grpc(
-            port,
-            req_w,
-            req_h,
-            q.bitrate.unwrap_or(6_000_000),
-            is_still_authorized.clone(),
-        ) {
-            return (
-                [
-                    (header::CONTENT_TYPE, "video/h264"),
-                    (header::CACHE_CONTROL, "no-store"),
-                ],
-                body,
+            .and_then(|r| Some((r.shm_names()?, r.pid()?)));
+        if let Some(((shm_map, shm_evt), pid)) = shm_info {
+            match stream::stream_android_h264_from_shm(
+                session_key.clone(),
+                shm_map,
+                shm_evt,
+                pid,
+                req_w,
+                req_h,
+                bitrate,
+                is_still_authorized.clone(),
             )
-                .into_response();
+            .await
+            {
+                Ok(Some(res)) => {
+                    return (
+                        [
+                            (header::CONTENT_TYPE, "video/h264"),
+                            (header::CACHE_CONTROL, "no-store"),
+                            (
+                                header::HeaderName::from_static("x-aether-stream-transport"),
+                                res.transport,
+                            ),
+                            (
+                                header::HeaderName::from_static("x-aether-stream-encoder"),
+                                res.encoder,
+                            ),
+                        ],
+                        res.body,
+                    )
+                        .into_response();
+                }
+                Err(stream::StreamStartError::TooManySessions) => {
+                    return (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        Json(serde_json::json!({
+                            "error": "Concurrent H.264 streaming session limit exceeded"
+                        })),
+                    )
+                        .into_response();
+                }
+                Ok(None) => {
+                    tracing::warn!(instance = %id, "SHM H.264 startup failed; falling back to gRPC/ADB");
+                }
+            }
         }
     }
 
-    // 2. Fallback: in-guest ADB screenrecord H.264 stream
+    // 1. Secondary path: hitch-free host-GPU H.264 fed by EmulatorController gRPC RGBA stream
+    if let Some(port) = grpc_port {
+        match stream::stream_android_h264_from_grpc(
+            session_key.clone(),
+            port,
+            req_w,
+            req_h,
+            bitrate,
+            is_still_authorized.clone(),
+        )
+        .await
+        {
+            Ok(Some(res)) => {
+                return (
+                    [
+                        (header::CONTENT_TYPE, "video/h264"),
+                        (header::CACHE_CONTROL, "no-store"),
+                        (
+                            header::HeaderName::from_static("x-aether-stream-transport"),
+                            res.transport,
+                        ),
+                        (
+                            header::HeaderName::from_static("x-aether-stream-encoder"),
+                            res.encoder,
+                        ),
+                    ],
+                    res.body,
+                )
+                    .into_response();
+            }
+            Err(stream::StreamStartError::TooManySessions) => {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(serde_json::json!({
+                        "error": "Concurrent H.264 streaming session limit exceeded"
+                    })),
+                )
+                    .into_response();
+            }
+            Ok(None) => {
+                tracing::warn!(instance = %id, "gRPC H.264 startup failed; falling back to ADB screenrecord");
+            }
+        }
+    }
+
+    // 2. Fallback: in-guest ADB screenrecord H.264 stream (enforces same concurrency limit, P0-02)
     let Some((adb_bin, serial)) = pair else {
         return (
             StatusCode::NOT_FOUND,
@@ -2878,17 +3081,37 @@ async fn stream_instance_h264(
         )
             .into_response();
     };
-    let body = stream::stream_android_h264(
+    let body = match stream::stream_android_h264(
+        session_key,
         adb_bin,
         serial,
         q.bitrate.unwrap_or(6_000_000),
         q.size,
         is_still_authorized,
-    );
+    ) {
+        Ok(b) => b,
+        Err(stream::StreamStartError::TooManySessions) => {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(serde_json::json!({
+                    "error": "Concurrent H.264 streaming session limit exceeded"
+                })),
+            )
+                .into_response();
+        }
+    };
     (
         [
             (header::CONTENT_TYPE, "video/h264"),
             (header::CACHE_CONTROL, "no-store"),
+            (
+                header::HeaderName::from_static("x-aether-stream-transport"),
+                "adb_screenrecord",
+            ),
+            (
+                header::HeaderName::from_static("x-aether-stream-encoder"),
+                "guest_screenrecord",
+            ),
         ],
         body,
     )
@@ -3040,16 +3263,31 @@ async fn desktop_stream_h264(
                 .is_some_and(|dev| dev.desktop_authorized),
         }
     });
-    match stream::stream_desktop_h264(w, h, fps, mbps, ox, oy, src_sz, is_still_authorized) {
-        Some(body) => (
+    match stream::stream_desktop_h264(w, h, fps, mbps, ox, oy, src_sz, is_still_authorized).await {
+        Ok(Some(res)) => (
             [
                 (header::CONTENT_TYPE, "video/h264"),
                 (header::CACHE_CONTROL, "no-store"),
+                (
+                    header::HeaderName::from_static("x-aether-stream-transport"),
+                    res.transport,
+                ),
+                (
+                    header::HeaderName::from_static("x-aether-stream-encoder"),
+                    res.encoder,
+                ),
             ],
-            body,
+            res.body,
         )
             .into_response(),
-        None => (
+        Err(stream::StreamStartError::TooManySessions) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({
+                "error": "Concurrent desktop H.264 streaming session limit exceeded"
+            })),
+        )
+            .into_response(),
+        Ok(None) => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "FFmpeg H.264 encoder unavailable on host" })),
         )
@@ -3292,16 +3530,24 @@ async fn set_instance_group(
     AxumPath(id): AxumPath<Uuid>,
     Json(req): Json<GroupReq>,
 ) -> Result<Json<InstanceConfig>, StatusCode> {
+    // Serialize with update_instance_config / set_mode via per-instance LifecycleGuard
+    // and candidate-first persist_lock -> instances write lock to prevent lost updates (R4-P1-01).
+    let _lifecycle_guard = state.try_lock_instance(id).map_err(|(st, _)| st)?;
+    let _persist = state.persist_lock.lock();
     let mut instances = state.instances.write();
-    let cfg = instances.get_mut(&id).ok_or(StatusCode::NOT_FOUND)?;
-    cfg.group = req
+    let mut candidate = instances.get(&id).cloned().ok_or(StatusCode::NOT_FOUND)?;
+    candidate.group = req
         .group
         .map(|g| g.trim().to_string())
         .filter(|g| !g.is_empty());
-    let updated = cfg.clone();
-    drop(instances);
-    let _ = state.save_instances();
-    Ok(Json(updated))
+    let candidate_list: Vec<&InstanceConfig> = instances
+        .iter()
+        .map(|(k, v)| if *k == id { &candidate } else { v })
+        .collect();
+    save_instances_list(&state.instances_file(), &candidate_list)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    instances.insert(id, candidate.clone());
+    Ok(Json(candidate))
 }
 
 #[derive(Deserialize)]
@@ -3385,6 +3631,7 @@ async fn main() -> anyhow::Result<()> {
         storage,
         link: AetherLinkService::new(LinkConfig::default()),
         instances: RwLock::new(loaded_instances),
+        persist_lock: parking_lot::Mutex::new(()),
         runtimes: RwLock::new(BTreeMap::new()),
         mutating: Arc::new(parking_lot::Mutex::new(HashSet::new())),
         grpc_clients: tokio::sync::RwLock::new(BTreeMap::new()),

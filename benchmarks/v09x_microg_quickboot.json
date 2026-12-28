@@ -1,0 +1,33 @@
+{
+  "timestamp_utc": "2026-12-28T06:24:25.3774531Z",
+  "microg": {
+    "gmscore_install": "Performing Streamed Install\r\nSuccess",
+    "fakestore_install": "Performing Streamed Install\r\nSuccess",
+    "signature_spoofing_permission_present": false,
+    "gmscore_launch_output": "Starting: Intent { cmp=com.google.android.gms/org.microg.gms.ui.SettingsActivity }",
+    "gmscore_running_pid": "13980",
+    "gmscore_package_excerpt": "versionName=0.3.19.252432\r\n      android.permission.FAKE_PACKAGE_SIGNATURE\r\n      com.google.android.gms.auth.api.phone.permission.SEND: granted=true\r\n      android.permission.ACCESS_ADSERVICES_TOPICS: granted=true\r\n      com.google.android.c2dm.permission.RECEIVE: granted=true\r\n      android.permission.USE_CREDENTIALS: granted=true\r\n      android.permission.MODIFY_AUDIO_SETTINGS: granted=true\r\n      android.permission.MANAGE_ACCOUNTS: granted=true\r\n      android.permission.SYSTEM_ALERT_WINDOW: granted=true\r\n      android.permission.NFC: granted=true\r\n      android.permission.FOREGROUND_SERVICE: granted=true\r\n      android.permission.WRITE_SYNC_SETTINGS: granted=true\r\n      android.permission.RECEIVE_BOOT_COMPLETED: granted=true\r\n      android.permission.ACCESS_ADSERVICES_AD_ID: granted=true\r\n      android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS: granted=true",
+    "screenshot": "C:\\Users\\Zhen Li\\.gemini\\antigravity\\brain\\fc340eb5-fbe9-4227-af91-eff391db5b2c\\screenshots\\v09x_microg_settings.jpg",
+    "cleanly_uninstalled": true
+  },
+  "quickboot": {
+    "vulkan_snapshots_enabled": true,
+    "cold_boot_sec": 16.82,
+    "uptime_before_save": "13.61 27.74",
+    "save_stop_sec": 14.75,
+    "snapshot_files": [
+      "ram.img"
+    ],
+    "snapshot_size_mb": 3072.1,
+    "sentinel_cleared_on_clean_stop": false,
+    "warm_resume_1_sec": 19.45,
+    "warm_resume_1_uptime": "10.75 23.33",
+    "warm_resume_1_marker_ok": true,
+    "warm_resume_2_sec": 18.03,
+    "warm_resume_2_uptime": "11.39 14.72",
+    "warm_resume_2_marker_ok": true,
+    "crash_sentinel_detected": true,
+    "crash_fallback_cold_boot_sec": 17.48,
+    "crash_fallback_userdata_ok": true
+  }
+}
