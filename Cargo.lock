@@ -152,6 +152,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "aetherdroid-agent"
+version = "0.9.0"
+dependencies = [
+ "aetherdroid-automation",
+ "aetherdroid-contracts",
+ "axum 0.8.9",
+ "chrono",
+ "hex",
+ "image",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.24",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "aetherdroid-automation"
 version = "0.9.0"
 dependencies = [
@@ -191,6 +212,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "aetherdroid-catalog"
+version = "0.9.0"
+dependencies = [
+ "aetherdroid-contracts",
+ "aetherdroid-core",
+ "chrono",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.24",
+ "zip",
+]
+
+[[package]]
 name = "aetherdroid-cli"
 version = "0.9.0"
 dependencies = [
@@ -209,6 +246,20 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "aetherdroid-contracts"
+version = "0.9.0"
+dependencies = [
+ "aetherdroid-core",
+ "aetherdroid-link",
+ "chrono",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
  "uuid",
 ]
 
@@ -255,6 +306,21 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+]
+
+[[package]]
+name = "aetherdroid-gaming"
+version = "0.9.0"
+dependencies = [
+ "aetherdroid-contracts",
+ "aetherdroid-core",
+ "aetherdroid-input",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.24",
+ "uuid",
+ "zip",
 ]
 
 [[package]]
@@ -306,6 +372,20 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "thiserror 2.0.24",
+ "uuid",
+]
+
+[[package]]
+name = "aetherdroid-redroid"
+version = "0.9.0"
+dependencies = [
+ "aetherdroid-contracts",
+ "aetherdroid-core",
+ "chrono",
+ "parking_lot",
+ "serde",
+ "serde_json",
  "thiserror 2.0.24",
  "uuid",
 ]

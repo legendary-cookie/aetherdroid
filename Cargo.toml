@@ -11,6 +11,8 @@ members = [
     "crates/aetherdroid-gaming",
     "crates/aetherdroid-catalog",
     "crates/aetherdroid-automation",
+    "crates/aetherdroid-agent",
+    "crates/aetherdroid-redroid",
     "crates/aetherdroid-backend",
     "crates/aetherdroid-link",
     "crates/aetherdroid-daemon",
