@@ -188,6 +188,15 @@ enum RateBucket {
 
 type RateWindowMap = HashMap<(Uuid, RateBucket), VecDeque<DateTime<Utc>>>;
 
+/// Single-use, non-forgeable reservation proof returned by
+/// [`AetherLinkService::reserve_pairing_attempt_slot`] and consumed by
+/// [`AetherLinkService::complete_pairing_with_reserved_slot`] so no caller can ever bypass the
+/// atomic pairing rate limiter (P1-01).
+#[derive(Debug)]
+pub struct PairingAttemptPermit {
+    _private: (),
+}
+
 /// Core AetherLink host state machine (thread-safe).
 pub struct AetherLinkService {
     config: RwLock<LinkConfig>,
@@ -325,37 +334,40 @@ impl AetherLinkService {
         Ok(p)
     }
 
-    /// Atomically verify pairing is enabled, check the 60s sliding window, AND reserve an attempt
-    /// slot in one critical section BEFORE untrusted JSON deserialization (P1-01).
-    pub fn reserve_pairing_attempt_slot(&self) -> Result<()> {
-        let cfg = self.config.read().clone();
+    /// Atomically verify pairing is enabled, check the 60s sliding window, AND reserve a single-use
+    /// [`PairingAttemptPermit`] while holding both locks in one critical section BEFORE untrusted
+    /// JSON deserialization (P1-01).
+    pub fn reserve_pairing_attempt_slot(&self) -> Result<PairingAttemptPermit> {
+        let cfg = self.config.read();
+        let mut win = self.pair_rate_window.write();
         if !cfg.enabled {
             return Err(LinkError::Disabled);
         }
         let now = Utc::now();
         let cutoff = now - Duration::seconds(60);
-        let mut win = self.pair_rate_window.write();
         while win.front().is_some_and(|t| *t < cutoff) {
             win.pop_front();
         }
         if win.len() >= MAX_PAIR_ATTEMPTS_PER_MIN {
             drop(win);
+            drop(cfg);
             self.log(None, "pair_complete", false, "pairing rate limit exceeded");
             return Err(LinkError::RateLimited);
         }
         win.push_back(now);
-        Ok(())
+        Ok(PairingAttemptPermit { _private: () })
     }
 
     /// Log a malformed pairing payload whose rate-limit slot was already atomically reserved.
-    pub fn log_malformed_pairing_payload(&self) {
+    pub fn log_malformed_pairing_payload(&self, _permit: PairingAttemptPermit) {
         self.log(None, "pair_complete", false, "malformed pairing payload");
     }
 
-    /// Complete pairing using an attempt slot already atomically reserved via
+    /// Complete pairing by consuming a single-use [`PairingAttemptPermit`] previously acquired via
     /// [`reserve_pairing_attempt_slot`] (P1-01).
     pub fn complete_pairing_with_reserved_slot(
         &self,
+        _permit: PairingAttemptPermit,
         code: &str,
         device_name: impl Into<String>,
         platform: impl Into<String>,
@@ -415,8 +427,8 @@ impl AetherLinkService {
         device_name: impl Into<String>,
         platform: impl Into<String>,
     ) -> Result<(PairedDevice, String)> {
-        self.reserve_pairing_attempt_slot()?;
-        self.complete_pairing_with_reserved_slot(code, device_name, platform)
+        let permit = self.reserve_pairing_attempt_slot()?;
+        self.complete_pairing_with_reserved_slot(permit, code, device_name, platform)
     }
 
     /// Enforce post-authentication per-device sliding-window rate limiting and bounded TTL
