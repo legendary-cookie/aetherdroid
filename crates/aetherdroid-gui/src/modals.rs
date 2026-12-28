@@ -913,11 +913,11 @@ pub fn show_device_settings_modal(
                                     settings_group_row(
                                         ui,
                                         p,
-                                        "Memory optimization",
-                                        Some("Reclaim idle guest pages without disrupting apps"),
+                                        "Host working-set trim",
+                                        Some("Trims Windows OS working set (EmptyWorkingSet); does not shrink guest private commit"),
                                         true,
                                         |ui| {
-                                            if secondary_button(ui, p, None, "Trim now", true)
+                                            if secondary_button(ui, p, None, "Trim working set", true)
                                                 .clicked()
                                             {
                                                 action = ModalAction::TrimMemory(st.id.clone());

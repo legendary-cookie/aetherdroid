@@ -230,6 +230,7 @@ pub struct EmulatorWindowState {
     pub sync_all: bool,
     pub muted: bool,
     pub overlay_opacity: f32,
+    pub gamepad_deadzone: f32,
     pub pins: Vec<KeyPin>,
     pub drag_start: Option<(i32, i32, Instant)>,
     pub tex: Option<TextureHandle>,
@@ -336,6 +337,7 @@ impl EmulatorWindowState {
             sync_all: false,
             muted: false,
             overlay_opacity: 0.72,
+            gamepad_deadzone: 0.15,
             pins: vec![
                 KeyPin {
                     label: "WASD".into(),
@@ -1063,6 +1065,17 @@ impl EmulatorWindowState {
                                             &mut self.overlay_opacity,
                                             0.2..=1.0,
                                             72.0,
+                                        );
+                                        ui.label(
+                                            RichText::new("Deadzone").size(11.5).color(p.muted),
+                                        );
+                                        fluent_slider_f32(
+                                            ui,
+                                            p,
+                                            ("km_dz", &self.instance_id),
+                                            &mut self.gamepad_deadzone,
+                                            0.05..=0.35,
+                                            68.0,
                                         );
                                     }
                                     if secondary_btn(

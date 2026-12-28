@@ -54,6 +54,8 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -1175,12 +1177,36 @@ private fun ModernAppIconContent(app: LaunchableApp, iconSize: Dp) {
             modifier = Modifier.fillMaxSize(),
         )
     } else {
-        Icon(
-            Icons.Rounded.Android,
-            contentDescription = app.label,
-            tint = AccentBlue,
-            modifier = Modifier.size(iconSize * 0.56f),
-        )
+        // Distinctive category-matched vector adaptive icon fallback when no APK bitmap is attached (e.g., offline QA fixture)
+        val (vec, grad) = when {
+            pkg == "com.android.vending" || pkg.contains("store") ->
+                Icons.Rounded.ShoppingBag to listOf(Color(0xFF0EA5E9), Color(0xFF0369A1))
+            pkg.contains("firefox") || pkg.contains("chrome") || pkg.contains("browser") ->
+                Icons.Rounded.Language to listOf(Color(0xFFF97316), Color(0xFFEA580C))
+            pkg.contains("note") ->
+                Icons.Rounded.Description to listOf(Color(0xFFF59E0B), Color(0xFFD97706))
+            pkg.contains("mindustry") ->
+                Icons.Rounded.PrecisionManufacturing to listOf(Color(0xFF14B8A6), Color(0xFF0F766E))
+            pkg.contains("tactics") || pkg.contains("strategy") ->
+                Icons.Rounded.Shield to listOf(Color(0xFF8B5CF6), Color(0xFF5B21B6))
+            app.isGame ->
+                Icons.Rounded.SportsEsports to listOf(Color(0xFF3B82F6), Color(0xFF1D4ED8))
+            else ->
+                Icons.Rounded.Apps to listOf(Color(0xFF475569), Color(0xFF334155))
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Brush.linearGradient(grad)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                vec,
+                contentDescription = app.label,
+                tint = Color.White,
+                modifier = Modifier.size(iconSize * 0.52f),
+            )
+        }
     }
 }
 
@@ -1199,6 +1225,7 @@ private fun TabletAppIcon(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(6.dp),
         modifier = Modifier
+            .semantics { contentDescription = app.label }
             .clip(RoundedCornerShape(12.dp))
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
             .padding(vertical = 4.dp, horizontal = 4.dp),

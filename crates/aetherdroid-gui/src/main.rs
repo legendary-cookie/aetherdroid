@@ -18,7 +18,7 @@ mod theme;
 mod widgets;
 mod win32_dwm;
 
-use aetherdroid_core::InstanceState;
+use aetherdroid_core::{GraphicsBackend, InstanceState};
 use client::{find_daemon_binary, list_local_apks, DaemonClient, InstanceView, LocalApk};
 use components::{
     circle_action_button, context_menu_item, dialog_footer, dialog_header, empty_state,
@@ -88,6 +88,29 @@ struct PersistedUiState {
     grid_view: bool,
     sort_by: String,
     theme: String,
+    #[serde(default = "default_accent_str")]
+    accent: String,
+    #[serde(default = "default_density_str")]
+    density: String,
+    #[serde(default = "default_font_scale")]
+    font_scale: f32,
+    #[serde(default)]
+    reduced_motion: bool,
+    #[serde(default = "default_batch_interval")]
+    batch_interval_secs: u64,
+}
+
+fn default_accent_str() -> String {
+    "blue".into()
+}
+fn default_density_str() -> String {
+    "compact".into()
+}
+fn default_font_scale() -> f32 {
+    1.0
+}
+fn default_batch_interval() -> u64 {
+    5
 }
 
 impl Default for PersistedUiState {
@@ -100,26 +123,38 @@ impl Default for PersistedUiState {
             grid_view: false,
             sort_by: "name".into(),
             theme: "dark".into(),
+            accent: default_accent_str(),
+            density: default_density_str(),
+            font_scale: default_font_scale(),
+            reduced_motion: false,
+            batch_interval_secs: default_batch_interval(),
         }
     }
 }
 
+/// Unified app state path inside `client::default_data_dir()` (eliminates split directories — DEF-UI-005).
 fn ui_state_path() -> std::path::PathBuf {
-    let base = std::env::var("AETHERDROID_DATA_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| {
-            std::env::var("LOCALAPPDATA")
-                .map(|p| std::path::PathBuf::from(p).join("AetherDroid"))
-                .unwrap_or_else(|_| std::path::PathBuf::from(".").join("AetherDroid"))
-        });
-    base.join("ui_state.json")
+    client::default_data_dir().join("ui_state.json")
 }
 
 fn load_ui_state() -> PersistedUiState {
-    std::fs::read_to_string(ui_state_path())
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    let primary = ui_state_path();
+    if let Ok(txt) = std::fs::read_to_string(&primary) {
+        if let Ok(st) = serde_json::from_str(&txt) {
+            return st;
+        }
+    }
+    if let Ok(la) = std::env::var("LOCALAPPDATA") {
+        let legacy = std::path::PathBuf::from(la)
+            .join("AetherDroid")
+            .join("ui_state.json");
+        if let Ok(txt) = std::fs::read_to_string(legacy) {
+            if let Ok(st) = serde_json::from_str(&txt) {
+                return st;
+            }
+        }
+    }
+    PersistedUiState::default()
 }
 
 fn save_ui_state(st: &PersistedUiState) {
@@ -130,6 +165,37 @@ fn save_ui_state(st: &PersistedUiState) {
     if let Ok(json) = serde_json::to_string_pretty(st) {
         let _ = std::fs::write(path, json);
     }
+}
+
+/// DEF-UI-003: Daemon `/api/v1/audit` returns `{"entries": [...]}` (with legacy array fallback).
+pub(crate) fn parse_audit_entries(val: &Value) -> Vec<Value> {
+    if let Some(arr) = val.get("entries").and_then(|v| v.as_array()) {
+        return arr.clone();
+    }
+    val.as_array().cloned().unwrap_or_default()
+}
+
+/// DEF-UI-007: Daemon `/api/v1/instances/batch/stop` requires `{"ids": [...]}`.
+pub(crate) fn build_batch_stop_payload(ids: &[String]) -> Value {
+    json!({ "ids": ids })
+}
+
+/// DEF-UI-008: Daemon `InstallApkReq` requires `{"path": "..."}` (NOT `"apk_path"`).
+pub(crate) fn build_install_apk_payload(path: &str) -> Value {
+    json!({ "path": path })
+}
+
+/// DEF-UI-010: Daemon `/api/v1/link/pair` requires explicit `allowed_instances` for non-Admin roles.
+pub(crate) fn build_pair_payload(
+    role: &str,
+    desktop_authorized: bool,
+    allowed_instances: &[String],
+) -> Value {
+    json!({
+        "role": role,
+        "desktop_authorized": desktop_authorized,
+        "allowed_instances": allowed_instances,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,6 +240,7 @@ struct SharedState {
     desktop_frame: Option<ColorImage>,
     notifications: Vec<String>,
     toast: Option<(String, Instant)>,
+    snapshots: BTreeMap<String, Vec<String>>,
 }
 
 impl Default for SharedState {
@@ -194,6 +261,7 @@ impl Default for SharedState {
             desktop_frame: None,
             notifications: Vec::new(),
             toast: None,
+            snapshots: BTreeMap::new(),
         }
     }
 }
@@ -234,11 +302,19 @@ struct AetherApp {
     rename_modal: Option<(String, String)>,
     group_modal: Option<(String, String)>,
     manage_groups_open: bool,
-    // Gaming & Macros progressive disclosure state
+    // Gaming, Macros & Multi-Instance Synchronizer state (Agent 2 Phase 3 integrated)
     keymap_preset: u8,
     keymap_show_advanced: bool,
     macro_name: String,
     macro_steps: Vec<(String, String, u64)>,
+    macro_speed: f32,
+    macro_loops: u32,
+    sync_master: Option<String>,
+    sync_followers: BTreeSet<String>,
+    sync_paused: bool,
+    // Explicit per-device pairing scope for AetherLink (DEF-UI-010)
+    pair_allowed_instances: BTreeSet<String>,
+    pair_scope_customized: bool,
     // Opt-in Aether Agent state (strictly disabled by default)
     agent_enabled: bool,
     // Auto-open flags for QA / shortcuts
@@ -254,6 +330,9 @@ struct AetherApp {
     installing_image: Arc<Mutex<Option<String>>>,
     // Strictly ordered FIFO input queue (never drops release/touch-up events — P1-02!)
     input_tx: std::sync::mpsc::Sender<(String, Option<Value>)>,
+    // Atomic UI-side in-flight VM launch/restart reservations `(backend, timestamp, was_online)`
+    // so rapid clicks cannot exceed GPU limits or fire duplicate restarts before daemon poll refreshes (P1-01).
+    pending_starts: BTreeMap<String, (GraphicsBackend, Instant, bool)>,
 }
 
 impl AetherApp {
@@ -271,6 +350,21 @@ impl AetherApp {
                 "hc" => ThemeMode::HighContrast,
                 _ => ThemeMode::Dark,
             },
+            accent: match saved_ui.accent.as_str() {
+                "indigo" => theme::AccentChoice::Indigo,
+                "emerald" => theme::AccentChoice::Emerald,
+                "amber" => theme::AccentChoice::Amber,
+                "rose" => theme::AccentChoice::Rose,
+                _ => theme::AccentChoice::AetherBlue,
+            },
+            density: if saved_ui.density == "comfortable" {
+                theme::Density::Comfortable
+            } else {
+                theme::Density::Compact
+            },
+            font_scale: saved_ui.font_scale.clamp(0.85, 1.35),
+            reduced_motion: saved_ui.reduced_motion,
+            batch_interval_secs: saved_ui.batch_interval_secs.clamp(1, 30),
             ..Default::default()
         };
         let sort_by = match saved_ui.sort_by.as_str() {
@@ -480,9 +574,7 @@ impl AetherApp {
                                     }
                                 }
                                 if let Ok(al) = c.get_json("/api/v1/audit") {
-                                    if let Some(arr) = al.as_array() {
-                                        s.lock().audit_logs = arr.clone();
-                                    }
+                                    s.lock().audit_logs = parse_audit_entries(&al);
                                 }
                                 if let Ok(imgs) = c.get_json("/api/v1/images") {
                                     if let Some(arr) = imgs.as_array() {
@@ -607,6 +699,13 @@ impl AetherApp {
                 ("Tap".into(), "640, 360".into(), 500),
                 ("Wait".into(), "2000 ms".into(), 2000),
             ],
+            macro_speed: 1.0,
+            macro_loops: 1,
+            sync_master: None,
+            sync_followers: BTreeSet::new(),
+            sync_paused: false,
+            pair_allowed_instances: BTreeSet::new(),
+            pair_scope_customized: false,
             agent_enabled: false,
             auto_open_emu,
             auto_open_done: false,
@@ -617,6 +716,7 @@ impl AetherApp {
             showcase_state: ShowcaseState::default(),
             installing_image: Arc::new(Mutex::new(None)),
             input_tx,
+            pending_starts: BTreeMap::new(),
         }
     }
 
@@ -636,18 +736,14 @@ impl AetherApp {
     fn try_start_instance(&mut self, inst: &InstanceView) {
         self.refresh_lab_safety();
         let all_instances = self.shared.lock().instances.clone();
-        let running_total = all_instances
-            .iter()
-            .filter(|i| is_online(i.metrics.state))
-            .count();
-        let running_hw = all_instances
-            .iter()
-            .filter(|i| is_online(i.metrics.state) && backend_uses_host_gpu(i.config.graphics))
-            .count();
-        if let Err(reason) =
-            self.lab_safety
-                .evaluate_start_gate(&[inst.config.graphics], running_total, running_hw)
-        {
+        let targets = vec![(inst.config.id.to_string(), inst.config.graphics)];
+        if let Err(reason) = gate_and_reserve_vm_starts(
+            &self.lab_safety,
+            &all_instances,
+            &mut self.pending_starts,
+            &targets,
+            Instant::now(),
+        ) {
             self.report_safety_block(reason);
             return;
         }
@@ -660,25 +756,16 @@ impl AetherApp {
 
     fn try_restart_instance(&mut self, inst: &InstanceView) {
         self.refresh_lab_safety();
-        if self.lab_safety.policy.emergency_stop
-            || matches!(
-                self.lab_safety.status,
-                CoordinatorStatus::FailClosedError(_)
-            )
-        {
-            self.report_safety_block(
-                "Restart blocked by Aether Lab Coordinator safety hold.".into(),
-            );
-            return;
-        }
-        if backend_uses_host_gpu(inst.config.graphics)
-            && (self.lab_safety.policy.driver_fault_detected
-                || self.lab_safety.policy.user_gaming_active
-                || self.lab_safety.graphics_mode == GraphicsExecutionMode::SafeSoftwareQa)
-        {
-            self.report_safety_block(
-                "Hardware-accelerated VM restart blocked by active host safety policy.".into(),
-            );
+        let all_instances = self.shared.lock().instances.clone();
+        let targets = vec![(inst.config.id.to_string(), inst.config.graphics)];
+        if let Err(reason) = gate_and_reserve_vm_starts(
+            &self.lab_safety,
+            &all_instances,
+            &mut self.pending_starts,
+            &targets,
+            Instant::now(),
+        ) {
+            self.report_safety_block(reason);
             return;
         }
         self.spawn_post(
@@ -690,25 +777,20 @@ impl AetherApp {
 
     fn try_batch_start(&mut self, ids: Vec<String>, all_instances: &[InstanceView]) {
         self.refresh_lab_safety();
-        let running_total = all_instances
-            .iter()
-            .filter(|i| is_online(i.metrics.state))
-            .count();
-        let running_hw = all_instances
-            .iter()
-            .filter(|i| is_online(i.metrics.state) && backend_uses_host_gpu(i.config.graphics))
-            .count();
-        let target_backends: Vec<_> = all_instances
+        let targets: Vec<(String, GraphicsBackend)> = all_instances
             .iter()
             .filter(|i| {
                 ids.iter().any(|id| *id == i.config.id.to_string()) && !is_online(i.metrics.state)
             })
-            .map(|i| i.config.graphics)
+            .map(|i| (i.config.id.to_string(), i.config.graphics))
             .collect();
-        if let Err(reason) =
-            self.lab_safety
-                .evaluate_start_gate(&target_backends, running_total, running_hw)
-        {
+        if let Err(reason) = gate_and_reserve_vm_starts(
+            &self.lab_safety,
+            all_instances,
+            &mut self.pending_starts,
+            &targets,
+            Instant::now(),
+        ) {
             self.report_safety_block(reason);
             return;
         }
@@ -717,6 +799,38 @@ impl AetherApp {
             "/api/v1/instances/batch/start".into(),
             Some(json!({ "ids": ids, "interval_secs": self.prefs.batch_interval_secs })),
             format!("Starting {count} device(s)…"),
+        );
+    }
+
+    fn try_batch_restart(&mut self, ids: Vec<String>, all_instances: &[InstanceView]) {
+        self.refresh_lab_safety();
+        let targets: Vec<(String, GraphicsBackend)> = ids
+            .iter()
+            .map(|id| {
+                let backend = all_instances
+                    .iter()
+                    .find(|i| i.config.id.to_string() == *id)
+                    .map(|i| i.config.graphics)
+                    // Fail-closed: unknown instance ID treated as host-GPU backend.
+                    .unwrap_or(GraphicsBackend::Vulkan);
+                (id.clone(), backend)
+            })
+            .collect();
+        if let Err(reason) = gate_and_reserve_vm_starts(
+            &self.lab_safety,
+            all_instances,
+            &mut self.pending_starts,
+            &targets,
+            Instant::now(),
+        ) {
+            self.report_safety_block(reason);
+            return;
+        }
+        let count = ids.len();
+        self.spawn_post(
+            "/api/v1/instances/batch/restart".into(),
+            Some(json!({ "ids": ids, "interval_secs": self.prefs.batch_interval_secs })),
+            format!("Restarting {count} device(s)…"),
         );
     }
 
@@ -901,6 +1015,17 @@ impl eframe::App for AetherApp {
                 SortBy::Status => "status",
                 SortBy::Memory => "memory",
             };
+            let accent_s = match self.prefs.accent {
+                theme::AccentChoice::AetherBlue => "blue",
+                theme::AccentChoice::Indigo => "indigo",
+                theme::AccentChoice::Emerald => "emerald",
+                theme::AccentChoice::Amber => "amber",
+                theme::AccentChoice::Rose => "rose",
+            };
+            let density_s = match self.prefs.density {
+                theme::Density::Compact => "compact",
+                theme::Density::Comfortable => "comfortable",
+            };
             save_ui_state(&PersistedUiState {
                 width: inner.width().max(720.0),
                 height: inner.height().max(480.0),
@@ -909,6 +1034,11 @@ impl eframe::App for AetherApp {
                 grid_view: self.grid_view,
                 sort_by: sort_s.into(),
                 theme: theme_s.into(),
+                accent: accent_s.into(),
+                density: density_s.into(),
+                font_scale: self.prefs.font_scale,
+                reduced_motion: self.prefs.reduced_motion,
+                batch_interval_secs: self.prefs.batch_interval_secs,
             });
         }
 
@@ -1076,6 +1206,44 @@ impl eframe::App for AetherApp {
                 || ep.ends_with("/release-inputs")
             {
                 let _ = self.input_tx.send((ep, body));
+            } else if let Some(sid) = extract_instance_action_id(&ep, "/restart") {
+                if let Some(inst) = instances.iter().find(|i| i.config.id.to_string() == sid) {
+                    self.try_restart_instance(inst);
+                } else {
+                    self.refresh_lab_safety();
+                    let targets = vec![(sid.to_string(), GraphicsBackend::Vulkan)];
+                    if let Err(reason) = gate_and_reserve_vm_starts(
+                        &self.lab_safety,
+                        &instances,
+                        &mut self.pending_starts,
+                        &targets,
+                        Instant::now(),
+                    ) {
+                        self.report_safety_block(reason);
+                    } else {
+                        self.spawn_post(ep, body, msg);
+                    }
+                }
+            } else if let Some(sid) = extract_instance_action_id(&ep, "/start") {
+                if let Some(inst) = instances.iter().find(|i| i.config.id.to_string() == sid) {
+                    self.try_start_instance(inst);
+                } else {
+                    self.refresh_lab_safety();
+                    let targets = vec![(sid.to_string(), GraphicsBackend::Vulkan)];
+                    if let Err(reason) = gate_and_reserve_vm_starts(
+                        &self.lab_safety,
+                        &instances,
+                        &mut self.pending_starts,
+                        &targets,
+                        Instant::now(),
+                    ) {
+                        self.report_safety_block(reason);
+                    } else {
+                        self.spawn_post(ep, body, msg);
+                    }
+                }
+            } else if let Some(sid) = extract_instance_action_id(&ep, "/snapshot") {
+                self.try_create_snapshot(sid.to_string());
             } else {
                 self.spawn_post(ep, body, msg);
             }
@@ -1102,7 +1270,7 @@ impl eframe::App for AetherApp {
                     if let Some(running) = instances.iter().find(|i| is_online(i.metrics.state)) {
                         self.spawn_post(
                             format!("/api/v1/instances/{}/install-apk", running.config.id),
-                            Some(json!({ "apk_path": path.to_string_lossy() })),
+                            Some(build_install_apk_payload(&path.to_string_lossy())),
                             format!("Installed APK on {}", running.config.name),
                         );
                     }
@@ -1144,7 +1312,15 @@ impl eframe::App for AetherApp {
                             .font(semibold_font(13.5))
                             .color(p.text),
                     );
-                    if !daemon_online && !self.showcase_mode {
+                    if self.qa_fixture_mode && !self.showcase_mode {
+                        ui.add_space(8.0);
+                        metadata_tag(
+                            ui,
+                            &p,
+                            "Offline QA fixture",
+                            Some((p.accent_soft, p.accent)),
+                        );
+                    } else if !daemon_online && !self.showcase_mode {
                         ui.add_space(8.0);
                         metadata_tag(
                             ui,
@@ -1314,9 +1490,14 @@ impl eframe::App for AetherApp {
                 match self.rail {
                     RailTab::Devices => self.render_device_manager(ui, ctx, &p, &instances),
                     RailTab::Images => self.render_images_manager(ui, &p, &instances, &images),
-                    RailTab::Remote => {
-                        self.render_remote(ui, &p, &link_cfg, &link_devices, &pairing_code)
-                    }
+                    RailTab::Remote => self.render_remote(
+                        ui,
+                        &p,
+                        &instances,
+                        &link_cfg,
+                        &link_devices,
+                        &pairing_code,
+                    ),
                     RailTab::Tools => {
                         self.render_tools(ui, ctx, &p, &instances, &host, &audit_logs)
                     }
@@ -1786,30 +1967,13 @@ impl AetherApp {
                             self.try_batch_start(ids.clone(), instances);
                         }
                         if secondary_button(ui, p, Some(Icon::Restart), "Restart", true).clicked() {
-                            self.refresh_lab_safety();
-                            if self.lab_safety.policy.emergency_stop
-                                || matches!(
-                                    self.lab_safety.status,
-                                    CoordinatorStatus::FailClosedError(_)
-                                )
-                            {
-                                self.report_safety_block(
-                                    "Batch restart blocked by Aether Lab Coordinator safety hold."
-                                        .into(),
-                                );
-                            } else {
-                                self.spawn_post(
-                                    "/api/v1/instances/batch/restart".into(),
-                                    Some(json!({ "ids": ids, "interval_secs": self.prefs.batch_interval_secs })),
-                                    format!("Restarting {count} device(s)…"),
-                                );
-                            }
+                            self.try_batch_restart(ids.clone(), instances);
                         }
                         if secondary_button(ui, p, Some(Icon::Stop), "Stop", true).clicked() {
                             self.spawn_post(
                                 "/api/v1/instances/batch/stop".into(),
-                                None,
-                                "Stopping running devices…".into(),
+                                Some(build_batch_stop_payload(&ids)),
+                                format!("Stopping {count} selected device(s)…"),
                             );
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2320,11 +2484,7 @@ impl AetherApp {
             ui.close_menu();
         }
         if context_menu_item(ui, p, Icon::Layers, "Snapshot", false).clicked() {
-            self.spawn_post(
-                format!("/api/v1/instances/{id}/snapshot"),
-                Some(json!({ "name": "manual" })),
-                format!("Snapshot created for {}", inst.config.name),
-            );
+            self.try_create_snapshot(id.clone());
             ui.close_menu();
         }
         if context_menu_item(ui, p, Icon::Disk, "Backup device", false).clicked() {
@@ -2480,7 +2640,15 @@ impl AetherApp {
                 });
             }
 
-            section_label(ui, p, "Local APK Packages (or drag & drop APK onto window)");
+            section_label(ui, p, "Local APK Packages (64-bit x86_64 + ARM64 Digitalis only)");
+            ui.label(
+                RichText::new(
+                    "Note: AetherOS 16 supports 64-bit x86_64 and ARM64 (Digitalis) APKs. Legacy 32-bit-only ARM32/x86-32 APKs are unsupported.",
+                )
+                .size(11.5)
+                .color(p.muted),
+            );
+            ui.add_space(6.0);
             let running = instances.iter().find(|i| is_online(i.metrics.state));
             if self.local_apks.is_empty() {
                 ui.label(
@@ -2498,7 +2666,7 @@ impl AetherApp {
                                 if secondary_btn(ui, p, Some(Icon::Apk), "Install").clicked() {
                                     self.spawn_post(
                                         format!("/api/v1/instances/{}/install-apk", inst.config.id),
-                                        Some(json!({ "apk_path": path })),
+                                        Some(build_install_apk_payload(&path)),
                                         format!("Installed {name} on {}", inst.config.name),
                                     );
                                 }
@@ -2516,11 +2684,12 @@ impl AetherApp {
         });
     }
 
-    /// C. Clean Fluent AetherLink Remote Control Tab
+    /// C. Clean Fluent AetherLink Remote Control Tab (DEF-UI-010: explicit instance-scope checkboxes!)
     fn render_remote(
         &mut self,
         ui: &mut egui::Ui,
         p: &Palette,
+        instances: &[InstanceView],
         link_cfg: &Option<Value>,
         devices: &[Value],
         pairing_code: &Option<String>,
@@ -2589,13 +2758,62 @@ impl AetherApp {
             );
         });
 
+        // DEF-UI-010: Explicit allowed_instances scope selector so paired controllers never hit 403 Forbidden
+        if !self.pair_scope_customized
+            && !instances.is_empty()
+            && self.pair_allowed_instances.is_empty()
+        {
+            for inst in instances {
+                self.pair_allowed_instances
+                    .insert(inst.config.id.to_string());
+            }
+        }
+        if !instances.is_empty() {
+            section_label(ui, p, "Devices accessible to paired phone");
+            settings_group(ui, p, |ui| {
+                for (idx, inst) in instances.iter().enumerate() {
+                    let id = inst.config.id.to_string();
+                    let mut allowed = self.pair_allowed_instances.contains(&id);
+                    settings_group_row(
+                        ui,
+                        p,
+                        &inst.config.name,
+                        Some(if is_online(inst.metrics.state) {
+                            "Running · Ready for remote control"
+                        } else {
+                            "Stopped · Can be started remotely"
+                        }),
+                        idx + 1 == instances.len(),
+                        |ui| {
+                            if fluent_checkbox(ui, p, &mut allowed, Some("Allow")).clicked() {
+                                self.pair_scope_customized = true;
+                                if allowed {
+                                    self.pair_allowed_instances.insert(id.clone());
+                                } else {
+                                    self.pair_allowed_instances.remove(&id);
+                                }
+                            }
+                        },
+                    );
+                }
+            });
+        }
+
+        let allowed_ids: Vec<String> = self.pair_allowed_instances.iter().cloned().collect();
         ui.horizontal(|ui| {
-            if accent_btn(ui, p, Some(Icon::Remote), "Generate pairing code").clicked() {
+            let can_pair = !allowed_ids.is_empty() || desktop_auth;
+            if primary_button(ui, p, Some(Icon::Remote), "Generate pairing code", can_pair)
+                .clicked()
+            {
                 let c = self.client.clone();
                 let s = self.shared.clone();
+                let pair_body = build_pair_payload("controller", desktop_auth, &allowed_ids);
                 std::thread::spawn(move || {
-                    let _ = c.post_json("/api/v1/link/config", Some(json!({ "enabled": true, "full_desktop_mode_authorized": desktop_auth })));
-                    match c.post_json("/api/v1/link/pair", Some(json!({ "role": "controller", "desktop_authorized": desktop_auth }))) {
+                    let _ = c.post_json(
+                        "/api/v1/link/config",
+                        Some(json!({ "enabled": true, "full_desktop_mode_authorized": desktop_auth })),
+                    );
+                    match c.post_json("/api/v1/link/pair", Some(pair_body)) {
                         Ok(v) => {
                             let code = v.get("code").and_then(|x| x.as_str()).unwrap_or("").to_string();
                             let mut g = s.lock();
@@ -2704,6 +2922,11 @@ impl AetherApp {
 
         egui::ScrollArea::vertical().show(ui, |ui| match self.tool_tab {
             ToolSubTab::MultiInstance => {
+                let running_ids: Vec<String> = instances
+                    .iter()
+                    .filter(|i| is_online(i.metrics.state))
+                    .map(|i| i.config.id.to_string())
+                    .collect();
                 ui.horizontal(|ui| {
                     if accent_btn(ui, p, Some(Icon::Plus), "Add instance").clicked() {
                         self.create_modal.open = true;
@@ -2711,15 +2934,69 @@ impl AetherApp {
                     if secondary_btn(ui, p, Some(Icon::Arrange), "Arrange windows").clicked() {
                         self.arrange_modal.open = true;
                     }
-                    if secondary_btn(ui, p, Some(Icon::Stop), "Stop all").clicked() {
+                    if secondary_button(
+                        ui,
+                        p,
+                        Some(Icon::Stop),
+                        "Stop all",
+                        !running_ids.is_empty(),
+                    )
+                    .clicked()
+                    {
                         self.spawn_post(
                             "/api/v1/instances/batch/stop".into(),
-                            None,
-                            "Stopping all running instances".into(),
+                            Some(build_batch_stop_payload(&running_ids)),
+                            format!("Stopping {} running instance(s)…", running_ids.len()),
                         );
                     }
                 });
                 ui.add_space(12.0);
+
+                // Agent 2 Phase 3 Multi-Instance Synchronizer (Master -> Followers)
+                section_label(ui, p, "Multi-Instance Synchronizer");
+                let follower_cnt = self
+                    .sync_followers
+                    .iter()
+                    .filter(|fid| self.sync_master.as_deref() != Some(fid.as_str()))
+                    .count();
+                let sync_sub = match (&self.sync_master, self.sync_paused) {
+                    (Some(_), true) => format!("Paused · {follower_cnt} follower(s) selected"),
+                    (Some(_), false) if follower_cnt > 0 => {
+                        format!("Active · Broadcasting master input to {follower_cnt} follower(s)")
+                    }
+                    (Some(_), false) => "Master chosen · Select 1+ followers below".into(),
+                    (None, _) => {
+                        "Select a master device below to synchronize touch & key inputs".into()
+                    }
+                };
+                settings_group(ui, p, |ui| {
+                    settings_group_row(ui, p, "Input synchronization", Some(&sync_sub), true, |ui| {
+                        let has_sync = self.sync_master.is_some() && follower_cnt > 0;
+                        if secondary_button(ui, p, Some(Icon::Stop), "Release all", has_sync)
+                            .clicked()
+                        {
+                            self.sync_paused = true;
+                            self.spawn_post(
+                                "/api/v1/instances/sync/release-all".into(),
+                                Some(json!({
+                                    "ids": self.sync_followers.iter().cloned().collect::<Vec<_>>()
+                                })),
+                                "Flushed all synchronized inputs".into(),
+                            );
+                        }
+                        if secondary_button(
+                            ui,
+                            p,
+                            None,
+                            if self.sync_paused { "Resume" } else { "Pause" },
+                            has_sync,
+                        )
+                        .clicked()
+                        {
+                            self.sync_paused = !self.sync_paused;
+                        }
+                    });
+                });
 
                 settings_group(ui, p, |ui| {
                     for (idx, inst) in instances.iter().enumerate() {
@@ -2762,11 +3039,30 @@ impl AetherApp {
                                 } else if icon_ghost_btn(ui, p, Icon::Play, false, "Start")
                                     .clicked()
                                 {
-                                    self.spawn_post(
-                                        format!("/api/v1/instances/{id}/start"),
-                                        None,
-                                        format!("Starting {}…", inst.config.name),
-                                    );
+                                    self.try_start_instance(inst);
+                                }
+                                let is_master = self.sync_master.as_deref() == Some(id.as_str());
+                                if subtle_button(
+                                    ui,
+                                    p,
+                                    None,
+                                    if is_master { "Master" } else { "Set master" },
+                                )
+                                .clicked()
+                                {
+                                    self.sync_master =
+                                        if is_master { None } else { Some(id.clone()) };
+                                    self.sync_followers.remove(&id);
+                                }
+                                if !is_master {
+                                    let mut fol = self.sync_followers.contains(&id);
+                                    if fluent_checkbox(ui, p, &mut fol, Some("Sync")).clicked() {
+                                        if fol {
+                                            self.sync_followers.insert(id.clone());
+                                        } else {
+                                            self.sync_followers.remove(&id);
+                                        }
+                                    }
                                 }
                                 metadata_tag(
                                     ui,
@@ -2851,13 +3147,43 @@ impl AetherApp {
                 }
             }
             ToolSubTab::Macros => {
+                let active_running = instances.iter().find(|i| is_online(i.metrics.state));
                 ui.horizontal(|ui| {
-                    fluent_text_field(ui, p, &mut self.macro_name, "Macro name", 210.0);
+                    fluent_text_field(ui, p, &mut self.macro_name, "Macro name", 200.0);
                     if secondary_btn(ui, p, None, "+ Tap").clicked() {
                         self.macro_steps.push(("Tap".into(), "640, 360".into(), 500));
                     }
                     if secondary_btn(ui, p, None, "+ Wait").clicked() {
                         self.macro_steps.push(("Wait".into(), "2000 ms".into(), 2000));
+                    }
+                    let can_run = active_running.is_some() && !self.macro_steps.is_empty();
+                    if secondary_button(ui, p, Some(Icon::Play), "Run", can_run).clicked() {
+                        if let Some(inst) = active_running {
+                            let steps: Vec<Value> = self
+                                .macro_steps
+                                .iter()
+                                .map(|(act, det, ms)| {
+                                    if act == "Tap" {
+                                        let mut parts = det
+                                            .split(',')
+                                            .filter_map(|s| s.trim().parse::<i32>().ok());
+                                        json!({ "op": "tap", "x": parts.next().unwrap_or(640), "y": parts.next().unwrap_or(360) })
+                                    } else {
+                                        json!({ "op": "wait_ms", "ms": *ms })
+                                    }
+                                })
+                                .collect();
+                            self.spawn_post(
+                                format!("/api/v1/instances/{}/macros/run", inst.config.id),
+                                Some(json!({
+                                    "name": self.macro_name,
+                                    "speed": self.macro_speed,
+                                    "loops": self.macro_loops,
+                                    "steps": steps,
+                                })),
+                                format!("Running '{}' on {}", self.macro_name, inst.config.name),
+                            );
+                        }
                     }
                     if accent_btn(ui, p, None, "Save macro").clicked() {
                         let steps: Vec<Value> = self
@@ -2875,31 +3201,84 @@ impl AetherApp {
                             .collect();
                         self.spawn_post(
                             "/api/v1/macros".into(),
-                            Some(json!({ "id": uuid::Uuid::new_v4(), "name": self.macro_name, "description": "AetherDroid macro", "steps": steps })),
+                            Some(json!({
+                                "id": uuid::Uuid::new_v4(),
+                                "name": self.macro_name,
+                                "description": "AetherDroid macro",
+                                "speed": self.macro_speed,
+                                "loops": self.macro_loops,
+                                "steps": steps,
+                            })),
                             format!("Saved macro '{}'", self.macro_name),
                         );
                     }
                 });
-                ui.add_space(10.0);
+                ui.add_space(8.0);
                 settings_group(ui, p, |ui| {
-                    for (i, (act, det, ms)) in self.macro_steps.iter().enumerate() {
+                    settings_group_row(ui, p, "Playback speed", None, false, |ui| {
+                        let mut spd_idx: u8 = if self.macro_speed < 0.8 {
+                            0
+                        } else if self.macro_speed > 1.3 {
+                            2
+                        } else {
+                            1
+                        };
+                        if segmented_control(
+                            ui,
+                            p,
+                            &mut spd_idx,
+                            &[(0, "0.5×"), (1, "1.0×"), (2, "2.0×")],
+                        ) {
+                            self.macro_speed = match spd_idx {
+                                0 => 0.5,
+                                2 => 2.0,
+                                _ => 1.0,
+                            };
+                        }
+                    });
+                    settings_group_row(ui, p, "Repeat count", None, true, |ui| {
+                        components::numeric_stepper(ui, p, &mut self.macro_loops, 1, 50, "loops");
+                    });
+                });
+                let mut remove_idx = None;
+                settings_group(ui, p, |ui| {
+                    if self.macro_steps.is_empty() {
                         settings_group_row(
                             ui,
                             p,
-                            &format!("Step {} — {act}", i + 1),
-                            Some(det),
-                            i + 1 == self.macro_steps.len(),
-                            |ui| {
-                                ui.label(
-                                    RichText::new(format!("{ms} ms"))
-                                        .monospace()
-                                        .size(12.0)
-                                        .color(p.muted),
-                                );
-                            },
+                            "No steps yet",
+                            Some("Click + Tap or + Wait above to compose a workflow"),
+                            true,
+                            |_| {},
                         );
+                    } else {
+                        for (i, (act, det, ms)) in self.macro_steps.iter().enumerate() {
+                            settings_group_row(
+                                ui,
+                                p,
+                                &format!("Step {} — {act}", i + 1),
+                                Some(det),
+                                i + 1 == self.macro_steps.len(),
+                                |ui| {
+                                    if icon_ghost_btn(ui, p, Icon::Trash, false, "Remove step")
+                                        .clicked()
+                                    {
+                                        remove_idx = Some(i);
+                                    }
+                                    ui.label(
+                                        RichText::new(format!("{ms} ms"))
+                                            .monospace()
+                                            .size(12.0)
+                                            .color(p.muted),
+                                    );
+                                },
+                            );
+                        }
                     }
                 });
+                if let Some(rm) = remove_idx {
+                    self.macro_steps.remove(rm);
+                }
             }
             ToolSubTab::AetherAgent => {
                 section_label(ui, p, "Opt-In Automation & Permissions (Sandboxed)");
@@ -2949,12 +3328,16 @@ impl AetherApp {
                 }
             }
             ToolSubTab::Storage => {
+                let snapshots_map = self.shared.lock().snapshots.clone();
                 settings_group(ui, p, |ui| {
                     for (idx, inst) in instances.iter().enumerate() {
                         let id = inst.config.id.to_string();
+                        let snap_list = snapshots_map.get(&id).cloned().unwrap_or_default();
                         let sub = format!(
-                            "{:.0} MB CoW overlay / {} GB max",
-                            inst.metrics.disk_overlay_mb, inst.config.disk_size_gb
+                            "{:.0} MB CoW overlay / {} GB max · {} snapshot(s)",
+                            inst.metrics.disk_overlay_mb,
+                            inst.config.disk_size_gb,
+                            snap_list.len()
                         );
                         settings_group_row(
                             ui,
@@ -2963,9 +3346,65 @@ impl AetherApp {
                             Some(&sub),
                             idx + 1 == instances.len(),
                             |ui| {
-                            if secondary_btn(ui, p, None, "Snapshot").clicked() {
-                                self.try_create_snapshot(id.clone());
-                            }
+                                if let Some(latest) = snap_list.last() {
+                                    if secondary_btn(ui, p, Some(Icon::Restart), "Restore")
+                                        .clicked()
+                                    {
+                                        self.refresh_lab_safety();
+                                        if let Err(reason) =
+                                            self.lab_safety.evaluate_snapshot_gate()
+                                        {
+                                            self.report_safety_block(reason);
+                                        } else {
+                                            self.spawn_post(
+                                                format!(
+                                                    "/api/v1/instances/{id}/snapshot/restore"
+                                                ),
+                                                Some(json!({ "name": latest })),
+                                                format!("Restored snapshot '{latest}'"),
+                                            );
+                                        }
+                                    }
+                                }
+                                if secondary_btn(ui, p, None, "List").clicked() {
+                                    let c = self.client.clone();
+                                    let s = self.shared.clone();
+                                    let id_bg = id.clone();
+                                    std::thread::spawn(move || {
+                                        if let Ok(v) = c.get_json(&format!(
+                                            "/api/v1/instances/{id_bg}/snapshots"
+                                        )) {
+                                            let names: Vec<String> = v
+                                                .as_array()
+                                                .or_else(|| {
+                                                    v.get("snapshots").and_then(|x| x.as_array())
+                                                })
+                                                .map(|arr| {
+                                                    arr.iter()
+                                                        .filter_map(|item| {
+                                                            item.as_str()
+                                                                .or_else(|| {
+                                                                    item.get("name")
+                                                                        .and_then(|n| n.as_str())
+                                                                })
+                                                                .map(str::to_string)
+                                                        })
+                                                        .collect()
+                                                })
+                                                .unwrap_or_default();
+                                            let cnt = names.len();
+                                            let mut g = s.lock();
+                                            g.snapshots.insert(id_bg, names);
+                                            g.toast = Some((
+                                                format!("Loaded {cnt} snapshot(s)"),
+                                                Instant::now(),
+                                            ));
+                                        }
+                                    });
+                                }
+                                if secondary_btn(ui, p, None, "Snapshot").clicked() {
+                                    self.try_create_snapshot(id.clone());
+                                }
                             },
                         );
                     }
@@ -3184,6 +3623,94 @@ impl AetherApp {
     }
 }
 
+/// Extract `{id}` from `/api/v1/instances/{id}<suffix>` so emulator-window actions cannot bypass
+/// `lab_safety` start/restart/snapshot gates.
+fn extract_instance_action_id<'a>(endpoint: &'a str, suffix: &str) -> Option<&'a str> {
+    let rest = endpoint.strip_prefix("/api/v1/instances/")?;
+    let id = rest.strip_suffix(suffix)?;
+    if !id.is_empty() && !id.contains('/') {
+        Some(id)
+    } else {
+        None
+    }
+}
+
+/// Atomic UI-side VM start/restart gate with in-flight pending reservation tracking (P0-01 / P1-01).
+/// Prunes stale (>15s) or already-online reservations, enforces full `evaluate_start_gate`
+/// (Emergency Stop, Fail-Closed, binary checksums, HW Vulkan policy, concurrency limits),
+/// and reserves approved targets immediately before the 2s daemon poll refreshes.
+fn gate_and_reserve_vm_starts(
+    safety: &LabSafetySnapshot,
+    all_instances: &[InstanceView],
+    pending: &mut BTreeMap<String, (GraphicsBackend, Instant, bool)>,
+    targets: &[(String, GraphicsBackend)],
+    now: Instant,
+) -> Result<(), String> {
+    const PENDING_TTL: Duration = Duration::from_secs(15);
+    let online_ids: BTreeSet<String> = all_instances
+        .iter()
+        .filter(|i| is_online(i.metrics.state))
+        .map(|i| i.config.id.to_string())
+        .collect();
+
+    // Prune expired reservations. Only prune on `online_ids` for fresh starts (`!was_online`);
+    // restart reservations (`was_online == true`) are preserved for the full TTL across stale
+    // cached online polls so rapid double-restarts cannot bypass the reservation (P1-01).
+    pending.retain(|id, (_, ts, was_online)| {
+        now.saturating_duration_since(*ts) <= PENDING_TTL
+            && (*was_online || !online_ids.contains(id))
+    });
+
+    if targets.is_empty() {
+        return Ok(());
+    }
+
+    let target_ids: BTreeSet<&str> = targets.iter().map(|(id, _)| id.as_str()).collect();
+    for (id, _) in targets {
+        if pending.contains_key(id) {
+            return Err(
+                "Launch or restart already in progress for this device; wait before retrying."
+                    .into(),
+            );
+        }
+    }
+
+    let mut other_running_total = all_instances
+        .iter()
+        .filter(|i| {
+            let id = i.config.id.to_string();
+            is_online(i.metrics.state) && !target_ids.contains(id.as_str())
+        })
+        .count();
+    let mut other_running_hw = all_instances
+        .iter()
+        .filter(|i| {
+            let id = i.config.id.to_string();
+            is_online(i.metrics.state)
+                && !target_ids.contains(id.as_str())
+                && backend_uses_host_gpu(i.config.graphics)
+        })
+        .count();
+
+    for (pid, (backend, _, _)) in pending.iter() {
+        if !online_ids.contains(pid) {
+            other_running_total += 1;
+            if backend_uses_host_gpu(*backend) {
+                other_running_hw += 1;
+            }
+        }
+    }
+
+    let target_backends: Vec<GraphicsBackend> = targets.iter().map(|(_, b)| *b).collect();
+    safety.evaluate_start_gate(&target_backends, other_running_total, other_running_hw)?;
+
+    for (id, backend) in targets {
+        let was_online = online_ids.contains(id);
+        pending.insert(id.clone(), (*backend, now, was_online));
+    }
+    Ok(())
+}
+
 fn edition_badges(image_id: &str) -> (&'static str, Option<&'static str>) {
     if image_id.starts_with("aetheros-") {
         let ed = if image_id.contains("lite") {
@@ -3268,4 +3795,142 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|cc| Ok(Box::new(AetherApp::new(cc)))),
     )
+}
+
+#[cfg(test)]
+mod agent4_defect_contract_tests {
+    use super::*;
+
+    #[test]
+    fn def_ui_003_parses_wrapped_entries_and_legacy_array() {
+        let wrapped = json!({
+            "entries": [
+                { "timestamp": "2026-12-28T12:00:00Z", "actor": "host", "action": "start", "detail": "ok" }
+            ]
+        });
+        assert_eq!(parse_audit_entries(&wrapped).len(), 1);
+        let legacy = json!([{ "action": "stop" }, { "action": "pair" }]);
+        assert_eq!(parse_audit_entries(&legacy).len(), 2);
+    }
+
+    #[test]
+    fn def_ui_007_batch_stop_payload_contains_ids() {
+        let ids = vec!["11111111-1111-4111-8111-111111111101".into()];
+        let body = build_batch_stop_payload(&ids);
+        assert_eq!(body["ids"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn def_ui_008_install_apk_uses_path_key_not_apk_path() {
+        let body = build_install_apk_payload(r"C:\Apps\sample.apk");
+        assert_eq!(body["path"], r"C:\Apps\sample.apk");
+        assert!(body.get("apk_path").is_none());
+    }
+
+    #[test]
+    fn def_ui_010_pair_payload_includes_allowed_instances() {
+        let ids = vec!["11111111-1111-4111-8111-111111111101".into()];
+        let body = build_pair_payload("controller", false, &ids);
+        assert_eq!(body["role"], "controller");
+        assert_eq!(body["allowed_instances"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn def_ui_005_ui_state_path_lives_inside_unified_data_dir() {
+        let p = ui_state_path();
+        assert_eq!(p.parent().unwrap(), client::default_data_dir());
+    }
+
+    #[test]
+    fn codex_p0_p1_atomic_pending_start_and_restart_safety_gates() {
+        let mut safety = LabSafetySnapshot::inspect(None);
+        safety.status = CoordinatorStatus::CoordinatorActive;
+        safety.graphics_mode = GraphicsExecutionMode::SingleInstanceHwTest;
+        safety.policy.emergency_stop = false;
+        safety.policy.allow_hw_vulkan = Some(true);
+        safety.policy.max_concurrent_vms = Some(2);
+        safety.policy.max_concurrent_hw_vms = Some(1);
+        safety.daemon_checksum_mismatch = false;
+        safety.gui_checksum_mismatch = false;
+
+        let mut pending = BTreeMap::new();
+        let now = Instant::now();
+        // Rapid click 1: HW Vulkan VM A succeeds and reserves the single HW GPU slot.
+        assert!(gate_and_reserve_vm_starts(
+            &safety,
+            &[],
+            &mut pending,
+            &[("vm-a".into(), GraphicsBackend::Vulkan)],
+            now,
+        )
+        .is_ok());
+
+        // Rapid click 2 (before daemon poll refreshes): HW Vulkan VM B is immediately blocked!
+        let err = gate_and_reserve_vm_starts(
+            &safety,
+            &[],
+            &mut pending,
+            &[("vm-b".into(), GraphicsBackend::Vulkan)],
+            now,
+        )
+        .unwrap_err();
+        assert!(err.to_lowercase().contains("hardware") || err.to_lowercase().contains("limit"));
+
+        // Duplicate click on VM A while in-flight is also rejected.
+        assert!(gate_and_reserve_vm_starts(
+            &safety,
+            &[],
+            &mut pending,
+            &[("vm-a".into(), GraphicsBackend::Vulkan)],
+            now,
+        )
+        .is_err());
+
+        // Rapid double-restart against the same cached online instance must be rejected
+        // (restart reservation is NOT prematurely pruned by stale cached online state).
+        let online_vm = qa_fixture::sample_instances()
+            .into_iter()
+            .find(|i| is_online(i.metrics.state))
+            .expect("fixture has running instance");
+        let online_id = online_vm.config.id.to_string();
+        let single_online = vec![online_vm.clone()];
+        let mut restart_pending = BTreeMap::new();
+        assert!(gate_and_reserve_vm_starts(
+            &safety,
+            &single_online,
+            &mut restart_pending,
+            &[(online_id.clone(), online_vm.config.graphics)],
+            now,
+        )
+        .is_ok());
+        assert!(gate_and_reserve_vm_starts(
+            &safety,
+            &single_online,
+            &mut restart_pending,
+            &[(online_id.clone(), online_vm.config.graphics)],
+            now + Duration::from_millis(150),
+        )
+        .is_err());
+
+        // Checksum mismatch blocks restart/start even for software VMs.
+        safety.daemon_checksum_mismatch = true;
+        assert!(gate_and_reserve_vm_starts(
+            &safety,
+            &[],
+            &mut pending,
+            &[("vm-sw".into(), GraphicsBackend::SwiftShader)],
+            now,
+        )
+        .is_err());
+
+        // Emulator-window action path extraction catches restart/start/snapshot endpoints.
+        assert_eq!(
+            extract_instance_action_id("/api/v1/instances/abc-123/restart", "/restart"),
+            Some("abc-123")
+        );
+        assert_eq!(
+            extract_instance_action_id("/api/v1/instances/abc-123/snapshot", "/snapshot"),
+            Some("abc-123")
+        );
+    }
 }

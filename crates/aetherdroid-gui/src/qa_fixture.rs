@@ -39,11 +39,11 @@ pub fn sample_instances() -> Vec<InstanceView> {
     g1.mode = OperatingMode::Performance;
     g1.graphics = GraphicsBackend::Vulkan;
 
-    let mut g2 = InstanceConfig::new("SDK-Play-15", "google-play-15-tablet", 5556);
+    let mut g2 = InstanceConfig::new("AetherOS-Work", "aetheros-16-dev", 5556);
     g2.id = Uuid::parse_str("11111111-1111-4111-8111-111111111102").unwrap();
-    g2.group = Some("Gaming".into());
-    g2.backend = BackendKind::AospWhpx;
-    g2.graphics = GraphicsBackend::Vulkan;
+    g2.group = Some("Dev".into());
+    g2.backend = BackendKind::AetherRuntime;
+    g2.graphics = GraphicsBackend::SwiftShader;
 
     let mut g3 = InstanceConfig::new("AFK-Farm-1", "aetheros-16-lite", 5558);
     g3.id = Uuid::parse_str("11111111-1111-4111-8111-111111111103").unwrap();
@@ -146,18 +146,37 @@ pub fn sample_images() -> Vec<Value> {
             "description": "Low-overhead AetherOS 16 profile tuned for multi-instance virtio-balloon AFK runs."
         }),
         json!({
-            "id": "google-play-15-tablet",
-            "display_name": "Android 15 · Google Play Tablet",
-            "android_version": "Android 15",
-            "api_level": 35,
-            "edition": "SDK Gaming",
-            "runtime": "sdk_compatibility",
+            "id": "aetheros-16-dev",
+            "display_name": "AetherOS 16 · Developer (No GMS)",
+            "android_version": "Android 16",
+            "api_level": 36,
+            "edition": "Developer",
+            "runtime": "aether_runtime",
             "installed": true,
             "availability": "installed",
-            "archs": ["x86_64", "arm64-v8a (libndk)"],
+            "archs": ["x86_64", "arm64-v8a (Digitalis)"],
             "arm32_supported": false,
             "arm64_translation": true,
-            "play_store_enabled": true,
+            "play_store_enabled": false,
+            "root_supported": true,
+            "download_size_mb": 2409,
+            "installed_size_mb": 2409,
+            "security_patch": "2025-11-05",
+            "description": "Independent AOSP 16 developer image (64-bit x86_64 + Digitalis ARM64; no Google Play Services)."
+        }),
+        json!({
+            "id": "google-play-15-tablet",
+            "display_name": "Android 15 · External SDK Catalog Entry",
+            "android_version": "Android 15",
+            "api_level": 35,
+            "edition": "SDK Catalog",
+            "runtime": "sdk_compatibility",
+            "installed": false,
+            "availability": "catalog_only",
+            "archs": ["x86_64", "arm64-v8a"],
+            "arm32_supported": false,
+            "arm64_translation": true,
+            "play_store_enabled": false,
             "root_supported": false,
             "download_size_mb": 1640,
             "installed_size_mb": 3480,
