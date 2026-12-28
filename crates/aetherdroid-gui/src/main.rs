@@ -794,15 +794,19 @@ impl eframe::App for AetherApp {
             self.open_emulators.remove(&id);
         }
         for (ep, body, msg) in emu_posts {
-            // High-priority safety release flushes all queued non-release inputs on the SAME
-            // single-threaded FIFO worker so no stale Down/Move can execute after release (P1-05).
+            // High-priority safety release flushes ONLY pending non-release inputs for THIS
+            // instance on the SAME single-threaded FIFO worker so other instances' Up events
+            // are preserved and no stale Down/Move can execute after release (P1-05).
             if ep.ends_with("/release-inputs") {
+                let target_prefix = ep.trim_end_matches("release-inputs");
                 let (lock, cv) = &*self.input_queue;
                 let mut q = match lock.lock() {
                     Ok(g) => g,
                     Err(poisoned) => poisoned.into_inner(),
                 };
-                q.retain(|(queued_ep, _)| queued_ep.ends_with("/release-inputs"));
+                q.retain(|(queued_ep, _)| {
+                    queued_ep.ends_with("/release-inputs") || !queued_ep.starts_with(target_prefix)
+                });
                 q.push_back((ep, body));
                 cv.notify_one();
                 if !msg.is_empty() {

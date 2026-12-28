@@ -188,9 +188,9 @@ impl<T> AgentBackend for T where
 }
 
 pub struct AgentCoordinator<B: AgentBackend> {
-    config: RwLock<AgentConfig>,
+    config: Arc<RwLock<AgentConfig>>,
     backend: Arc<B>,
-    tokens: RwLock<Vec<AgentTokenGrant>>,
+    tokens: Arc<RwLock<Vec<AgentTokenGrant>>>,
     global_slots: Arc<Semaphore>,
     device_locks: RwLock<HashMap<Uuid, Arc<AsyncMutex<()>>>>,
     rate_limiter: RateLimiter,
@@ -207,9 +207,9 @@ impl<B: AgentBackend + 'static> AgentCoordinator<B> {
         let max_conc = config.max_concurrent_ops.clamp(1, 32);
         let (events_tx, _) = broadcast::channel(256);
         Self {
-            config: RwLock::new(config),
+            config: Arc::new(RwLock::new(config)),
             backend,
-            tokens: RwLock::new(Vec::new()),
+            tokens: Arc::new(RwLock::new(Vec::new())),
             global_slots: Arc::new(Semaphore::new(max_conc)),
             device_locks: RwLock::new(HashMap::new()),
             rate_limiter: RateLimiter::default(),
@@ -566,11 +566,29 @@ impl<B: AgentBackend + 'static> AgentCoordinator<B> {
         }
 
         // Move owned device lock + global permit INTO the blocking worker so cancellation of the
-        // awaiting future NEVER releases device serialization while the backend call is still running!
+        // awaiting future NEVER releases device serialization while the backend call is still running,
+        // and re-verify enabled state, active token grant, and emergency-stop inside the worker
+        // immediately before invoking the backend (closes spawn_blocking scheduling race, P1-02).
         let backend = self.backend.clone();
+        let cfg_arc = self.config.clone();
+        let tokens_arc = self.tokens.clone();
+        let stop_arc = self.emergency_stop.clone();
+        let grant_sha = grant.token_sha256.clone();
         let res = tokio::task::spawn_blocking(move || {
             let _hold_dev = dev_guard;
             let _hold_global = global_permit;
+            if !cfg_arc.read().enabled {
+                return Err(AgentError::Disabled);
+            }
+            let token_ok = tokens_arc.read().iter().any(|g| {
+                !g.revoked && constant_time_eq(g.token_sha256.as_bytes(), grant_sha.as_bytes())
+            });
+            if !token_ok {
+                return Err(AgentError::Unauthorized);
+            }
+            if stop_arc.has_stopped_since(start_snap, instance_id) {
+                return Err(AgentError::EmergencyStopped);
+            }
             f(&backend)
         })
         .await
