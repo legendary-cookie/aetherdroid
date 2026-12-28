@@ -513,14 +513,16 @@ fn save_instances_list(path: &Path, list: &[&InstanceConfig]) -> anyhow::Result<
     Ok(true)
 }
 
-/// Load `instances.json` strictly fail-closed (DEF-DATA-002 / P2-5):
-/// - Missing file -> fresh empty registry.
-/// - Unreadable, symlinked, truncated, duplicate-UUID, or corrupt JSON -> preserves original untouched,
-///   quarantines a timestamped `.corrupt.<ts>` copy alongside it, and returns `Err` so the daemon
-///   NEVER boots with 0 instances or silently overwrites user data on subsequent writes.
-fn load_instances_fail_closed(inst_file: &Path) -> anyhow::Result<BTreeMap<Uuid, InstanceConfig>> {
+/// Load `instances.json` strictly fail-closed, returning `(instances, registry_present)` derived
+/// from the single load operation (DEF-DATA-002 / P0-NEW / P2-5):
+/// - Missing file -> `Ok((empty, false))`.
+/// - Unreadable, symlinked, vanished mid-read, truncated, duplicate-UUID, or corrupt JSON ->
+///   preserves original untouched, quarantines a `.corrupt.<ts>` copy when readable, and returns `Err`.
+fn load_instances_fail_closed_with_presence(
+    inst_file: &Path,
+) -> anyhow::Result<(BTreeMap<Uuid, InstanceConfig>, bool)> {
     match fs::symlink_metadata(inst_file) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((BTreeMap::new(), false)),
         Err(e) => {
             anyhow::bail!(
                 "failed to stat instances registry {}: {e}",
@@ -560,7 +562,7 @@ fn load_instances_fail_closed(inst_file: &Path) -> anyhow::Result<BTreeMap<Uuid,
                     );
                 }
             }
-            Ok(map)
+            Ok((map, true))
         }
         Err(parse_err) => {
             let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
@@ -5244,19 +5246,10 @@ async fn main() -> anyhow::Result<()> {
     let storage = StorageManager::new(cfg.images_dir.clone(), cfg.instances_dir.clone())?;
 
     let inst_file = data_dir.join("instances.json");
-    let registry_present = match fs::symlink_metadata(&inst_file) {
-        Ok(_) => true,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(e) => {
-            anyhow::bail!(
-                "failed to stat instances registry {}: {e}",
-                inst_file.display()
-            );
-        }
-    };
-    let loaded_instances = load_instances_fail_closed(&inst_file)?;
-    // P0-NEW: Reconcile any interrupted `.deleting-{uuid}-{nonce}` tombstones against the loaded
-    // registry while holding the exclusive `data_dir` OS lock (fails closed if instances.json is missing!).
+    let (loaded_instances, registry_present) =
+        load_instances_fail_closed_with_presence(&inst_file)?;
+    // P0-NEW: Reconcile any interrupted `.deleting-{uuid}-{nonce}` tombstones against the single
+    // load operation's `(loaded_instances, registry_present)` while holding the exclusive `data_dir` OS lock.
     let registered_ids: HashSet<Uuid> = loaded_instances.keys().copied().collect();
     let recovered_deletions =
         storage.recover_interrupted_deletions(&registered_ids, registry_present)?;
@@ -5584,6 +5577,11 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+#[cfg(test)]
+fn load_instances_fail_closed(inst_file: &Path) -> anyhow::Result<BTreeMap<Uuid, InstanceConfig>> {
+    load_instances_fail_closed_with_presence(inst_file).map(|(map, _)| map)
 }
 
 #[cfg(test)]

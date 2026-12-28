@@ -2,7 +2,7 @@
 
 **Audited Baseline:** Agent 4 `SECURITY_AUDIT.md` & `ROUND2_DEFECT_RECONCILIATION.md`  
 **Verified Release Candidate:** `release/v0.9.2-rc` (`aetherdroid` 20-crate workspace + `aetherlink-android` + `aether-home` v1.0)  
-**Verified Combined Release Binaries:** `aetherdroidd.exe` (`fb006a51dd63af22`), `AetherDroid-Setup.exe` (`1f4f2397d28ae1df`)  
+**Verified Combined Release Binaries:** `aetherdroidd.exe` (`49bc3bf4965ddc2b`), `AetherDroid-Setup.exe` (`1f4f2397d28ae1df`)  
 **Live Automated Evidence:** `benchmarks/v092_zero_vm_regression_results.json` (`19/19` check groups PASS, `vm_launched: false`)
 
 ---

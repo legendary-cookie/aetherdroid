@@ -2,7 +2,7 @@
 
 **Tested Candidate:** `release/v0.9.2-rc` (combined 20-crate integrated workspace)  
 **Verified Release Binaries:**
-- `aetherdroidd.exe`: SHA-256 prefix `fb006a51dd63af22`
+- `aetherdroidd.exe`: SHA-256 prefix `49bc3bf4965ddc2b`
 - `AetherDroid-Setup.exe`: SHA-256 prefix `1f4f2397d28ae1df`
 **Automated Reproducer & Gate:** `scripts/verify_v092_zero_vm_regressions.py` -> `benchmarks/v092_zero_vm_regression_results.json` (`19/19` check groups PASS, `vm_launched: false`, `overall_pass: true`, `failed_checks: []`)
 
