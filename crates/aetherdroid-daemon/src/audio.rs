@@ -43,15 +43,34 @@ const MAX_AUDIO_SESSIONS_TOTAL: usize = 4;
 static STREAM_CLOCK_EPOCH: OnceLock<Instant> = OnceLock::new();
 static ACTIVE_AUDIO_SESSIONS: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
 
+/// Re-anchor sample-progressed audio PTS when drifted >100 ms from host wall clock while
+/// strictly preserving a monotonic lower bound so emitted timestamps NEVER regress.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn reanchor_audio_pts(
+    next_frame_pts_us: u64,
+    wall_us: u64,
+    queued_frames: u64,
+    frame_period_us: u64,
+) -> u64 {
+    if wall_us.abs_diff(next_frame_pts_us) > 100_000 {
+        let candidate = wall_us.saturating_sub(queued_frames.saturating_mul(frame_period_us));
+        candidate.max(next_frame_pts_us)
+    } else {
+        next_frame_pts_us
+    }
+}
+
 /// Shared monotonic host clock in microseconds used to correlate video and audio streams.
+/// Offset by +1_000_000 us so valid stream timestamps are always strictly non-zero (0 = unavailable).
 pub fn stream_clock_us() -> u64 {
     let epoch = STREAM_CLOCK_EPOCH.get_or_init(Instant::now);
-    epoch.elapsed().as_micros() as u64
+    1_000_000u64.saturating_add(epoch.elapsed().as_micros() as u64)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioStartError {
     TooManySessions,
+    WorkerUnavailable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -234,7 +253,7 @@ pub async fn start_audio_stream(
             let _guard = guard;
             run_capture_loop(target, tx, cancel_worker, is_still_authorized, ready_tx);
         })
-        .ok();
+        .map_err(|_| AudioStartError::WorkerUnavailable)?;
 
     let source_label = tokio::time::timeout(Duration::from_millis(800), ready_rx)
         .await
@@ -705,9 +724,12 @@ fn pump_wasapi_client(
         client.Start()?;
 
         let mut pending_pcm: Vec<u8> = Vec::with_capacity(AUDIO_FRAME_BYTES * 4);
+        let max_pending_pcm_bytes = AUDIO_FRAME_BYTES * 8;
         let silence_frame = vec![0u8; AUDIO_FRAME_BYTES];
         let mut seq = 1u32;
         let frame_period = Duration::from_millis(AUDIO_FRAME_MS as u64);
+        let frame_period_us = AUDIO_FRAME_MS as u64 * 1000;
+        let mut next_frame_pts_us = stream_clock_us();
         let mut next_silence_deadline = Instant::now() + frame_period;
         let bytes_per_sample = if is_float { 4 } else { 2 };
 
@@ -716,7 +738,13 @@ fn pump_wasapi_client(
                 break;
             }
             let mut packet_len = capture.GetNextPacketSize().unwrap_or(0);
-            while packet_len > 0 {
+            let mut drained_packets = 0usize;
+            const MAX_PACKETS_PER_ITER: usize = 32;
+            while packet_len > 0 && drained_packets < MAX_PACKETS_PER_ITER {
+                if cancel.load(Ordering::Acquire) || !is_still_authorized() || tx.is_closed() {
+                    break;
+                }
+                drained_packets += 1;
                 let mut data_ptr: *mut u8 = std::ptr::null_mut();
                 let mut num_frames = 0u32;
                 let mut flags = 0u32;
@@ -733,8 +761,11 @@ fn pump_wasapi_client(
                         let out_frames = ((num_frames as u64 * AUDIO_SAMPLE_RATE as u64)
                             / sample_rate.max(1) as u64)
                             .max(1) as usize;
-                        pending_pcm
-                            .resize(pending_pcm.len() + out_frames * AUDIO_CHANNELS * 2, 0u8);
+                        let add_bytes = (out_frames * AUDIO_CHANNELS * 2)
+                            .min(max_pending_pcm_bytes.saturating_sub(pending_pcm.len()));
+                        if add_bytes > 0 {
+                            pending_pcm.resize(pending_pcm.len() + add_bytes, 0u8);
+                        }
                     } else {
                         let Some(byte_len) = (num_frames as usize)
                             .checked_mul(channels)
@@ -747,15 +778,29 @@ fn pump_wasapi_client(
                         let converted =
                             convert_to_stereo_48k_s16le(slice, is_float, channels, sample_rate);
                         pending_pcm.extend_from_slice(&converted);
+                        if pending_pcm.len() > max_pending_pcm_bytes {
+                            let excess = pending_pcm.len() - max_pending_pcm_bytes;
+                            pending_pcm.drain(..excess);
+                        }
                     }
                 }
                 let _ = capture.ReleaseBuffer(num_frames);
                 packet_len = capture.GetNextPacketSize().unwrap_or(0);
             }
 
+            let queued_frames = (pending_pcm.len() / AUDIO_FRAME_BYTES) as u64;
+            if queued_frames > 0 {
+                next_frame_pts_us = reanchor_audio_pts(
+                    next_frame_pts_us,
+                    stream_clock_us(),
+                    queued_frames,
+                    frame_period_us,
+                );
+            }
             while pending_pcm.len() >= AUDIO_FRAME_BYTES {
                 let chunk: Vec<u8> = pending_pcm.drain(..AUDIO_FRAME_BYTES).collect();
-                let pkt = encode_audio_frame(seq, stream_clock_us(), source_flag, &chunk);
+                let pkt = encode_audio_frame(seq, next_frame_pts_us, source_flag, &chunk);
+                next_frame_pts_us = next_frame_pts_us.saturating_add(frame_period_us);
                 seq = seq.wrapping_add(1).max(1);
                 next_silence_deadline = Instant::now() + frame_period;
                 if !send_frame_or_stop(tx, pkt, cancel, is_still_authorized) {
@@ -768,12 +813,14 @@ fn pump_wasapi_client(
             // whenever WASAPI loopback is silent so remote AudioTrack never underruns.
             let now = Instant::now();
             if now >= next_silence_deadline {
+                next_frame_pts_us = next_frame_pts_us.max(stream_clock_us());
                 let pkt = encode_audio_frame(
                     seq,
-                    stream_clock_us(),
+                    next_frame_pts_us,
                     source_flag | AUDIO_FLAG_SILENCE,
                     &silence_frame,
                 );
+                next_frame_pts_us = next_frame_pts_us.saturating_add(frame_period_us);
                 seq = seq.wrapping_add(1).max(1);
                 next_silence_deadline = (next_silence_deadline + frame_period).max(now);
                 if !send_frame_or_stop(tx, pkt, cancel, is_still_authorized) {

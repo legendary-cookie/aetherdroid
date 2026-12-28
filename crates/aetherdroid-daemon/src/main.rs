@@ -830,13 +830,22 @@ fn check_link_device_http_auth(
         ));
     }
 
-    // 2. Full Desktop Mode & host monitor enumeration require explicit per-device desktop authorization (DEF-SEC-004)
+    // 2. Full Desktop Mode & host monitor enumeration require explicit per-device desktop authorization (DEF-SEC-004).
+    // Host desktop audio additionally requires Admin or Controller role (never Viewer).
     if (path.starts_with("/api/v1/link/desktop/") || path.starts_with("/api/v1/link/monitors"))
         && !dev.desktop_authorized
     {
         return Err((
             StatusCode::FORBIDDEN,
             "paired device is not authorized for Full Desktop Mode",
+        ));
+    }
+    if path == "/api/v1/link/desktop/stream.audio"
+        && !matches!(dev.role, LinkRole::Admin | LinkRole::Controller)
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "host desktop audio requires Admin or Controller role",
         ));
     }
 
@@ -967,6 +976,20 @@ async fn auth_middleware(
     };
 
     // Enforce centralized RBAC, per-instance isolation, rate limit, and optional replay-nonce check for paired AetherLink devices (P0-01 / DEF-SEC-003)
+    if path == "/api/v1/link/desktop/stream.audio"
+        && !can_access_desktop_audio(&principal, &state.link.config())
+    {
+        let reason =
+            "host desktop audio requires global desktop authorization and Admin/Controller role";
+        state
+            .audit
+            .record("aetherlink", "rbac_deny", &path, false, reason);
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": reason })),
+        )
+            .into_response();
+    }
     if let AuthPrincipal::LinkDevice(ref dev) = principal {
         if let Err((status, reason)) = check_link_device_http_auth(dev, &method, &path) {
             state.audit.record(
@@ -3246,6 +3269,7 @@ async fn link_start_pair(
 
 async fn link_complete_pair(
     State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     // P1-01: Atomically reserve a single-use PairingAttemptPermit BEFORE deserializing untrusted JSON!
@@ -3257,6 +3281,21 @@ async fn link_complete_pair(
         };
         (status, Json(serde_json::json!({ "error": e.to_string() })))
     })?;
+    let ct_ok = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| {
+            let media = s.split(';').next().unwrap_or("").trim();
+            media.eq_ignore_ascii_case("application/json")
+        })
+        .unwrap_or(false);
+    if !ct_ok {
+        state.link.log_malformed_pairing_payload(permit);
+        return Err((
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Json(serde_json::json!({ "error": "Content-Type must be application/json" })),
+        ));
+    }
     let req: LinkCompleteReq = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(_) => {
@@ -4656,13 +4695,66 @@ async fn desktop_stream_h264(
     }
 }
 
+fn matches_runtime_binding(
+    actual: Option<(u64, u32)>,
+    expected_generation: u64,
+    expected_pid: u32,
+) -> bool {
+    actual == Some((expected_generation, expected_pid))
+}
+
+fn is_runtime_bound_to_generation_and_pid(
+    runtimes: &BTreeMap<Uuid, LiveRuntime>,
+    id: Uuid,
+    expected_generation: u64,
+    expected_pid: u32,
+) -> bool {
+    let actual = runtimes
+        .get(&id)
+        .and_then(|r| r.pid().map(|pid| (r.generation, pid)));
+    matches_runtime_binding(actual, expected_generation, expected_pid)
+}
+
+fn can_access_desktop_audio(principal: &AuthPrincipal, cfg: &aetherdroid_link::LinkConfig) -> bool {
+    if !cfg.enabled || !cfg.full_desktop_mode_authorized {
+        return false;
+    }
+    match principal {
+        AuthPrincipal::HostAdmin => true,
+        AuthPrincipal::LinkDevice(dev) => {
+            dev.desktop_authorized && matches!(dev.role, LinkRole::Admin | LinkRole::Controller)
+        }
+    }
+}
+
+fn is_desktop_audio_session_authorized(
+    link: &aetherdroid_link::AetherLinkService,
+    sess_tok: Option<&str>,
+) -> bool {
+    let c = link.config();
+    if !c.enabled || !c.full_desktop_mode_authorized {
+        return false;
+    }
+    match sess_tok {
+        None => true,
+        Some(t) => link.verify_session_token(t).is_some_and(|dev| {
+            dev.desktop_authorized && matches!(dev.role, LinkRole::Admin | LinkRole::Controller)
+        }),
+    }
+}
+
 async fn stream_instance_audio(
     State(state): State<Arc<DaemonState>>,
     Extension(sess_tok): Extension<AuthSessionToken>,
     AxumPath(id): AxumPath<Uuid>,
 ) -> Response {
     state.reconcile_dead_runtimes();
-    let Some(vm_pid) = state.runtimes.read().get(&id).and_then(|r| r.pid()) else {
+    let Some((runtime_gen, vm_pid)) = state
+        .runtimes
+        .read()
+        .get(&id)
+        .and_then(|r| r.pid().map(|pid| (r.generation, pid)))
+    else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "instance not running" })),
@@ -4672,7 +4764,8 @@ async fn stream_instance_audio(
     let st_chk = state.clone();
     let tok_chk = sess_tok.0;
     let is_still_authorized: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
-        if !st_chk.runtimes.read().contains_key(&id) {
+        if !is_runtime_bound_to_generation_and_pid(&st_chk.runtimes.read(), id, runtime_gen, vm_pid)
+        {
             return false;
         }
         match &tok_chk {
@@ -4741,45 +4834,42 @@ async fn stream_instance_audio(
             })),
         )
             .into_response(),
+        Err(audio::AudioStartError::WorkerUnavailable) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": "Host audio capture worker thread unavailable"
+            })),
+        )
+            .into_response(),
     }
 }
 
 async fn desktop_stream_audio(
     State(state): State<Arc<DaemonState>>,
+    Extension(principal): Extension<AuthPrincipal>,
     Extension(sess_tok): Extension<AuthSessionToken>,
 ) -> Response {
     let cfg = state.link.config();
-    if !cfg.enabled || !cfg.full_desktop_mode_authorized {
+    if !can_access_desktop_audio(&principal, &cfg) {
         state.audit.record(
             "aetherlink",
             "desktop_stream_audio",
             "host",
             false,
-            "full desktop mode not explicitly authorized",
+            "full desktop audio requires explicit desktop authorization and Admin/Controller role",
         );
         return (
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({
-                "error": "Full Desktop Mode is disabled by default and must be explicitly authorized"
+                "error": "Full Desktop Mode audio is disabled by default and requires Admin or Controller authorization"
             })),
         )
             .into_response();
     }
     let st_chk = state.clone();
     let tok_chk = sess_tok.0;
-    let is_still_authorized: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
-        let c = st_chk.link.config();
-        if !c.enabled || !c.full_desktop_mode_authorized {
-            return false;
-        }
-        match &tok_chk {
-            None => true,
-            Some(t) => st_chk
-                .link
-                .verify_session_token(t)
-                .is_some_and(|dev| dev.desktop_authorized),
-        }
-    });
+    let is_still_authorized: Arc<dyn Fn() -> bool + Send + Sync> =
+        Arc::new(move || is_desktop_audio_session_authorized(&st_chk.link, tok_chk.as_deref()));
 
     match audio::start_audio_stream(
         "audio-desktop".to_string(),
@@ -4827,6 +4917,13 @@ async fn desktop_stream_audio(
             StatusCode::TOO_MANY_REQUESTS,
             Json(serde_json::json!({
                 "error": "Concurrent desktop audio streaming session limit exceeded"
+            })),
+        )
+            .into_response(),
+        Err(audio::AudioStartError::WorkerUnavailable) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": "Host audio capture worker thread unavailable"
             })),
         )
             .into_response(),

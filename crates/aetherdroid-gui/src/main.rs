@@ -198,6 +198,58 @@ pub(crate) fn build_pair_payload(
     })
 }
 
+/// Percent-encode a single URL path segment (RFC 3986 unreserved set) and reject empty or dot segments.
+pub(crate) fn encode_path_segment(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return Err("Invalid name: must not be empty or a dot segment ('.' / '..')".into());
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    for b in trimmed.as_bytes() {
+        let unreserved = b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.' | b'~');
+        if unreserved {
+            out.push(*b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    Ok(out)
+}
+
+/// Build a lossless strongly-typed `aetherdroid_gaming::VisualMacro` for `POST /api/v1/visual-macros`.
+pub(crate) fn build_visual_macro_payload(
+    name: &str,
+    speed: f32,
+    loops: u32,
+    gap_ms: u64,
+    actions: &[aetherdroid_gaming::MacroAction],
+) -> aetherdroid_gaming::VisualMacro {
+    aetherdroid_gaming::VisualMacro {
+        name: name.trim().to_string(),
+        speed: speed.clamp(0.1, 4.0),
+        loops: loops.clamp(1, 500),
+        gap_ms: gap_ms.min(60_000),
+        actions: actions.to_vec(),
+    }
+}
+
+/// Build `ImportKeymapReq` payload for `POST /api/v1/keymaps/import`.
+pub(crate) fn build_import_keymap_payload(format: &str, name: &str, json_body: &str) -> Value {
+    json!({
+        "format": format,
+        "name": name,
+        "json_body": json_body,
+    })
+}
+
+/// Build `AgentConfigReq` payload for `POST /api/v1/agent/config`.
+pub(crate) fn build_agent_config_payload(enabled: bool, emergency_stop: Option<bool>) -> Value {
+    match emergency_stop {
+        Some(stop) => json!({ "enabled": enabled, "emergency_stop": stop }),
+        None => json!({ "enabled": enabled }),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RailTab {
     Devices,
@@ -241,6 +293,10 @@ struct SharedState {
     notifications: Vec<String>,
     toast: Option<(String, Instant)>,
     snapshots: BTreeMap<String, Vec<String>>,
+    agent_cfg: Option<Value>,
+    visual_macros: Vec<aetherdroid_gaming::VisualMacro>,
+    keymaps: Vec<Value>,
+    keymap_templates: Vec<Value>,
 }
 
 impl Default for SharedState {
@@ -262,6 +318,10 @@ impl Default for SharedState {
             notifications: Vec::new(),
             toast: None,
             snapshots: BTreeMap::new(),
+            agent_cfg: None,
+            visual_macros: Vec::new(),
+            keymaps: Vec::new(),
+            keymap_templates: Vec::new(),
         }
     }
 }
@@ -303,12 +363,12 @@ struct AetherApp {
     group_modal: Option<(String, String)>,
     manage_groups_open: bool,
     // Gaming, Macros & Multi-Instance Synchronizer state (Agent 2 Phase 3 integrated)
-    keymap_preset: u8,
     keymap_show_advanced: bool,
     macro_name: String,
-    macro_steps: Vec<(String, String, u64)>,
+    macro_actions: Vec<aetherdroid_gaming::MacroAction>,
     macro_speed: f32,
     macro_loops: u32,
+    macro_gap_ms: u64,
     sync_master: Option<String>,
     sync_followers: BTreeSet<String>,
     sync_paused: bool,
@@ -361,7 +421,14 @@ fn daemon_port_from_base_url(base_url: &str) -> u16 {
 impl AetherApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         install_native_fonts(&cc.egui_ctx);
-        let client = DaemonClient::connect_or_autostart();
+        let args: Vec<String> = std::env::args().collect();
+        let showcase_mode = args.iter().any(|a| a == "--component-showcase");
+        let is_qa_fixture_launch = args.windows(2).any(|w| w[0] == "--qa-fixture");
+        let client = if is_qa_fixture_launch || showcase_mode {
+            DaemonClient::offline_stub()
+        } else {
+            DaemonClient::connect_or_autostart()
+        };
         let shared = Arc::new(Mutex::new(SharedState::default()));
 
         // Parse optional launch flags (--theme light | --modal create|settings|arrange | --tab tools | --open-emulator <name>)
@@ -403,8 +470,6 @@ impl AetherApp {
         let mut auto_open_emu = None;
         let mut open_settings_first = false;
 
-        let args: Vec<String> = std::env::args().collect();
-        let showcase_mode = args.iter().any(|a| a == "--component-showcase");
         let mut qa_fixture_arg: Option<String> = None;
         let mut qa_screenshot_path: Option<String> = None;
         let mut dpi_override: Option<f32> = None;
@@ -413,7 +478,11 @@ impl AetherApp {
         if lab_safety.graphics_mode == GraphicsExecutionMode::SafeSoftwareQa {
             create_modal.graphics = "swift_shader".into();
         }
-        let mut inline_error: Option<String> = client.autostart_block_reason.clone();
+        let mut inline_error: Option<String> = if is_qa_fixture_launch || showcase_mode {
+            None
+        } else {
+            client.autostart_block_reason.clone()
+        };
         for w in args.windows(2) {
             match w[0].as_str() {
                 "--theme" => match w[1].as_str() {
@@ -441,6 +510,18 @@ impl AetherApp {
                     "multi" => {
                         rail = RailTab::Tools;
                         tool_tab = ToolSubTab::MultiInstance;
+                    }
+                    "storage" => {
+                        rail = RailTab::Tools;
+                        tool_tab = ToolSubTab::Storage;
+                    }
+                    "perf" => {
+                        rail = RailTab::Tools;
+                        tool_tab = ToolSubTab::Performance;
+                    }
+                    "logs" => {
+                        rail = RailTab::Tools;
+                        tool_tab = ToolSubTab::Logs;
                     }
                     _ => rail = RailTab::Devices,
                 },
@@ -605,8 +686,32 @@ impl AetherApp {
                                         s.lock().images = arr.clone();
                                     }
                                 }
+                                if let Ok(ac) = c.get_json("/api/v1/agent/config") {
+                                    s.lock().agent_cfg = Some(ac);
+                                }
+                                if let Ok(vm) = c.get_json("/api/v1/visual-macros") {
+                                    if let Ok(list) = serde_json::from_value::<
+                                        Vec<aetherdroid_gaming::VisualMacro>,
+                                    >(vm)
+                                    {
+                                        s.lock().visual_macros = list;
+                                    }
+                                }
+                                if let Ok(km) = c.get_json("/api/v1/keymaps") {
+                                    if let Some(arr) = km.as_array() {
+                                        s.lock().keymaps = arr.clone();
+                                    }
+                                }
                             }
                             if tick == 0 {
+                                if let Ok(kt) = c.get_json("/api/v1/keymaps/templates") {
+                                    if let Some(arr) =
+                                        kt.get("templates").and_then(|v| v.as_array())
+                                    {
+                                        s.lock().keymap_templates = arr.clone();
+                                        changed = true;
+                                    }
+                                }
                                 if let Ok(m) = c.get_json("/api/v1/link/monitors") {
                                     if let Some(arr) = m.as_array() {
                                         let names: Vec<String> = arr
@@ -716,15 +821,26 @@ impl AetherApp {
             rename_modal: None,
             group_modal: None,
             manage_groups_open: false,
-            keymap_preset: 0,
             keymap_show_advanced: false,
-            macro_name: "Daily Claim Loop".into(),
-            macro_steps: vec![
-                ("Tap".into(), "640, 360".into(), 500),
-                ("Wait".into(), "2000 ms".into(), 2000),
-            ],
+            macro_name: if qa_fixture_mode {
+                "Daily Claim Loop".into()
+            } else {
+                String::new()
+            },
+            macro_actions: if qa_fixture_mode {
+                vec![
+                    aetherdroid_gaming::MacroAction::Tap {
+                        x_norm: 0.5,
+                        y_norm: 0.5,
+                    },
+                    aetherdroid_gaming::MacroAction::WaitMs { ms: 2000 },
+                ]
+            } else {
+                Vec::new()
+            },
             macro_speed: 1.0,
             macro_loops: 1,
+            macro_gap_ms: 0,
             sync_master: None,
             sync_followers: BTreeSet::new(),
             sync_paused: false,
@@ -902,6 +1018,13 @@ impl AetherApp {
     }
 
     fn spawn_post(&self, path: String, body: Option<Value>, ok_msg: String) {
+        if self.qa_fixture_mode {
+            let mut g = self.shared.lock();
+            let msg = format!("Offline QA fixture mode — simulated: {ok_msg}");
+            g.notifications.push(msg.clone());
+            g.toast = Some((msg, Instant::now()));
+            return;
+        }
         let c = self.client.clone();
         let s = self.shared.clone();
         std::thread::spawn(move || {
@@ -931,6 +1054,13 @@ impl AetherApp {
     }
 
     fn spawn_delete(&self, path: String, ok_msg: String) {
+        if self.qa_fixture_mode {
+            let mut g = self.shared.lock();
+            let msg = format!("Offline QA fixture mode — simulated: {ok_msg}");
+            g.notifications.push(msg.clone());
+            g.toast = Some((msg, Instant::now()));
+            return;
+        }
         let c = self.client.clone();
         let s = self.shared.clone();
         std::thread::spawn(move || {
@@ -1854,12 +1984,24 @@ impl eframe::App for AetherApp {
 
         // Native GPU framebuffer capture for deterministic visual QA (`--screenshot <path.png>`)
         if let Some(ref out_path) = self.qa_screenshot_path.clone() {
-            self.qa_frame_count += 1;
-            if self.qa_frame_count == 4 {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
-            }
-            if self.qa_frame_count <= 12 {
-                ctx.request_repaint();
+            let live_ready = self.qa_fixture_mode
+                || self.showcase_mode
+                || (daemon_online
+                    && (!instances.is_empty() || !images.is_empty())
+                    && !self.shared.lock().keymap_templates.is_empty());
+            if live_ready || self.qa_frame_count >= 180 {
+                self.qa_frame_count = self.qa_frame_count.max(200) + 1;
+                if self.qa_frame_count == 204 {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
+                        egui::UserData::default(),
+                    ));
+                }
+                if self.qa_frame_count <= 212 {
+                    ctx.request_repaint();
+                }
+            } else {
+                self.qa_frame_count += 1;
+                ctx.request_repaint_after(Duration::from_millis(50));
             }
             let captured = ctx.input(|i| {
                 i.events.iter().find_map(|ev| match ev {
@@ -2879,25 +3021,65 @@ impl AetherApp {
             }
         });
 
-        if let Some(code) = pairing_code {
+        let tls_port = link_cfg
+            .as_ref()
+            .and_then(|v| v.get("tls_port"))
+            .and_then(|v| v.as_u64());
+        let tls_fingerprint = link_cfg
+            .as_ref()
+            .and_then(|v| v.get("tls_fingerprint_sha256"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty());
+
+        if pairing_code.is_some() || tls_fingerprint.is_some() {
             ui.add_space(12.0);
             settings_group(ui, p, |ui| {
-                settings_group_row(
-                    ui,
-                    p,
-                    "One-time pairing code",
-                    Some("Enter this 6-digit code in AetherLink on Android"),
-                    true,
-                    |ui| {
-                        ui.label(
-                            RichText::new(code)
-                                .monospace()
-                                .strong()
-                                .size(20.0)
-                                .color(p.accent),
-                        );
-                    },
-                );
+                if let Some(code) = pairing_code {
+                    settings_group_row(
+                        ui,
+                        p,
+                        "One-time pairing code",
+                        Some("Enter this 6-digit code in AetherLink on Android"),
+                        tls_fingerprint.is_none(),
+                        |ui| {
+                            ui.label(
+                                RichText::new(code)
+                                    .monospace()
+                                    .strong()
+                                    .size(20.0)
+                                    .color(p.accent),
+                            );
+                        },
+                    );
+                }
+                if let Some(fp) = tls_fingerprint {
+                    let sub = match tls_port {
+                        Some(port) => {
+                            format!("LAN HTTPS port {port} · paste into AetherLink TLS pin")
+                        }
+                        None => "Paste into AetherLink TLS SHA-256 fingerprint field".to_string(),
+                    };
+                    let short_fp = if fp.len() > 24 {
+                        format!("{}…{}", &fp[..12], &fp[fp.len() - 8..])
+                    } else {
+                        fp.to_string()
+                    };
+                    settings_group_row(ui, p, "TLS SHA-256 fingerprint", Some(&sub), true, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(short_fp)
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(p.muted),
+                            );
+                            if secondary_btn(ui, p, None, "Copy").clicked() {
+                                ui.ctx().copy_text(fp.to_string());
+                                self.shared.lock().toast =
+                                    Some(("Copied TLS SHA-256 fingerprint".into(), Instant::now()));
+                            }
+                        });
+                    });
+                }
             });
         }
 
@@ -3129,21 +3311,38 @@ impl AetherApp {
                 });
             }
             ToolSubTab::Keymapping => {
-                section_label(ui, p, "Control Profiles (Progressive Disclosure)");
+                let (saved_keymaps, keymap_templates) = {
+                    let g = self.shared.lock();
+                    (g.keymaps.clone(), g.keymap_templates.clone())
+                };
+                let running_inst = instances.iter().find(|i| is_online(i.metrics.state));
+                section_label(ui, p, "Control Profiles & Daemon Templates");
                 settings_group(ui, p, |ui| {
                     settings_group_row(
                         ui,
                         p,
-                        "Active game layout preset",
-                        Some("Open any running emulator window and press Ctrl+K to drag-edit pins visually"),
+                        "Visual keymapping overlay",
+                        Some("Open any running emulator window and press Ctrl+K to drag-edit WASD, tap, aim, and macro pins"),
                         false,
                         |ui| {
-                            segmented_control(
+                            if secondary_button(
                                 ui,
                                 p,
-                                &mut self.keymap_preset,
-                                &[(0, "Action RPG"), (1, "FPS + Aim"), (2, "MOBA")],
-                            );
+                                Some(Icon::Keyboard),
+                                "Open keymapper",
+                                running_inst.is_some(),
+                            )
+                            .clicked()
+                            {
+                                if let Some(inst) = running_inst {
+                                    self.open_emulator_window(inst, ctx);
+                                    if let Some(emu) =
+                                        self.open_emulators.get_mut(&inst.config.id.to_string())
+                                    {
+                                        emu.keymap_mode = true;
+                                    }
+                                }
+                            }
                         },
                     );
                     settings_group_row(
@@ -3157,6 +3356,91 @@ impl AetherApp {
                         },
                     );
                 });
+
+                section_label(
+                    ui,
+                    p,
+                    &format!("Built-in genre templates ({})", keymap_templates.len()),
+                );
+                settings_group(ui, p, |ui| {
+                    if keymap_templates.is_empty() {
+                        settings_group_row(
+                            ui,
+                            p,
+                            "Connect to daemon to load genre templates",
+                            Some("Served live from /api/v1/keymaps/templates (Shooter, MOBA, Racing, Platformer, Runner)"),
+                            true,
+                            |_| {},
+                        );
+                    } else {
+                        for (idx, tpl) in keymap_templates.iter().enumerate() {
+                            let tname = tpl
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("Template");
+                            let cnt = tpl
+                                .get("controls")
+                                .or_else(|| tpl.get("bindings"))
+                                .and_then(|v| v.as_array())
+                                .map(|a| a.len())
+                                .unwrap_or(0);
+                            let sub = if cnt == 1 {
+                                "1 mapped control".into()
+                            } else {
+                                format!("{cnt} mapped controls")
+                            };
+                            settings_group_row(
+                                ui,
+                                p,
+                                tname,
+                                Some(&sub),
+                                idx + 1 == keymap_templates.len(),
+                                |ui| {
+                                    if secondary_btn(ui, p, None, "Import to profiles").clicked() {
+                                        let payload_str =
+                                            serde_json::to_string(tpl).unwrap_or_default();
+                                        self.spawn_post(
+                                            "/api/v1/keymaps/import".into(),
+                                            Some(build_import_keymap_payload(
+                                                "aetherdroid",
+                                                tname,
+                                                &payload_str,
+                                            )),
+                                            format!("Imported keymap '{tname}'"),
+                                        );
+                                    }
+                                },
+                            );
+                        }
+                    }
+                });
+
+                if !saved_keymaps.is_empty() {
+                    section_label(ui, p, &format!("Saved profiles ({})", saved_keymaps.len()));
+                    settings_group(ui, p, |ui| {
+                        for (idx, km) in saved_keymaps.iter().enumerate() {
+                            let kname = km
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("Profile");
+                            let pkg = km
+                                .get("package_name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("Global profile");
+                            settings_group_row(
+                                ui,
+                                p,
+                                kname,
+                                Some(pkg),
+                                idx + 1 == saved_keymaps.len(),
+                                |ui| {
+                                    metadata_tag(ui, p, "Saved", Some((p.accent_soft, p.accent)));
+                                },
+                            );
+                        }
+                    });
+                }
+
                 if subtle_button(
                     ui,
                     p,
@@ -3188,69 +3472,104 @@ impl AetherApp {
                 }
             }
             ToolSubTab::Macros => {
+                let saved_macros = self.shared.lock().visual_macros.clone();
                 let active_running = instances.iter().find(|i| is_online(i.metrics.state));
+                let (ref_w, ref_h) = active_running
+                    .map(|i| (i.config.display.width as f32, i.config.display.height as f32))
+                    .unwrap_or((1280.0, 720.0));
+                let trimmed_name = self.macro_name.trim().to_string();
+                let valid_name = encode_path_segment(&trimmed_name).is_ok();
+                let can_save = valid_name && !self.macro_actions.is_empty();
+                let can_run = active_running.is_some() && can_save;
+
                 ui.horizontal(|ui| {
-                    fluent_text_field(ui, p, &mut self.macro_name, "Macro name", 200.0);
+                    fluent_text_field(ui, p, &mut self.macro_name, "New macro name…", 200.0);
                     if secondary_btn(ui, p, None, "+ Tap").clicked() {
-                        self.macro_steps.push(("Tap".into(), "640, 360".into(), 500));
+                        self.macro_actions.push(aetherdroid_gaming::MacroAction::Tap {
+                            x_norm: 0.5,
+                            y_norm: 0.5,
+                        });
                     }
                     if secondary_btn(ui, p, None, "+ Wait").clicked() {
-                        self.macro_steps.push(("Wait".into(), "2000 ms".into(), 2000));
+                        self.macro_actions
+                            .push(aetherdroid_gaming::MacroAction::WaitMs { ms: 2000 });
                     }
-                    let can_run = active_running.is_some() && !self.macro_steps.is_empty();
-                    if secondary_button(ui, p, Some(Icon::Play), "Run", can_run).clicked() {
+                    if secondary_button(ui, p, Some(Icon::Play), "Save & Run", can_run).clicked() {
                         if let Some(inst) = active_running {
-                            let steps: Vec<Value> = self
-                                .macro_steps
-                                .iter()
-                                .map(|(act, det, ms)| {
-                                    if act == "Tap" {
-                                        let mut parts = det
-                                            .split(',')
-                                            .filter_map(|s| s.trim().parse::<i32>().ok());
-                                        json!({ "op": "tap", "x": parts.next().unwrap_or(640), "y": parts.next().unwrap_or(360) })
-                                    } else {
-                                        json!({ "op": "wait_ms", "ms": *ms })
-                                    }
-                                })
-                                .collect();
-                            self.spawn_post(
-                                format!("/api/v1/instances/{}/macros/run", inst.config.id),
-                                Some(json!({
-                                    "name": self.macro_name,
-                                    "speed": self.macro_speed,
-                                    "loops": self.macro_loops,
-                                    "steps": steps,
-                                })),
-                                format!("Running '{}' on {}", self.macro_name, inst.config.name),
-                            );
+                            if self.qa_fixture_mode {
+                                let mut g = self.shared.lock();
+                                let msg = format!(
+                                    "Offline QA fixture mode — simulated run of '{trimmed_name}'"
+                                );
+                                g.toast = Some((msg, Instant::now()));
+                            } else if let Ok(enc_name) = encode_path_segment(&trimmed_name) {
+                                let mac = build_visual_macro_payload(
+                                    &trimmed_name,
+                                    self.macro_speed,
+                                    self.macro_loops,
+                                    self.macro_gap_ms,
+                                    &self.macro_actions,
+                                );
+                                let c = self.client.clone();
+                                let s = self.shared.clone();
+                                let inst_id = inst.config.id;
+                                let inst_name = inst.config.name.clone();
+                                let mname = mac.name.clone();
+                                let spd = mac.speed;
+                                let loops = mac.loops;
+                                let gap = mac.gap_ms;
+                                std::thread::spawn(move || {
+                                    let save_res = c.post_json(
+                                        "/api/v1/visual-macros",
+                                        serde_json::to_value(&mac).ok(),
+                                    );
+                                    let msg = match save_res {
+                                        Err(e) => format!("Macro save failed: {e}"),
+                                        Ok(_) => {
+                                            let run_ep =
+                                                format!("/api/v1/visual-macros/{enc_name}/run");
+                                            match c.post_json(
+                                                &run_ep,
+                                                Some(json!({
+                                                    "instance_id": inst_id,
+                                                    "speed": spd,
+                                                    "repeat_count": loops,
+                                                    "gap_ms": gap,
+                                                })),
+                                            ) {
+                                                Ok(v)
+                                                    if v.get("aborted")
+                                                        .and_then(|x| x.as_bool())
+                                                        == Some(true) =>
+                                                {
+                                                    format!("Aborted '{mname}' on {inst_name}")
+                                                }
+                                                Ok(_) => {
+                                                    format!("Completed '{mname}' on {inst_name}")
+                                                }
+                                                Err(e) => format!("Macro run failed: {e}"),
+                                            }
+                                        }
+                                    };
+                                    let mut g = s.lock();
+                                    g.notifications.push(msg.clone());
+                                    g.toast = Some((msg, Instant::now()));
+                                });
+                            }
                         }
                     }
-                    if accent_btn(ui, p, None, "Save macro").clicked() {
-                        let steps: Vec<Value> = self
-                            .macro_steps
-                            .iter()
-                            .map(|(act, det, ms)| {
-                                if act == "Tap" {
-                                    let mut parts =
-                                        det.split(',').filter_map(|s| s.trim().parse::<i32>().ok());
-                                    json!({ "op": "tap", "x": parts.next().unwrap_or(640), "y": parts.next().unwrap_or(360) })
-                                } else {
-                                    json!({ "op": "wait_ms", "ms": *ms })
-                                }
-                            })
-                            .collect();
+                    if primary_button(ui, p, None, "Save macro", can_save).clicked() {
+                        let mac = build_visual_macro_payload(
+                            &trimmed_name,
+                            self.macro_speed,
+                            self.macro_loops,
+                            self.macro_gap_ms,
+                            &self.macro_actions,
+                        );
                         self.spawn_post(
-                            "/api/v1/macros".into(),
-                            Some(json!({
-                                "id": uuid::Uuid::new_v4(),
-                                "name": self.macro_name,
-                                "description": "AetherDroid macro",
-                                "speed": self.macro_speed,
-                                "loops": self.macro_loops,
-                                "steps": steps,
-                            })),
-                            format!("Saved macro '{}'", self.macro_name),
+                            "/api/v1/visual-macros".into(),
+                            serde_json::to_value(&mac).ok(),
+                            format!("Saved visual macro '{}'", mac.name),
                         );
                     }
                 });
@@ -3278,28 +3597,80 @@ impl AetherApp {
                         }
                     });
                     settings_group_row(ui, p, "Repeat count", None, true, |ui| {
-                        components::numeric_stepper(ui, p, &mut self.macro_loops, 1, 50, "loops");
+                        let unit = if self.macro_loops == 1 { "loop" } else { "loops" };
+                        components::numeric_stepper(ui, p, &mut self.macro_loops, 1, 50, unit);
                     });
                 });
                 let mut remove_idx = None;
                 settings_group(ui, p, |ui| {
-                    if self.macro_steps.is_empty() {
+                    if self.macro_actions.is_empty() {
                         settings_group_row(
                             ui,
                             p,
-                            "No steps yet",
-                            Some("Click + Tap or + Wait above to compose a workflow"),
+                            "No steps in editor",
+                            Some("Enter a name and click + Tap or + Wait above, or load a saved macro below"),
                             true,
                             |_| {},
                         );
                     } else {
-                        for (i, (act, det, ms)) in self.macro_steps.iter().enumerate() {
+                        for (i, action) in self.macro_actions.iter().enumerate() {
+                            let (kind, detail, timing) = match action {
+                                aetherdroid_gaming::MacroAction::Tap { x_norm, y_norm } => (
+                                    "Tap",
+                                    format!(
+                                        "{}, {}",
+                                        (x_norm * ref_w).round() as i32,
+                                        (y_norm * ref_h).round() as i32
+                                    ),
+                                    "instant".to_string(),
+                                ),
+                                aetherdroid_gaming::MacroAction::Hold {
+                                    x_norm,
+                                    y_norm,
+                                    duration_ms,
+                                } => (
+                                    "Hold",
+                                    format!(
+                                        "{}, {}",
+                                        (x_norm * ref_w).round() as i32,
+                                        (y_norm * ref_h).round() as i32
+                                    ),
+                                    format!("{duration_ms} ms"),
+                                ),
+                                aetherdroid_gaming::MacroAction::WaitMs { ms } => {
+                                    ("Wait", format!("{ms} ms delay"), format!("{ms} ms"))
+                                }
+                                aetherdroid_gaming::MacroAction::Swipe {
+                                    duration_ms, ..
+                                } => ("Swipe", "Normalized swipe path".into(), format!("{duration_ms} ms")),
+                                aetherdroid_gaming::MacroAction::Key { keycode } => {
+                                    ("Key", format!("Keycode {keycode}"), "press".into())
+                                }
+                                aetherdroid_gaming::MacroAction::IfAreaMatches { .. } => (
+                                    "IfAreaMatches",
+                                    "Conditional visual match (preserved losslessly)".into(),
+                                    "cond".into(),
+                                ),
+                                aetherdroid_gaming::MacroAction::RepeatUntilAreaMatches {
+                                    max_iterations,
+                                    ..
+                                } => (
+                                    "RepeatUntil",
+                                    format!("Up to {max_iterations} iterations (preserved losslessly)"),
+                                    "loop".into(),
+                                ),
+                                aetherdroid_gaming::MacroAction::WaitForStill { .. } => (
+                                    "WaitForStill",
+                                    "Wait for frame stillness (preserved losslessly)".into(),
+                                    "wait".into(),
+                                ),
+                            };
                             settings_group_row(
                                 ui,
                                 p,
-                                &format!("Step {} — {act}", i + 1),
-                                Some(det),
-                                i + 1 == self.macro_steps.len(),
+                                &format!("Step {} — {kind}", i + 1),
+                                Some(&detail),
+                                i + 1 == self.macro_actions.len(),
                                 |ui| {
                                     if icon_ghost_btn(ui, p, Icon::Trash, false, "Remove step")
                                         .clicked()
@@ -3307,7 +3678,7 @@ impl AetherApp {
                                         remove_idx = Some(i);
                                     }
                                     ui.label(
-                                        RichText::new(format!("{ms} ms"))
+                                        RichText::new(timing)
                                             .monospace()
                                             .size(12.0)
                                             .color(p.muted),
@@ -3318,26 +3689,199 @@ impl AetherApp {
                     }
                 });
                 if let Some(rm) = remove_idx {
-                    self.macro_steps.remove(rm);
+                    self.macro_actions.remove(rm);
                 }
+
+                section_label(
+                    ui,
+                    p,
+                    &format!("Saved daemon visual macros ({})", saved_macros.len()),
+                );
+                settings_group(ui, p, |ui| {
+                    if saved_macros.is_empty() {
+                        settings_group_row(
+                            ui,
+                            p,
+                            "No saved visual macros on daemon",
+                            Some("Macros saved above are stored live via /api/v1/visual-macros"),
+                            true,
+                            |_| {},
+                        );
+                    } else {
+                        for (idx, vm) in saved_macros.iter().enumerate() {
+                            let sub = format!(
+                                "{} step(s) · {:.1}× · {} loop(s){}",
+                                vm.actions.len(),
+                                vm.speed,
+                                vm.loops,
+                                if vm.gap_ms > 0 {
+                                    format!(" · {} ms gap", vm.gap_ms)
+                                } else {
+                                    String::new()
+                                }
+                            );
+                            let enc_opt = encode_path_segment(&vm.name).ok();
+                            settings_group_row(
+                                ui,
+                                p,
+                                &vm.name,
+                                Some(&sub),
+                                idx + 1 == saved_macros.len(),
+                                |ui| {
+                                    if secondary_button(
+                                        ui,
+                                        p,
+                                        Some(Icon::Stop),
+                                        "Stop",
+                                        active_running.is_some() && enc_opt.is_some(),
+                                    )
+                                    .clicked()
+                                    {
+                                        if let Some(enc) = enc_opt.clone() {
+                                            if self.qa_fixture_mode {
+                                                let mut g = self.shared.lock();
+                                                g.toast = Some((
+                                                    format!("Offline QA fixture mode — simulated stop of '{}'", vm.name),
+                                                    Instant::now(),
+                                                ));
+                                            } else {
+                                                let c = self.client.clone();
+                                                let s = self.shared.clone();
+                                                let vname = vm.name.clone();
+                                                std::thread::spawn(move || {
+                                                    let ep = format!("/api/v1/visual-macros/{enc}/stop");
+                                                    let msg = match c.post_json(&ep, None) {
+                                                        Ok(v)
+                                                            if v.get("stopped")
+                                                                .and_then(|x| x.as_bool())
+                                                                == Some(false) =>
+                                                        {
+                                                            format!("'{vname}' was not running")
+                                                        }
+                                                        Ok(_) => format!("Stopped '{vname}'"),
+                                                        Err(e) => format!("Stop failed: {e}"),
+                                                    };
+                                                    let mut g = s.lock();
+                                                    g.notifications.push(msg.clone());
+                                                    g.toast = Some((msg, Instant::now()));
+                                                });
+                                            }
+                                        }
+                                    }
+                                    if secondary_button(
+                                        ui,
+                                        p,
+                                        Some(Icon::Play),
+                                        "Run",
+                                        active_running.is_some() && enc_opt.is_some(),
+                                    )
+                                    .clicked()
+                                    {
+                                        if let (Some(inst), Some(enc)) = (active_running, enc_opt) {
+                                            if self.qa_fixture_mode {
+                                                let mut g = self.shared.lock();
+                                                g.toast = Some((
+                                                    format!("Offline QA fixture mode — simulated run of '{}'", vm.name),
+                                                    Instant::now(),
+                                                ));
+                                            } else {
+                                                let c = self.client.clone();
+                                                let s = self.shared.clone();
+                                                let inst_id = inst.config.id;
+                                                let inst_name = inst.config.name.clone();
+                                                let vname = vm.name.clone();
+                                                let spd = vm.speed;
+                                                let loops = vm.loops;
+                                                let gap = vm.gap_ms;
+                                                std::thread::spawn(move || {
+                                                    let ep = format!("/api/v1/visual-macros/{enc}/run");
+                                                    let msg = match c.post_json(
+                                                        &ep,
+                                                        Some(json!({
+                                                            "instance_id": inst_id,
+                                                            "speed": spd,
+                                                            "repeat_count": loops,
+                                                            "gap_ms": gap,
+                                                        })),
+                                                    ) {
+                                                        Ok(v)
+                                                            if v.get("aborted")
+                                                                .and_then(|x| x.as_bool())
+                                                                == Some(true) =>
+                                                        {
+                                                            format!("Aborted '{vname}' on {inst_name}")
+                                                        }
+                                                        Ok(_) => {
+                                                            format!("Completed '{vname}' on {inst_name}")
+                                                        }
+                                                        Err(e) => format!("Run failed: {e}"),
+                                                    };
+                                                    let mut g = s.lock();
+                                                    g.notifications.push(msg.clone());
+                                                    g.toast = Some((msg, Instant::now()));
+                                                });
+                                            }
+                                        }
+                                    }
+                                    if secondary_btn(ui, p, None, "Load").clicked() {
+                                        self.macro_name = vm.name.clone();
+                                        self.macro_speed = vm.speed;
+                                        self.macro_loops = vm.loops;
+                                        self.macro_gap_ms = vm.gap_ms;
+                                        self.macro_actions = vm.actions.clone();
+                                    }
+                                },
+                            );
+                        }
+                    }
+                });
             }
             ToolSubTab::AetherAgent => {
+                let agent_cfg = self.shared.lock().agent_cfg.clone();
+                let live_enabled = agent_cfg
+                    .as_ref()
+                    .and_then(|v| v.get("enabled"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(self.agent_enabled);
+                let estop_active = agent_cfg
+                    .as_ref()
+                    .and_then(|v| v.get("emergency_stop_active"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let token_present = agent_cfg
+                    .as_ref()
+                    .and_then(|v| v.get("token_file"))
+                    .is_some_and(|v| !v.is_null());
+                self.agent_enabled = live_enabled;
+
                 section_label(ui, p, "Opt-In Automation & Permissions (Sandboxed)");
                 settings_group(ui, p, |ui| {
                     settings_group_row(
                         ui,
                         p,
                         "Aether Agent local automation API",
-                        Some("Disabled by default · Loopback 127.0.0.1 only · Legitimate QA & accessibility workflows"),
+                        Some("Disabled by default · Loopback 127.0.0.1 /agent/v1 · Owner-only rotated agent.token"),
                         false,
                         |ui| {
-                            toggle_switch(ui, p, &mut self.agent_enabled);
+                            let mut en = live_enabled;
+                            if toggle_switch(ui, p, &mut en).clicked() {
+                                self.agent_enabled = en;
+                                self.spawn_post(
+                                    "/api/v1/agent/config".into(),
+                                    Some(build_agent_config_payload(en, None)),
+                                    if en {
+                                        "Aether Agent enabled (agent.token rotated)".into()
+                                    } else {
+                                        "Aether Agent disabled (agent.token revoked)".into()
+                                    },
+                                );
+                            }
                             ui.add_space(8.0);
                             metadata_tag(
                                 ui,
                                 p,
-                                if self.agent_enabled { "Enabled" } else { "Disabled" },
-                                if self.agent_enabled {
+                                if live_enabled { "Enabled" } else { "Disabled" },
+                                if live_enabled {
                                     Some((p.online_soft, p.online))
                                 } else {
                                     None
@@ -3348,23 +3892,68 @@ impl AetherApp {
                     settings_group_row(
                         ui,
                         p,
+                        "Agent credential",
+                        Some(if token_present {
+                            "Owner-only agent.token active in AetherDroid data directory"
+                        } else {
+                            "No active agent.token (enable above to generate an owner-only token)"
+                        }),
+                        false,
+                        |ui| {
+                            metadata_tag(
+                                ui,
+                                p,
+                                if token_present { "Token active" } else { "Revoked" },
+                                if token_present {
+                                    Some((p.accent_soft, p.accent))
+                                } else {
+                                    None
+                                },
+                            );
+                        },
+                    );
+                    settings_group_row(
+                        ui,
+                        p,
                         "Emergency stop",
-                        Some("Immediately halts all active workflows and flushes held touch/key inputs"),
+                        Some("Immediately halts all active agent workflows and flushes held touch/key inputs"),
                         true,
                         |ui| {
-                            if secondary_button(ui, p, Some(Icon::Stop), "Release all inputs", true)
-                                .clicked()
+                            if estop_active {
+                                if secondary_button(ui, p, Some(Icon::Restart), "Reset stop", true)
+                                    .clicked()
+                                {
+                                    self.spawn_post(
+                                        "/api/v1/agent/config".into(),
+                                        Some(build_agent_config_payload(false, Some(false))),
+                                        "Aether Agent emergency stop cleared".into(),
+                                    );
+                                }
+                            } else if secondary_button(
+                                ui,
+                                p,
+                                Some(Icon::Stop),
+                                "Emergency stop",
+                                true,
+                            )
+                            .clicked()
                             {
                                 self.agent_enabled = false;
+                                self.spawn_post(
+                                    "/api/v1/agent/config".into(),
+                                    Some(build_agent_config_payload(false, Some(true))),
+                                    "Aether Agent emergency stop engaged".into(),
+                                );
                             }
                         },
                     );
                 });
-                if self.agent_enabled {
-                    warn_banner(
+                if estop_active {
+                    error_banner(
                         ui,
                         p,
-                        "Start daemon with --enable-agent (v0.9.0 integration contract) to mount /agent/v1/* endpoints.",
+                        true,
+                        "Aether Agent emergency stop is active. Reset stop above before re-enabling agent workflows.",
                     );
                 }
             }
@@ -4019,5 +4608,65 @@ mod agent4_defect_contract_tests {
         assert!(!is_guarded_lifecycle_endpoint(
             "/api/v1/instances/abc/touch"
         ));
+    }
+
+    #[test]
+    fn unified_rc_visual_macro_and_agent_config_contracts() {
+        let mac = build_visual_macro_payload(
+            "Farm Loop",
+            1.5,
+            3,
+            250,
+            &[
+                aetherdroid_gaming::MacroAction::Tap {
+                    x_norm: 0.5,
+                    y_norm: 0.5,
+                },
+                aetherdroid_gaming::MacroAction::WaitMs { ms: 1500 },
+                aetherdroid_gaming::MacroAction::WaitForStill {
+                    tolerance: 0.02,
+                    consecutive_checks: 3,
+                    max_polls: 10,
+                },
+            ],
+        );
+        let json = serde_json::to_value(&mac).expect("VisualMacro serializes");
+        let rt: aetherdroid_gaming::VisualMacro =
+            serde_json::from_value(json).expect("VisualMacro deserializes cleanly");
+        assert_eq!(rt.name, "Farm Loop");
+        assert_eq!(rt.loops, 3);
+        assert_eq!(rt.gap_ms, 250);
+        assert_eq!(rt.actions.len(), 3);
+        assert!(matches!(
+            rt.actions[2],
+            aetherdroid_gaming::MacroAction::WaitForStill { .. }
+        ));
+
+        assert_eq!(
+            encode_path_segment("Daily Quest/1?x#y%20").unwrap(),
+            "Daily%20Quest%2F1%3Fx%23y%2520"
+        );
+        assert!(encode_path_segment("").is_err());
+        assert!(encode_path_segment(".").is_err());
+        assert!(encode_path_segment("..").is_err());
+
+        let cfg_on = build_agent_config_payload(true, None);
+        assert_eq!(cfg_on["enabled"], true);
+        assert!(cfg_on.get("emergency_stop").is_none());
+
+        let cfg_estop = build_agent_config_payload(false, Some(true));
+        assert_eq!(cfg_estop["enabled"], false);
+        assert_eq!(cfg_estop["emergency_stop"], true);
+
+        let km_imp = build_import_keymap_payload("aetherdroid", "Shooter", "{}");
+        assert_eq!(km_imp["format"], "aetherdroid");
+        assert_eq!(km_imp["name"], "Shooter");
+        assert_eq!(km_imp["json_body"], "{}");
+
+        // Offline fixture client must fail closed on every live daemon call without loading tokens.
+        let stub = DaemonClient::offline_stub();
+        assert!(stub.token.is_empty());
+        assert!(stub.post_json("/api/v1/instances", None).is_err());
+        assert!(stub.delete("/api/v1/instances/abc").is_err());
     }
 }
