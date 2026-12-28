@@ -5,6 +5,7 @@
 
 pub mod aether_runtime;
 pub mod grpc;
+pub mod lab_safety;
 pub use aether_runtime::{
     aether_os_image_catalog, begin_quickboot_mode_transition, clone_avd_userdata,
     compute_quickboot_fingerprint, create_avd_userdata_snapshot, find_aether_runtime,
@@ -412,7 +413,7 @@ pub fn official_sdk_image_catalog(sdk_root: Option<&Path>) -> Vec<SdkImageSpec> 
             )| {
                 let installed = sdk_root.is_some_and(|r| {
                     let p = r.join(rel.trim_end_matches('/'));
-                    p.join("system.img").exists() || p.join("source.properties").exists()
+                    p.join("system.img").is_file()
                 });
                 SdkImageSpec {
                     id: id.into(),

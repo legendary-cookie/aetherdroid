@@ -41,7 +41,10 @@ pub struct DaemonClient {
 
 impl DaemonClient {
     pub fn connect_or_autostart() -> Self {
-        let port: u16 = 47290;
+        let port: u16 = std::env::var("AETHERDROID_DAEMON_PORT")
+            .ok()
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(47290);
         let addr = format!("127.0.0.1:{port}");
         let data_dir = default_data_dir();
 
@@ -215,6 +218,11 @@ impl DaemonClient {
 }
 
 pub fn default_data_dir() -> PathBuf {
+    if let Ok(override_dir) = std::env::var("AETHERDROID_DATA_DIR") {
+        if !override_dir.trim().is_empty() {
+            return PathBuf::from(override_dir);
+        }
+    }
     directories::ProjectDirs::from("dev", "aetherdroid", "AetherDroid")
         .map(|d| d.data_local_dir().to_path_buf())
         .unwrap_or_else(|| PathBuf::from(".aetherdroid-data"))
@@ -222,6 +230,11 @@ pub fn default_data_dir() -> PathBuf {
 
 pub fn find_daemon_binary() -> Option<PathBuf> {
     let mut candidates = Vec::new();
+    if let Ok(explicit) = std::env::var("AETHERDROID_DAEMON_BIN") {
+        if !explicit.trim().is_empty() {
+            candidates.push(PathBuf::from(explicit));
+        }
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             candidates.push(dir.join("aetherdroidd.exe"));
@@ -230,9 +243,6 @@ pub fn find_daemon_binary() -> Option<PathBuf> {
             }
         }
     }
-    candidates.push(PathBuf::from(
-        r"C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\target\release\aetherdroidd.exe",
-    ));
     candidates.into_iter().find(|p| p.exists())
 }
 

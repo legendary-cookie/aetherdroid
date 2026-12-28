@@ -4,6 +4,8 @@
 //! CoW storage, resource governor, AFK watchdogs, AetherLink remote companion host,
 //! and exposes a token-authenticated `127.0.0.1` REST API + desktop management UI.
 
+mod integrated_api;
+mod runtime_adapter;
 mod stream;
 
 use aetherdroid_automation::{
@@ -76,22 +78,28 @@ struct Args {
     /// Allow non-loopback bind (explicit security opt-in).
     #[arg(long, default_value_t = false)]
     allow_remote: bool,
+    /// Enable optional Aether Agent subsystem (`/agent/v1/*`, disabled by default).
+    #[arg(long, default_value_t = false)]
+    enable_agent: bool,
+    /// Approved host directory for Aether Agent `install_apk` staging (unset = disabled).
+    #[arg(long)]
+    approved_apk_root: Option<PathBuf>,
 }
 
-struct LiveRuntime {
-    started_at: Instant,
+pub(crate) struct LiveRuntime {
+    pub(crate) started_at: Instant,
     aether: Option<RunningAetherInstance>,
     aosp: Option<RunningAospInstance>,
     qemu: Option<RunningQemuInstance>,
     #[allow(dead_code)]
     whpx_serial: Option<String>,
     boot_ms: Option<u64>,
-    state: InstanceState,
+    pub(crate) state: InstanceState,
     recovery_count: u32,
 }
 
 impl LiveRuntime {
-    fn pid(&self) -> Option<u32> {
+    pub(crate) fn pid(&self) -> Option<u32> {
         self.aether
             .as_ref()
             .map(|a| a.pid())
@@ -99,7 +107,7 @@ impl LiveRuntime {
             .or_else(|| self.qemu.as_ref().map(|q| q.pid()))
     }
 
-    fn adb_pair(&self) -> Option<(PathBuf, String)> {
+    pub(crate) fn adb_pair(&self) -> Option<(PathBuf, String)> {
         self.aether
             .as_ref()
             .map(|a| (a.adb_bin.clone(), a.adb_serial.clone()))
@@ -110,14 +118,14 @@ impl LiveRuntime {
             })
     }
 
-    fn grpc_port(&self) -> Option<u16> {
+    pub(crate) fn grpc_port(&self) -> Option<u16> {
         self.aether
             .as_ref()
             .map(|a| a.grpc_port)
             .or_else(|| self.aosp.as_ref().map(|a| a.grpc_port))
     }
 
-    fn shm_names(&self) -> Option<(String, String)> {
+    pub(crate) fn shm_names(&self) -> Option<(String, String)> {
         self.aether
             .as_ref()
             .map(|a| (a.shm_mapping_name.clone(), a.shm_event_name.clone()))
@@ -143,7 +151,7 @@ impl LiveRuntime {
         true
     }
 
-    fn backend_label(&self) -> &'static str {
+    pub(crate) fn backend_label(&self) -> &'static str {
         if self.aether.is_some() {
             "aether_runtime"
         } else if self.aosp.is_some() {
@@ -155,7 +163,7 @@ impl LiveRuntime {
         }
     }
 
-    fn stop(&mut self) -> anyhow::Result<()> {
+    pub(crate) fn stop(&mut self) -> anyhow::Result<()> {
         if let Some(ref mut a) = self.aether {
             a.stop()?;
         }
@@ -171,7 +179,7 @@ impl LiveRuntime {
 
 /// Owned `'static` per-instance lifecycle reservation that can be moved into blocking stop tasks
 /// so HTTP cancellation can NEVER release the lock while a VM is still terminating (P1-04).
-struct LifecycleGuard {
+pub(crate) struct LifecycleGuard {
     set: Arc<parking_lot::Mutex<HashSet<Uuid>>>,
     id: Uuid,
 }
@@ -182,31 +190,91 @@ impl Drop for LifecycleGuard {
     }
 }
 
-struct DaemonState {
-    config: RwLock<GlobalConfig>,
+pub(crate) type GamepadSlotTable = BTreeMap<u8, (u8, i32, i32)>;
+
+pub(crate) struct DaemonState {
+    pub(crate) config: RwLock<GlobalConfig>,
     token: ApiAuthToken,
-    audit: AuditLogger,
+    pub(crate) audit: AuditLogger,
     storage: StorageManager,
-    link: AetherLinkService,
-    instances: RwLock<BTreeMap<Uuid, InstanceConfig>>,
+    pub(crate) link: AetherLinkService,
+    pub(crate) catalog: parking_lot::Mutex<aetherdroid_catalog::ImageCatalogManager>,
+    pub(crate) instances: RwLock<BTreeMap<Uuid, InstanceConfig>>,
     persist_lock: parking_lot::Mutex<()>,
-    runtimes: RwLock<BTreeMap<Uuid, LiveRuntime>>,
+    pub(crate) runtimes: RwLock<BTreeMap<Uuid, LiveRuntime>>,
     mutating: Arc<parking_lot::Mutex<HashSet<Uuid>>>,
     grpc_clients: tokio::sync::RwLock<BTreeMap<Uuid, EmulatorGrpcClient>>,
-    keymaps: RwLock<Vec<KeymapProfile>>,
+    pub(crate) keymaps: RwLock<Vec<KeymapProfile>>,
     macros: RwLock<Vec<MacroScript>>,
+    pub(crate) visual_macros: RwLock<Vec<aetherdroid_gaming::VisualMacro>>,
+    pub(crate) macro_stops: RwLock<BTreeMap<String, (Uuid, Arc<std::sync::atomic::AtomicBool>)>>,
+    pub(crate) gamepad_slots: parking_lot::Mutex<BTreeMap<Uuid, GamepadSlotTable>>,
+    pub(crate) input_locks: parking_lot::Mutex<BTreeMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
+    pub(crate) agent_coordinator: RwLock<
+        Option<Arc<aetherdroid_agent::AgentCoordinator<runtime_adapter::DaemonRuntimeAdapter>>>,
+    >,
     plugins: RwLock<Vec<PluginManifest>>,
-    sys: parking_lot::Mutex<System>,
+    pub(crate) sys: parking_lot::Mutex<System>,
 }
 
-/// Atomically select an unused even console port strictly inside `5554..=5682` (65 slots max).
-/// Rejects exhausted port pools instead of colliding on 5682 (resolves P0-03).
+/// Atomically select an unused even console port inside `5554..=5682` (or the configured
+/// disjoint `AETHERDROID_CONSOLE_PORT_MIN..=AETHERDROID_CONSOLE_PORT_MAX` window for isolated
+/// parallel daemons), checking host TCP availability (P1-04).
 fn allocate_console_port_locked(
     instances: &BTreeMap<Uuid, InstanceConfig>,
 ) -> Result<u16, (StatusCode, Json<serde_json::Value>)> {
-    let mut port = CONSOLE_PORT_MIN;
-    while port <= CONSOLE_PORT_MAX {
-        if !instances.values().any(|i| i.network.adb_host_port == port) {
+    let base = std::env::var("AETHERDROID_CONSOLE_PORT_MIN")
+        .ok()
+        .and_then(|s| s.parse::<u16>().ok())
+        .map(|p| {
+            let clamped = p.clamp(CONSOLE_PORT_MIN, CONSOLE_PORT_MAX);
+            if clamped.is_multiple_of(2) {
+                clamped
+            } else {
+                clamped.saturating_add(1).min(CONSOLE_PORT_MAX)
+            }
+        })
+        .unwrap_or(CONSOLE_PORT_MIN);
+    let max_port = std::env::var("AETHERDROID_CONSOLE_PORT_MAX")
+        .ok()
+        .and_then(|s| s.parse::<u16>().ok())
+        .map(|p| p.clamp(base, CONSOLE_PORT_MAX))
+        .unwrap_or(CONSOLE_PORT_MAX);
+    allocate_console_port_range(instances, base, max_port, true)
+}
+
+fn host_console_slot_free(port: u16) -> bool {
+    let grpc_port = 8554 + (port - CONSOLE_PORT_MIN);
+    std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+        && std::net::TcpListener::bind(("127.0.0.1", port + 1)).is_ok()
+        && std::net::TcpListener::bind(("127.0.0.1", grpc_port)).is_ok()
+}
+
+fn ensure_host_console_slot_free(port: u16) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    if !host_console_slot_free(port) {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": format!(
+                    "console/ADB/gRPC port slot {port} is already bound on 127.0.0.1 by another process; configure a disjoint AETHERDROID_CONSOLE_PORT_MIN..MAX range"
+                )
+            })),
+        ));
+    }
+    Ok(())
+}
+
+fn allocate_console_port_range(
+    instances: &BTreeMap<Uuid, InstanceConfig>,
+    start_port: u16,
+    max_port: u16,
+    check_host_ports: bool,
+) -> Result<u16, (StatusCode, Json<serde_json::Value>)> {
+    let mut port = start_port;
+    while port <= max_port {
+        let in_registry = instances.values().any(|i| i.network.adb_host_port == port);
+        let host_free = !check_host_ports || host_console_slot_free(port);
+        if !in_registry && host_free {
             return Ok(port);
         }
         port = port.saturating_add(2);
@@ -215,14 +283,37 @@ fn allocate_console_port_locked(
         StatusCode::CONFLICT,
         Json(serde_json::json!({
             "error": format!(
-                "console port pool exhausted ({CONSOLE_PORT_MIN}..={CONSOLE_PORT_MAX}, max 65 instances); delete an unused instance first"
+                "console port pool exhausted ({start_port}..={max_port}); delete an unused instance first"
             )
         })),
     ))
 }
 
 impl DaemonState {
-    fn try_lock_instance(
+    /// Per-instance async mutex serializing manual touches, gamepad packets, sync batches,
+    /// visual macro actions, and `/release-inputs` so concurrent inputs never interleave.
+    pub(crate) fn input_lock(&self, id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
+        self.input_locks
+            .lock()
+            .entry(id)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    /// Signal stop on every running visual macro targeting `id` (never cancels other instances).
+    pub(crate) fn stop_macros_for_instance(&self, id: Uuid) -> usize {
+        let stops = self.macro_stops.read();
+        let mut stopped = 0usize;
+        for (target_id, flag) in stops.values() {
+            if *target_id == id {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                stopped += 1;
+            }
+        }
+        stopped
+    }
+
+    pub(crate) fn try_lock_instance(
         &self,
         id: Uuid,
     ) -> Result<LifecycleGuard, (StatusCode, Json<serde_json::Value>)> {
@@ -242,7 +333,7 @@ impl DaemonState {
     }
 
     /// Reap any VM runtimes whose child process exited unexpectedly so daemon state stays accurate (P1-05).
-    fn reconcile_dead_runtimes(&self) {
+    pub(crate) fn reconcile_dead_runtimes(&self) {
         let mut runtimes = self.runtimes.write();
         let mut dead = Vec::new();
         for (id, rt) in runtimes.iter_mut() {
@@ -268,7 +359,7 @@ impl DaemonState {
     }
 
     /// Return a persistent pooled gRPC client for `id`, connecting lazily on first call.
-    async fn get_or_connect_grpc(&self, id: Uuid) -> Option<EmulatorGrpcClient> {
+    pub(crate) async fn get_or_connect_grpc(&self, id: Uuid) -> Option<EmulatorGrpcClient> {
         if let Some(existing) = self.grpc_clients.read().await.get(&id).cloned() {
             return Some(existing);
         }
@@ -278,7 +369,7 @@ impl DaemonState {
         Some(client)
     }
 
-    async fn drop_grpc_client(&self, id: Uuid) {
+    pub(crate) async fn drop_grpc_client(&self, id: Uuid) {
         self.grpc_clients.write().await.remove(&id);
     }
 }
@@ -368,6 +459,7 @@ struct BatchReq {
 
 #[derive(Deserialize)]
 struct InstallApkReq {
+    #[serde(alias = "apk_path")]
     path: PathBuf,
 }
 
@@ -393,14 +485,120 @@ struct LinkCompleteReq {
 
 #[derive(Deserialize)]
 struct QualityReq {
+    instance_id: Option<Uuid>,
     rtt_ms: u32,
     packet_loss: f32,
 }
 
 #[derive(Clone)]
-enum AuthPrincipal {
+pub(crate) enum AuthPrincipal {
     HostAdmin,
     LinkDevice(PairedDevice),
+}
+
+/// Enforce per-instance RBAC authorization on request-body target UUIDs (leader, followers,
+/// macro target, quality telemetry target) so scoped Admin/Controller devices can NEVER reach
+/// unauthorized instances via body payloads (P0-01).
+pub(crate) fn verify_principal_instances(
+    principal: &AuthPrincipal,
+    target_ids: &[Uuid],
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    if let AuthPrincipal::LinkDevice(dev) = principal {
+        let is_unscoped_admin = dev.role == LinkRole::Admin && dev.allowed_instances.is_empty();
+        if !is_unscoped_admin {
+            for id in target_ids {
+                if !dev.allowed_instances.contains(id) {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        Json(serde_json::json!({
+                            "error": format!("paired device is not authorized for instance {id}")
+                        })),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Persist a secret token file atomically with restrictive owner-only permissions (P1-01).
+pub(crate) fn write_owner_only_token(path: &std::path::Path, token: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("token.{}.tmp", Uuid::new_v4().simple()));
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(token.as_bytes())?;
+        f.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::Write;
+        // Create empty temp file, apply restrictive owner-only NTFS ACL BEFORE writing secret bytes,
+        // fail closed if USERNAME or icacls fails, then write and atomically replace target (P1-01).
+        drop(
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?,
+        );
+        #[cfg(windows)]
+        {
+            let user = std::env::var("USERNAME").map_err(|_| {
+                let _ = fs::remove_file(&tmp);
+                std::io::Error::other(
+                    "USERNAME env var missing; refusing to write unprotected token",
+                )
+            })?;
+            let out = std::process::Command::new("icacls")
+                .args([
+                    tmp.to_string_lossy().as_ref(),
+                    "/inheritance:r",
+                    "/grant:r",
+                    &format!("{user}:(R,W)"),
+                ])
+                .output();
+            match out {
+                Ok(o) if o.status.success() => {}
+                Ok(o) => {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(std::io::Error::other(format!(
+                        "icacls failed hardening token ACL (exit={:?}): {}",
+                        o.status.code(),
+                        String::from_utf8_lossy(&o.stderr).trim()
+                    )));
+                }
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(std::io::Error::other(format!(
+                        "failed to invoke icacls for token ACL: {e}"
+                    )));
+                }
+            }
+        }
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&tmp)?;
+            f.write_all(token.as_bytes())?;
+            f.sync_all()
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
+    fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -416,6 +614,10 @@ fn check_link_device_http_auth(
     let host_admin_only = path.starts_with("/api/v1/link/config")
         || path.starts_with("/api/v1/link/pair")
         || path.starts_with("/api/v1/link/devices")
+        || path.starts_with("/api/v1/link/relay")
+        || path.starts_with("/api/v1/agent/")
+        || path.starts_with("/api/v1/catalog")
+        || path.starts_with("/api/v1/apks/")
         || path.starts_with("/api/v1/settings")
         || path.starts_with("/api/v1/plugins")
         || path.starts_with("/api/v1/audit")
@@ -480,10 +682,11 @@ fn check_link_device_http_auth(
         }
     }
 
-    // 5. Window arrangement, macros, keymaps mutations require Admin role
+    // 5. Window arrangement, macros, visual-macros, keymaps mutations require Admin role
     if (*method != axum::http::Method::GET)
         && (path.starts_with("/api/v1/windows/")
             || path.starts_with("/api/v1/macros")
+            || path.starts_with("/api/v1/visual-macros")
             || path.starts_with("/api/v1/keymaps"))
         && dev.role != LinkRole::Admin
     {
@@ -608,7 +811,7 @@ async fn host_handler(State(state): State<Arc<DaemonState>>) -> Json<serde_json:
     }))
 }
 
-fn measure_process_tree(sys: &System, root_pid: u32, adb_port: u16) -> (f32, f64) {
+pub(crate) fn measure_process_tree(sys: &System, root_pid: u32, adb_port: u16) -> (f32, f64) {
     let mut tree_pids = std::collections::HashSet::new();
     tree_pids.insert(Pid::from_u32(root_pid));
     // Collect direct & transitive child processes (e.g. emulator.exe -> qemu-system-x86_64.exe)
@@ -994,6 +1197,7 @@ async fn start_instance(
                     )
                 })?;
             let inst_dir = state.storage.instance_dir(id);
+            ensure_host_console_slot_free(cfg.network.adb_host_port)?;
             let running = RunningAetherInstance::spawn(
                 &rt,
                 &os_img.image_dir,
@@ -1095,6 +1299,7 @@ async fn start_instance(
                 )
             })?;
             let inst_dir = state.storage.instance_dir(id);
+            ensure_host_console_slot_free(cfg.network.adb_host_port)?;
             let running = RunningAospInstance::spawn(&sdk_root, &inst_dir, &cfg).map_err(|e| {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -1378,32 +1583,67 @@ enum TouchInputPayload {
     Legacy(TouchEvent),
 }
 
+/// Split a chronological sequence of HTTP multi-touch points into ordered gRPC batches so
+/// duplicate pointer IDs (e.g., Down + Up tap or Down + Move + Up on slot 1) never collapse
+/// into one `EmulatorController::sendTouch` frame.
+fn split_grpc_touch_batches(touches: &[TouchPointInput]) -> Vec<Vec<GrpcTouch>> {
+    let mut batches: Vec<Vec<GrpcTouch>> = Vec::new();
+    let mut current: Vec<GrpcTouch> = Vec::new();
+    let mut seen: HashSet<i32> = HashSet::new();
+    for t in touches {
+        let id = t.pointer_id.unwrap_or(0).clamp(0, 9);
+        if !current.is_empty() && seen.contains(&id) {
+            batches.push(std::mem::take(&mut current));
+            seen.clear();
+        }
+        seen.insert(id);
+        let is_up = t.action.as_deref() == Some("up");
+        current.push(GrpcTouch {
+            x: t.x,
+            y: t.y,
+            identifier: id,
+            pressure: if is_up { 0 } else { t.pressure.unwrap_or(1024) },
+            touch_major: if is_up { 0 } else { 16 },
+            touch_minor: if is_up { 0 } else { 16 },
+            expiration: 0,
+            orientation: 0,
+        });
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    batches
+}
+
 async fn send_touch(
     State(state): State<Arc<DaemonState>>,
     AxumPath(id): AxumPath<Uuid>,
     Json(payload): Json<TouchInputPayload>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let input_lock = state.input_lock(id);
+    let _input_guard = input_lock.lock().await;
+
     // 1. Primary path: persistent loopback gRPC `EmulatorController::sendTouch` (<5 ms, true multi-touch!)
     if let Some(mut grpc) = state.get_or_connect_grpc(id).await {
+        let mut partial_batch_sent = false;
         let grpc_res = match &payload {
             TouchInputPayload::Multi { touches } => {
-                let list: Vec<GrpcTouch> = touches
-                    .iter()
-                    .map(|t| {
-                        let is_up = t.action.as_deref() == Some("up");
-                        GrpcTouch {
-                            x: t.x,
-                            y: t.y,
-                            identifier: t.pointer_id.unwrap_or(0).clamp(0, 9),
-                            pressure: if is_up { 0 } else { t.pressure.unwrap_or(1024) },
-                            touch_major: if is_up { 0 } else { 16 },
-                            touch_minor: if is_up { 0 } else { 16 },
-                            expiration: 0,
-                            orientation: 0,
-                        }
-                    })
-                    .collect();
-                grpc.send_touch(list).await
+                let batches = split_grpc_touch_batches(touches);
+                let mut res = Ok(());
+                for (idx, batch) in batches.into_iter().enumerate() {
+                    if idx > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(12)).await;
+                    }
+                    if let Err(e) = grpc.send_touch(batch).await {
+                        res = Err(e);
+                        break;
+                    }
+                    partial_batch_sent = true;
+                }
+                if res.is_err() && partial_batch_sent {
+                    let _ = grpc.release_all_touches().await;
+                }
+                res
             }
             TouchInputPayload::Single(t) => match t.action.as_deref().unwrap_or("tap") {
                 "down" | "move" => {
@@ -1470,10 +1710,20 @@ async fn send_touch(
                 } => grpc.send_swipe(x1, y1, x2, y2, duration_ms).await,
             },
         };
-        if grpc_res.is_ok() {
-            return Ok(Json(serde_json::json!({ "ok": true, "transport": "grpc" })));
+        match grpc_res {
+            Ok(()) => return Ok(Json(serde_json::json!({ "ok": true, "transport": "grpc" }))),
+            Err(e) => {
+                state.drop_grpc_client(id).await;
+                if partial_batch_sent {
+                    return Err((
+                        StatusCode::BAD_GATEWAY,
+                        Json(serde_json::json!({
+                            "error": format!("partial multi-touch gRPC failure after Down batch (released, not replayed): {e}")
+                        })),
+                    ));
+                }
+            }
         }
-        state.drop_grpc_client(id).await;
     }
 
     // 2. Fallback: ADB subprocess when gRPC is unavailable
@@ -1532,15 +1782,21 @@ async fn install_apk_handler(
             Json(serde_json::json!({ "error": "instance not running on ADB-capable backend" })),
         ));
     };
+    let abi_report = aetherdroid_catalog::inspect_apk_file(&req.path).ok();
     let out = install_android_package(&adb_bin, &serial, &req.path).map_err(|e| {
         (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": e.to_string() })),
+            Json(serde_json::json!({
+                "error": e.to_string(),
+                "abi_report": abi_report,
+            })),
         )
     })?;
-    Ok(Json(
-        serde_json::json!({ "installed": true, "output": out }),
-    ))
+    Ok(Json(serde_json::json!({
+        "installed": true,
+        "output": out,
+        "abi_report": abi_report,
+    })))
 }
 
 async fn set_mode(
@@ -2319,50 +2575,111 @@ struct ProfilerQuery {
 
 async fn sync_touch_handler(
     State(state): State<Arc<DaemonState>>,
+    Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<SyncTouchReq>,
-) -> Json<serde_json::Value> {
-    let pairs: Vec<(Uuid, PathBuf, String)> = {
-        let rt = state.runtimes.read();
-        req.ids
-            .iter()
-            .filter_map(|id| {
-                rt.get(id)
-                    .and_then(|r| r.adb_pair())
-                    .map(|(a, s)| (*id, a, s))
-            })
-            .collect()
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    verify_principal_instances(&principal, &req.ids)?;
+    // Persistent gRPC multi-instance delivery (falling back to ADB per-instance via DaemonRuntimeAdapter)
+    let cmd = match req.event {
+        TouchEvent::Down { pointer_id, x, y } => aetherdroid_contracts::InputCommand::TouchBatch {
+            points: vec![aetherdroid_contracts::MultiTouchPoint {
+                pointer_id,
+                x,
+                y,
+                pressure: 1024,
+                phase: aetherdroid_contracts::TouchPhase::Down,
+            }],
+        },
+        TouchEvent::Move { pointer_id, x, y } => aetherdroid_contracts::InputCommand::TouchBatch {
+            points: vec![aetherdroid_contracts::MultiTouchPoint {
+                pointer_id,
+                x,
+                y,
+                pressure: 1024,
+                phase: aetherdroid_contracts::TouchPhase::Move,
+            }],
+        },
+        TouchEvent::Up { pointer_id, x, y } => aetherdroid_contracts::InputCommand::TouchBatch {
+            points: vec![aetherdroid_contracts::MultiTouchPoint {
+                pointer_id,
+                x,
+                y,
+                pressure: 0,
+                phase: aetherdroid_contracts::TouchPhase::Up,
+            }],
+        },
+        TouchEvent::Swipe {
+            x1,
+            y1,
+            x2,
+            y2,
+            duration_ms,
+        } => aetherdroid_contracts::InputCommand::Swipe {
+            x1,
+            y1,
+            x2,
+            y2,
+            duration_ms,
+        },
     };
-    let mut delivered = 0usize;
-    for (_, adb_bin, serial) in pairs {
-        if adb_send_touch(&adb_bin, &serial, &req.event).is_ok() {
-            delivered += 1;
-        }
-    }
-    Json(serde_json::json!({ "synced": delivered }))
+    let rt_handle = tokio::runtime::Handle::current();
+    let adapter = runtime_adapter::DaemonRuntimeAdapter::new(state.clone(), rt_handle);
+    let ids = req.ids;
+    let delivered = tokio::task::spawn_blocking(move || {
+        use aetherdroid_contracts::InputProvider;
+        ids.iter()
+            .filter(|id| adapter.send_input(**id, cmd.clone()).is_ok())
+            .count()
+    })
+    .await
+    .unwrap_or(0);
+    Ok(Json(
+        serde_json::json!({ "synced": delivered, "transport": "grpc_preferred" }),
+    ))
 }
 
 async fn sync_key_handler(
     State(state): State<Arc<DaemonState>>,
+    Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<SyncKeyReq>,
-) -> Json<serde_json::Value> {
-    let pairs: Vec<(Uuid, PathBuf, String)> = {
-        let rt = state.runtimes.read();
-        req.ids
-            .iter()
-            .filter_map(|id| {
-                rt.get(id)
-                    .and_then(|r| r.adb_pair())
-                    .map(|(a, s)| (*id, a, s))
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    verify_principal_instances(&principal, &req.ids)?;
+    let rt_handle = tokio::runtime::Handle::current();
+    let adapter = runtime_adapter::DaemonRuntimeAdapter::new(state.clone(), rt_handle);
+    let ids = req.ids;
+    let kc = req.keycode;
+    let delivered = tokio::task::spawn_blocking(move || {
+        use aetherdroid_contracts::InputProvider;
+        // Send BOTH key-down AND key-up so synchronized keys never stick held (P1-04).
+        ids.iter()
+            .filter(|id| {
+                let d_ok = adapter
+                    .send_input(
+                        **id,
+                        aetherdroid_contracts::InputCommand::Key {
+                            keycode: kc,
+                            down: true,
+                        },
+                    )
+                    .is_ok();
+                let u_ok = adapter
+                    .send_input(
+                        **id,
+                        aetherdroid_contracts::InputCommand::Key {
+                            keycode: kc,
+                            down: false,
+                        },
+                    )
+                    .is_ok();
+                d_ok && u_ok
             })
-            .collect()
-    };
-    let mut delivered = 0usize;
-    for (_, adb_bin, serial) in pairs {
-        if adb_send_key(&adb_bin, &serial, req.keycode).is_ok() {
-            delivered += 1;
-        }
-    }
-    Json(serde_json::json!({ "synced": delivered, "keycode": req.keycode }))
+            .count()
+    })
+    .await
+    .unwrap_or(0);
+    Ok(Json(
+        serde_json::json!({ "synced": delivered, "keycode": kc, "transport": "grpc_preferred" }),
+    ))
 }
 
 async fn meminfo_handler(
@@ -2527,8 +2844,36 @@ async fn bootstrap_status_handler() -> Json<serde_json::Value> {
     }))
 }
 
-async fn link_quality(Json(req): Json<QualityReq>) -> Json<StreamQualityProfile> {
-    Json(StreamQualityProfile::adapt(req.rtt_ms, req.packet_loss))
+async fn link_quality(
+    State(state): State<Arc<DaemonState>>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<QualityReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    if let Some(inst_id) = req.instance_id {
+        verify_principal_instances(&principal, &[inst_id])?;
+        if !state.instances.read().contains_key(&inst_id) {
+            return Err((
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "instance not found" })),
+            ));
+        }
+        let decision = state
+            .link
+            .record_stream_telemetry(inst_id, req.rtt_ms, req.packet_loss);
+        return Ok(Json(serde_json::json!({
+            "label": decision.recommended_profile.label,
+            "width": decision.recommended_profile.width,
+            "height": decision.recommended_profile.height,
+            "fps": decision.recommended_profile.fps,
+            "bitrate_kbps": decision.target_bitrate_kbps,
+            "codec": decision.recommended_profile.codec,
+            "request_idr": decision.request_idr,
+            "ewma_rtt_ms": decision.ewma_rtt_ms,
+            "ewma_loss": decision.ewma_loss,
+        })));
+    }
+    let profile = StreamQualityProfile::adapt(req.rtt_ms, req.packet_loss);
+    Ok(Json(serde_json::to_value(profile).unwrap()))
 }
 
 #[derive(Deserialize)]
@@ -2780,6 +3125,8 @@ async fn swipe_instance(
     AxumPath(id): AxumPath<Uuid>,
     Json(req): Json<SwipeReq>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let input_lock = state.input_lock(id);
+    let _input_guard = input_lock.lock().await;
     let dur = req.duration_ms.unwrap_or(180);
     if let Some(mut grpc) = state.get_or_connect_grpc(id).await {
         if grpc
@@ -2871,11 +3218,23 @@ async fn release_inputs_handler(
     State(state): State<Arc<DaemonState>>,
     AxumPath(id): AxumPath<Uuid>,
 ) -> Json<serde_json::Value> {
+    let input_lock = state.input_lock(id);
+    let _input_guard = input_lock.lock().await;
+    let macros_stopped = state.stop_macros_for_instance(id);
+    state.gamepad_slots.lock().remove(&id);
     if let Some(mut grpc) = state.get_or_connect_grpc(id).await {
         let ok = grpc.release_all_touches().await.is_ok();
-        return Json(serde_json::json!({ "released": ok, "transport": "grpc" }));
+        return Json(serde_json::json!({
+            "released": ok,
+            "macros_stopped": macros_stopped,
+            "transport": "grpc"
+        }));
     }
-    Json(serde_json::json!({ "released": false, "transport": "none" }))
+    Json(serde_json::json!({
+        "released": false,
+        "macros_stopped": macros_stopped,
+        "transport": "none"
+    }))
 }
 
 async fn stream_instance_rgba(
@@ -3624,12 +3983,14 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    let catalog = integrated_api::init_catalog(&data_dir)?;
     let state = Arc::new(DaemonState {
         config: RwLock::new(cfg),
         token,
         audit,
         storage,
         link: AetherLinkService::new(LinkConfig::default()),
+        catalog: parking_lot::Mutex::new(catalog),
         instances: RwLock::new(loaded_instances),
         persist_lock: parking_lot::Mutex::new(()),
         runtimes: RwLock::new(BTreeMap::new()),
@@ -3637,9 +3998,55 @@ async fn main() -> anyhow::Result<()> {
         grpc_clients: tokio::sync::RwLock::new(BTreeMap::new()),
         keymaps: RwLock::new(vec![KeymapProfile::default_fps_profile()]),
         macros: RwLock::new(Vec::new()),
+        visual_macros: RwLock::new(Vec::new()),
+        macro_stops: RwLock::new(BTreeMap::new()),
+        gamepad_slots: parking_lot::Mutex::new(BTreeMap::new()),
+        input_locks: parking_lot::Mutex::new(BTreeMap::new()),
+        agent_coordinator: RwLock::new(None),
         plugins: RwLock::new(Vec::new()),
         sys: parking_lot::Mutex::new(System::new()),
     });
+
+    // Initialize opt-in Aether Agent coordinator (strictly disabled by default unless `--enable-agent`).
+    let agent_adapter = Arc::new(runtime_adapter::DaemonRuntimeAdapter::new(
+        state.clone(),
+        tokio::runtime::Handle::current(),
+    ));
+    let agent_cfg = aetherdroid_agent::AgentConfig {
+        enabled: args.enable_agent,
+        audit_log_path: Some(data_dir.join("agent-audit.jsonl")),
+        approved_apk_root: args.approved_apk_root.clone(),
+        ..Default::default()
+    };
+    let agent_coord = Arc::new(aetherdroid_agent::AgentCoordinator::new(
+        agent_cfg,
+        agent_adapter,
+    ));
+    let agent_token_path = data_dir.join("agent.token");
+    if args.enable_agent {
+        let bytes: [u8; 32] = rand::random();
+        let raw_tok = format!("aether_agent_{}", hex::encode(bytes));
+        write_owner_only_token(&agent_token_path, &raw_tok)?;
+        let grant = aetherdroid_agent::AgentTokenGrant::from_raw_token(
+            "local-owner-admin",
+            &raw_tok,
+            [
+                aetherdroid_agent::AgentScope::Observe,
+                aetherdroid_agent::AgentScope::Input,
+                aetherdroid_agent::AgentScope::AppManage,
+                aetherdroid_agent::AgentScope::AutomationRun,
+                aetherdroid_agent::AgentScope::Admin,
+            ],
+            vec![],
+        );
+        agent_coord.replace_token(&raw_tok, grant);
+        info!(
+            "Aether Agent enabled (opt-in) on /agent/v1/* (owner-only token at {})",
+            agent_token_path.display()
+        );
+    }
+    *state.agent_coordinator.write() = Some(agent_coord.clone());
+    let agent_router = aetherdroid_agent::build_agent_router(agent_coord);
 
     let cors = CorsLayer::new()
         .allow_origin([
@@ -3658,6 +4065,32 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/v1/health", get(health_handler))
         .route("/api/v1/ping", get(ping_handler))
         .route("/api/v1/host", get(host_handler))
+        .route(
+            "/api/v1/capabilities",
+            get(integrated_api::capabilities_handler),
+        )
+        .route("/api/v1/catalog", get(integrated_api::list_catalog_handler))
+        .route(
+            "/api/v1/catalog/import",
+            post(integrated_api::import_catalog_zip_handler),
+        )
+        .route(
+            "/api/v1/catalog/validate-launch",
+            post(integrated_api::validate_catalog_launch_handler),
+        )
+        .route(
+            "/api/v1/catalog/{id}",
+            delete(integrated_api::remove_catalog_image_handler),
+        )
+        .route(
+            "/api/v1/apks/inspect",
+            post(integrated_api::inspect_apk_handler),
+        )
+        .route(
+            "/api/v1/agent/config",
+            get(integrated_api::agent_get_config_handler)
+                .post(integrated_api::agent_set_config_handler),
+        )
         .route("/api/v1/profiler", get(profiler_handler))
         .route("/api/v1/settings", get(get_settings).post(update_settings))
         .route("/api/v1/plugins", get(list_plugins))
@@ -3736,8 +4169,20 @@ async fn main() -> anyhow::Result<()> {
             "/api/v1/instances/{id}/install-apk",
             post(install_apk_handler),
         )
+        .route(
+            "/api/v1/instances/{id}/gamepad",
+            post(integrated_api::instance_gamepad_handler),
+        )
         .route("/api/v1/instances/sync/touch", post(sync_touch_handler))
         .route("/api/v1/instances/sync/key", post(sync_key_handler))
+        .route(
+            "/api/v1/instances/sync/batch",
+            post(integrated_api::sync_batch_handler),
+        )
+        .route(
+            "/api/v1/instances/sync/release-all",
+            post(integrated_api::sync_release_all_handler),
+        )
         .route("/api/v1/instances/batch/start", post(batch_start_handler))
         .route(
             "/api/v1/instances/batch/restart",
@@ -3755,7 +4200,33 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/v1/images/install", post(install_image_handler))
         .route("/api/v1/images/uninstall", post(uninstall_image_handler))
         .route("/api/v1/keymaps", get(list_keymaps).post(save_keymap))
+        .route(
+            "/api/v1/keymaps/templates",
+            get(integrated_api::keymap_templates_handler),
+        )
+        .route(
+            "/api/v1/keymaps/import",
+            post(integrated_api::import_keymap_handler),
+        )
         .route("/api/v1/macros", get(list_macros).post(save_macro))
+        .route(
+            "/api/v1/visual-macros",
+            get(integrated_api::list_visual_macros_handler)
+                .post(integrated_api::save_visual_macro_handler),
+        )
+        .route(
+            "/api/v1/visual-macros/{name}/run",
+            post(integrated_api::run_visual_macro_handler),
+        )
+        .route(
+            "/api/v1/visual-macros/{name}/stop",
+            post(integrated_api::stop_visual_macro_handler),
+        )
+        .route(
+            "/api/v1/link/relay",
+            get(integrated_api::link_list_relays_handler)
+                .post(integrated_api::link_register_relay_handler),
+        )
         .route(
             "/api/v1/link/config",
             get(link_get_config).post(link_set_config),
@@ -3771,7 +4242,8 @@ async fn main() -> anyhow::Result<()> {
             auth_middleware,
         ))
         .layer(cors)
-        .with_state(state.clone());
+        .with_state(state.clone())
+        .merge(agent_router);
 
     if let Some(ui_dir) = args.ui_dir {
         if ui_dir.exists() {
@@ -3890,6 +4362,17 @@ mod tests {
             check_link_device_http_auth(&admin, &Method::POST, "/api/v1/link/desktop/input")
                 .is_err()
         );
+
+        // P0-01 regression: scoped Admin restricted to `allowed_id` MUST be blocked from body-targeted `other_id`
+        let scoped_admin =
+            AuthPrincipal::LinkDevice(sample_dev(LinkRole::Admin, vec![allowed_id], false));
+        assert!(verify_principal_instances(&scoped_admin, &[allowed_id]).is_ok());
+        assert_eq!(
+            verify_principal_instances(&scoped_admin, &[allowed_id, other_id])
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN
+        );
     }
 
     #[test]
@@ -3905,29 +4388,37 @@ mod tests {
         assert!(!is_valid_desktop_mouse_action("evil_unknown"));
 
         // P1-01 regression test: paired Controller must NEVER be allowed to uninstall SDK images
+        // or access host-admin Aether Agent / Catalog / Relay / APK inspection endpoints
         let ctrl = sample_dev(LinkRole::Controller, vec![], true);
-        assert_eq!(
-            check_link_device_http_auth(
-                &ctrl,
-                &axum::http::Method::POST,
-                "/api/v1/images/uninstall"
-            )
-            .unwrap_err()
-            .0,
-            StatusCode::FORBIDDEN
-        );
+        for blocked in [
+            "/api/v1/images/uninstall",
+            "/api/v1/agent/config",
+            "/api/v1/catalog/import",
+            "/api/v1/link/relay",
+            "/api/v1/apks/inspect",
+        ] {
+            assert_eq!(
+                check_link_device_http_auth(&ctrl, &axum::http::Method::POST, blocked)
+                    .unwrap_err()
+                    .0,
+                StatusCode::FORBIDDEN,
+                "paired device should be blocked from {blocked}"
+            );
+        }
     }
 
     #[test]
     fn console_port_pool_rejects_exhaustion_after_65_slots() {
         let mut map = BTreeMap::new();
         for idx in 0..65usize {
-            let port = allocate_console_port_locked(&map).expect("slot available");
+            let port = allocate_console_port_range(&map, CONSOLE_PORT_MIN, CONSOLE_PORT_MAX, false)
+                .expect("slot available");
             assert_eq!(port, CONSOLE_PORT_MIN + (idx as u16) * 2);
             let cfg = InstanceConfig::new(format!("inst-{idx}"), "aetheros-16-gaming", port);
             map.insert(cfg.id, cfg);
         }
-        let err = allocate_console_port_locked(&map).expect_err("66th slot must be rejected");
+        let err = allocate_console_port_range(&map, CONSOLE_PORT_MIN, CONSOLE_PORT_MAX, false)
+            .expect_err("66th slot must be rejected");
         assert_eq!(err.0, StatusCode::CONFLICT);
     }
 
@@ -3943,5 +4434,84 @@ mod tests {
         assert!(!set.lock().insert(id));
         drop(g);
         assert!(set.lock().insert(id));
+    }
+
+    #[test]
+    fn verify_principal_instances_enforces_paired_device_ownership() {
+        let owned = Uuid::new_v4();
+        let other = Uuid::new_v4();
+
+        // Host admin may target any instance.
+        assert!(verify_principal_instances(&AuthPrincipal::HostAdmin, &[owned, other]).is_ok());
+
+        // Scoped paired device may target only its own allowed instances (P0-01).
+        let scoped = AuthPrincipal::LinkDevice(sample_dev(LinkRole::Controller, vec![owned], true));
+        assert!(verify_principal_instances(&scoped, &[owned]).is_ok());
+        let err = verify_principal_instances(&scoped, &[owned, other])
+            .expect_err("unowned follower must be rejected");
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn write_owner_only_token_creates_and_atomically_replaces_token_file() {
+        let tmp = std::env::temp_dir().join(format!("aetherdroid-tok-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let tok_path = tmp.join("agent.token");
+        write_owner_only_token(&tok_path, "tok_first_secret_1234567890").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&tok_path).unwrap(),
+            "tok_first_secret_1234567890"
+        );
+        write_owner_only_token(&tok_path, "tok_rotated_secret_0987654321").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&tok_path).unwrap(),
+            "tok_rotated_secret_0987654321"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn direct_http_multitouch_splits_same_pointer_down_up_in_order() {
+        let pts = vec![
+            TouchPointInput {
+                pointer_id: Some(1),
+                x: 100,
+                y: 200,
+                action: Some("down".into()),
+                pressure: Some(1024),
+            },
+            TouchPointInput {
+                pointer_id: Some(2),
+                x: 500,
+                y: 600,
+                action: Some("down".into()),
+                pressure: Some(1024),
+            },
+            TouchPointInput {
+                pointer_id: Some(1),
+                x: 100,
+                y: 200,
+                action: Some("up".into()),
+                pressure: Some(0),
+            },
+            TouchPointInput {
+                pointer_id: Some(2),
+                x: 500,
+                y: 600,
+                action: Some("up".into()),
+                pressure: Some(0),
+            },
+        ];
+        let batches = split_grpc_touch_batches(&pts);
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].len(), 2);
+        assert_eq!(batches[0][0].identifier, 1);
+        assert_eq!(batches[0][0].pressure, 1024);
+        assert_eq!(batches[0][1].identifier, 2);
+        assert_eq!(batches[1].len(), 2);
+        assert_eq!(batches[1][0].identifier, 1);
+        assert_eq!(batches[1][0].pressure, 0);
+        assert_eq!(batches[1][1].identifier, 2);
+        assert_eq!(batches[1][1].pressure, 0);
     }
 }

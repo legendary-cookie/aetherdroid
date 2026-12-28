@@ -18,9 +18,10 @@ use aetherdroid_core::InstanceState;
 use client::{list_local_apks, DaemonClient, InstanceView, LocalApk};
 use components::{
     circle_action_button, context_menu_item, dialog_footer, dialog_header, empty_state,
-    fluent_checkbox, fluent_search_field, fluent_text_field, loading_spinner, metadata_tag,
-    primary_button, rail_nav_item, render_component_showcase, secondary_button, section_label,
-    settings_group, settings_group_row, subtle_button, tab_strip, toggle_switch, ShowcaseState,
+    fluent_checkbox, fluent_search_field, fluent_slider_f32, fluent_text_field, loading_spinner,
+    metadata_tag, primary_button, rail_nav_item, render_component_showcase, secondary_button,
+    section_label, segmented_control, settings_group, settings_group_row, subtle_button, tab_strip,
+    toggle_switch, ShowcaseState,
 };
 use egui::{
     Color32, ColorImage, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, Vec2,
@@ -148,6 +149,10 @@ struct SharedState {
     link_devices: Vec<Value>,
     audit_logs: Vec<Value>,
     images: Vec<Value>,
+    catalog_entries: Vec<Value>,
+    visual_macros: Vec<Value>,
+    agent_cfg: Option<Value>,
+    apk_audits: BTreeMap<String, Value>,
     monitors: Vec<String>,
     hw_encoder: String,
     pairing_code: Option<String>,
@@ -168,6 +173,10 @@ impl Default for SharedState {
             link_devices: Vec::new(),
             audit_logs: Vec::new(),
             images: Vec::new(),
+            catalog_entries: Vec::new(),
+            visual_macros: Vec::new(),
+            agent_cfg: None,
+            apk_audits: BTreeMap::new(),
             monitors: vec!["Primary monitor".into()],
             hw_encoder: "auto".into(),
             pairing_code: None,
@@ -179,6 +188,11 @@ impl Default for SharedState {
         }
     }
 }
+
+type InputQueue = Arc<(
+    std::sync::Mutex<std::collections::VecDeque<(String, Option<Value>)>>,
+    std::sync::Condvar,
+)>;
 
 struct AetherApp {
     client: DaemonClient,
@@ -213,6 +227,13 @@ struct AetherApp {
     // Macros editor state
     macro_name: String,
     macro_steps: Vec<(String, String, u64)>,
+    macro_speed: f32,
+    macro_loops: u32,
+    macro_gap_ms: u64,
+    // Multi-instance synchronizer state (Master -> Followers with per-instance resolution scaling)
+    sync_master: Option<String>,
+    sync_followers: BTreeSet<String>,
+    sync_paused: bool,
     // Auto-open flags for QA / shortcuts
     auto_open_emu: Option<String>,
     auto_open_done: bool,
@@ -221,8 +242,8 @@ struct AetherApp {
     showcase_state: ShowcaseState,
     // Active background SDK image download ID
     installing_image: Arc<Mutex<Option<String>>>,
-    // Strictly ordered FIFO input queue (prevents down/move/up/release-inputs reordering — P1-03!)
-    input_tx: std::sync::mpsc::SyncSender<(String, Option<Value>)>,
+    // Strictly ordered FIFO input queue (flushes pending Down/Move before `/release-inputs` — P1-05!)
+    input_queue: InputQueue,
 }
 
 impl AetherApp {
@@ -268,6 +289,14 @@ impl AetherApp {
                 "--tab" => match w[1].as_str() {
                     "remote" => rail = RailTab::Remote,
                     "tools" => rail = RailTab::Tools,
+                    "images" => {
+                        rail = RailTab::Tools;
+                        tool_tab = ToolSubTab::ImagesApks;
+                    }
+                    "macros" => {
+                        rail = RailTab::Tools;
+                        tool_tab = ToolSubTab::Macros;
+                    }
                     "multi" => {
                         rail = RailTab::Tools;
                         tool_tab = ToolSubTab::MultiInstance;
@@ -350,6 +379,20 @@ impl AetherApp {
                                         s.lock().images = arr.clone();
                                     }
                                 }
+                                if let Ok(cat) = c.get_json("/api/v1/catalog") {
+                                    if let Some(arr) = cat.get("entries").and_then(|v| v.as_array())
+                                    {
+                                        s.lock().catalog_entries = arr.clone();
+                                    }
+                                }
+                                if let Ok(vm) = c.get_json("/api/v1/visual-macros") {
+                                    if let Some(arr) = vm.as_array() {
+                                        s.lock().visual_macros = arr.clone();
+                                    }
+                                }
+                                if let Ok(ac) = c.get_json("/api/v1/agent/config") {
+                                    s.lock().agent_cfg = Some(ac);
+                                }
                             }
                             if tick == 0 {
                                 if let Ok(m) = c.get_json("/api/v1/link/monitors") {
@@ -408,12 +451,30 @@ impl AetherApp {
             });
         }
 
-        // Dedicated single-threaded FIFO worker for ordered touch/key/mouse/release-inputs (P1-03)
-        let (input_tx, input_rx) = std::sync::mpsc::sync_channel::<(String, Option<Value>)>(64);
+        // Dedicated single-threaded FIFO worker for ordered touch/key/mouse/release-inputs (P1-05)
+        let input_queue: InputQueue = Arc::new((
+            std::sync::Mutex::new(std::collections::VecDeque::with_capacity(64)),
+            std::sync::Condvar::new(),
+        ));
         {
             let c = client.clone();
-            std::thread::spawn(move || {
-                while let Ok((ep, body)) = input_rx.recv() {
+            let iq = input_queue.clone();
+            std::thread::spawn(move || loop {
+                let item = {
+                    let (lock, cv) = &*iq;
+                    let mut q = match lock.lock() {
+                        Ok(g) => g,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    while q.is_empty() {
+                        q = match cv.wait(q) {
+                            Ok(g) => g,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                    }
+                    q.pop_front()
+                };
+                if let Some((ep, body)) = item {
                     let _ = c.post_json(&ep, body);
                 }
             });
@@ -452,12 +513,18 @@ impl AetherApp {
                 ("Tap".into(), "640, 360".into(), 500),
                 ("Wait".into(), "2000 ms".into(), 2000),
             ],
+            macro_speed: 1.0,
+            macro_loops: 1,
+            macro_gap_ms: 250,
+            sync_master: None,
+            sync_followers: BTreeSet::new(),
+            sync_paused: false,
             auto_open_emu,
             auto_open_done: false,
             showcase_mode,
             showcase_state: ShowcaseState::default(),
             installing_image: Arc::new(Mutex::new(None)),
-            input_tx,
+            input_queue,
         }
     }
 
@@ -679,72 +746,187 @@ impl eframe::App for AetherApp {
         let mut emu_switch_rail = None;
         let mut emu_switch_tool = None;
 
+        let active_sync_master = if self.sync_paused {
+            None
+        } else {
+            self.sync_master.clone()
+        };
+        let active_sync_followers: Vec<String> = self
+            .sync_followers
+            .iter()
+            .filter(|fid| active_sync_master.as_deref() != Some(fid.as_str()))
+            .cloned()
+            .collect();
         for (id, emu) in self.open_emulators.iter_mut() {
-            match emu.show_viewport(ctx, &p) {
-                EmulatorAction::CloseWindow => to_close.push(id.clone()),
-                EmulatorAction::OpenSettings(sid) => emu_open_settings = Some(sid),
-                EmulatorAction::OpenApksTab => {
-                    emu_switch_rail = Some(RailTab::Tools);
-                    emu_switch_tool = Some(ToolSubTab::ImagesApks);
-                }
-                EmulatorAction::OpenRemoteTab => emu_switch_rail = Some(RailTab::Remote),
-                EmulatorAction::OpenMacrosTab => {
-                    emu_switch_rail = Some(RailTab::Tools);
-                    emu_switch_tool = Some(ToolSubTab::Macros);
-                }
-                EmulatorAction::SaveScreenshot(sid, name) => {
-                    let c = self.client.clone();
-                    let s = self.shared.clone();
-                    let out_dir = self.client.data_dir.join("screenshots");
-                    std::thread::spawn(move || {
-                        let _ = std::fs::create_dir_all(&out_dir);
-                        let ts = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs())
-                            .unwrap_or(0);
-                        let out_path = out_dir.join(format!("{name}_{ts}.png"));
-                        let msg = match c
-                            .fetch_image(&format!("/api/v1/instances/{sid}/screen.jpg?q=95"))
-                        {
-                            Ok(img) => {
-                                let rgba: Vec<u8> =
-                                    img.pixels.iter().flat_map(|px| px.to_array()).collect();
-                                match image::save_buffer(
-                                    &out_path,
-                                    &rgba,
-                                    img.size[0] as u32,
-                                    img.size[1] as u32,
-                                    image::ColorType::Rgba8,
-                                ) {
-                                    Ok(()) => format!("Saved screenshot: {}", out_path.display()),
-                                    Err(e) => format!("Screenshot write error: {e}"),
+            if active_sync_master.as_deref() == Some(id.as_str()) {
+                emu.sync_all = !active_sync_followers.is_empty();
+                emu.sync_followers = active_sync_followers.clone();
+            } else {
+                emu.sync_all = false;
+                emu.sync_followers.clear();
+            }
+            for act in emu.show_viewport(ctx, &p) {
+                match act {
+                    EmulatorAction::CloseWindow => to_close.push(id.clone()),
+                    EmulatorAction::OpenSettings(sid) => emu_open_settings = Some(sid),
+                    EmulatorAction::OpenApksTab => {
+                        emu_switch_rail = Some(RailTab::Tools);
+                        emu_switch_tool = Some(ToolSubTab::ImagesApks);
+                    }
+                    EmulatorAction::OpenRemoteTab => emu_switch_rail = Some(RailTab::Remote),
+                    EmulatorAction::OpenMacrosTab => {
+                        emu_switch_rail = Some(RailTab::Tools);
+                        emu_switch_tool = Some(ToolSubTab::Macros);
+                    }
+                    EmulatorAction::SaveScreenshot(sid, name) => {
+                        let c = self.client.clone();
+                        let s = self.shared.clone();
+                        let out_dir = self.client.data_dir.join("screenshots");
+                        std::thread::spawn(move || {
+                            let _ = std::fs::create_dir_all(&out_dir);
+                            let ts = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0);
+                            let out_path = out_dir.join(format!("{name}_{ts}.png"));
+                            let msg = match c
+                                .fetch_image(&format!("/api/v1/instances/{sid}/screen.jpg?q=95"))
+                            {
+                                Ok(img) => {
+                                    let rgba: Vec<u8> =
+                                        img.pixels.iter().flat_map(|px| px.to_array()).collect();
+                                    match image::save_buffer(
+                                        &out_path,
+                                        &rgba,
+                                        img.size[0] as u32,
+                                        img.size[1] as u32,
+                                        image::ColorType::Rgba8,
+                                    ) {
+                                        Ok(()) => {
+                                            format!("Saved screenshot: {}", out_path.display())
+                                        }
+                                        Err(e) => format!("Screenshot write error: {e}"),
+                                    }
                                 }
-                            }
-                            Err(e) => format!("Screenshot failed: {e}"),
-                        };
-                        s.lock().toast = Some((msg, Instant::now()));
-                    });
+                                Err(e) => format!("Screenshot failed: {e}"),
+                            };
+                            s.lock().toast = Some((msg, Instant::now()));
+                        });
+                    }
+                    EmulatorAction::OpenSharedFolder(sid) => {
+                        let dir = self.client.data_dir.join("instances").join(&sid);
+                        let _ = std::fs::create_dir_all(&dir);
+                        let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                    }
+                    EmulatorAction::ApiPost(ep, body, msg) => emu_posts.push((ep, body, msg)),
                 }
-                EmulatorAction::OpenSharedFolder(sid) => {
-                    let dir = self.client.data_dir.join("instances").join(&sid);
-                    let _ = std::fs::create_dir_all(&dir);
-                    let _ = std::process::Command::new("explorer").arg(dir).spawn();
-                }
-                EmulatorAction::ApiPost(ep, body, msg) => emu_posts.push((ep, body, msg)),
-                EmulatorAction::None => {}
             }
         }
         for id in to_close {
             self.open_emulators.remove(&id);
         }
         for (ep, body, msg) in emu_posts {
-            if ep.ends_with("/touch")
+            // High-priority safety release flushes ONLY pending non-release inputs for THIS
+            // instance on the SAME single-threaded FIFO worker so other instances' Up events
+            // are preserved and no stale Down/Move can execute after release (P1-05).
+            if ep.ends_with("/release-inputs") {
+                let target_prefix = ep.trim_end_matches("release-inputs");
+                let target_id = target_prefix
+                    .trim_end_matches('/')
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("");
+                let (lock, cv) = &*self.input_queue;
+                let mut q = match lock.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                // Strip target_id from multi-instance sync payloads in-place so we NEVER drop
+                // pending Up/key events belonging to other instances; if a sync batch still needs
+                // to run for followers, this release-inputs stays queued AFTER it on the FIFO.
+                for (queued_ep, queued_body) in q.iter_mut() {
+                    if target_id.is_empty() {
+                        break;
+                    }
+                    if queued_ep.ends_with("/sync/batch") {
+                        if let Some(b) = queued_body.as_mut() {
+                            if let Some(arr) =
+                                b.get_mut("follower_ids").and_then(|v| v.as_array_mut())
+                            {
+                                arr.retain(|x| x.as_str() != Some(target_id));
+                            }
+                        }
+                    } else if queued_ep.ends_with("/sync/key") {
+                        if let Some(b) = queued_body.as_mut() {
+                            if let Some(arr) = b.get_mut("ids").and_then(|v| v.as_array_mut()) {
+                                arr.retain(|x| x.as_str() != Some(target_id));
+                            }
+                        }
+                    }
+                }
+                q.retain(|(queued_ep, queued_body)| {
+                    if queued_ep.ends_with("/release-inputs") {
+                        return true;
+                    }
+                    if queued_ep.starts_with(target_prefix) {
+                        return false;
+                    }
+                    if !target_id.is_empty() && queued_ep.ends_with("/sync/batch") {
+                        let only_target = queued_body.as_ref().is_some_and(|b| {
+                            b.get("leader_id").and_then(|v| v.as_str()) == Some(target_id)
+                                && b.get("follower_ids")
+                                    .and_then(|v| v.as_array())
+                                    .is_none_or(|arr| arr.is_empty())
+                        });
+                        if only_target {
+                            return false;
+                        }
+                    }
+                    if !target_id.is_empty() && queued_ep.ends_with("/sync/key") {
+                        let empty_ids = queued_body.as_ref().is_some_and(|b| {
+                            b.get("ids")
+                                .and_then(|v| v.as_array())
+                                .is_some_and(|arr| arr.is_empty())
+                        });
+                        if empty_ids {
+                            return false;
+                        }
+                    }
+                    true
+                });
+                q.push_back((ep, body));
+                cv.notify_one();
+                if !msg.is_empty() {
+                    self.shared.lock().toast = Some((msg, Instant::now()));
+                }
+            } else if ep.ends_with("/touch")
                 || ep.ends_with("/swipe")
                 || ep.ends_with("/key")
                 || ep.ends_with("/mouse")
-                || ep.ends_with("/release-inputs")
+                || ep.ends_with("/gamepad")
+                || ep.ends_with("/sync/batch")
+                || ep.ends_with("/sync/key")
             {
-                let _ = self.input_tx.try_send((ep, body));
+                let (lock, cv) = &*self.input_queue;
+                let mut q = match lock.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                let is_move_only = body.as_ref().is_some_and(|b| {
+                    b.get("action").and_then(|v| v.as_str()) == Some("move")
+                        || b.pointer("/command/points")
+                            .and_then(|v| v.as_array())
+                            .is_some_and(|pts| {
+                                !pts.is_empty()
+                                    && pts.iter().all(|p| {
+                                        p.get("phase").and_then(|v| v.as_str()) == Some("move")
+                                    })
+                            })
+                });
+                if q.len() < 64 || !is_move_only {
+                    q.push_back((ep, body));
+                    cv.notify_one();
+                }
             } else {
                 self.spawn_post(ep, body, msg);
             }
@@ -1583,31 +1765,32 @@ impl AetherApp {
 
                     ui.add_space(14.0);
 
-                    // 3. Semibold title + flat MuMuPlayer metadata tags + crisp resolution · DPI line
+                    // 3. Semibold title + single clean edition badge + quiet dot-separated tabular spec line
                     ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 5.0;
-                        ui.label(
-                            RichText::new(&inst.config.name)
-                                .font(semibold_font(15.0))
-                                .color(p.text),
-                        );
+                        ui.spacing_mut().item_spacing.y = 4.0;
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.label(
+                                RichText::new(&inst.config.name)
+                                    .font(semibold_font(15.0))
+                                    .color(p.text),
+                            );
                             let badge_fg = if p.is_light {
                                 Color32::from_rgb(3, 105, 161)
                             } else {
-                                Color32::from_rgb(125, 211, 252) // >7.2:1 WCAG AAA on dark surface
+                                Color32::from_rgb(125, 211, 252)
                             };
-                            metadata_tag(ui, p, android_tag, Some((p.accent_soft, badge_fg)));
-                            if let Some(ed) = edition_tag {
-                                metadata_tag(ui, p, ed, None);
-                            }
-                            metadata_tag(ui, p, &format!("{} Cores", inst.config.vcpus), None);
-                            metadata_tag(ui, p, &format!("{} GB", inst.config.ram_mb / 1024), None);
+                            let combined = match edition_tag {
+                                Some(ed) => format!("{android_tag} · {ed}"),
+                                None => android_tag.to_string(),
+                            };
+                            metadata_tag(ui, p, &combined, Some((p.accent_soft, badge_fg)));
                         });
                         ui.label(
                             RichText::new(format!(
-                                "{} × {}  |  {} DPI",
+                                "{} Cores · {} GB · {} × {} · {} DPI",
+                                inst.config.vcpus,
+                                (inst.config.ram_mb / 1024).max(1),
                                 inst.config.display.width,
                                 inst.config.display.height,
                                 inst.config.display.dpi
@@ -2062,7 +2245,7 @@ impl AetherApp {
                 (ToolSubTab::MultiInstance, "Multi-instance"),
                 (ToolSubTab::ImagesApks, "Images & APKs"),
                 (ToolSubTab::Performance, "Performance"),
-                (ToolSubTab::Macros, "Macros"),
+                (ToolSubTab::Macros, "Macros & Agent"),
                 (ToolSubTab::Storage, "Storage"),
                 (ToolSubTab::Logs, "Logs"),
                 (ToolSubTab::Plugins, "Plugins"),
@@ -2072,6 +2255,8 @@ impl AetherApp {
 
         egui::ScrollArea::vertical().show(ui, |ui| match self.tool_tab {
             ToolSubTab::MultiInstance => {
+                let running_list: Vec<&InstanceView> =
+                    instances.iter().filter(|i| is_online(i.metrics.state)).collect();
                 ui.horizontal(|ui| {
                     if accent_btn(ui, p, Some(Icon::Plus), "Add instance").clicked() {
                         self.create_modal.open = true;
@@ -2085,18 +2270,100 @@ impl AetherApp {
                 });
                 ui.add_space(12.0);
 
+                // Clean MuMuPlayer/LDPlayer-style Synchronizer control section
+                section_label(ui, p, "Multi-Instance Synchronizer");
+                settings_group(ui, p, |ui| {
+                    let follower_cnt = self
+                        .sync_followers
+                        .iter()
+                        .filter(|fid| self.sync_master.as_deref() != Some(fid.as_str()))
+                        .count();
+                    let status_sub = match (&self.sync_master, self.sync_paused) {
+                        (Some(_), true) => format!("Paused · {follower_cnt} follower(s) selected"),
+                        (Some(_), false) if follower_cnt > 0 => format!(
+                            "Active · Master broadcasting with automatic coordinate scaling to {follower_cnt} follower(s)"
+                        ),
+                        (Some(_), false) => "Select one or more Follower checkboxes below".into(),
+                        (None, _) => "Pick a running Master instance below to mirror inputs across followers".into(),
+                    };
+                    settings_group_row(ui, p, "Input synchronization", Some(&status_sub), true, |ui| {
+                        let has_sync = self.sync_master.is_some() && follower_cnt > 0;
+                        if has_sync {
+                            let pause_lbl = if self.sync_paused { "Resume" } else { "Pause" };
+                            if secondary_btn(ui, p, None, pause_lbl).clicked() {
+                                self.sync_paused = !self.sync_paused;
+                            }
+                            if secondary_btn(ui, p, Some(Icon::Stop), "Release all").clicked() {
+                                if let Some(mid) = self.sync_master.clone() {
+                                    let fids: Vec<String> = self
+                                        .sync_followers
+                                        .iter()
+                                        .filter(|f| *f != &mid)
+                                        .cloned()
+                                        .collect();
+                                    self.spawn_post(
+                                        "/api/v1/instances/sync/release-all".into(),
+                                        Some(json!({ "leader_id": mid, "follower_ids": fids })),
+                                        "Released synchronized inputs on master & followers".into(),
+                                    );
+                                }
+                            }
+                            metadata_tag(
+                                ui,
+                                p,
+                                if self.sync_paused { "Paused" } else { "Syncing" },
+                                if self.sync_paused { None } else { Some((p.online_soft, p.online)) },
+                            );
+                        } else {
+                            ui.label(RichText::new(format!("{} running", running_list.len())).size(12.0).color(p.muted));
+                        }
+                    });
+                });
+                ui.add_space(10.0);
+
                 settings_group(ui, p, |ui| {
                     for (idx, inst) in instances.iter().enumerate() {
                         let id = inst.config.id.to_string();
                         let running = is_online(inst.metrics.state);
+                        let is_master = self.sync_master.as_deref() == Some(id.as_str());
                         let (ver_tag, ed_tag) = edition_badges(&inst.config.image_id);
                         let sub = format!(
-                            "{ver_tag}{} · {} cores · {} GB",
+                            "{ver_tag}{} · {}×{} · {} cores · {} GB",
                             ed_tag.map(|e| format!(" {e}")).unwrap_or_default(),
+                            inst.config.display.width,
+                            inst.config.display.height,
                             inst.config.vcpus,
                             inst.config.ram_mb / 1024
                         );
                         settings_group_row(ui, p, &inst.config.name, Some(&sub), idx + 1 == instances.len(), |ui| {
+                            if running {
+                                if secondary_btn(
+                                    ui,
+                                    p,
+                                    None,
+                                    if is_master { "Master ✓" } else { "Set Master" },
+                                )
+                                .clicked()
+                                {
+                                    if is_master {
+                                        self.sync_master = None;
+                                    } else {
+                                        self.sync_master = Some(id.clone());
+                                        self.sync_followers.remove(&id);
+                                        self.sync_paused = false;
+                                    }
+                                }
+                                if !is_master {
+                                    let mut follow = self.sync_followers.contains(&id);
+                                    if fluent_checkbox(ui, p, &mut follow, Some("Follow")).clicked() {
+                                        if follow {
+                                            self.sync_followers.insert(id.clone());
+                                        } else {
+                                            self.sync_followers.remove(&id);
+                                        }
+                                    }
+                                }
+                            }
                             if icon_ghost_btn(ui, p, Icon::Settings, false, "Settings").clicked() {
                                 self.device_modal = Some(DeviceSettingsState::from_instance(inst));
                             }
@@ -2106,6 +2373,10 @@ impl AetherApp {
                                 }
                                 if icon_ghost_btn(ui, p, Icon::Stop, false, "Stop").clicked() {
                                     self.open_emulators.remove(&id);
+                                    if self.sync_master.as_deref() == Some(id.as_str()) {
+                                        self.sync_master = None;
+                                    }
+                                    self.sync_followers.remove(&id);
                                     self.spawn_post(format!("/api/v1/instances/{id}/stop"), None, format!("Stopped {}", inst.config.name));
                                 }
                             } else if icon_ghost_btn(ui, p, Icon::Play, false, "Start").clicked() {
@@ -2117,10 +2388,6 @@ impl AetherApp {
                                 if running { "Running" } else { "Stopped" },
                                 if running { Some((p.online_soft, p.online)) } else { None },
                             );
-                            let mut chk = self.selected_ids.contains(&id);
-                            if fluent_checkbox(ui, p, &mut chk, None).clicked() {
-                                if chk { self.selected_ids.insert(id.clone()); } else { self.selected_ids.remove(&id); }
-                            }
                         });
                     }
                 });
@@ -2158,37 +2425,191 @@ impl AetherApp {
                 });
             }
             ToolSubTab::Macros => {
+                let (visual_macros, agent_cfg) = {
+                    let g = self.shared.lock();
+                    (g.visual_macros.clone(), g.agent_cfg.clone())
+                };
+                let running_inst = instances.iter().find(|i| is_online(i.metrics.state));
+
+                section_label(ui, p, "Visual Macro Editor");
                 ui.horizontal(|ui| {
-                    fluent_text_field(ui, p, &mut self.macro_name, "Macro name", 210.0);
+                    fluent_text_field(ui, p, &mut self.macro_name, "Macro name", 190.0);
                     if secondary_btn(ui, p, None, "+ Tap").clicked() {
-                        self.macro_steps.push(("Tap".into(), "640, 360".into(), 500));
+                        self.macro_steps.push(("Tap".into(), "640, 360".into(), 0));
+                    }
+                    if secondary_btn(ui, p, None, "+ Swipe").clicked() {
+                        self.macro_steps.push(("Swipe".into(), "640,560 -> 640,220".into(), 220));
+                    }
+                    if secondary_btn(ui, p, None, "+ Key").clicked() {
+                        self.macro_steps.push(("Key".into(), "3 (Home)".into(), 0));
                     }
                     if secondary_btn(ui, p, None, "+ Wait").clicked() {
-                        self.macro_steps.push(("Wait".into(), "2000 ms".into(), 2000));
+                        self.macro_steps.push(("Wait".into(), "1500 ms".into(), 1500));
                     }
                     if accent_btn(ui, p, None, "Save macro").clicked() {
-                        let steps: Vec<Value> = self.macro_steps.iter().map(|(act, det, ms)| {
-                            if act == "Tap" {
-                                let mut parts = det.split(',').filter_map(|s| s.trim().parse::<i32>().ok());
-                                json!({ "op": "tap", "x": parts.next().unwrap_or(640), "y": parts.next().unwrap_or(360) })
-                            } else {
-                                json!({ "op": "wait_ms", "ms": *ms })
+                        let actions: Vec<Value> = self.macro_steps.iter().map(|(act, det, ms)| {
+                            match act.as_str() {
+                                "Tap" => {
+                                    let mut parts = det.split(',').filter_map(|s| s.trim().parse::<f32>().ok());
+                                    let x = (parts.next().unwrap_or(640.0) / 1280.0).clamp(0.0, 1.0);
+                                    let y = (parts.next().unwrap_or(360.0) / 720.0).clamp(0.0, 1.0);
+                                    json!({ "op": "tap", "x_norm": x, "y_norm": y })
+                                }
+                                "Swipe" => {
+                                    json!({ "op": "swipe", "x1_norm": 0.5, "y1_norm": 0.78, "x2_norm": 0.5, "y2_norm": 0.30, "duration_ms": (*ms).max(120) as u32 })
+                                }
+                                "Key" => {
+                                    let kc = det.split_whitespace().next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(3);
+                                    json!({ "op": "key", "keycode": kc })
+                                }
+                                _ => json!({ "op": "wait_ms", "ms": *ms }),
                             }
                         }).collect();
                         self.spawn_post(
-                            "/api/v1/macros".into(),
-                            Some(json!({ "id": uuid::Uuid::new_v4(), "name": self.macro_name, "description": "AetherDroid macro", "steps": steps })),
-                            format!("Saved macro '{}'", self.macro_name),
+                            "/api/v1/visual-macros".into(),
+                            Some(json!({
+                                "name": self.macro_name,
+                                "speed": self.macro_speed,
+                                "loops": self.macro_loops,
+                                "gap_ms": self.macro_gap_ms,
+                                "actions": actions
+                            })),
+                            format!("Saved visual macro '{}'", self.macro_name),
                         );
                     }
                 });
-                ui.add_space(10.0);
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Speed").size(12.0).color(p.muted));
+                    fluent_slider_f32(ui, p, "macro_speed_slider", &mut self.macro_speed, 0.5..=2.0, 110.0);
+                    ui.label(
+                        RichText::new(format!("{:.1}×", self.macro_speed))
+                            .monospace()
+                            .size(12.0)
+                            .color(p.text_sec),
+                    );
+                    ui.add_space(10.0);
+                    ui.label(RichText::new("Loops").size(12.0).color(p.muted));
+                    segmented_control(
+                        ui,
+                        p,
+                        &mut self.macro_loops,
+                        &[(1, "1×"), (3, "3×"), (5, "5×"), (10, "10×")],
+                    );
+                    ui.add_space(10.0);
+                    ui.label(RichText::new(format!("Gap {}ms", self.macro_gap_ms)).size(12.0).color(p.muted));
+                    if secondary_btn(ui, p, None, "Export JSON").clicked() {
+                        let exported = json!({
+                            "name": self.macro_name,
+                            "speed": self.macro_speed,
+                            "loops": self.macro_loops,
+                            "gap_ms": self.macro_gap_ms,
+                            "steps": self.macro_steps,
+                        });
+                        if let Ok(s) = serde_json::to_string_pretty(&exported) {
+                            ui.ctx().copy_text(s);
+                            self.shared.lock().toast = Some(("Copied macro JSON to clipboard".into(), Instant::now()));
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+                let mut remove_step: Option<usize> = None;
                 settings_group(ui, p, |ui| {
                     for (i, (act, det, ms)) in self.macro_steps.iter().enumerate() {
                         settings_group_row(ui, p, &format!("Step {} — {act}", i + 1), Some(det), i + 1 == self.macro_steps.len(), |ui| {
                             ui.label(RichText::new(format!("{ms} ms")).monospace().size(12.0).color(p.muted));
+                            if icon_ghost_btn(ui, p, Icon::Close, false, "Remove step").clicked() {
+                                remove_step = Some(i);
+                            }
                         });
                     }
+                });
+                if let Some(rm) = remove_step {
+                    self.macro_steps.remove(rm);
+                }
+
+                section_label(ui, p, &format!("Saved Visual Macros ({})", visual_macros.len()));
+                if visual_macros.is_empty() {
+                    ui.label(RichText::new("Record a macro inside any running emulator window or save one above.").size(12.5).color(p.muted));
+                } else {
+                    settings_group(ui, p, |ui| {
+                        for (idx, m) in visual_macros.iter().enumerate() {
+                            let mname = m.get("name").and_then(|v| v.as_str()).unwrap_or("Macro").to_string();
+                            let count = m.get("actions").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+                            settings_group_row(ui, p, &mname, Some(&format!("{count} action(s)")), idx + 1 == visual_macros.len(), |ui| {
+                                if let Some(inst) = running_inst {
+                                    if secondary_btn(ui, p, Some(Icon::Stop), "Stop").clicked() {
+                                        self.spawn_post(
+                                            format!("/api/v1/visual-macros/{mname}/stop"),
+                                            None,
+                                            format!("Stopping macro '{mname}'"),
+                                        );
+                                    }
+                                    if accent_btn(ui, p, Some(Icon::Play), "Run").clicked() {
+                                        self.spawn_post(
+                                            format!("/api/v1/visual-macros/{mname}/run"),
+                                            Some(json!({ "instance_id": inst.config.id })),
+                                            format!("Running macro '{mname}' on {}", inst.config.name),
+                                        );
+                                    }
+                                } else {
+                                    ui.label(RichText::new("Start a device to run").size(12.0).color(p.muted));
+                                }
+                            });
+                        }
+                    });
+                }
+
+                section_label(ui, p, "Aether Agent (Opt-In Local AI Automation — Disabled by Default)");
+                let ag_enabled = agent_cfg.as_ref().and_then(|v| v.get("enabled")).and_then(|v| v.as_bool()).unwrap_or(false);
+                let ag_stopped = agent_cfg.as_ref().and_then(|v| v.get("emergency_stop_active")).and_then(|v| v.as_bool()).unwrap_or(false);
+                let ag_tok_path = agent_cfg.as_ref().and_then(|v| v.get("token_file")).and_then(|v| v.as_str()).unwrap_or("Not generated yet");
+                settings_group(ui, p, |ui| {
+                    settings_group_row(
+                        ui,
+                        p,
+                        "Enable Aether Agent API (/agent/v1/*)",
+                        Some("Scoped bearer auth, per-instance serialization, rate limits, audit log, and emergency stop"),
+                        false,
+                        |ui| {
+                            let mut en = ag_enabled;
+                            if toggle_switch(ui, p, &mut en).clicked() {
+                                self.spawn_post(
+                                    "/api/v1/agent/config".into(),
+                                    Some(json!({ "enabled": en })),
+                                    if en { "Aether Agent enabled".into() } else { "Aether Agent disabled".into() },
+                                );
+                            }
+                        },
+                    );
+                    settings_group_row(
+                        ui,
+                        p,
+                        "Emergency Stop kill switch",
+                        Some(if ag_stopped {
+                            "ACTIVE — all agent workflows halted & inputs released"
+                        } else {
+                            ag_tok_path
+                        }),
+                        true,
+                        |ui| {
+                            if ag_stopped {
+                                if secondary_btn(ui, p, None, "Reset stop").clicked() {
+                                    self.spawn_post(
+                                        "/api/v1/agent/config".into(),
+                                        Some(json!({ "enabled": ag_enabled, "emergency_stop": false })),
+                                        "Emergency stop reset".into(),
+                                    );
+                                }
+                            } else if secondary_btn(ui, p, Some(Icon::Stop), "Emergency Stop").clicked() {
+                                self.spawn_post(
+                                    "/api/v1/agent/config".into(),
+                                    Some(json!({ "enabled": ag_enabled, "emergency_stop": true })),
+                                    "Aether Agent Emergency Stop triggered".into(),
+                                );
+                            }
+                        },
+                    );
                 });
             }
             ToolSubTab::Storage => {
@@ -2220,7 +2641,15 @@ impl AetherApp {
                         let size_mb = img.get("download_size_mb").and_then(|v| v.as_u64()).unwrap_or(1400);
                         let is_dl = active_dl.as_deref() == Some(id);
 
-                        let sub = format!("{desc} (~{:.1} GB)", size_mb as f32 / 1024.0);
+                        let rt_lbl = if is_aether_os { "Aether Runtime" } else { "SDK Compat" };
+                        let mut tags = vec![rt_lbl];
+                        if arm64 {
+                            tags.push(if is_aether_os { "Digitalis ARM64" } else { "ARM64" });
+                        }
+                        if play {
+                            tags.push("Play Store");
+                        }
+                        let sub = format!("{} · ~{:.1} GB — {desc}", tags.join(" · "), size_mb as f32 / 1024.0);
                         settings_group_row(ui, p, name, Some(&sub), idx + 1 == images.len(), |ui| {
                             if is_dl {
                                 ui.label(RichText::new("Downloading…").size(12.0).color(p.accent));
@@ -2239,22 +2668,43 @@ impl AetherApp {
                             } else if is_aether_os {
                                 metadata_tag(ui, p, "Source build", None);
                             }
-                            if is_aether_os {
-                                metadata_tag(ui, p, "Aether Runtime", Some((p.accent_soft, p.accent)));
-                            } else {
-                                metadata_tag(ui, p, "SDK Compat", None);
-                            }
-                            if play {
-                                metadata_tag(ui, p, "Play Store", Some((p.accent_soft, p.accent)));
-                            }
-                            if arm64 {
-                                metadata_tag(ui, p, if is_aether_os { "Digitalis ARM64" } else { "ARM64" }, None);
-                            }
                         });
                     }
                 });
 
-                section_label(ui, p, "Local APK Packages (drag & drop onto window to install)");
+                let (catalog_entries, apk_audits) = {
+                    let g = self.shared.lock();
+                    (g.catalog_entries.clone(), g.apk_audits.clone())
+                };
+                if !catalog_entries.is_empty() {
+                    section_label(ui, p, "Multi-Version Android 9–16 Compatibility Catalog (Honest Live Availability)");
+                    settings_group(ui, p, |ui| {
+                        for (idx, entry) in catalog_entries.iter().enumerate() {
+                            let m = entry.get("manifest");
+                            let name = m.and_then(|v| v.get("display_name")).and_then(|v| v.as_str()).unwrap_or("Android Image");
+                            let avail = entry.get("availability").and_then(|v| v.as_str()).unwrap_or("requires_source_build");
+                            let note = entry.get("availability_note").and_then(|v| v.as_str()).unwrap_or("");
+                            let abis: Vec<&str> = m
+                                .and_then(|v| v.get("abis"))
+                                .and_then(|v| v.as_array())
+                                .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+                                .unwrap_or_default();
+                            let sub = format!("ABIs: {} · {note}", abis.join(", "));
+                            let (badge_lbl, badge_colors) = match avail {
+                                "installed" => ("Installed", Some((p.online_soft, p.online))),
+                                "downloadable_official_sdk" => ("Downloadable SDK", Some((p.accent_soft, p.accent))),
+                                "manual_sdk_download" => ("Manual SDK", None),
+                                "experimental_container" => ("Experimental", None),
+                                _ => ("Source Build", None),
+                            };
+                            settings_group_row(ui, p, name, Some(&sub), idx + 1 == catalog_entries.len(), |ui| {
+                                metadata_tag(ui, p, badge_lbl, badge_colors);
+                            });
+                        }
+                    });
+                }
+
+                section_label(ui, p, "Local APK Packages (with ELF32/ELF64 ABI Compatibility Audit)");
                 let running = instances.iter().find(|i| is_online(i.metrics.state));
                 if self.local_apks.is_empty() {
                     ui.label(RichText::new("No local APK files found in test-apks/.").size(12.5).color(p.muted));
@@ -2263,17 +2713,40 @@ impl AetherApp {
                         for (idx, apk) in self.local_apks.iter().enumerate() {
                             let path = apk.path.clone();
                             let name = apk.name.clone();
-                            settings_group_row(ui, p, &name, None, idx + 1 == self.local_apks.len(), |ui| {
+                            let audit_sub = apk_audits.get(&path).map(|rep| {
+                                let tier = rep.get("tier").and_then(|v| v.as_str()).unwrap_or("unknown");
+                                let abis: Vec<&str> = rep.get("abis").and_then(|v| v.as_array())
+                                    .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+                                    .unwrap_or_default();
+                                format!("ABI: {} ({tier})", if abis.is_empty() { "pure-dex".into() } else { abis.join(", ") })
+                            });
+                            settings_group_row(ui, p, &name, audit_sub.as_deref(), idx + 1 == self.local_apks.len(), |ui| {
                                 if let Some(inst) = running {
                                     if secondary_btn(ui, p, Some(Icon::Apk), "Install").clicked() {
                                         self.spawn_post(
                                             format!("/api/v1/instances/{}/install-apk", inst.config.id),
-                                            Some(json!({ "apk_path": path })),
+                                            Some(json!({ "path": path })),
                                             format!("Installed {name} on {}", inst.config.name),
                                         );
                                     }
-                                } else {
-                                    ui.label(RichText::new("Start a device to install").size(12.0).color(p.muted));
+                                }
+                                if secondary_btn(ui, p, None, "Audit ABI").clicked() {
+                                    let c = self.client.clone();
+                                    let s = self.shared.clone();
+                                    let p_clone = path.clone();
+                                    let n_clone = name.clone();
+                                    std::thread::spawn(move || {
+                                        match c.post_json("/api/v1/apks/inspect", Some(json!({ "path": p_clone }))) {
+                                            Ok(rep) => {
+                                                let mut g = s.lock();
+                                                g.apk_audits.insert(p_clone, rep);
+                                                g.toast = Some((format!("ABI audit complete for {n_clone}"), Instant::now()));
+                                            }
+                                            Err(e) => {
+                                                s.lock().toast = Some((format!("ABI audit failed: {e}"), Instant::now()));
+                                            }
+                                        }
+                                    });
                                 }
                             });
                         }
