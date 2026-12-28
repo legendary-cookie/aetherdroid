@@ -1,9 +1,9 @@
 {
-  "timestamp_utc": "2026-12-28T14:24:06.233896+00:00",
+  "timestamp_utc": "2026-12-28T14:43:30.676698+00:00",
   "mode": "verify_contracts_zero_vm",
   "binaries": {
-    "aetherdroidd.exe": "f5c8640029dd8d56",
-    "aether-lab.exe": "7bb21c2c95b1422a"
+    "aetherdroidd.exe": "c47903ab80190e68",
+    "aether-lab.exe": "2e4d2608170ac236"
   },
   "level4_grader_self_test": {
     "passed": true,
@@ -31,6 +31,16 @@
       "native_sigsegv_rejected": {
         "expected": "FAIL_APP_CRASH_OR_ANR",
         "got": "FAIL_APP_CRASH_OR_ANR",
+        "pass": true
+      },
+      "zero_frame_with_pixel_diff_still_rejected": {
+        "expected": "FAIL_ZERO_OR_STATIC_FRAME",
+        "got": "FAIL_ZERO_OR_STATIC_FRAME",
+        "pass": true
+      },
+      "one_frame_with_pixel_diff_still_rejected": {
+        "expected": "FAIL_ZERO_OR_STATIC_FRAME",
+        "got": "FAIL_ZERO_OR_STATIC_FRAME",
         "pass": true
       },
       "valid_rendered_interactive_pass": {
@@ -98,9 +108,15 @@
     ],
     "host_commit_telemetry_ok": true,
     "profiler_commit_telemetry_ok": true,
+    "desktop_audio_unauth_http": 401,
     "desktop_audio_disabled_http": 403,
+    "desktop_audio_paired_denied_http": 403,
+    "instance_audio_unauth_http": 401,
     "stopped_instance_audio_http": 404,
+    "instance_audio_paired_denied_http": 403,
     "audio_routes_ok": true,
+    "lab_validate_only_http": 423,
+    "lab_validate_only_ok": true,
     "vm_launched": false,
     "passed": true
   },

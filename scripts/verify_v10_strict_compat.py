@@ -120,9 +120,15 @@ def grade_level4_run(obs: dict) -> tuple[str, list[str]]:
         reasons.append("target package did not hold foreground window focus")
     frames = int(obs.get("gfxinfo_total_frames", 0))
     pixel_diff = float(obs.get("visual_pixel_diff_pct", 0.0))
+    # P2-07: Zero-frame and single-frame static launches ALWAYS fail regardless of pixel variance!
+    if frames < 2:
+        reasons.append(
+            f"zero_or_static_frame (frames={frames} < 2 minimum rendered frames)"
+        )
+        return "FAIL_ZERO_OR_STATIC_FRAME", reasons
     if frames < MIN_LEVEL4_FRAMES and pixel_diff < MIN_LEVEL4_PIXEL_DIFF_PCT:
         reasons.append(
-            f"zero_or_static_frame (frames={frames} < {MIN_LEVEL4_FRAMES}, visual_diff={pixel_diff:.2f}% < {MIN_LEVEL4_PIXEL_DIFF_PCT}%)"
+            f"insufficient_render_activity (frames={frames} < {MIN_LEVEL4_FRAMES}, visual_diff={pixel_diff:.2f}% < {MIN_LEVEL4_PIXEL_DIFF_PCT}%)"
         )
         return "FAIL_ZERO_OR_STATIC_FRAME", reasons
     if reasons:
@@ -187,6 +193,36 @@ def self_test_level4_grader() -> dict:
                 "visual_pixel_diff_pct": 3.2,
             },
             "FAIL_APP_CRASH_OR_ANR",
+        ),
+        (
+            "zero_frame_with_pixel_diff_still_rejected",
+            {
+                "abi_class": "native_multi_abi",
+                "sha256_verified": True,
+                "fresh_install_ok": True,
+                "vm_state": "running",
+                "crash_or_anr_detected": False,
+                "pid_alive_after_input": True,
+                "top_resumed_matches_pkg": True,
+                "gfxinfo_total_frames": 0,
+                "visual_pixel_diff_pct": 12.5,
+            },
+            "FAIL_ZERO_OR_STATIC_FRAME",
+        ),
+        (
+            "one_frame_with_pixel_diff_still_rejected",
+            {
+                "abi_class": "noarch_dex",
+                "sha256_verified": True,
+                "fresh_install_ok": True,
+                "vm_state": "running",
+                "crash_or_anr_detected": False,
+                "pid_alive_after_input": True,
+                "top_resumed_matches_pkg": True,
+                "gfxinfo_total_frames": 1,
+                "visual_pixel_diff_pct": 8.0,
+            },
+            "FAIL_ZERO_OR_STATIC_FRAME",
         ),
         (
             "valid_rendered_interactive_pass",
@@ -332,24 +368,34 @@ def verify_unified_v10_daemon_contracts_zero_vm() -> dict:
         st_host, b_host = http_req(base, "GET", "/api/v1/host", token)
         host_json = json.loads(b_host) if st_host == 200 else {}
         hc = host_json.get("host_commit") or {}
+        sec = host_json.get("security") or {}
         commit_ok = (
             st_host == 200
+            and isinstance(host_json.get("daemon_private_commit_mb"), (int, float))
             and host_json.get("daemon_private_commit_mb", 0) > 0
             and hc.get("physical_total_mb", 0) > 0
-            and hc.get("system_commit_limit_mb", 0) >= hc.get("system_commit_used_mb", 0) > 0
-            and host_json.get("capacity_estimate", {}).get("basis") == "private_commit_charge"
+            and isinstance(hc.get("system_commit_used_mb"), int)
+            and isinstance(hc.get("system_commit_limit_mb"), int)
+            and hc["system_commit_limit_mb"] >= hc["system_commit_used_mb"] > 0
+            and host_json.get("capacity_estimate", {}).get("estimate_status") == "unvalidated_heuristic"
+            and sec.get("http_loopback_only") is True
+            and sec.get("tls_enabled") is True
         )
 
         st_prof, b_prof = http_req(base, "GET", "/api/v1/profiler", token)
         prof_json = json.loads(b_prof) if st_prof == 200 else {}
         profiler_ok = (
             st_prof == 200
-            and prof_json.get("host_system_commit_limit_mb", 0) >= prof_json.get("host_system_commit_used_mb", 0) > 0
-            and prof_json.get("daemon", {}).get("virtual_commit_mb", 0) > 0
+            and isinstance(prof_json.get("host_system_commit_used_mb"), int)
+            and isinstance(prof_json.get("host_system_commit_limit_mb"), int)
+            and prof_json["host_system_commit_limit_mb"] >= prof_json["host_system_commit_used_mb"] > 0
+            and isinstance(prof_json.get("daemon", {}).get("virtual_commit_mb"), (int, float))
+            and prof_json["daemon"]["virtual_commit_mb"] > 0
         )
 
-        # 5. Audio endpoints enforce authorization & stopped-instance 404 (DEF-LINK-001)
-        st_da, _ = http_req(base, "GET", "/api/v1/link/desktop/stream.audio", token)
+        # 5. Audio endpoints enforce auth, paired-device RBAC, and stopped-instance 404 (DEF-LINK-001 / P2-07)
+        st_da_unauth, _ = http_req(base, "GET", "/api/v1/link/desktop/stream.audio")
+        st_da_disabled, _ = http_req(base, "GET", "/api/v1/link/desktop/stream.audio", token)
         st_c, b_c = http_req(
             base,
             "POST",
@@ -358,8 +404,71 @@ def verify_unified_v10_daemon_contracts_zero_vm() -> dict:
             {"name": "AudioCheck", "image_id": "aetheros-16-gaming", "mode": "afk", "vcpus": 2, "ram_mb": 1536},
         )
         inst_id = json.loads(b_c).get("id") if st_c == 201 else None
-        st_ia = http_req(base, "GET", f"/api/v1/instances/{inst_id}/stream.audio", token)[0] if inst_id else -1
-        audio_routes_ok = (st_da == 403) and (st_ia == 404)
+        st_ia_unauth = http_req(base, "GET", f"/api/v1/instances/{inst_id}/stream.audio")[0] if inst_id else -1
+        st_ia_stopped = http_req(base, "GET", f"/api/v1/instances/{inst_id}/stream.audio", token)[0] if inst_id else -1
+
+        # Negative paired-device RBAC: enable global desktop remote, pair a non-desktop Viewer device
+        # with NO allowed instances, and prove both audio endpoints reject it with 403 Forbidden!
+        http_req(base, "POST", "/api/v1/link/config", token, {"enabled": True, "full_desktop_mode_authorized": True})
+        st_pair, b_pair = http_req(
+            base,
+            "POST",
+            "/api/v1/link/pair",
+            token,
+            {"role": "viewer", "allowed_instances": [], "desktop_authorized": False},
+        )
+        pair_code = json.loads(b_pair).get("code") if st_pair == 200 else None
+        st_comp, b_comp = http_req(
+            base,
+            "POST",
+            "/api/v1/link/complete",
+            body={"code": pair_code, "device_name": "UnauthorizedTestPhone", "platform": "android"},
+        ) if pair_code else (-1, "{}")
+        dev_tok = json.loads(b_comp).get("session_token") if st_comp == 200 else None
+        st_da_paired_denied = (
+            http_req(base, "GET", "/api/v1/link/desktop/stream.audio", dev_tok)[0] if dev_tok else -1
+        )
+        st_ia_paired_denied = (
+            http_req(base, "GET", f"/api/v1/instances/{inst_id}/stream.audio", dev_tok)[0]
+            if (dev_tok and inst_id)
+            else -1
+        )
+        # Restore global desktop disabled after test
+        http_req(base, "POST", "/api/v1/link/config", token, {"enabled": True, "full_desktop_mode_authorized": False})
+
+        audio_routes_ok = (
+            st_da_unauth == 401
+            and st_ia_unauth == 401
+            and st_da_disabled == 403
+            and st_ia_stopped == 404
+            and st_da_paired_denied == 403
+            and st_ia_paired_denied == 403
+        )
+
+        # 6. Explicit Lab Coordinator zero-VM validate_only preflight check (P2-07)
+        st_lab_status, b_lab_status = http_req(base, "GET", "/api/v1/lab/status", token)
+        st_lab_val, b_lab_val = (
+            http_req(
+                base,
+                "POST",
+                f"/api/v1/lab/instances/{inst_id}/start",
+                token,
+                {"validate_only": True, "graphics_policy": "safe_software_qa"},
+            )
+            if inst_id
+            else (-1, "{}")
+        )
+        lab_val_json = json.loads(b_lab_val) if b_lab_val.startswith("{") else {}
+        lab_status_json = json.loads(b_lab_status) if st_lab_status == 200 else {}
+        coord_state = lab_status_json.get("coordinator") or {}
+        active_leases = coord_state.get("active_leases") if isinstance(coord_state.get("active_leases"), list) else []
+        lab_validate_only_ok = (
+            st_lab_status == 200
+            and lab_status_json.get("daemon_graphics_policy") == "safe_software_qa"
+            and st_lab_val in (200, 409, 423)
+            and lab_val_json.get("launched", False) is False
+            and len(active_leases) == 0
+        )
 
         return {
             "health_tls_audio_ok": health_ok,
@@ -369,11 +478,25 @@ def verify_unified_v10_daemon_contracts_zero_vm() -> dict:
             "profile_ids": profile_ids,
             "host_commit_telemetry_ok": commit_ok,
             "profiler_commit_telemetry_ok": profiler_ok,
-            "desktop_audio_disabled_http": st_da,
-            "stopped_instance_audio_http": st_ia,
+            "desktop_audio_unauth_http": st_da_unauth,
+            "desktop_audio_disabled_http": st_da_disabled,
+            "desktop_audio_paired_denied_http": st_da_paired_denied,
+            "instance_audio_unauth_http": st_ia_unauth,
+            "stopped_instance_audio_http": st_ia_stopped,
+            "instance_audio_paired_denied_http": st_ia_paired_denied,
             "audio_routes_ok": audio_routes_ok,
+            "lab_validate_only_http": st_lab_val,
+            "lab_validate_only_ok": lab_validate_only_ok,
             "vm_launched": False,
-            "passed": health_ok and tls_ok and profiles_ok and commit_ok and profiler_ok and audio_routes_ok,
+            "passed": (
+                health_ok
+                and tls_ok
+                and profiles_ok
+                and commit_ok
+                and profiler_ok
+                and audio_routes_ok
+                and lab_validate_only_ok
+            ),
         }
     finally:
         proc.terminate()

@@ -180,6 +180,14 @@ const NONCE_TTL_SECS: i64 = 300;
 const MAX_TRACKED_NONCES: usize = 4096;
 const MAX_PAIR_ATTEMPTS_PER_MIN: usize = 12;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum RateBucket {
+    Standard,
+    Interactive,
+}
+
+type RateWindowMap = HashMap<(Uuid, RateBucket), VecDeque<DateTime<Utc>>>;
+
 /// Core AetherLink host state machine (thread-safe).
 pub struct AetherLinkService {
     config: RwLock<LinkConfig>,
@@ -188,7 +196,7 @@ pub struct AetherLinkService {
     devices: RwLock<BTreeMap<Uuid, PairedDevice>>,
     seen_nonces: RwLock<HashSet<String>>,
     nonce_order: RwLock<VecDeque<(DateTime<Utc>, String)>>,
-    rate_windows: RwLock<HashMap<Uuid, VecDeque<DateTime<Utc>>>>,
+    rate_windows: RwLock<RateWindowMap>,
     logs: RwLock<Vec<LinkAccessLog>>,
     relay_allowlist: RwLock<RelayAllowlist>,
     congestion_controllers: RwLock<HashMap<Uuid, AdaptiveBitrateController>>,
@@ -317,6 +325,39 @@ impl AetherLinkService {
         Ok(p)
     }
 
+    /// Check pairing rate limit & enabled state BEFORE deserializing untrusted JSON payloads (P1-01).
+    pub fn check_pairing_rate_limit(&self) -> Result<()> {
+        let cfg = self.config.read().clone();
+        if !cfg.enabled {
+            return Err(LinkError::Disabled);
+        }
+        let now = Utc::now();
+        let cutoff = now - Duration::seconds(60);
+        let mut win = self.pair_rate_window.write();
+        while win.front().is_some_and(|t| *t < cutoff) {
+            win.pop_front();
+        }
+        if win.len() >= MAX_PAIR_ATTEMPTS_PER_MIN {
+            self.log(None, "pair_complete", false, "pairing rate limit exceeded");
+            return Err(LinkError::RateLimited);
+        }
+        Ok(())
+    }
+
+    /// Charge a slot against the pairing rate-limit window when an unauthenticated client sends
+    /// malformed JSON to `/api/v1/link/complete` (P1-01).
+    pub fn record_invalid_pairing_payload(&self) {
+        let now = Utc::now();
+        let cutoff = now - Duration::seconds(60);
+        let mut win = self.pair_rate_window.write();
+        while win.front().is_some_and(|t| *t < cutoff) {
+            win.pop_front();
+        }
+        win.push_back(now);
+        drop(win);
+        self.log(None, "pair_complete", false, "malformed pairing payload");
+    }
+
     /// Complete pairing from a mobile/remote client and issue a 256-bit cryptographic session token.
     /// Rate-limited and preserves pending code for up to 5 attempts so a single wrong guess cannot
     /// DoS legitimate pairing (DEF-SEC-003).
@@ -411,14 +452,17 @@ impl AetherLinkService {
             || action.ends_with("/desktop/click")
             || action.ends_with("/desktop/input");
         if !is_essential_release {
-            let limit = if is_interactive_input {
-                (cfg.max_requests_per_min as usize).max(6_000)
+            let (bucket, limit) = if is_interactive_input {
+                (
+                    RateBucket::Interactive,
+                    (cfg.max_requests_per_min as usize).max(6_000),
+                )
             } else {
-                cfg.max_requests_per_min as usize
+                (RateBucket::Standard, cfg.max_requests_per_min as usize)
             };
             let cutoff = now - Duration::seconds(60);
             let mut windows = self.rate_windows.write();
-            let q = windows.entry(device_id).or_default();
+            let q = windows.entry((device_id, bucket)).or_default();
             while q.front().is_some_and(|t| *t < cutoff) {
                 q.pop_front();
             }
@@ -851,5 +895,37 @@ mod tests {
             ),
             Err(LinkError::PermissionDenied { .. })
         ));
+    }
+
+    #[test]
+    fn interactive_rate_bucket_is_isolated_from_standard_bucket() {
+        let cfg = LinkConfig {
+            enabled: true,
+            max_requests_per_min: 10,
+            ..Default::default()
+        };
+        let svc = AetherLinkService::new(cfg);
+        let p = svc
+            .start_pairing(LinkRole::Controller, vec![], false)
+            .unwrap();
+        let (dev, _tok) = svc.complete_pairing(&p.code, "Phone", "android").unwrap();
+
+        // Send 25 interactive touch inputs (> standard 10-rpm limit)
+        for _ in 0..25 {
+            svc.check_http_rate_and_nonce(dev.device_id, None, "/api/v1/instances/x/touch")
+                .expect("interactive bucket should have 6000 rpm ceiling");
+        }
+        // Standard API requests MUST still have their full 10-rpm budget untouched (P2-01)
+        for _ in 0..10 {
+            svc.check_http_rate_and_nonce(dev.device_id, None, "/api/v1/instances")
+                .expect("standard bucket must be isolated from interactive traffic");
+        }
+        assert!(matches!(
+            svc.check_http_rate_and_nonce(dev.device_id, None, "/api/v1/instances"),
+            Err(LinkError::RateLimited)
+        ));
+        // Essential release remains exempt even after standard bucket is exhausted
+        svc.check_http_rate_and_nonce(dev.device_id, None, "/api/v1/instances/x/release-inputs")
+            .expect("release-inputs must remain exempt from rate limits");
     }
 }

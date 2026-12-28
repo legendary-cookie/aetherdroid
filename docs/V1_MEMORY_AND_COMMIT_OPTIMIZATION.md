@@ -25,9 +25,9 @@ Independent profiling (`QA-MI-001` & `QA-AFK-001`) exposed two critical truths t
 ## 2. Concrete v1.0 Engineering Fixes Implemented (Zero-VM & Launch-Path Verified)
 
 1. **True OS Private Commit & System Commit Charge Telemetry (`DEF-PERF-001` Closed):**
-   - `crates/aetherdroid-governor/src/lib.rs`: Added direct Win32 `K32GetProcessMemoryInfo` (`PROCESS_MEMORY_COUNTERS_EX.WorkingSetSize` + `.PrivateUsage`) and `GlobalMemoryStatusEx` (`ullTotalPageFile - ullAvailPageFile` = true System Commit Charge).
-   - `crates/aetherdroid-core/src/lib.rs` & `crates/aetherdroid-daemon/src/main.rs`: Exposed `private_commit_mb` on `InstanceMetrics`, `host_commit` on `GET /api/v1/host`, `host_system_commit_used_mb` / `host_system_commit_limit_mb` on `GET /api/v1/profiler`, and honest `working_set_before/after_mb` + `private_commit_before/after_mb` + `private_commit_delta_mb` on `POST /api/v1/instances/{id}/trim`.
-   - Fixed `HostResources::estimate_max_instances` to compute capacity strictly from **real Private Commit** (`ram_mb + runtime_overhead_mb`) rather than an assumed 25% `EmptyWorkingSet` discount.
+   - `crates/aetherdroid-governor/src/lib.rs`: Added direct Win32 `K32GetProcessMemoryInfo` (`PROCESS_MEMORY_COUNTERS_EX.WorkingSetSize` + `.PrivateUsage`) and system-wide `K32GetPerformanceInfo` (`CommitTotal * PageSize` / `CommitLimit * PageSize`, avoiding process/job-constrained `GlobalMemoryStatusEx` values). Unavailable commit counters serialize strictly as `null` (never fabricated from virtual address space or physical+swap heuristics).
+   - `crates/aetherdroid-core/src/lib.rs` & `crates/aetherdroid-daemon/src/main.rs`: Exposed `private_commit_mb` (`Option<f64>`) on `InstanceMetrics`, `host_commit` on `GET /api/v1/host`, `host_system_commit_used_mb` / `host_system_commit_limit_mb` on `GET /api/v1/profiler`, and honest `working_set_before/after_mb` + `private_commit_before/after_mb` + `private_commit_delta_mb` (`null` if either sample failed) on `POST /api/v1/instances/{id}/trim`.
+   - Fixed `HostResources::estimate_max_instances_with_commit` and `sample_system_profile_with_goal` to incorporate measured system commit headroom (`CommitLimit - CommitTotal`) and return `0` when reservations or commit headroom are exhausted (removing `.max(1)` and the earlier 25% `EmptyWorkingSet` discount).
    - `crates/aetherdroid-gui/src/modals.rs`: Accurately labels `/trim` as *"Host working-set trim — Trims Windows OS working set (EmptyWorkingSet); does not shrink guest private commit"*.
 2. **Real Per-Profile Launch & Commit Reductions (`crates/aetherdroid-backend/src/aether_runtime.rs`):**
    - Right-sized guest `vm.heapSize` (`192M` AFK, `256M` Eco, `384M` Balanced, `512M` Gaming) and `sdcard.size` (`128M` AFK, `256M` Eco, `512M` Balanced/Gaming).
@@ -39,12 +39,14 @@ Independent profiling (`QA-MI-001` & `QA-AFK-001`) exposed two critical truths t
 
 ## 3. Canonical v1.0 Operating Profiles (`GET /api/v1/profiles`)
 
-| Profile | Mode | vCPU | Guest RAM | Resolution / FPS | Audio | Headless | `vm.heapSize` / `sdcard` | Est. Host Private Commit | Safe 32 GB Density (6 GB host reserve) |
+> **Honesty Note (Unvalidated Heuristic Projections):** The `Est. Host Private Commit` and `Projected 32 GB Density` columns below are **unvalidated planning heuristics** derived from prior v0.9.1 measurements and configured guest RAM budgets — NOT yet verified by live multi-instance runs on the `release/v1.0-integration` candidate (pending the user-approved non-gaming hardware test window).
+
+| Profile | Mode | vCPU | Guest RAM | Resolution / FPS | Audio | Headless | `vm.heapSize` / `sdcard` | Unvalidated Est. Host Private Commit | Unvalidated Projected 32 GB Density |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Gaming** | `performance` | 4 | `4,096 MB` | `1920×1080 @ 60–120` | Yes | No | `512M / 512M` | `~5,246 MB` | 1–4 instances (1–2 active gaming) |
-| **Balanced** | `balanced` | 4 | `3,072 MB` | `1280×720 @ 60` | Yes | No | `384M / 512M` | `~4,122 MB` | 4–6 instances |
-| **Eco** | `eco` | 2 | `2,048 MB` | `1280×720 @ 30` | Yes | No | `256M / 256M` | `~2,948 MB` | 6–8 instances |
-| **AFK** | `afk` | 2 | `1,536 MB` | `960×540 @ 15` | No | Yes | `192M / 128M` | `~2,286 MB` | 8–10 instances *(target after active balloon)* |
+| **Gaming** | `performance` | 4 | `4,096 MB` | `1920×1080 @ 60–120` | Yes | No | `512M / 512M` | `~5,246 MB` *(est.)* | 1–4 instances *(est.)* |
+| **Balanced** | `balanced` | 4 | `3,072 MB` | `1280×720 @ 60` | Yes | No | `384M / 512M` | `~4,122 MB` *(est.)* | 4–6 instances *(est.)* |
+| **Eco** | `eco` | 2 | `2,048 MB` | `1280×720 @ 30` | Yes | No | `256M / 256M` | `~2,948 MB` *(est.)* | 6–8 instances *(est.)* |
+| **AFK** | `afk` | 2 | `1,536 MB` | `960×540 @ 15` | No | Yes | `192M / 128M` | `~2,286 MB` *(est.)* | 8–10 instances *(est., requires active balloon)* |
 
 ---
 

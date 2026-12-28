@@ -33,13 +33,28 @@ impl HostResources {
     }
 
     /// Estimate sustainable simultaneous instance count using **real host Private Commit**
-    /// (configured guest RAM + measured host runtime/gfxstream/QEMU commit overhead), NEVER
+    /// (configured guest RAM + heuristic host runtime/gfxstream/QEMU commit overhead), NEVER
     /// relying on cosmetic `EmptyWorkingSet` working-set trimming (DEF-PERF-001).
+    /// Returns `0` when host reservations leave insufficient headroom for even one instance.
     pub fn estimate_max_instances(
         &self,
         per_instance_ram_mb: u32,
         reserved_ram_mb: u32,
         mode: OperatingMode,
+    ) -> usize {
+        self.estimate_max_instances_with_commit(per_instance_ram_mb, reserved_ram_mb, mode, None)
+    }
+
+    /// Estimate sustainable instance count bounded by BOTH physical RAM headroom and measured
+    /// OS system commit headroom (`CommitLimit - CommitTotal`) when available (P2-06).
+    /// Note: per-instance runtime overhead figures are unvalidated heuristic estimates until
+    /// live multi-instance benchmarks complete under a non-gaming test window.
+    pub fn estimate_max_instances_with_commit(
+        &self,
+        per_instance_ram_mb: u32,
+        reserved_ram_mb: u32,
+        mode: OperatingMode,
+        host_commit: Option<&HostCommitSummary>,
     ) -> usize {
         let usable_ram = self.total_ram_mb.saturating_sub(reserved_ram_mb as u64);
         let runtime_overhead_mb: u64 = match mode {
@@ -49,7 +64,17 @@ impl HostResources {
             OperatingMode::Performance => 1150,
         };
         let effective_commit_mb = (per_instance_ram_mb.max(512) as u64) + runtime_overhead_mb;
-        (usable_ram / effective_commit_mb).max(1) as usize
+        let phys_cap = usable_ram / effective_commit_mb;
+        if let Some(hc) = host_commit {
+            if let (Some(used), Some(limit)) = (hc.system_commit_used_mb, hc.system_commit_limit_mb)
+            {
+                let commit_reserve = (reserved_ram_mb as u64 / 2).max(2048);
+                let commit_headroom = limit.saturating_sub(used).saturating_sub(commit_reserve);
+                let commit_cap = commit_headroom / effective_commit_mb;
+                return phys_cap.min(commit_cap) as usize;
+            }
+        }
+        phys_cap as usize
     }
 }
 
@@ -127,16 +152,21 @@ mod win32 {
 
     #[repr(C)]
     #[derive(Default)]
-    pub struct MemoryStatusEx {
-        pub dw_length: u32,
-        pub dw_memory_load: u32,
-        pub ull_total_phys: u64,
-        pub ull_avail_phys: u64,
-        pub ull_total_page_file: u64,
-        pub ull_avail_page_file: u64,
-        pub ull_total_virtual: u64,
-        pub ull_avail_virtual: u64,
-        pub ull_avail_extended_virtual: u64,
+    pub struct PerformanceInformation {
+        pub cb: u32,
+        pub commit_total: usize,
+        pub commit_limit: usize,
+        pub commit_peak: usize,
+        pub physical_total: usize,
+        pub physical_available: usize,
+        pub system_cache: usize,
+        pub kernel_total: usize,
+        pub kernel_paged: usize,
+        pub kernel_nonpaged: usize,
+        pub page_size: usize,
+        pub handle_count: u32,
+        pub process_count: u32,
+        pub thread_count: u32,
     }
 
     #[link(name = "kernel32")]
@@ -151,7 +181,7 @@ mod win32 {
             counters: *mut ProcessMemoryCountersEx,
             cb: u32,
         ) -> i32;
-        pub fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> i32;
+        pub fn K32GetPerformanceInfo(info: *mut PerformanceInformation, cb: u32) -> i32;
     }
 }
 
@@ -162,17 +192,20 @@ pub struct ProcessMemoryBreakdown {
     pub private_commit_mb: f64,
 }
 
-/// Exact OS-reported host physical memory and total system commit charge (MB, DEF-PERF-001).
+/// Exact OS-reported host physical memory and total system commit charge (MB, DEF-PERF-001 / P2-05).
+/// Commit fields are `None` (`null` in JSON) whenever true OS commit counters are unavailable —
+/// never fabricated from virtual memory or physical+swap heuristics.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct HostCommitSummary {
     pub physical_total_mb: u64,
     pub physical_available_mb: u64,
-    pub system_commit_used_mb: u64,
-    pub system_commit_limit_mb: u64,
+    pub system_commit_used_mb: Option<u64>,
+    pub system_commit_limit_mb: Option<u64>,
 }
 
 /// Query exact Windows `WorkingSetSize` and `PrivateUsage` (Private Commit) for `pid` via
 /// `K32GetProcessMemoryInfo` (`PROCESS_MEMORY_COUNTERS_EX`), avoiding the `EmptyWorkingSet` illusion.
+/// Returns `None` when exact OS private-commit telemetry is unavailable (never substitutes virtual memory).
 pub fn query_process_memory(pid: u32) -> Option<ProcessMemoryBreakdown> {
     #[cfg(windows)]
     unsafe {
@@ -198,41 +231,34 @@ pub fn query_process_memory(pid: u32) -> Option<ProcessMemoryBreakdown> {
     }
     #[cfg(not(windows))]
     {
-        let mut sys = System::new();
-        sys.refresh_processes(
-            sysinfo::ProcessesToUpdate::Some(&[sysinfo::Pid::from_u32(pid)]),
-            true,
-        );
-        let p = sys.process(sysinfo::Pid::from_u32(pid))?;
-        Some(ProcessMemoryBreakdown {
-            working_set_mb: (p.memory() as f64 / (1024.0 * 1024.0) * 100.0).round() / 100.0,
-            private_commit_mb: (p.virtual_memory() as f64 / (1024.0 * 1024.0) * 100.0).round()
-                / 100.0,
-        })
+        let _ = pid;
+        None
     }
 }
 
-/// Query exact OS-level physical memory and total System Commit Charge via `GlobalMemoryStatusEx`.
+/// Query true system-wide physical memory and OS System Commit Charge via `K32GetPerformanceInfo`
+/// (`CommitTotal * PageSize` / `CommitLimit * PageSize`, avoiding process/job-constrained
+/// `GlobalMemoryStatusEx` values). Unavailable commit counters return `None` (`null`), never
+/// fabricated physical+swap approximations (P2-05).
 pub fn query_host_commit_charge() -> HostCommitSummary {
     #[cfg(windows)]
     unsafe {
-        let mut st = win32::MemoryStatusEx {
-            dw_length: std::mem::size_of::<win32::MemoryStatusEx>() as u32,
+        let mut pi = win32::PerformanceInformation {
+            cb: std::mem::size_of::<win32::PerformanceInformation>() as u32,
             ..Default::default()
         };
-        if win32::GlobalMemoryStatusEx(&mut st) != 0 {
-            let total_phys = st.ull_total_phys / (1024 * 1024);
-            let avail_phys = st.ull_avail_phys / (1024 * 1024);
-            let limit = st.ull_total_page_file / (1024 * 1024);
-            let used = st
-                .ull_total_page_file
-                .saturating_sub(st.ull_avail_page_file)
-                / (1024 * 1024);
+        if win32::K32GetPerformanceInfo(&mut pi, pi.cb) != 0 && pi.page_size > 0 {
+            let ps = pi.page_size as u128;
+            let mib = (1024u128) * (1024u128);
+            let total_phys = ((pi.physical_total as u128).saturating_mul(ps) / mib) as u64;
+            let avail_phys = ((pi.physical_available as u128).saturating_mul(ps) / mib) as u64;
+            let commit_used = ((pi.commit_total as u128).saturating_mul(ps) / mib) as u64;
+            let commit_limit = ((pi.commit_limit as u128).saturating_mul(ps) / mib) as u64;
             return HostCommitSummary {
                 physical_total_mb: total_phys,
                 physical_available_mb: avail_phys,
-                system_commit_used_mb: used,
-                system_commit_limit_mb: limit,
+                system_commit_used_mb: Some(commit_used),
+                system_commit_limit_mb: Some(commit_limit),
             };
         }
     }
@@ -240,13 +266,11 @@ pub fn query_host_commit_charge() -> HostCommitSummary {
     sys.refresh_memory();
     let total_phys = sys.total_memory() / (1024 * 1024);
     let avail_phys = sys.available_memory() / (1024 * 1024);
-    let swap_total = sys.total_swap() / (1024 * 1024);
-    let swap_used = sys.used_swap() / (1024 * 1024);
     HostCommitSummary {
         physical_total_mb: total_phys,
         physical_available_mb: avail_phys,
-        system_commit_used_mb: total_phys.saturating_sub(avail_phys) + swap_used,
-        system_commit_limit_mb: total_phys + swap_total,
+        system_commit_used_mb: None,
+        system_commit_limit_mb: None,
     }
 }
 
@@ -370,7 +394,8 @@ pub struct ProcessSample {
     /// Resident Working Set (MB).
     pub rss_mb: f64,
     /// True OS Private Committed Bytes (`PrivateUsage`, MB) — unaffected by `EmptyWorkingSet`.
-    pub virtual_commit_mb: f64,
+    /// `None` (`null`) when unavailable; never falls back to virtual address space.
+    pub virtual_commit_mb: Option<f64>,
     pub cpu_percent: f32,
 }
 
@@ -379,12 +404,12 @@ pub struct SystemProfileSnapshot {
     pub daemon: ProcessSample,
     pub emulator_vms: Vec<ProcessSample>,
     pub total_vm_rss_mb: f64,
-    pub total_vm_commit_mb: f64,
+    pub total_vm_commit_mb: Option<f64>,
     pub host_total_ram_mb: u64,
     pub host_used_ram_mb: u64,
     pub host_available_ram_mb: u64,
-    pub host_system_commit_used_mb: u64,
-    pub host_system_commit_limit_mb: u64,
+    pub host_system_commit_used_mb: Option<u64>,
+    pub host_system_commit_limit_mb: Option<u64>,
     pub scheduling_goal: SchedulingGoal,
     pub recommended_per_instance_ram_mb: u32,
     pub recommended_per_instance_vcpus: u32,
@@ -413,9 +438,7 @@ pub fn sample_system_profile_with_goal(
             let rss = exact
                 .map(|m| m.working_set_mb)
                 .unwrap_or_else(|| (p.memory() as f64 / (1024.0 * 1024.0) * 100.0).round() / 100.0);
-            let priv_c = exact.map(|m| m.private_commit_mb).unwrap_or_else(|| {
-                (p.virtual_memory() as f64 / (1024.0 * 1024.0) * 100.0).round() / 100.0
-            });
+            let priv_c = exact.map(|m| m.private_commit_mb);
             ProcessSample {
                 label: "aetherdroidd".into(),
                 pid: daemon_pid,
@@ -428,13 +451,14 @@ pub fn sample_system_profile_with_goal(
             label: "aetherdroidd".into(),
             pid: daemon_pid,
             rss_mb: 0.0,
-            virtual_commit_mb: 0.0,
+            virtual_commit_mb: None,
             cpu_percent: 0.0,
         });
 
     let mut emulator_vms = Vec::new();
     let mut total_vm_rss_mb = 0.0;
-    let mut total_vm_commit_mb = 0.0;
+    let mut total_vm_commit_sum = 0.0;
+    let mut all_vm_commits_measured = true;
     for (pid, p) in sys.processes() {
         let name = p.name().to_string_lossy().to_ascii_lowercase();
         if name.contains("aether-vm") || name.contains("qemu-system") || name.contains("emulator") {
@@ -443,11 +467,13 @@ pub fn sample_system_profile_with_goal(
             let rss = exact
                 .map(|m| m.working_set_mb)
                 .unwrap_or_else(|| (p.memory() as f64 / (1024.0 * 1024.0) * 100.0).round() / 100.0);
-            let priv_c = exact.map(|m| m.private_commit_mb).unwrap_or_else(|| {
-                (p.virtual_memory() as f64 / (1024.0 * 1024.0) * 100.0).round() / 100.0
-            });
+            let priv_c = exact.map(|m| m.private_commit_mb);
             total_vm_rss_mb += rss;
-            total_vm_commit_mb += priv_c;
+            if let Some(c) = priv_c {
+                total_vm_commit_sum += c;
+            } else {
+                all_vm_commits_measured = false;
+            }
             emulator_vms.push(ProcessSample {
                 label: p.name().to_string_lossy().to_string(),
                 pid: pid_u32,
@@ -482,13 +508,27 @@ pub fn sample_system_profile_with_goal(
             2286u64,
         ),
     };
-    let max_sustainable = (usable_for_vms / est_per_vm_commit_mb).max(1) as usize;
+    let phys_cap = usable_for_vms / est_per_vm_commit_mb;
+    let max_sustainable = match (
+        host_commit.system_commit_used_mb,
+        host_commit.system_commit_limit_mb,
+    ) {
+        (Some(c_used), Some(c_limit)) => {
+            let commit_headroom = c_limit.saturating_sub(c_used).saturating_sub(3072);
+            phys_cap.min(commit_headroom / est_per_vm_commit_mb) as usize
+        }
+        _ => phys_cap as usize,
+    };
 
     SystemProfileSnapshot {
         daemon,
         emulator_vms,
         total_vm_rss_mb: (total_vm_rss_mb * 100.0).round() / 100.0,
-        total_vm_commit_mb: (total_vm_commit_mb * 100.0).round() / 100.0,
+        total_vm_commit_mb: if all_vm_commits_measured {
+            Some((total_vm_commit_sum * 100.0).round() / 100.0)
+        } else {
+            None
+        },
         host_total_ram_mb: total_mb,
         host_used_ram_mb: used_mb,
         host_available_ram_mb: avail_mb,
@@ -556,7 +596,51 @@ mod tests {
 
         let host = query_host_commit_charge();
         assert!(host.physical_total_mb > 0);
-        assert!(host.system_commit_limit_mb >= host.system_commit_used_mb);
-        assert!(host.system_commit_used_mb > 0);
+        let used = host
+            .system_commit_used_mb
+            .expect("K32GetPerformanceInfo should report system_commit_used_mb");
+        let limit = host
+            .system_commit_limit_mb
+            .expect("K32GetPerformanceInfo should report system_commit_limit_mb");
+        assert!(limit >= used);
+        assert!(used > 0);
+    }
+
+    #[test]
+    fn capacity_estimate_allows_zero_and_respects_commit_headroom() {
+        let host = HostResources {
+            logical_cpus: 8,
+            total_ram_mb: 8192,
+            available_ram_mb: 4096,
+            cpu_brand: "TestCPU".into(),
+        };
+        // When reserved RAM consumes everything, capacity MUST be 0 (never clamped to 1).
+        assert_eq!(
+            host.estimate_max_instances(4096, 8192, OperatingMode::Balanced),
+            0
+        );
+        // Tight system commit headroom MUST cap capacity below physical-only estimate.
+        let tight_commit = HostCommitSummary {
+            physical_total_mb: 32_768,
+            physical_available_mb: 24_000,
+            system_commit_used_mb: Some(36_000),
+            system_commit_limit_mb: Some(40_000),
+        };
+        let big_host = HostResources {
+            logical_cpus: 16,
+            total_ram_mb: 32_768,
+            available_ram_mb: 24_000,
+            cpu_brand: "TestCPU".into(),
+        };
+        assert!(big_host.estimate_max_instances(4096, 6144, OperatingMode::Balanced) >= 4);
+        assert_eq!(
+            big_host.estimate_max_instances_with_commit(
+                4096,
+                6144,
+                OperatingMode::Balanced,
+                Some(&tight_commit)
+            ),
+            0
+        );
     }
 }

@@ -393,20 +393,110 @@ fn run_capture_loop(
     }
 }
 
+/// Validated WASAPI negotiated sample format (P2-03).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WasapiSampleFormat {
+    Float32,
+    Int16,
+}
+
+impl WasapiSampleFormat {
+    #[cfg(windows)]
+    fn is_float(self) -> bool {
+        matches!(self, Self::Float32)
+    }
+}
+
+/// Strictly validate negotiated WASAPI `WAVEFORMATEX` / `WAVEFORMATEXTENSIBLE` parameters
+/// BEFORE dereferencing extensible headers or interpreting raw capture buffers (P2-03).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_wasapi_format(
+    w_format_tag: u16,
+    channels: u16,
+    sample_rate: u32,
+    bits_per_sample: u16,
+    block_align: u16,
+    cb_size: u16,
+    ext_subformat_is_float: Option<bool>,
+    ext_subformat_is_pcm: Option<bool>,
+) -> anyhow::Result<WasapiSampleFormat> {
+    const TAG_PCM: u16 = 0x0001;
+    const TAG_IEEE_FLOAT: u16 = 0x0003;
+    const TAG_EXTENSIBLE: u16 = 0xFFFE;
+    const MIN_EXTENSIBLE_CB_SIZE: u16 = 22;
+
+    if channels == 0 || channels > 8 {
+        anyhow::bail!("unsupported WASAPI channel count: {channels}");
+    }
+    if !(8_000..=384_000).contains(&sample_rate) {
+        anyhow::bail!("unsupported WASAPI sample rate: {sample_rate}");
+    }
+    let fmt = match w_format_tag {
+        TAG_IEEE_FLOAT => {
+            if bits_per_sample != 32 {
+                anyhow::bail!("unsupported IEEE_FLOAT bit depth: {bits_per_sample}");
+            }
+            WasapiSampleFormat::Float32
+        }
+        TAG_PCM => {
+            if bits_per_sample != 16 {
+                anyhow::bail!(
+                    "unsupported PCM bit depth: {bits_per_sample} (only 16-bit PCM supported)"
+                );
+            }
+            WasapiSampleFormat::Int16
+        }
+        TAG_EXTENSIBLE => {
+            if cb_size < MIN_EXTENSIBLE_CB_SIZE {
+                anyhow::bail!(
+                    "truncated WAVEFORMATEXTENSIBLE cbSize={cb_size} (need >= {MIN_EXTENSIBLE_CB_SIZE})"
+                );
+            }
+            if ext_subformat_is_float == Some(true) {
+                if bits_per_sample != 32 {
+                    anyhow::bail!("unsupported extensible float bit depth: {bits_per_sample}");
+                }
+                WasapiSampleFormat::Float32
+            } else if ext_subformat_is_pcm == Some(true) {
+                if bits_per_sample != 16 {
+                    anyhow::bail!(
+                        "unsupported extensible PCM bit depth: {bits_per_sample} (only 16-bit PCM supported)"
+                    );
+                }
+                WasapiSampleFormat::Int16
+            } else {
+                anyhow::bail!("unsupported WAVEFORMATEXTENSIBLE subformat");
+            }
+        }
+        other => anyhow::bail!("unsupported WASAPI format tag: 0x{other:04X}"),
+    };
+
+    let expected_block_align = channels
+        .checked_mul(bits_per_sample / 8)
+        .ok_or_else(|| anyhow::anyhow!("WASAPI block alignment overflow"))?;
+    if block_align != expected_block_align {
+        anyhow::bail!(
+            "invalid WASAPI nBlockAlign={block_align} (expected {expected_block_align} for {channels}ch x {bits_per_sample}-bit)"
+        );
+    }
+    Ok(fmt)
+}
+
 #[cfg(windows)]
 fn activate_default_loopback_client(
 ) -> anyhow::Result<(windows::Win32::Media::Audio::IAudioClient, usize, u32, bool)> {
     use windows::Win32::Media::Audio::{
         eConsole, eRender, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
         AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
-        WAVE_FORMAT_PCM,
     };
-    use windows::Win32::Media::Multimedia::WAVE_FORMAT_IEEE_FLOAT;
     use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
 
-    const WAVE_FORMAT_EXTENSIBLE: u32 = 0xFFFE;
+    const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
+    const MIN_EXTENSIBLE_CB_SIZE: u16 = 22;
     const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: windows_core::GUID =
         windows_core::GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+    const KSDATAFORMAT_SUBTYPE_PCM: windows_core::GUID =
+        windows_core::GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
 
     unsafe {
         let enumerator: IMMDeviceEnumerator =
@@ -418,17 +508,39 @@ fn activate_default_loopback_client(
             anyhow::bail!("GetMixFormat returned null");
         }
         let mix = *mix_ptr;
-        let channels = mix.nChannels as usize;
+        let channels = mix.nChannels;
         let sample_rate = mix.nSamplesPerSec;
-        let tag = mix.wFormatTag as u32;
-        let is_float = if tag == WAVE_FORMAT_IEEE_FLOAT {
-            true
-        } else if tag == WAVE_FORMAT_EXTENSIBLE {
-            let ext = *(mix_ptr as *const WAVEFORMATEXTENSIBLE);
-            let sub = ext.SubFormat;
-            sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
-        } else {
-            tag != WAVE_FORMAT_PCM
+        let tag = mix.wFormatTag;
+        let bits = mix.wBitsPerSample;
+        let block_align = mix.nBlockAlign;
+        let cb_size = mix.cbSize;
+        let (ext_is_float, ext_is_pcm) =
+            if tag == WAVE_FORMAT_EXTENSIBLE && cb_size >= MIN_EXTENSIBLE_CB_SIZE {
+                let ext = *(mix_ptr as *const WAVEFORMATEXTENSIBLE);
+                let sub = ext.SubFormat;
+                (
+                    Some(sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT),
+                    Some(sub == KSDATAFORMAT_SUBTYPE_PCM),
+                )
+            } else {
+                (None, None)
+            };
+
+        let validated = match validate_wasapi_format(
+            tag,
+            channels,
+            sample_rate,
+            bits,
+            block_align,
+            cb_size,
+            ext_is_float,
+            ext_is_pcm,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                CoTaskMemFree(Some(mix_ptr as *const _));
+                return Err(e);
+            }
         };
 
         let init_res = client.Initialize(
@@ -441,7 +553,7 @@ fn activate_default_loopback_client(
         );
         CoTaskMemFree(Some(mix_ptr as *const _));
         init_res?;
-        Ok((client, channels, sample_rate, is_float))
+        Ok((client, channels as usize, sample_rate, validated.is_float()))
     }
 }
 
@@ -624,7 +736,13 @@ fn pump_wasapi_client(
                         pending_pcm
                             .resize(pending_pcm.len() + out_frames * AUDIO_CHANNELS * 2, 0u8);
                     } else {
-                        let byte_len = num_frames as usize * channels * bytes_per_sample;
+                        let Some(byte_len) = (num_frames as usize)
+                            .checked_mul(channels)
+                            .and_then(|v| v.checked_mul(bytes_per_sample))
+                        else {
+                            let _ = capture.ReleaseBuffer(num_frames);
+                            anyhow::bail!("WASAPI buffer length overflow");
+                        };
                         let slice = std::slice::from_raw_parts(data_ptr, byte_len);
                         let converted =
                             convert_to_stereo_48k_s16le(slice, is_float, channels, sample_rate);
@@ -720,5 +838,34 @@ mod tests {
             AudioSessionGuard::acquire(&key).err(),
             Some(AudioStartError::TooManySessions)
         );
+    }
+
+    #[test]
+    fn wasapi_format_validation_rejects_unsafe_descriptors() {
+        assert_eq!(
+            validate_wasapi_format(0x0003, 2, 48_000, 32, 8, 0, None, None).unwrap(),
+            WasapiSampleFormat::Float32
+        );
+        assert_eq!(
+            validate_wasapi_format(0x0001, 2, 48_000, 16, 4, 0, None, None).unwrap(),
+            WasapiSampleFormat::Int16
+        );
+        assert_eq!(
+            validate_wasapi_format(0xFFFE, 2, 48_000, 32, 8, 22, Some(true), Some(false)).unwrap(),
+            WasapiSampleFormat::Float32
+        );
+        assert_eq!(
+            validate_wasapi_format(0xFFFE, 2, 48_000, 16, 4, 22, Some(false), Some(true)).unwrap(),
+            WasapiSampleFormat::Int16
+        );
+        assert!(
+            validate_wasapi_format(0xFFFE, 2, 48_000, 32, 8, 12, Some(true), Some(false)).is_err()
+        );
+        assert!(validate_wasapi_format(0x0001, 2, 48_000, 24, 6, 0, None, None).is_err());
+        assert!(
+            validate_wasapi_format(0xFFFE, 2, 48_000, 24, 6, 22, Some(false), Some(true)).is_err()
+        );
+        assert!(validate_wasapi_format(0x0001, 2, 48_000, 16, 8, 0, None, None).is_err());
+        assert!(validate_wasapi_format(0x1234, 2, 48_000, 16, 4, 0, None, None).is_err());
     }
 }

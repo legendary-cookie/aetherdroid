@@ -54,17 +54,31 @@ fn compute_sha256_hex(der: &[u8]) -> String {
 
 impl TlsIdentity {
     /// Load persisted DER cert/key from `tls_dir`, or generate a new ECDSA P-256 identity.
+    /// Validates `tls_dir`, certificate, and private key through reparse-safe handles, verifying
+    /// ownership and enforcing owner-only protected DACL BEFORE reading existing secret bytes (P1-03).
     pub fn load_or_create(tls_dir: &Path) -> Result<Self> {
         fs::create_dir_all(tls_dir)
             .with_context(|| format!("create TLS directory {}", tls_dir.display()))?;
+        aetherdroid_security::validate_reparse_safe_dir(tls_dir)
+            .map_err(|e| anyhow::anyhow!("validate TLS directory {}: {e}", tls_dir.display()))?;
         let cert_path = tls_dir.join("server.cert.der");
         let key_path = tls_dir.join("server.key.hex");
 
-        let (cert_der, key_der): (Vec<u8>, Vec<u8>) = if cert_path.is_file() && key_path.is_file() {
-            let cert = fs::read(&cert_path)?;
-            let hex_str = fs::read_to_string(&key_path)?;
+        let cert_exists = fs::symlink_metadata(&cert_path).is_ok();
+        let key_exists = fs::symlink_metadata(&key_path).is_ok();
+
+        let (cert_der, key_der): (Vec<u8>, Vec<u8>) = if cert_exists && key_exists {
+            let cert = aetherdroid_security::read_reparse_safe_bytes(&cert_path)
+                .map_err(|e| anyhow::anyhow!("read TLS cert via reparse-safe handle: {e}"))?;
+            let hex_str = aetherdroid_security::read_owner_only_secret(&key_path)
+                .map_err(|e| anyhow::anyhow!("read hardened TLS private key: {e}"))?;
             let key = hex::decode(hex_str.trim()).context("decode persisted TLS private key")?;
             (cert, key)
+        } else if cert_exists || key_exists {
+            anyhow::bail!(
+                "incomplete TLS identity in {} (only one of cert/key exists); refusing partial reload",
+                tls_dir.display()
+            );
         } else {
             let mut params = CertificateParams::new(vec!["localhost".to_string()])?;
             for ip in detect_local_san_ips() {
@@ -100,14 +114,84 @@ impl TlsIdentity {
     }
 }
 
+/// Incoming HTTP request-body wrapper enforcing a hard per-request read deadline so stalled
+/// request bodies (e.g., slowloris POSTs against `/api/v1/link/complete`) cannot pin HTTPS
+/// connection permits indefinitely, while leaving long-lived outgoing response streams unaffected (P1-01).
+struct DeadlineBody {
+    inner: Incoming,
+    sleep: std::pin::Pin<Box<tokio::time::Sleep>>,
+}
+
+impl DeadlineBody {
+    fn new(inner: Incoming, timeout: std::time::Duration) -> Self {
+        Self {
+            inner,
+            sleep: Box::pin(tokio::time::sleep(timeout)),
+        }
+    }
+}
+
+impl hyper::body::Body for DeadlineBody {
+    type Data = bytes::Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<std::result::Result<hyper::body::Frame<Self::Data>, Self::Error>>>
+    {
+        use std::future::Future;
+        if self.sleep.as_mut().poll(cx).is_ready() {
+            return std::task::Poll::Ready(Some(Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "HTTP request body read deadline exceeded",
+            ))));
+        }
+        match std::pin::Pin::new(&mut self.inner).poll_frame(cx) {
+            std::task::Poll::Ready(Some(Ok(frame))) => std::task::Poll::Ready(Some(Ok(frame))),
+            std::task::Poll::Ready(Some(Err(e))) => {
+                std::task::Poll::Ready(Some(Err(std::io::Error::other(e.to_string()))))
+            }
+            std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
 /// Serve an Axum router over TLS (`tokio-rustls` + `hyper::server::conn::http1`) with bounded
-/// handshake & connection concurrency and strict header-read deadlines to prevent slowloris or
-/// post-handshake idle connection exhaustion while keeping long-running streams alive (P1-10).
+/// handshake & connection concurrency and strict header + request-body read deadlines to prevent
+/// slowloris or incomplete-request connection exhaustion while keeping long-running response
+/// streams alive (P1-01 / P1-10).
 pub async fn serve_https(listener: TcpListener, acceptor: TlsAcceptor, app: Router) {
+    serve_https_with_timeouts(
+        listener,
+        acceptor,
+        app,
+        std::time::Duration::from_secs(5),
+        std::time::Duration::from_secs(10),
+        std::time::Duration::from_secs(10),
+    )
+    .await;
+}
+
+pub async fn serve_https_with_timeouts(
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    app: Router,
+    handshake_timeout: std::time::Duration,
+    header_read_timeout: std::time::Duration,
+    body_read_timeout: std::time::Duration,
+) {
     const MAX_CONCURRENT_HANDSHAKES: usize = 32;
     const MAX_CONCURRENT_CONNS: usize = 128;
-    const TLS_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-    const HTTP_HEADER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
     let handshake_limit = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
     let conn_limit = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CONNS));
@@ -128,7 +212,7 @@ pub async fn serve_https(listener: TcpListener, acceptor: TlsAcceptor, app: Rout
             let Ok(hs_permit) = hs_limit.acquire_owned().await else {
                 return;
             };
-            let hs_res = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await;
+            let hs_res = tokio::time::timeout(handshake_timeout, acceptor.accept(stream)).await;
             drop(hs_permit);
             let Ok(Ok(tls_stream)) = hs_res else {
                 return;
@@ -137,13 +221,14 @@ pub async fn serve_https(listener: TcpListener, acceptor: TlsAcceptor, app: Rout
             let hyper_svc = hyper::service::service_fn(move |req: hyper::Request<Incoming>| {
                 let mut svc = router.clone();
                 async move {
-                    let req = req.map(axum::body::Body::new);
+                    let req =
+                        req.map(|b| axum::body::Body::new(DeadlineBody::new(b, body_read_timeout)));
                     svc.call(req).await
                 }
             });
             let _ = hyper::server::conn::http1::Builder::new()
                 .timer(hyper_util::rt::TokioTimer::new())
-                .header_read_timeout(HTTP_HEADER_READ_TIMEOUT)
+                .header_read_timeout(header_read_timeout)
                 .keep_alive(false)
                 .serve_connection(io, hyper_svc)
                 .await;
@@ -154,7 +239,7 @@ pub async fn serve_https(listener: TcpListener, acceptor: TlsAcceptor, app: Rout
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::routing::get;
+    use axum::routing::{get, post};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
@@ -165,10 +250,22 @@ mod tests {
         let id2 = TlsIdentity::load_or_create(dir.path()).unwrap();
         assert_eq!(id1.fingerprint_sha256, id2.fingerprint_sha256);
 
-        let app = Router::new().route("/ping", get(|| async { "pong" }));
+        let app = Router::new()
+            .route("/ping", get(|| async { "pong" }))
+            .route(
+                "/echo",
+                post(|body: bytes::Bytes| async move { format!("len={}", body.len()) }),
+            );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(serve_https(listener, id1.acceptor, app));
+        let server = tokio::spawn(serve_https_with_timeouts(
+            listener,
+            id1.acceptor,
+            app,
+            std::time::Duration::from_secs(3),
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_millis(400),
+        ));
 
         // Client trusts ONLY the pinned cert (exact SHA-256 verification)
         let mut root_store = rustls::RootCertStore::empty();
@@ -185,7 +282,7 @@ mod tests {
         let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
         let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
         let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
-        let mut tls = connector.connect(server_name, tcp).await.unwrap();
+        let mut tls = connector.connect(server_name.clone(), tcp).await.unwrap();
         tls.write_all(b"GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
             .await
             .unwrap();
@@ -193,6 +290,29 @@ mod tests {
         tls.read_to_string(&mut resp).await.unwrap();
         assert!(resp.contains("200 OK"), "unexpected HTTPS response: {resp}");
         assert!(resp.ends_with("pong"), "unexpected HTTPS body: {resp}");
+
+        // P1-01 regression: incomplete POST body MUST abort at body_read_timeout rather than hanging forever.
+        let tcp2 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut tls2 = connector.connect(server_name, tcp2).await.unwrap();
+        tls2.write_all(
+            b"POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 512\r\nConnection: close\r\n\r\npartial",
+        )
+        .await
+        .unwrap();
+        let mut stalled_resp = String::new();
+        let read_res = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            tls2.read_to_string(&mut stalled_resp),
+        )
+        .await;
+        assert!(
+            read_res.is_ok(),
+            "stalled HTTPS request body must be closed promptly by body deadline"
+        );
+        assert!(
+            !stalled_resp.contains("200 OK"),
+            "incomplete stalled POST must not return 200 OK: {stalled_resp}"
+        );
         server.abort();
     }
 }

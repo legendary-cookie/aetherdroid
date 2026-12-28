@@ -88,6 +88,11 @@ struct Args {
     /// Allow non-loopback bind (explicit security opt-in).
     #[arg(long, default_value_t = false)]
     allow_remote: bool,
+    /// Explicit unsafe opt-in to bind plaintext HTTP on a non-loopback address alongside/instead
+    /// of HTTPS TLS. Disabled by default so `--allow-remote` keeps plaintext HTTP loopback-only
+    /// while serving remote AetherLink strictly over pinned HTTPS TLS (P1-02).
+    #[arg(long, default_value_t = false)]
+    allow_insecure_remote_http: bool,
     /// Optional HTTPS TLS port with built-in self-signed ECDSA P-256 cert + SHA-256 pinning (DEF-LINK-002).
     /// When omitted and `--allow-remote` is set, defaults automatically to `port + 1`.
     #[arg(long)]
@@ -269,6 +274,9 @@ pub(crate) struct DaemonState {
     pub(crate) sys: parking_lot::Mutex<System>,
     tls_port: Option<u16>,
     tls_fingerprint_sha256: Option<String>,
+    http_loopback_only: bool,
+    tls_loopback_only: bool,
+    remote_tls_required: bool,
 }
 
 /// Atomically select an unused even console port strictly inside `5554..=5682` (or configured
@@ -1006,12 +1014,20 @@ async fn host_handler(State(state): State<Arc<DaemonState>>) -> Json<serde_json:
     let host = HostResources::probe();
     let probe = BackendProbe::detect();
     let cfg = state.config.read().clone();
-    let max_balanced =
-        host.estimate_max_instances(4096, cfg.host_reserved_ram_mb, OperatingMode::Balanced);
-    let max_multi =
-        host.estimate_max_instances(2048, cfg.host_reserved_ram_mb, OperatingMode::MultiInstance);
     let daemon_pid = std::process::id();
     let host_commit = aetherdroid_governor::query_host_commit_charge();
+    let max_balanced = host.estimate_max_instances_with_commit(
+        4096,
+        cfg.host_reserved_ram_mb,
+        OperatingMode::Balanced,
+        Some(&host_commit),
+    );
+    let max_multi = host.estimate_max_instances_with_commit(
+        2048,
+        cfg.host_reserved_ram_mb,
+        OperatingMode::MultiInstance,
+        Some(&host_commit),
+    );
     let daemon_mem = aetherdroid_governor::query_process_memory(daemon_pid);
     let mut sys = System::new();
     sys.refresh_processes(ProcessesToUpdate::Some(&[Pid::from_u32(daemon_pid)]), true);
@@ -1020,7 +1036,8 @@ async fn host_handler(State(state): State<Arc<DaemonState>>) -> Json<serde_json:
             .map(|p| p.memory() as f64 / (1024.0 * 1024.0))
             .unwrap_or(0.0)
     });
-    let daemon_private_commit_mb = daemon_mem.map(|m| m.private_commit_mb).unwrap_or(0.0);
+    let daemon_private_commit_mb =
+        daemon_mem.map(|m| (m.private_commit_mb * 100.0).round() / 100.0);
 
     Json(serde_json::json!({
         "host": host,
@@ -1028,15 +1045,20 @@ async fn host_handler(State(state): State<Arc<DaemonState>>) -> Json<serde_json:
         "backends": probe,
         "daemon_pid": daemon_pid,
         "daemon_rss_mb": (daemon_rss_mb * 100.0).round() / 100.0,
-        "daemon_private_commit_mb": (daemon_private_commit_mb * 100.0).round() / 100.0,
+        "daemon_private_commit_mb": daemon_private_commit_mb,
         "capacity_estimate": {
             "balanced_4gb": max_balanced,
             "multi_instance_2gb": max_multi,
-            "basis": "private_commit_charge",
+            "basis": "private_commit_charge_and_system_commit_headroom",
+            "estimate_status": "unvalidated_heuristic",
         },
         "aetherlink": state.link.config(),
         "security": {
-            "loopback_only": true,
+            "loopback_only": state.http_loopback_only && state.tls_loopback_only,
+            "http_loopback_only": state.http_loopback_only,
+            "tls_loopback_only": state.tls_loopback_only,
+            "tls_enabled": state.tls_port.is_some(),
+            "remote_tls_required": state.remote_tls_required,
             "telemetry_enabled": cfg.telemetry_enabled,
             "root_default": false,
             "cors_localhost_only": true,
@@ -1052,7 +1074,7 @@ pub(crate) fn measure_process_tree_detailed(
     sys: &System,
     root_pid: u32,
     adb_port: u16,
-) -> (f32, f64, f64) {
+) -> (f32, f64, Option<f64>) {
     let mut tree_pids = std::collections::HashSet::new();
     tree_pids.insert(Pid::from_u32(root_pid));
     // Collect direct & transitive child processes (e.g. emulator.exe -> qemu-system-x86_64.exe)
@@ -1089,23 +1111,27 @@ pub(crate) fn measure_process_tree_detailed(
     let mut total_cpu = 0.0f32;
     let mut total_ws_mb = 0.0f64;
     let mut total_priv_mb = 0.0f64;
+    let mut all_priv_measured = true;
+    let mut any_proc = false;
     for pid in tree_pids {
         if let Some(p) = sys.process(pid) {
+            any_proc = true;
             total_cpu += p.cpu_usage();
             if let Some(exact) = aetherdroid_governor::query_process_memory(pid.as_u32()) {
                 total_ws_mb += exact.working_set_mb;
                 total_priv_mb += exact.private_commit_mb;
             } else {
                 total_ws_mb += p.memory() as f64 / (1024.0 * 1024.0);
-                total_priv_mb += p.virtual_memory() as f64 / (1024.0 * 1024.0);
+                all_priv_measured = false;
             }
         }
     }
-    (
-        total_cpu,
-        (total_ws_mb * 100.0).round() / 100.0,
-        (total_priv_mb * 100.0).round() / 100.0,
-    )
+    let priv_out = if any_proc && all_priv_measured {
+        Some((total_priv_mb * 100.0).round() / 100.0)
+    } else {
+        None
+    };
+    (total_cpu, (total_ws_mb * 100.0).round() / 100.0, priv_out)
 }
 
 pub(crate) fn measure_process_tree(sys: &System, root_pid: u32, adb_port: u16) -> (f32, f64) {
@@ -2877,11 +2903,11 @@ async fn trim_instance(
             "private_commit_after_mb".into(),
             serde_json::json!(after.map(|m| m.private_commit_mb)),
         );
-        let commit_delta = match (before, after) {
+        let commit_delta: Option<f64> = match (before, after) {
             (Some(b), Some(a)) => {
-                ((b.private_commit_mb - a.private_commit_mb) * 100.0).round() / 100.0
+                Some(((b.private_commit_mb - a.private_commit_mb) * 100.0).round() / 100.0)
             }
-            _ => 0.0,
+            _ => None,
         };
         obj.insert(
             "private_commit_delta_mb".into(),
@@ -3220,16 +3246,37 @@ async fn link_start_pair(
 
 async fn link_complete_pair(
     State(state): State<Arc<DaemonState>>,
-    Json(req): Json<LinkCompleteReq>,
+    body: axum::body::Bytes,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    // P1-01: Enforce pairing rate limit & enabled check BEFORE deserializing untrusted JSON!
+    state.link.check_pairing_rate_limit().map_err(|e| {
+        let status = match e {
+            aetherdroid_link::LinkError::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+            aetherdroid_link::LinkError::Disabled => StatusCode::FORBIDDEN,
+            _ => StatusCode::UNAUTHORIZED,
+        };
+        (status, Json(serde_json::json!({ "error": e.to_string() })))
+    })?;
+    let req: LinkCompleteReq = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(_) => {
+            state.link.record_invalid_pairing_payload();
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "invalid pairing payload" })),
+            ));
+        }
+    };
     let (dev, session_token) = state
         .link
         .complete_pairing(&req.code, req.device_name, req.platform)
         .map_err(|e| {
-            (
-                StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
+            let status = match e {
+                aetherdroid_link::LinkError::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+                aetherdroid_link::LinkError::Disabled => StatusCode::FORBIDDEN,
+                _ => StatusCode::UNAUTHORIZED,
+            };
+            (status, Json(serde_json::json!({ "error": e.to_string() })))
         })?;
     Ok(Json(serde_json::json!({
         "device": dev,
@@ -5665,12 +5712,14 @@ async fn main() -> anyhow::Result<()> {
         info!("Reconciled {recovered_deletions} interrupted deletion tombstone(s) at startup");
     }
 
-    let effective_tls_port = match args.tls_port {
-        Some(0) => None,
-        Some(p) => Some(p),
-        None if args.allow_remote => args.port.checked_add(1),
-        None => None,
-    };
+    let bindings = resolve_listener_bindings(
+        &args.bind,
+        args.port,
+        args.tls_port,
+        args.allow_remote,
+        args.allow_insecure_remote_http,
+    )?;
+    let effective_tls_port = bindings.tls_addr.map(|a| a.port());
     let tls_identity = if effective_tls_port.is_some() {
         Some(tls::TlsIdentity::load_or_create(&data_dir.join("tls"))?)
     } else {
@@ -5706,6 +5755,9 @@ async fn main() -> anyhow::Result<()> {
         sys: parking_lot::Mutex::new(System::new()),
         tls_port: effective_tls_port,
         tls_fingerprint_sha256: tls_identity.as_ref().map(|t| t.fingerprint_sha256.clone()),
+        http_loopback_only: bindings.http_loopback_only,
+        tls_loopback_only: bindings.tls_loopback_only,
+        remote_tls_required: bindings.remote_tls_required,
     });
 
     // Initialize opt-in Aether Agent coordinator (strictly disabled by default unless `--enable-agent`).
@@ -5974,7 +6026,10 @@ async fn main() -> anyhow::Result<()> {
             get(link_get_config).post(link_set_config),
         )
         .route("/api/v1/link/pair", post(link_start_pair))
-        .route("/api/v1/link/complete", post(link_complete_pair))
+        .route(
+            "/api/v1/link/complete",
+            post(link_complete_pair).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
         .route("/api/v1/link/devices", get(link_list_devices))
         .route("/api/v1/link/devices/{id}/revoke", post(link_revoke_device))
         .route("/api/v1/link/logs", get(link_logs))
@@ -5999,14 +6054,14 @@ async fn main() -> anyhow::Result<()> {
     }
 
     stream::warm_hw_encoder_async();
-    let addr: SocketAddr = format!("{}:{}", args.bind, args.port).parse()?;
+    let addr = bindings.http_addr;
     info!(
-        "aetherdroidd listening on http://{} (token stored at {})",
+        "aetherdroidd plaintext HTTP listening on http://{} (loopback_only={}, token stored at {})",
         addr,
+        bindings.http_loopback_only,
         token_path.display()
     );
-    if let (Some(tls_port), Some(id)) = (effective_tls_port, tls_identity) {
-        let tls_addr: SocketAddr = format!("{}:{}", args.bind, tls_port).parse()?;
+    if let (Some(tls_addr), Some(id)) = (bindings.tls_addr, tls_identity) {
         let tls_listener = tokio::net::TcpListener::bind(tls_addr).await?;
         info!(
             "aetherdroidd HTTPS pinned-TLS listening on https://{} (sha256={})",
@@ -6018,6 +6073,75 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ListenerBindings {
+    http_addr: SocketAddr,
+    tls_addr: Option<SocketAddr>,
+    http_loopback_only: bool,
+    tls_loopback_only: bool,
+    remote_tls_required: bool,
+}
+
+/// Resolve HTTP and HTTPS listener bind addresses enforcing TLS-only remote exposure by default (P1-02).
+/// - Loopback bind: HTTP binds to `<bind>:<port>`, optional HTTPS binds to `<bind>:<tls_port>`.
+/// - Remote bind (`--allow-remote` with non-loopback `--bind`): plaintext HTTP is pinned strictly to
+///   `127.0.0.1:<port>` (local desktop GUI/CLI only) while HTTPS pinned-TLS binds to `<bind>:<tls_port>`.
+/// - Disabling TLS on a remote bind (`--allow-remote --tls-port 0`) fails closed unless
+///   `--allow-insecure-remote-http` is explicitly set.
+fn resolve_listener_bindings(
+    bind: &str,
+    port: u16,
+    tls_port: Option<u16>,
+    allow_remote: bool,
+    allow_insecure_remote_http: bool,
+) -> anyhow::Result<ListenerBindings> {
+    let bind_ip: std::net::IpAddr = if bind == "localhost" {
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+    } else {
+        bind.parse()
+            .map_err(|_| anyhow::anyhow!("invalid --bind IP address: {bind}"))?
+    };
+    let bind_is_loopback = bind_ip.is_loopback();
+    if !bind_is_loopback && !allow_remote {
+        anyhow::bail!("non-loopback --bind {bind} requires --allow-remote");
+    }
+
+    let effective_tls_port = match tls_port {
+        Some(0) => None,
+        Some(p) => Some(p),
+        None if allow_remote || !bind_is_loopback => Some(
+            port.checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("--port {port} overflowed default --tls-port"))?,
+        ),
+        None => None,
+    };
+
+    if !bind_is_loopback && effective_tls_port.is_none() && !allow_insecure_remote_http {
+        anyhow::bail!(
+            "refusing non-loopback plaintext HTTP on {bind}:{port} with TLS disabled; omit `--tls-port 0` to serve remote clients over pinned HTTPS TLS (or pass `--allow-insecure-remote-http` explicitly)"
+        );
+    }
+
+    let http_ip = if !bind_is_loopback && !allow_insecure_remote_http {
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+    } else {
+        bind_ip
+    };
+    let http_addr = SocketAddr::new(http_ip, port);
+    let tls_addr = effective_tls_port.map(|p| SocketAddr::new(bind_ip, p));
+    let http_loopback_only = http_ip.is_loopback();
+    let tls_loopback_only = tls_addr.map(|a| a.ip().is_loopback()).unwrap_or(true);
+    let remote_tls_required = !bind_is_loopback && http_loopback_only && tls_addr.is_some();
+
+    Ok(ListenerBindings {
+        http_addr,
+        tls_addr,
+        http_loopback_only,
+        tls_loopback_only,
+        remote_tls_required,
+    })
 }
 
 #[cfg(test)]
@@ -6371,5 +6495,32 @@ mod tests {
             },
         ];
         assert_eq!(split_grpc_touch_batches(&pts).len(), 2);
+    }
+
+    #[test]
+    fn remote_bind_keeps_plaintext_http_loopback_only_and_requires_tls() {
+        // Default loopback bind: HTTP on loopback, no TLS unless requested
+        let local = resolve_listener_bindings("127.0.0.1", 47290, None, false, false).unwrap();
+        assert!(local.http_loopback_only);
+        assert!(local.tls_loopback_only);
+        assert_eq!(local.http_addr.to_string(), "127.0.0.1:47290");
+        assert!(local.tls_addr.is_none());
+
+        // Remote bind: plaintext HTTP MUST stay pinned to 127.0.0.1 while HTTPS binds to 0.0.0.0:47291!
+        let remote = resolve_listener_bindings("0.0.0.0", 47290, None, true, false).unwrap();
+        assert_eq!(remote.http_addr.to_string(), "127.0.0.1:47290");
+        assert_eq!(remote.tls_addr.unwrap().to_string(), "0.0.0.0:47291");
+        assert!(remote.http_loopback_only);
+        assert!(!remote.tls_loopback_only);
+        assert!(remote.remote_tls_required);
+
+        // Disabling TLS on remote bind MUST fail closed unless --allow-insecure-remote-http is set
+        assert!(resolve_listener_bindings("0.0.0.0", 47290, Some(0), true, false).is_err());
+
+        // Explicit insecure opt-in permits plaintext remote bind and accurately reports http_loopback_only=false
+        let insecure = resolve_listener_bindings("0.0.0.0", 47290, Some(0), true, true).unwrap();
+        assert_eq!(insecure.http_addr.to_string(), "0.0.0.0:47290");
+        assert!(!insecure.http_loopback_only);
+        assert!(!insecure.remote_tls_required);
     }
 }

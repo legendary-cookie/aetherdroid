@@ -487,8 +487,9 @@ pub struct InstanceMetrics {
     /// Host OS Resident Working Set (MB). Trimmed by EmptyWorkingSet; NOT equivalent to Private Commit.
     pub ram_rss_mb: f64,
     /// Host OS Private Committed Memory (`PROCESS_MEMORY_COUNTERS_EX.PrivateUsage`, MB) — true commit charge.
+    /// `None` when OS private-commit telemetry is unavailable (never fabricated from virtual address space).
     #[serde(default)]
-    pub private_commit_mb: f64,
+    pub private_commit_mb: Option<f64>,
     pub disk_overlay_mb: f64,
     pub current_fps: f32,
     pub frame_time_ms_p99: f32,
