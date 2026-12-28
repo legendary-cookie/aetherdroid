@@ -42,6 +42,48 @@ const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 const DRIVER_SCAN_FRESHNESS_MINS: i64 = 15;
 pub const AUTHORITATIVE_DRIVER_SCAN_HOURS: u32 = 24;
 pub const PRIMARY_GPU_RESOURCE: &str = "primary-rx9070xt";
+pub const DEFAULT_GPU_LIFECYCLE_COOLDOWN_MS: u64 = 3_000;
+
+fn default_gpu_lifecycle_cooldown_ms() -> u64 {
+    DEFAULT_GPU_LIFECYCLE_COOLDOWN_MS
+}
+
+/// Inspect VM stderr/stdout runtime logs for Vulkan, gfxstream, or DXGI device-loss signatures.
+/// Returns a canonical machine-readable signature label when matched, or `None` on normal logs.
+pub fn detect_gpu_device_loss_signature(log_text: &str) -> Option<&'static str> {
+    let lower = log_text.to_ascii_lowercase();
+    if lower.contains("vk_error_device_lost") {
+        return Some("VK_ERROR_DEVICE_LOST");
+    }
+    if lower.contains("dxgi_error_device_removed") {
+        return Some("DXGI_ERROR_DEVICE_REMOVED");
+    }
+    if lower.contains("dxgi_error_device_reset") {
+        return Some("DXGI_ERROR_DEVICE_RESET");
+    }
+    if lower.contains("aborting: vulkan") || lower.contains("vulkan device lost") {
+        return Some("vulkan_device_lost");
+    }
+    if lower.contains("gfxstream") && lower.contains("device lost") {
+        return Some("gfxstream_device_lost");
+    }
+    for line in lower.lines() {
+        if line.contains("vkqueuesubmit")
+            && (line.contains("failed") || line.contains("error") || line.contains("lost"))
+        {
+            return Some("vkQueueSubmit_failure");
+        }
+        if line.contains("vkcreatedevice")
+            && (line.contains("failed") || line.contains("error") || line.contains("lost"))
+        {
+            return Some("vkCreateDevice_failure");
+        }
+        if line.contains("fatal") && line.contains("vulkan") {
+            return Some("fatal_vulkan_error");
+        }
+    }
+    None
+}
 
 fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
@@ -228,6 +270,10 @@ pub struct CoordinatorState {
     pub ram_budget_min_free_mb_consumer: u64,
     pub max_concurrent_software_vms: usize,
     pub max_concurrent_hw_vms_default: usize,
+    #[serde(default = "default_gpu_lifecycle_cooldown_ms")]
+    pub gpu_lifecycle_cooldown_ms: u64,
+    #[serde(default)]
+    pub last_gpu_lifecycle_utc: Option<String>,
 }
 
 impl Default for CoordinatorState {
@@ -246,6 +292,8 @@ impl Default for CoordinatorState {
             ram_budget_min_free_mb_consumer: 2048,
             max_concurrent_software_vms: 1,
             max_concurrent_hw_vms_default: 1,
+            gpu_lifecycle_cooldown_ms: DEFAULT_GPU_LIFECYCLE_COOLDOWN_MS,
+            last_gpu_lifecycle_utc: None,
         }
     }
 }
@@ -298,6 +346,12 @@ impl CoordinatorState {
             return Err(LabError::InvalidState(
                 "invalid coordinator concurrency limits".into(),
             ));
+        }
+        if self.gpu_lifecycle_cooldown_ms > 60_000 {
+            return Err(LabError::InvalidState(format!(
+                "invalid gpu_lifecycle_cooldown_ms {} (max 60000 ms)",
+                self.gpu_lifecycle_cooldown_ms
+            )));
         }
         if let Some(ref win) = self.hw_approval_window {
             if win.max_vms == 0 || win.max_vms > 8 {
@@ -1729,6 +1783,73 @@ impl LabCoordinator {
         self.check_emergency_stop_locked(&state)
     }
 
+    /// Record a detected Vulkan/gfxstream/DXGI GPU device-loss event or unexpected hardware-GPU VM crash.
+    /// Atomically arms `driver_health_hold`, invalidates prior acknowledgements, stamps the GPU lifecycle
+    /// timestamp, and blocks further hardware-Vulkan launches fail-closed (preventing GPU crash loops).
+    pub fn record_gpu_device_loss(
+        &self,
+        instance_id: &str,
+        vm_pid: u32,
+        mode: GraphicsPolicyMode,
+        signature: &str,
+        exit_code: Option<i32>,
+    ) -> Result<DriverHealthHold> {
+        fs::create_dir_all(&self.root_dir)?;
+        let _lock = ExclusiveFileLock::acquire(&self.lock_path(), LOCK_TIMEOUT)?;
+        let mut state = self.load_state_locked()?;
+        let now = Utc::now().to_rfc3339();
+        state.driver_health_hold.active = true;
+        state.driver_health_hold.events_detected =
+            state.driver_health_hold.events_detected.saturating_add(1);
+        state.driver_health_hold.latest_event_utc = Some(now.clone());
+        state.driver_health_hold.last_scan_utc = Some(now.clone());
+        state.driver_health_hold.acknowledged_event_utc = None;
+        state.driver_health_hold.acknowledged_until_utc = None;
+        state.driver_health_hold.reason = Some(format!(
+            "GPU device-loss/abnormal HW exit detected ({signature}; instance={instance_id}, pid={vm_pid}, mode={}, exit_code={exit_code:?}); hardware-Vulkan launches paused (use safe_software_qa fallback or inspect host display health and acknowledge before retrying)",
+            mode.as_str()
+        ));
+        state.last_gpu_lifecycle_utc = Some(now.clone());
+        let hold = state.driver_health_hold.clone();
+        self.save_state_locked(&mut state)?;
+        self.append_session_event(
+            "gpu_device_loss",
+            serde_json::json!({
+                "instance_id": instance_id,
+                "vm_pid": vm_pid,
+                "mode": mode.as_str(),
+                "signature": signature,
+                "exit_code": exit_code,
+                "timestamp_utc": now,
+            }),
+        );
+        Ok(hold)
+    }
+
+    /// Enforce bounded serialization cooldown between consecutive hardware GPU lifecycle transitions
+    /// (VkDevice creation, teardown, and offline hardware snapshots) so back-to-back GPU operations
+    /// cannot thrash the host display driver.
+    fn check_gpu_lifecycle_cooldown_locked(state: &CoordinatorState) -> Result<()> {
+        if state.gpu_lifecycle_cooldown_ms == 0 {
+            return Ok(());
+        }
+        let Some(ref last_raw) = state.last_gpu_lifecycle_utc else {
+            return Ok(());
+        };
+        let Ok(last_dt) = DateTime::parse_from_rfc3339(last_raw) else {
+            return Ok(());
+        };
+        let elapsed_ms = (Utc::now() - last_dt.with_timezone(&Utc)).num_milliseconds();
+        if elapsed_ms >= 0 && (elapsed_ms as u64) < state.gpu_lifecycle_cooldown_ms {
+            let remaining = state.gpu_lifecycle_cooldown_ms - (elapsed_ms as u64);
+            return Err(LabError::ReservationConflict(format!(
+                "GPU lifecycle cooldown active ({remaining} ms remaining of {} ms serialization window since {last_raw}); retry once hardware VkDevice teardown settles",
+                state.gpu_lifecycle_cooldown_ms
+            )));
+        }
+        Ok(())
+    }
+
     fn check_emergency_stop_locked(&self, state: &CoordinatorState) -> Result<()> {
         let sentinels = self.active_sentinel_files()?;
         if state.emergency_stop.active || !sentinels.is_empty() {
@@ -1996,8 +2117,17 @@ impl LabCoordinator {
             )));
         }
 
+        // Serialize offline hardware-mode snapshot ops with bounded GPU lifecycle cooldown.
+        if req.policy_mode.uses_host_vulkan()
+            && !req.is_quickboot_save
+            && req.owning_vm_lease_id.is_none()
+        {
+            Self::check_gpu_lifecycle_cooldown_locked(&state)?;
+        }
+
         let op_id = Uuid::new_v4();
         let owner_token = Uuid::new_v4();
+        let now_snap = Utc::now().to_rfc3339();
         let lease = SnapshotOperationLease {
             op_id,
             owner_token_sha256: sha256_bytes_hex(owner_token.as_bytes()),
@@ -2009,8 +2139,11 @@ impl LabCoordinator {
             owner_pid: owner_ident.pid,
             owner_creation_filetime: owner_ident.creation_filetime,
             owner_image_path: owner_ident.image_path,
-            created_utc: Utc::now().to_rfc3339(),
+            created_utc: now_snap.clone(),
         };
+        if req.policy_mode.uses_host_vulkan() {
+            state.last_gpu_lifecycle_utc = Some(now_snap);
+        }
         state.active_snapshot_ops.insert(op_id, lease);
         self.save_state_locked(&mut state)?;
         self.append_session_event(
@@ -2041,7 +2174,11 @@ impl LabCoordinator {
                     "owner token mismatch releasing snapshot operation lease {op_id}"
                 )));
             }
+            let used_hw_gpu = existing.policy_mode.uses_host_vulkan();
             state.active_snapshot_ops.remove(&op_id);
+            if used_hw_gpu {
+                state.last_gpu_lifecycle_utc = Some(Utc::now().to_rfc3339());
+            }
             self.save_state_locked(&mut state)?;
             self.append_session_event(
                 "snapshot_lease_released",
@@ -2428,6 +2565,17 @@ impl LabCoordinator {
                 serde_json::json!({ "agent": req.agent_id, "reason": e.to_string() }),
             );
             return Err(e);
+        }
+
+        // 3b. Enforce bounded GPU lifecycle serialization cooldown before admitting a new host-GPU VM
+        if plan.uses_host_gpu {
+            if let Err(e) = Self::check_gpu_lifecycle_cooldown_locked(&state) {
+                self.append_session_event(
+                    "acquire_vm_denied",
+                    serde_json::json!({ "agent": req.agent_id, "reason": e.to_string() }),
+                );
+                return Err(e);
+            }
         }
 
         // 4. Exact-identity untracked live Aether/QEMU VMs + third-party emulator check (R4-P0-01 / R4-P1-01)
@@ -2817,13 +2965,17 @@ impl LabCoordinator {
             )));
         }
 
+        let now_commit = Utc::now().to_rfc3339();
         let lease = state.vm_leases.get_mut(&lease_id).unwrap();
         lease.vm_pid = Some(vm_ident.pid);
         lease.vm_creation_filetime = Some(vm_ident.creation_filetime);
         lease.vm_image_path = Some(vm_ident.image_path);
         lease.phase = VmLeasePhase::Committed;
-        lease.heartbeat_utc = Utc::now().to_rfc3339();
+        lease.heartbeat_utc = now_commit.clone();
         let out = lease.clone();
+        if out.uses_host_gpu {
+            state.last_gpu_lifecycle_utc = Some(now_commit);
+        }
         self.save_state_locked(&mut state)?;
 
         if resume_now {
@@ -2907,6 +3059,9 @@ impl LabCoordinator {
             }
         }
         state.vm_leases.remove(&lease_id);
+        if existing.uses_host_gpu && existing.phase != VmLeasePhase::Pending {
+            state.last_gpu_lifecycle_utc = Some(Utc::now().to_rfc3339());
+        }
         self.save_state_locked(&mut state)?;
         self.append_session_event("release_vm", serde_json::json!({ "lease_id": lease_id }));
         Ok(true)
@@ -2979,6 +3134,9 @@ impl LabCoordinator {
         }
 
         state.vm_leases.remove(&lease_id);
+        if lease.uses_host_gpu && lease.phase != VmLeasePhase::Pending {
+            state.last_gpu_lifecycle_utc = Some(Utc::now().to_rfc3339());
+        }
         self.save_state_locked(&mut state)?;
         self.append_session_event(
             "cleanup_owned_lease",
@@ -4110,5 +4268,87 @@ mod tests {
         ));
         coord.clear_emergency_stop("test").unwrap();
         assert!(coord.check_emergency_stop_only().is_ok());
+    }
+
+    #[test]
+    fn gpu_device_loss_detection_arms_driver_hold_and_cooldown_serializes_hw_launches() {
+        assert_eq!(
+            detect_gpu_device_loss_signature("E gfxstream: VK_ERROR_DEVICE_LOST on queue 0"),
+            Some("VK_ERROR_DEVICE_LOST")
+        );
+        assert_eq!(
+            detect_gpu_device_loss_signature("Fatal: vkQueueSubmit failed with -4"),
+            Some("vkQueueSubmit_failure")
+        );
+        assert_eq!(
+            detect_gpu_device_loss_signature("DXGI_ERROR_DEVICE_REMOVED during present"),
+            Some("DXGI_ERROR_DEVICE_REMOVED")
+        );
+        assert_eq!(
+            detect_gpu_device_loss_signature("Normal boot completed: boot_completed=1"),
+            None
+        );
+
+        let tmp = TempDir::new().unwrap();
+        let rt = tmp.path().join("rt");
+        make_fake_runtime(&rt);
+        let coord = LabCoordinator::open_isolated(tmp.path().join("coord"));
+
+        // Grant a clean HW approval window and confirm device-loss arms driver_health_hold.
+        coord
+            .grant_hw_approval_window(
+                GraphicsPolicyMode::SingleInstanceHardwareTest,
+                1,
+                30,
+                "device-loss unit test",
+                "user",
+                false,
+            )
+            .unwrap();
+
+        let hold = coord
+            .record_gpu_device_loss(
+                "inst-gpu-1",
+                4242,
+                GraphicsPolicyMode::SingleInstanceHardwareTest,
+                "VK_ERROR_DEVICE_LOST",
+                Some(-1073741819),
+            )
+            .unwrap();
+        assert!(hold.active);
+        assert_eq!(hold.events_detected, 1);
+
+        // Hardware QA launch MUST be blocked fail-closed by driver_health_hold.
+        let hw_probe = SyntheticHostProbe {
+            hw_vulkan_env_approved: true,
+            ..Default::default()
+        };
+        let hw_req = base_req(
+            &rt,
+            GraphicsPolicyMode::SingleInstanceHardwareTest,
+            hw_probe,
+        );
+        assert!(matches!(
+            coord.preflight_and_acquire_vm(&hw_req).err().unwrap(),
+            LabError::SafetyBlocked(_)
+        ));
+
+        // SafeSoftwareQa remains allowed while host is idle (software fallback works!).
+        let sw_guard = coord
+            .preflight_and_acquire_vm(&base_req(
+                &rt,
+                GraphicsPolicyMode::SafeSoftwareQa,
+                SyntheticHostProbe::default(),
+            ))
+            .unwrap();
+        sw_guard.release().unwrap();
+
+        // Acknowledge driver hold -> immediate back-to-back HW launch MUST hit bounded GPU lifecycle cooldown!
+        coord.acknowledge_driver_hold("user", 30).unwrap();
+        let cooldown_err = coord.preflight_and_acquire_vm(&hw_req).err().unwrap();
+        assert!(
+            matches!(cooldown_err, LabError::ReservationConflict(_)),
+            "expected GPU lifecycle cooldown ReservationConflict, got: {cooldown_err:?}"
+        );
     }
 }

@@ -364,6 +364,15 @@ impl DaemonState {
         let mut dead = Vec::new();
         for (id, rt) in runtimes.iter_mut() {
             if !rt.is_alive() {
+                if let Some(ref mut a) = rt.aether {
+                    if let Some(sig) = a.handle_unexpected_exit() {
+                        warn!(
+                            instance_id = %id,
+                            signature = %sig,
+                            "detected GPU device-loss / abnormal hardware VM exit during runtime reconciliation; driver_health_hold armed"
+                        );
+                    }
+                }
                 dead.push(*id);
             }
         }

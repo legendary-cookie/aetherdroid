@@ -89,8 +89,8 @@ As directed for v0.9.2, we re-evaluated whether incremental component separation
 | Requirement | Current v0.9.2 State | Repo / Artifact Reference |
 | :--- | :--- | :--- |
 | Pinned kernel + out-of-tree module commits | **DONE** | `kuloPo/Kemu-kernel@3f901503b7d4751d87915b5566e84ff1bb6b167c`, `Kemu-kernel_common-modules_virtual-device@739a8e562144e8d44d4c4ca1b7ff9cb25fd6bcee` |
-| Exact `.config` & closed-set 140/146 `.ko` inventory committed | **DONE** | `aether-os @ bd3c572` (`provenance/local-6.12.38-module-inventory.txt`, `aetheros-6.12.38.config`) |
-| Symlink-safe clean-checkout build & repack scripts | **DONE** | `aether-os @ bd3c572` (`scripts/build-aether-kernel.sh`, `scripts/repack-aetheros-kernel-images.sh`) |
+| Exact `.config`, `KERNEL_SHA256SUMS.txt` & closed-set 140/146 `.ko` inventory committed | **DONE** | `aether-os @ 38eaffb` (`provenance/local-6.12.38-module-inventory.txt`, `provenance/aetheros-6.12.38.config`, `provenance/KERNEL_SHA256SUMS.txt`, `provenance/CORRESPONDING_SOURCE.md`) |
+| Symlink-safe clean-checkout build, repack & GPLv2 §3 archival scripts | **DONE** | `aether-os @ 38eaffb` (`scripts/build-aether-kernel.sh`, `scripts/repack-aetheros-kernel-images.sh`, `scripts/export-kernel-corresponding-source.sh`) |
 | Pinned AOSP 16 QPR2 + Digitalis manifest | **DONE** | `aether-os-manifest @ f4a942a` (1,011 pinned repos) |
 | Fresh clean-checkout reproduction + hosted GPLv2 §3 source tarball alongside binary release | **PENDING (RELEASE GATE — HOLD RETAINED)** | Public binary distribution of `kernel-ranchu` and guest `.ko` modules remains **BLOCKED** until clean-checkout reproduction + corresponding-source release hosting + independent review complete. |
 

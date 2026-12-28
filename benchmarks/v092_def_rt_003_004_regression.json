@@ -1,0 +1,78 @@
+{
+  "timestamp_utc": "2026-12-28T12:49:56.140962+00:00",
+  "policy_requested": "safe_software_qa",
+  "binaries": {
+    "aether-lab.exe": "18052a0764dd412b",
+    "aetherdroidd.exe": "52dea7b1c82847d9"
+  },
+  "lab_gate": {
+    "emergency_stop_active": false,
+    "active_gaming_processes": [
+      "RobloxPlayerBeta.exe"
+    ],
+    "driver_hold_blocks_hw_qa": true
+  },
+  "corpus_inventory": [
+    {
+      "defect": "DEF-RT-003",
+      "category": "native_3d",
+      "apk": "MuPDF-Native.apk",
+      "package": "com.artifex.mupdf.viewer.app",
+      "present": true,
+      "size_bytes": 17128961,
+      "sha256_prefix": "18c1f0b47d89870d"
+    },
+    {
+      "defect": "DEF-RT-003",
+      "category": "native_3d",
+      "apk": "Luanti-Minetest-3D.apk",
+      "package": "net.minetest.minetest",
+      "present": true,
+      "size_bytes": 43564723,
+      "sha256_prefix": "6244e68e0d40caec"
+    },
+    {
+      "defect": "DEF-RT-003",
+      "category": "native_3d",
+      "apk": "Kodi-Media.apk",
+      "package": "org.xbmc.kodi",
+      "present": true,
+      "size_bytes": 181782325,
+      "sha256_prefix": "2ced80c56809f73a"
+    },
+    {
+      "defect": "DEF-RT-003",
+      "category": "native_3d",
+      "apk": "LibreOffice-Viewer.apk",
+      "package": "org.documentfoundation.libreoffice",
+      "present": true,
+      "size_bytes": 90852479,
+      "sha256_prefix": "17f989dca2296b72"
+    },
+    {
+      "defect": "DEF-RT-004",
+      "category": "noarch_dex",
+      "apk": "2048-OpenSource.apk",
+      "package": "com.uberspot.a2048",
+      "present": true,
+      "size_bytes": 878975,
+      "sha256_prefix": "7c66ccdf3d1fb9fd"
+    },
+    {
+      "defect": "DEF-RT-004",
+      "category": "noarch_dex",
+      "apk": "AndorsTrail-RPG.apk",
+      "package": "com.gpl.rpg.AndorsTrail",
+      "present": true,
+      "size_bytes": 115260092,
+      "sha256_prefix": "a8c755d2851fb617"
+    }
+  ],
+  "all_apks_present": true,
+  "vm_launched": false,
+  "status": "deferred_host_safety_gate",
+  "results": [],
+  "defer_reasons": [
+    "active_host_gaming:RobloxPlayerBeta.exe"
+  ]
+}

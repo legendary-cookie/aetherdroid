@@ -1614,6 +1614,7 @@ pub struct RunningAetherInstance {
     pub instance_id: String,
     watchdog_stop: Arc<AtomicBool>,
     pub effective_graphics_policy: GraphicsPolicyMode,
+    pub effective_uses_host_gpu: bool,
     pub effective_gpu_arg: String,
     pub console_port: u16,
     pub grpc_port: u16,
@@ -1630,6 +1631,23 @@ pub struct RunningAetherInstance {
     pub quickboot_fingerprint: Option<String>,
     pub pre_launch_snapshot_pb_sha256: Option<String>,
     pub last_stop_outcome: QuickbootStopOutcome,
+    exited_status: Option<std::process::ExitStatus>,
+    device_loss_reported: bool,
+}
+
+/// Inspect the trailing 256 KiB of a VM runtime log for Vulkan/DXGI/gfxstream device-loss signatures.
+pub fn inspect_log_for_device_loss(log_path: &Path) -> Option<&'static str> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = fs::File::open(log_path).ok()?;
+    let len = file.metadata().ok()?.len();
+    const MAX_TAIL_BYTES: u64 = 256 * 1024;
+    if len > MAX_TAIL_BYTES {
+        let _ = file.seek(SeekFrom::End(-(MAX_TAIL_BYTES as i64)));
+    }
+    let mut buf = Vec::with_capacity(len.min(MAX_TAIL_BYTES) as usize);
+    file.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    aetherdroid_lab::detect_gpu_device_loss_signature(&text)
 }
 
 impl RunningAetherInstance {
@@ -2191,6 +2209,7 @@ impl RunningAetherInstance {
             instance_id: cfg.id.to_string(),
             watchdog_stop,
             effective_graphics_policy: graphics_plan.policy_mode,
+            effective_uses_host_gpu: graphics_plan.uses_host_gpu,
             effective_gpu_arg: graphics_plan.gpu_arg,
             console_port,
             grpc_port,
@@ -2207,6 +2226,8 @@ impl RunningAetherInstance {
             quickboot_fingerprint,
             pre_launch_snapshot_pb_sha256,
             last_stop_outcome: QuickbootStopOutcome::ColdShutdown,
+            exited_status: None,
+            device_loss_reported: false,
         })
     }
 
@@ -2237,7 +2258,83 @@ impl RunningAetherInstance {
 
     /// Non-blocking liveness poll so daemon reconciles exited VMs cleanly.
     pub fn is_alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        if self.exited_status.is_some() {
+            return false;
+        }
+        match self.child.try_wait() {
+            Ok(None) => true,
+            Ok(Some(status)) => {
+                self.exited_status = Some(status);
+                false
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Inspect an exited hardware-GPU VM's log and exit status for Vulkan/DXGI device-loss signatures
+    /// or unexpected non-zero crashes, arming the machine-wide `driver_health_hold` once per VM exit
+    /// so subsequent hardware-GPU launches fail closed rather than crash-looping a wedged GPU.
+    pub fn report_gpu_device_loss_if_needed(
+        &mut self,
+        exit_status: Option<std::process::ExitStatus>,
+        unexpected_pre_stop_crash: bool,
+    ) -> Option<String> {
+        if self.device_loss_reported || !self.effective_uses_host_gpu {
+            return None;
+        }
+        let detected_sig = inspect_log_for_device_loss(&self.log_path);
+        let signature = match detected_sig {
+            Some(sig) => sig,
+            None if unexpected_pre_stop_crash && exit_status.is_some_and(|st| !st.success()) => {
+                "unexpected_hw_gpu_vm_exit"
+            }
+            None => return None,
+        };
+        self.device_loss_reported = true;
+        let exit_code = exit_status.and_then(|s| s.code());
+        tracing::error!(
+            instance_id = %self.instance_id,
+            vm_pid = self.pid(),
+            mode = %self.effective_graphics_policy.as_str(),
+            signature = signature,
+            exit_code = ?exit_code,
+            "GPU device-loss / abnormal hardware VM exit detected; arming machine-wide driver_health_hold (no automatic HW restart)"
+        );
+        if let Ok(coord) = LabCoordinator::open_default() {
+            if let Err(e) = coord.record_gpu_device_loss(
+                &self.instance_id,
+                self.pid(),
+                self.effective_graphics_policy,
+                signature,
+                exit_code,
+            ) {
+                tracing::warn!(error = %e, "failed recording GPU device-loss event in LabCoordinator");
+            }
+        }
+        Some(signature.to_string())
+    }
+
+    /// Reconcile an unexpected VM exit observed during daemon health polling: clean up gRPC discovery
+    /// state, disarm watchdog, invalidate Quickboot snapshot eligibility, and report GPU device loss.
+    pub fn handle_unexpected_exit(&mut self) -> Option<String> {
+        let status = self
+            .exited_status
+            .or_else(|| self.child.try_wait().ok().flatten());
+        crate::grpc::cleanup_emulator_discovery_file(self.pid());
+        self.watchdog_stop.store(true, Ordering::SeqCst);
+        let sig = self.report_gpu_device_loss_if_needed(status, true);
+        if let Some(g) = self.lease_guard.take() {
+            let _ = g.release();
+        }
+        let _ = finalize_quickboot_on_stop(
+            &self.avd_dir,
+            &self.log_path,
+            self.quickboot_fingerprint.as_deref(),
+            self.pre_launch_snapshot_pb_sha256.as_deref(),
+            status,
+            false,
+        );
+        sig
     }
 
     /// Bounded graceful shutdown (3s ADB emu kill -> wait up to 4s/14s -> hard Job Object / kill termination).
@@ -2246,9 +2343,14 @@ impl RunningAetherInstance {
     /// Keeps the software-isolation watchdog active until process exit is positively confirmed (R3-P1-04).
     pub fn stop(&mut self) -> Result<()> {
         // Check whether VM already exited/crashed BEFORE graceful shutdown was even requested (P1-01).
-        if let Ok(Some(pre_status)) = self.child.try_wait() {
+        if let Some(pre_status) = self
+            .exited_status
+            .or_else(|| self.child.try_wait().ok().flatten())
+        {
+            self.exited_status = Some(pre_status);
             crate::grpc::cleanup_emulator_discovery_file(self.pid());
             self.watchdog_stop.store(true, Ordering::SeqCst);
+            let _ = self.report_gpu_device_loss_if_needed(Some(pre_status), true);
             if let Some(g) = self.lease_guard.take() {
                 g.release()?;
             }
@@ -2344,7 +2446,9 @@ impl RunningAetherInstance {
         let wait_deadline = Instant::now() + Duration::from_secs(graceful_secs);
         while Instant::now() < wait_deadline {
             if let Ok(Some(status)) = self.child.try_wait() {
+                self.exited_status = Some(status);
                 self.watchdog_stop.store(true, Ordering::SeqCst);
+                let _ = self.report_gpu_device_loss_if_needed(Some(status), false);
                 if let Some(g) = self.lease_guard.take() {
                     g.release()?;
                 }
@@ -2368,8 +2472,10 @@ impl RunningAetherInstance {
         // Confirm child process actually exited before disarming watchdog or reporting stopped (P1-03 / P1-14 / R3-P1-04).
         let term_deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < term_deadline {
-            if let Ok(Some(_)) = self.child.try_wait() {
+            if let Ok(Some(status)) = self.child.try_wait() {
+                self.exited_status = Some(status);
                 self.watchdog_stop.store(true, Ordering::SeqCst);
+                let _ = self.report_gpu_device_loss_if_needed(Some(status), false);
                 if let Some(g) = self.lease_guard.take() {
                     g.release()?;
                 }
@@ -2387,8 +2493,10 @@ impl RunningAetherInstance {
         }
 
         match self.child.try_wait() {
-            Ok(Some(_)) => {
+            Ok(Some(status)) => {
+                self.exited_status = Some(status);
                 self.watchdog_stop.store(true, Ordering::SeqCst);
+                let _ = self.report_gpu_device_loss_if_needed(Some(status), false);
                 if let Some(g) = self.lease_guard.take() {
                     g.release()?;
                 }

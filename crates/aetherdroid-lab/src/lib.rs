@@ -18,10 +18,11 @@ pub mod manifest;
 pub mod win_probe;
 
 pub use coordinator::{
-    AdoptedVmIdentity, BackendRuntimeKind, CoordinatorState, CoordinatorStatusReport,
-    DriverHealthHold, EmergencyStopState, HardwareReservation, HwApprovalWindow, LabCoordinator,
-    SnapshotLeaseGuard, SnapshotOperationLease, SnapshotPreflightRequest, VmLease, VmLeaseGuard,
-    VmLeasePhase, VmLeaseRequest, WhpxExecutionGuard, AUTHORITATIVE_DRIVER_SCAN_HOURS,
+    detect_gpu_device_loss_signature, AdoptedVmIdentity, BackendRuntimeKind, CoordinatorState,
+    CoordinatorStatusReport, DriverHealthHold, EmergencyStopState, HardwareReservation,
+    HwApprovalWindow, LabCoordinator, SnapshotLeaseGuard, SnapshotOperationLease,
+    SnapshotPreflightRequest, VmLease, VmLeaseGuard, VmLeasePhase, VmLeaseRequest,
+    WhpxExecutionGuard, AUTHORITATIVE_DRIVER_SCAN_HOURS, DEFAULT_GPU_LIFECYCLE_COOLDOWN_MS,
     PRIMARY_GPU_RESOURCE,
 };
 pub use graphics_policy::{
