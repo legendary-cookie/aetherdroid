@@ -618,6 +618,7 @@ pub fn stream_android_h264(
 /// Wire framing per frame: `[u32 LE width][u32 LE height][u32 LE seq][u32 LE payload_len][RGBA bytes]`.
 pub fn stream_android_rgba_grpc(
     grpc_port: u16,
+    vm_pid: Option<u32>,
     width: u32,
     height: u32,
     is_still_authorized: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
@@ -627,7 +628,11 @@ pub fn stream_android_rgba_grpc(
     let req_h = height.clamp(240, 2560) & !1;
 
     tokio::spawn(async move {
-        let Ok(mut client) = EmulatorGrpcClient::connect(grpc_port).await else {
+        let client_res = match vm_pid {
+            Some(pid) => EmulatorGrpcClient::connect_for_pid(grpc_port, pid).await,
+            None => EmulatorGrpcClient::connect(grpc_port).await,
+        };
+        let Ok(mut client) = client_res else {
             return;
         };
 
@@ -1262,9 +1267,11 @@ async fn stream_android_h264_from_shm_with_options(
 /// Stream hitch-free ultra-low-latency hardware-encoded Annex-B H.264 for AetherLink by piping
 /// `EmulatorController` MMAP/gRPC `RGBA8888` frames directly into `h264_amf`/`h264_nvenc`/`h264_qsv`
 /// with startup handshake, bounded sends, encoder stall timeouts, and guaranteed child reaping.
+#[allow(clippy::too_many_arguments)]
 pub async fn stream_android_h264_from_grpc(
     session_key: String,
     grpc_port: u16,
+    vm_pid: Option<u32>,
     width: u32,
     height: u32,
     bitrate_bps: u32,
@@ -1284,7 +1291,11 @@ pub async fn stream_android_h264_from_grpc(
     let safe_h = height.clamp(360, 1920) & !1;
     let safe_br = format!("{}k", (bitrate_bps / 1000).clamp(500, 20_000));
 
-    let Ok(mut client) = EmulatorGrpcClient::connect(grpc_port).await else {
+    let client_res = match vm_pid {
+        Some(pid) => EmulatorGrpcClient::connect_for_pid(grpc_port, pid).await,
+        None => EmulatorGrpcClient::connect(grpc_port).await,
+    };
+    let Ok(mut client) = client_res else {
         return Ok(None);
     };
     let (mmap_opt, mut stream) = match client.stream_screenshot_mmap(safe_w, safe_h).await {

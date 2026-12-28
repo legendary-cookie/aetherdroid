@@ -185,17 +185,43 @@ pub fn install_from_payload_checked(
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
     {
+        const MAX_ZIP_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
+        const MAX_ZIP_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
         let f = File::open(payload)?;
         let mut archive = zip::ZipArchive::new(f)?;
+        // Pre-validate every entry BEFORE writing any file to `dest_dir` (DEF-SEC-006):
+        // fail closed on unsafe paths, symlinks, or unlisted entries when a checksum manifest is supplied!
         for i in 0..archive.len() {
-            let mut entry = archive.by_index(i)?;
+            let entry = archive.by_index(i)?;
             let Some(rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
-                continue;
+                bail!("Unsafe archive entry path rejected: {:?}", entry.name());
             };
             let key = rel.to_string_lossy().replace('\\', "/");
             if !is_safe_relative_path(&key) {
                 bail!("Unsafe archive entry rejected: {key}");
             }
+            if entry.is_symlink() {
+                bail!("Symlink archive entry rejected: {key}");
+            }
+            if !entry.is_dir() {
+                if let Some(ref sums) = expected_sums {
+                    if !sums.contains_key(&key) {
+                        bail!(
+                            "Unlisted archive entry `{key}` rejected: not present in verified checksum manifest (DEF-SEC-006)"
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut total_written = 0u64;
+        let mut extracted_files: Vec<PathBuf> = Vec::new();
+        for i in 0..archive.len() {
+            let entry = archive.by_index(i)?;
+            let Some(rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+                continue;
+            };
+            let key = rel.to_string_lossy().replace('\\', "/");
             let out = dest_dir.join(&rel);
             if entry.is_dir() {
                 fs::create_dir_all(&out)?;
@@ -204,18 +230,40 @@ pub fn install_from_payload_checked(
                     fs::create_dir_all(parent)?;
                 }
                 let mut of = File::create(&out)?;
-                std::io::copy(&mut entry, &mut of)?;
+                let limit = MAX_ZIP_ENTRY_BYTES
+                    .min(MAX_ZIP_TOTAL_BYTES.saturating_sub(total_written))
+                    .saturating_add(1);
+                let mut limited = entry.take(limit);
+                let copied = std::io::copy(&mut limited, &mut of)?;
+                drop(of);
+                if copied > MAX_ZIP_ENTRY_BYTES
+                    || total_written.saturating_add(copied) > MAX_ZIP_TOTAL_BYTES
+                {
+                    let _ = fs::remove_file(&out);
+                    for p in &extracted_files {
+                        let _ = fs::remove_file(p);
+                    }
+                    bail!("Archive decompression limit exceeded while extracting {key} (zip-bomb protection)");
+                }
+                total_written = total_written.saturating_add(copied);
                 let actual = sha256_file(&out)?;
                 if let Some(ref sums) = expected_sums {
-                    if let Some(exp) = sums.get(&key) {
-                        if *exp != actual {
-                            let _ = fs::remove_file(&out);
-                            bail!(
-                                "Payload checksum mismatch for {key}: expected {exp}, got {actual}"
-                            );
+                    let Some(exp) = sums.get(&key) else {
+                        let _ = fs::remove_file(&out);
+                        for p in &extracted_files {
+                            let _ = fs::remove_file(p);
                         }
+                        bail!("Unlisted archive entry `{key}` rejected");
+                    };
+                    if *exp != actual {
+                        let _ = fs::remove_file(&out);
+                        for p in &extracted_files {
+                            let _ = fs::remove_file(p);
+                        }
+                        bail!("Payload checksum mismatch for {key}: expected {exp}, got {actual}");
                     }
                 }
+                extracted_files.push(out);
                 files.insert(key, actual);
             }
         }
@@ -424,7 +472,7 @@ fn main() -> Result<()> {
         } => {
             let dest = dir.unwrap_or_else(default_install_dir);
             let src = payload.unwrap_or_else(resolve_default_payload);
-            let manifest = install_from_payload_checked(
+            let mut manifest = install_from_payload_checked(
                 &src,
                 &dest,
                 portable,
@@ -433,8 +481,17 @@ fn main() -> Result<()> {
             )?;
             if let Ok(cur) = std::env::current_exe() {
                 let dst_setup = dest.join("AetherDroid-Setup.exe");
-                if cur != dst_setup {
-                    let _ = fs::copy(&cur, &dst_setup);
+                if cur != dst_setup && fs::copy(&cur, &dst_setup).is_ok() {
+                    // Record installed setup binary in manifest so uninstall leaves zero leftovers (DEF-PKG-003).
+                    if let Ok(sha) = sha256_file(&dst_setup) {
+                        manifest
+                            .files
+                            .insert("AetherDroid-Setup.exe".to_string(), sha);
+                        let _ = fs::write(
+                            dest.join("install_manifest.json"),
+                            serde_json::to_string_pretty(&manifest).unwrap_or_default(),
+                        );
+                    }
                 }
             }
             #[cfg(windows)]
@@ -498,7 +555,15 @@ fn main() -> Result<()> {
             }
             if purge_data {
                 if let Ok(local) = std::env::var("LOCALAPPDATA") {
-                    let _ = fs::remove_dir_all(PathBuf::from(local).join(APP_NAME));
+                    // Match `directories::ProjectDirs::from("dev", "aetherdroid", "AetherDroid")` (DEF-PKG-004)
+                    let proj_root = PathBuf::from(&local).join("aetherdroid").join(APP_NAME);
+                    if proj_root.exists() {
+                        let _ = fs::remove_dir_all(&proj_root);
+                    }
+                    let legacy_root = PathBuf::from(&local).join(APP_NAME);
+                    if legacy_root.exists() {
+                        let _ = fs::remove_dir_all(&legacy_root);
+                    }
                 }
             }
             println!("Uninstalled {removed} files from {}", dest.display());
@@ -627,5 +692,38 @@ mod tests {
         .unwrap();
         assert!(uninstall_files(dest_dir.path()).is_err());
         assert!(victim_file.exists());
+    }
+
+    #[test]
+    fn zip_install_rejects_unlisted_sideload_entry_and_leaves_no_extracted_files() {
+        let src = tempdir().unwrap();
+        let dest = tempdir().unwrap();
+        let zip_path = src.path().join("sideload.zip");
+        let legit_bytes = b"legit-gui-binary";
+        let legit_hash = {
+            let mut h = Sha256::new();
+            h.update(legit_bytes);
+            hex::encode(h.finalize())
+        };
+        let sums_path = src.path().join("SHA256SUMS.txt");
+        fs::write(&sums_path, format!("{legit_hash}  AetherDroid.exe\n")).unwrap();
+
+        {
+            let f = File::create(&zip_path).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            z.start_file("AetherDroid.exe", opts).unwrap();
+            z.write_all(legit_bytes).unwrap();
+            z.start_file("unlisted_sideload_test.dll", opts).unwrap();
+            z.write_all(b"evil-dll").unwrap();
+            z.finish().unwrap();
+        }
+
+        let err =
+            install_from_payload_checked(&zip_path, dest.path(), true, Some(&sums_path), false)
+                .expect_err("unlisted entry must fail closed (DEF-SEC-006)");
+        assert!(err.to_string().contains("Unlisted archive entry"));
+        assert!(!dest.path().join("unlisted_sideload_test.dll").exists());
+        assert!(!dest.path().join("AetherDroid.exe").exists());
     }
 }

@@ -20,6 +20,7 @@ use serde_json::{json, Value};
 use std::io::Read;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 #[cfg(windows)]
@@ -989,13 +990,21 @@ fn run_stream_worker(
     );
     let auth_header = format!("Authorization: Bearer {}\r\n", client.token());
 
-    // 2. Fallback: low-latency H.264 pipe via ffmpeg
-    let ffmpeg = [
-        "ffmpeg.exe",
-        r"C:\Users\Zhen Li\AppData\Local\Microsoft\WinGet\Links\ffmpeg.exe",
-    ]
-    .into_iter()
-    .find(|p| {
+    // 2. Fallback: low-latency H.264 pipe via ffmpeg (resolved via env/PATH/LOCALAPPDATA, no hardcoded user paths)
+    let mut ff_candidates: Vec<PathBuf> = vec![PathBuf::from("ffmpeg.exe")];
+    if let Ok(env_ff) = std::env::var("AETHER_FFMPEG_PATH") {
+        ff_candidates.insert(0, PathBuf::from(env_ff));
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        ff_candidates.push(
+            PathBuf::from(local)
+                .join("Microsoft")
+                .join("WinGet")
+                .join("Links")
+                .join("ffmpeg.exe"),
+        );
+    }
+    let ffmpeg = ff_candidates.into_iter().find(|p| {
         let mut cmd = Command::new(p);
         cmd.arg("-version")
             .stdout(Stdio::null())
@@ -1007,7 +1016,7 @@ fn run_stream_worker(
 
     if let Some(ff) = ffmpeg {
         while !stop.load(Ordering::Relaxed) {
-            let mut cmd = Command::new(ff);
+            let mut cmd = Command::new(&ff);
             cmd.args([
                 "-hide_banner",
                 "-loglevel",

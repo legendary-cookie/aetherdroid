@@ -19,7 +19,10 @@ pub use aether_runtime::{
 pub use aetherdroid_core::shm_fb::{
     self, shm_event_name, shm_mapping_name, AetherShmReader, ShmFrameMeta, ShmReadOutcome,
 };
-pub use grpc::{EmulatorGrpcClient, RawFrame, Touch as GrpcTouch};
+pub use grpc::{
+    cleanup_emulator_discovery_file, discover_emulator_grpc_token, parse_discovery_ini_token,
+    EmulatorGrpcClient, RawFrame, Touch as GrpcTouch,
+};
 
 use aetherdroid_core::{BackendKind, GraphicsBackend, InstanceConfig, SystemImage};
 use aetherdroid_input::TouchEvent;
@@ -100,12 +103,38 @@ impl BackendProbe {
                     .filter(|p| p.exists())
             })
             .or_else(|| {
-                find_binary(&[
-                    "adb.exe",
-                    "adb",
-                    r"C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\runtime\platform-tools\adb.exe",
-                    r"C:\Users\Zhen Li\AppData\Local\Android\Sdk\platform-tools\adb.exe",
-                ])
+                let mut candidates: Vec<PathBuf> =
+                    vec![PathBuf::from("adb.exe"), PathBuf::from("adb")];
+                if let Ok(local) = std::env::var("LOCALAPPDATA") {
+                    candidates.push(
+                        PathBuf::from(local)
+                            .join("Android")
+                            .join("Sdk")
+                            .join("platform-tools")
+                            .join("adb.exe"),
+                    );
+                }
+                if let Ok(exe) = std::env::current_exe() {
+                    let mut cur = exe.parent();
+                    for _ in 0..4 {
+                        if let Some(d) = cur {
+                            candidates
+                                .push(d.join("runtime").join("platform-tools").join("adb.exe"));
+                            cur = d.parent();
+                        }
+                    }
+                }
+                for cand in candidates {
+                    if cand.is_absolute() && cand.is_file() {
+                        return Some(cand);
+                    }
+                    if let Some(s) = cand.to_str() {
+                        if let Some(found) = find_binary(&[s]) {
+                            return Some(found);
+                        }
+                    }
+                }
+                None
             });
 
         // Prefer our independent source-built AetherRuntime whenever built & an AetherOS image is present.
@@ -149,11 +178,14 @@ fn find_sdk_root() -> Option<PathBuf> {
             }
         }
     }
-    candidates.push(PathBuf::from(
-        r"C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\runtime\android-sdk",
-    ));
+    if let Ok(ah) = std::env::var("ANDROID_SDK_ROOT") {
+        candidates.push(PathBuf::from(ah));
+    }
     if let Ok(ah) = std::env::var("ANDROID_HOME") {
         candidates.push(PathBuf::from(ah));
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        candidates.push(PathBuf::from(local).join("Android").join("Sdk"));
     }
     candidates
         .into_iter()
@@ -765,6 +797,7 @@ impl RunningAospInstance {
             console_port.to_string(),
             "-grpc".into(),
             grpc_port.to_string(),
+            "-grpc-use-token".into(),
             "-gpu".into(),
             graphics_plan.gpu_arg.clone(),
             "-feature".into(),
@@ -917,6 +950,7 @@ impl RunningAospInstance {
         if let Some(g) = self.lease_guard.take() {
             g.release()?;
         }
+        grpc::cleanup_emulator_discovery_file(self.pid());
         self.stopped
             .store(true, std::sync::atomic::Ordering::SeqCst);
         Ok(())
@@ -934,6 +968,7 @@ impl Drop for RunningAospInstance {
                 let _ = self.child.kill();
                 let _ = self.child.wait();
             }
+            grpc::cleanup_emulator_discovery_file(self.pid());
             if let Some(g) = self.lease_guard.take() {
                 let _ = g.release();
             }

@@ -1,23 +1,41 @@
-# AetherDroid Autonomous Runtime Bootstrapper (Priority 8)
-# Detects missing Android SDK / WHPX Emulator / Android 14 x86_64 image,
-# discloses exact download size & destination, verifies SHA-256 checksums,
-# and supports Repair & Clean Uninstall.
+﻿# AetherDroid Optional SDK Compatibility Runtime Bootstrapper (v0.9.2)
+# Delegates to verified checksums and `aetherdroid.exe` CLI (fail-closed — never extracts unverified downloads).
+# Primary independent runtime is source-built Aether Runtime + AetherOS 16; this script only manages
+# optional Google Android SDK compatibility components when explicitly requested with pinned SHA-256 hashes.
 param(
     [ValidateSet("status","install","repair","uninstall")]
     [string]$Action = "status",
     [string]$InstallDir = "$PSScriptRoot\..\runtime\android-sdk",
+    [string]$PlatformToolsSha256 = "",
+    [string]$CmdlineToolsSha256 = "",
     [switch]$Yes
 )
 
 $ErrorActionPreference = "Stop"
 $dlDir = Join-Path (Split-Path $InstallDir) "downloads"
 
+function Assert-PinnedSha256 {
+    param([string]$FilePath, [string]$ExpectedSha256, [string]$Label)
+    $actual = (Get-FileHash -Path $FilePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ([string]::IsNullOrWhiteSpace($ExpectedSha256)) {
+        Remove-Item -Force -ErrorAction SilentlyContinue $FilePath
+        throw "FAIL-CLOSED: Refusing to extract unverified $Label (computed SHA-256: $actual). Pass the official pinned -${Label}Sha256 hash to proceed."
+    }
+    if ($actual -ne $ExpectedSha256.Trim().ToLowerInvariant()) {
+        Remove-Item -Force -ErrorAction SilentlyContinue $FilePath
+        throw "SHA-256 mismatch for $Label! Expected $($ExpectedSha256.ToLowerInvariant()), got $actual."
+    }
+    Write-Host "[OK] Verified $Label SHA-256: $actual"
+}
+
 if ($Action -eq "status") {
+    $hasAetherVm = Test-Path "$PSScriptRoot\..\runtime\aether-runtime\aether-vm-x86_64.exe"
     $hasAdb = Test-Path "$InstallDir\platform-tools\adb.exe"
     $hasEmu = Test-Path "$InstallDir\emulator\emulator.exe"
     $hasImg = Test-Path "$InstallDir\system-images\android-34\default\x86_64\system.img"
     [ordered]@{
         install_dir = $InstallDir
+        aether_runtime_ready = $hasAetherVm
         platform_tools_ready = $hasAdb
         aosp_whpx_emulator_ready = $hasEmu
         android14_image_ready = $hasImg
@@ -29,34 +47,36 @@ if ($Action -eq "status") {
 if ($Action -eq "uninstall") {
     if (Test-Path $InstallDir) {
         Remove-Item -Recurse -Force $InstallDir
-        Write-Host "Cleanly removed AetherDroid runtime at $InstallDir"
+        Write-Host "Cleanly removed optional SDK compatibility runtime at $InstallDir"
     } else {
-        Write-Host "Runtime directory not present."
+        Write-Host "Optional SDK compatibility runtime directory not present."
     }
     exit 0
 }
 
-Write-Host "AetherDroid Runtime Bootstrapper ($Action)"
+Write-Host "AetherDroid Optional SDK Compatibility Bootstrapper ($Action)"
 Write-Host "Destination : $InstallDir"
-Write-Host "Download Est: ~1,450 MB (Google Platform-Tools + Commandline Tools + AOSP Emulator + Android 14 x86_64)"
+Write-Host "Download Est: ~1,450 MB (Official Google Android SDK Platform-Tools + Cmdline-Tools + Emulator)"
 if (-not $Yes) {
-    $ans = Read-Host "Proceed with official Google Android SDK download? (y/N)"
+    $ans = Read-Host "Proceed with checksum-verified Google Android SDK download? (y/N)"
     if ($ans -notmatch '^[Yy]') { Write-Host "Cancelled."; exit 0 }
 }
 
 New-Item -ItemType Directory -Force -Path $InstallDir, $dlDir | Out-Null
+
 $ptZip = Join-Path $dlDir "platform-tools-latest-windows.zip"
 if ($Action -eq "repair" -or -not (Test-Path $ptZip)) {
     Invoke-WebRequest -Uri "https://dl.google.com/android/repository/platform-tools-latest-windows.zip" -OutFile $ptZip -UseBasicParsing
 }
-Write-Host "Platform-Tools SHA256: $((Get-FileHash $ptZip -Algorithm SHA256).Hash)"
+Assert-PinnedSha256 -FilePath $ptZip -ExpectedSha256 $PlatformToolsSha256 -Label "PlatformTools"
 Expand-Archive -Path $ptZip -DestinationPath $InstallDir -Force
 
-$cmdZip = Join-Path $dlDir "commandlinetools-win.zip"
+$cmdZip = Join-Path $dlDir "commandlinetools-win-13114758_latest.zip"
 if ($Action -eq "repair" -or -not (Test-Path $cmdZip)) {
     Invoke-WebRequest -Uri "https://dl.google.com/android/repository/commandlinetools-win-13114758_latest.zip" -OutFile $cmdZip -UseBasicParsing
 }
-Write-Host "Cmdline-Tools  SHA256: $((Get-FileHash $cmdZip -Algorithm SHA256).Hash)"
+Assert-PinnedSha256 -FilePath $cmdZip -ExpectedSha256 $CmdlineToolsSha256 -Label "CmdlineTools"
+
 $latestDir = Join-Path $InstallDir "cmdline-tools\latest"
 if ($Action -eq "repair" -or -not (Test-Path "$latestDir\bin\sdkmanager.bat")) {
     $tmp = Join-Path $dlDir "cmd-tmp"
@@ -70,4 +90,4 @@ if ($Action -eq "repair" -or -not (Test-Path "$latestDir\bin\sdkmanager.bat")) {
 $sdkmgr = Join-Path $latestDir "bin\sdkmanager.bat"
 ("y`n" * 20) | & $sdkmgr --sdk_root="$InstallDir" --licenses | Out-Null
 & $sdkmgr --sdk_root="$InstallDir" "emulator" "system-images;android-34;default;x86_64" "platforms;android-34"
-Write-Host "Bootstrap complete! Run with -Action status to verify."
+Write-Host "Optional SDK compatibility bootstrap complete! Run with -Action status to verify."

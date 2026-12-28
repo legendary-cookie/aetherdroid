@@ -220,71 +220,186 @@ impl StorageManager {
     }
 
     /// Recursively export an instance directory (config, CoW overlay, nested `avd/` userdata,
-    /// and `snapshots/`) to a portable `.zip` archive with normalized relative paths.
+    /// and `snapshots/`) to a portable `.zip` archive atomically via sibling temp file + `sync_all` + rename (DEF-DATA-001 / DEF-DATA-003).
     pub fn export_instance_backup(&self, instance_id: Uuid, dest_zip: &Path) -> Result<u64> {
         let dir = self.instance_dir(instance_id);
-        let file = File::create(dest_zip)?;
-        let mut zip = zip::ZipWriter::new(file);
-        let options = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated);
-
-        fn add_dir_recursive(
-            root: &Path,
-            cur: &Path,
-            zip: &mut zip::ZipWriter<File>,
-            options: zip::write::SimpleFileOptions,
-        ) -> Result<()> {
-            for entry in fs::read_dir(cur)? {
-                let entry = entry?;
-                let meta = fs::symlink_metadata(entry.path())?;
-                if meta.file_type().is_symlink() {
-                    continue;
-                }
-                let path = entry.path();
-                if meta.is_dir() {
-                    add_dir_recursive(root, &path, zip, options)?;
-                } else if meta.is_file() {
-                    let rel = path
-                        .strip_prefix(root)
-                        .unwrap_or(&path)
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    zip.start_file(rel, options)?;
-                    let mut f = File::open(&path)?;
-                    std::io::copy(&mut f, zip)?;
-                }
-            }
-            Ok(())
+        if let Some(parent) = dest_zip.parent() {
+            fs::create_dir_all(parent)?;
         }
+        let tmp_zip = dest_zip.with_extension(format!("zip.{}.tmp", Uuid::new_v4().simple()));
 
-        add_dir_recursive(&dir, &dir, &mut zip, options)?;
-        zip.finish()?;
+        let write_res: Result<()> = (|| {
+            let file = File::create(&tmp_zip)?;
+            let mut zip = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+
+            fn add_dir_recursive(
+                root: &Path,
+                cur: &Path,
+                zip: &mut zip::ZipWriter<File>,
+                options: zip::write::SimpleFileOptions,
+            ) -> Result<()> {
+                for entry in fs::read_dir(cur)? {
+                    let entry = entry?;
+                    let meta = fs::symlink_metadata(entry.path())?;
+                    if meta.file_type().is_symlink() {
+                        continue;
+                    }
+                    let path = entry.path();
+                    if meta.is_dir() {
+                        add_dir_recursive(root, &path, zip, options)?;
+                    } else if meta.is_file() {
+                        let rel = path
+                            .strip_prefix(root)
+                            .unwrap_or(&path)
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        zip.start_file(rel, options)?;
+                        let mut f = File::open(&path)?;
+                        std::io::copy(&mut f, zip)?;
+                    }
+                }
+                Ok(())
+            }
+
+            add_dir_recursive(&dir, &dir, &mut zip, options)?;
+            let mut finished_file = zip.finish()?;
+            finished_file.flush()?;
+            finished_file.sync_all()?;
+            Ok(())
+        })();
+
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp_zip);
+            return Err(e);
+        }
+        if let Err(e) = fs::rename(&tmp_zip, dest_zip) {
+            let _ = fs::remove_file(&tmp_zip);
+            return Err(StorageError::Io(e));
+        }
         Ok(fs::metadata(dest_zip)?.len())
     }
 
-    /// Restore an instance directory from a previously exported `.zip` backup with strict path containment.
+    /// Restore an instance directory from a previously exported `.zip` backup atomically:
+    /// extracts into a sibling staging directory with strict decompression byte & entry caps
+    /// (zip-bomb protection) and swaps into place with automatic rollback on failure (DEF-DATA-003 / DEF-SEC-006).
     pub fn restore_instance_backup(&self, instance_id: Uuid, src_zip: &Path) -> Result<usize> {
-        let dir = self.instance_dir(instance_id);
-        fs::create_dir_all(&dir)?;
-        let file = File::open(src_zip)?;
-        let mut archive = zip::ZipArchive::new(file)?;
-        let mut restored = 0usize;
-        for i in 0..archive.len() {
-            let mut entry = archive.by_index(i)?;
-            let Some(rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
-                continue;
-            };
-            let out = dir.join(&rel);
-            if entry.is_dir() {
-                fs::create_dir_all(&out)?;
-            } else {
-                if let Some(parent) = out.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                let mut of = File::create(&out)?;
-                std::io::copy(&mut entry, &mut of)?;
-                restored += 1;
+        const DEFAULT_MAX_ENTRY_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB per file
+        const DEFAULT_MAX_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB total
+        const DEFAULT_MAX_ENTRIES: usize = 10_000;
+        self.restore_instance_backup_with_limits(
+            instance_id,
+            src_zip,
+            DEFAULT_MAX_ENTRY_BYTES,
+            DEFAULT_MAX_TOTAL_BYTES,
+            DEFAULT_MAX_ENTRIES,
+        )
+    }
+
+    pub fn restore_instance_backup_with_limits(
+        &self,
+        instance_id: Uuid,
+        src_zip: &Path,
+        max_entry_bytes: u64,
+        max_total_bytes: u64,
+        max_entries: usize,
+    ) -> Result<usize> {
+        let live_dir = self.instance_dir(instance_id);
+        let staging_dir = self.instances_dir.join(format!(
+            ".restore-staging-{instance_id}-{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&staging_dir)?;
+
+        let extract_res: Result<usize> = (|| {
+            let file = File::open(src_zip)?;
+            let mut archive = zip::ZipArchive::new(file)?;
+            if archive.len() > max_entries {
+                return Err(StorageError::OverlayError(format!(
+                    "backup archive exceeds maximum entry count ({} > {max_entries})",
+                    archive.len()
+                )));
             }
+            let mut restored = 0usize;
+            let mut total_written = 0u64;
+            for i in 0..archive.len() {
+                let entry = archive.by_index(i)?;
+                let Some(rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+                    return Err(StorageError::OverlayError(format!(
+                        "unsafe archive entry path rejected: {:?}",
+                        entry.name()
+                    )));
+                };
+                if entry.is_symlink() {
+                    return Err(StorageError::OverlayError(format!(
+                        "symlink archive entry rejected: {:?}",
+                        entry.name()
+                    )));
+                }
+                let out = staging_dir.join(&rel);
+                if entry.is_dir() {
+                    fs::create_dir_all(&out)?;
+                } else {
+                    if let Some(parent) = out.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    let mut of = File::create(&out)?;
+                    let limit = max_entry_bytes
+                        .min(max_total_bytes.saturating_sub(total_written))
+                        .saturating_add(1);
+                    let mut limited = entry.take(limit);
+                    let copied = std::io::copy(&mut limited, &mut of)?;
+                    if copied > max_entry_bytes
+                        || total_written.saturating_add(copied) > max_total_bytes
+                    {
+                        return Err(StorageError::OverlayError(
+                            "backup archive exceeds decompression size limit (zip-bomb protection)"
+                                .into(),
+                        ));
+                    }
+                    of.flush()?;
+                    total_written = total_written.saturating_add(copied);
+                    restored += 1;
+                }
+            }
+            if restored == 0 {
+                return Err(StorageError::OverlayError(
+                    "backup archive contains zero restorable files".into(),
+                ));
+            }
+            Ok(restored)
+        })();
+
+        let restored = match extract_res {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&staging_dir);
+                return Err(e);
+            }
+        };
+
+        // Atomic swap with rollback preserving live instance directory on error (DEF-DATA-003).
+        let backup_prev = self.instances_dir.join(format!(
+            ".restore-prev-{instance_id}-{}",
+            Uuid::new_v4().simple()
+        ));
+        let had_live = live_dir.exists();
+        if had_live {
+            if let Err(e) = fs::rename(&live_dir, &backup_prev) {
+                let _ = fs::remove_dir_all(&staging_dir);
+                return Err(StorageError::Io(e));
+            }
+        }
+        if let Err(e) = fs::rename(&staging_dir, &live_dir) {
+            if had_live {
+                let _ = fs::rename(&backup_prev, &live_dir);
+            }
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(StorageError::Io(e));
+        }
+        if had_live {
+            let _ = fs::remove_dir_all(&backup_prev);
         }
         Ok(restored)
     }
@@ -454,5 +569,39 @@ mod tests {
         let last = enc.len() - 1;
         enc[last] ^= 0xFF;
         assert!(decrypt_blob(&key, &enc).is_err());
+    }
+
+    #[test]
+    fn corrupt_and_oversized_restore_preserve_existing_instance_userdata() {
+        let tmp = tempdir().unwrap();
+        let mgr =
+            StorageManager::new(tmp.path().join("images"), tmp.path().join("instances")).unwrap();
+        let id = Uuid::new_v4();
+        let inst_dir = mgr.instance_dir(id);
+        fs::create_dir_all(&inst_dir).unwrap();
+        let sentinel = inst_dir.join("userdata-qemu.img.qcow2");
+        fs::write(&sentinel, b"ORIGINAL-INTACT-DATA").unwrap();
+
+        // 1. Corrupt truncated zip must fail and leave original userdata untouched (DEF-DATA-003)
+        let bad_zip = tmp.path().join("corrupt.zip");
+        fs::write(&bad_zip, b"PK\x03\x04TRUNCATED_CORRUPT").unwrap();
+        assert!(mgr.restore_instance_backup(id, &bad_zip).is_err());
+        assert_eq!(fs::read(&sentinel).unwrap(), b"ORIGINAL-INTACT-DATA");
+
+        // 2. Archive exceeding decompression byte cap must fail and preserve original userdata (DEF-SEC-006)
+        let big_zip = tmp.path().join("bomb.zip");
+        {
+            let f = File::create(&big_zip).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            z.start_file("payload.bin", opts).unwrap();
+            z.write_all(&vec![0u8; 64 * 1024]).unwrap();
+            z.finish().unwrap();
+        }
+        assert!(mgr
+            .restore_instance_backup_with_limits(id, &big_zip, 4096, 8192, 100)
+            .is_err());
+        assert_eq!(fs::read(&sentinel).unwrap(), b"ORIGINAL-INTACT-DATA");
     }
 }

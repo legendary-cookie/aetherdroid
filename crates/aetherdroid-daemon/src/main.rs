@@ -34,7 +34,7 @@ use aetherdroid_link::{
     AetherLinkService, LinkConfig, LinkRole, PairedDevice, StreamQualityProfile,
 };
 use aetherdroid_security::{
-    validate_loopback_bind, validate_shared_folder, ApiAuthToken, AuditLogger,
+    validate_loopback_bind, validate_shared_folder_with_blocked_roots, ApiAuthToken, AuditLogger,
 };
 use aetherdroid_storage::StorageManager;
 use axum::{
@@ -42,7 +42,7 @@ use axum::{
     http::{header, HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{get, post},
     Extension, Json, Router,
 };
 use clap::Parser;
@@ -50,8 +50,9 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
+use std::io::Write;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 use sysinfo::{Pid, ProcessesToUpdate, System};
@@ -280,6 +281,7 @@ impl DaemonState {
         self.config.read().data_dir.join("instances.json")
     }
 
+    #[allow(dead_code)]
     fn save_instances(&self) -> anyhow::Result<()> {
         let _persist = self.persist_lock.lock();
         let map = self.instances.read();
@@ -287,13 +289,20 @@ impl DaemonState {
         save_instances_list(&self.instances_file(), &list)
     }
 
-    /// Return a persistent pooled gRPC client for `id`, connecting lazily on first call.
+    /// Return a persistent pooled authenticated gRPC client for `id`, connecting lazily on first call (DEF-SEC-001).
     async fn get_or_connect_grpc(&self, id: Uuid) -> Option<EmulatorGrpcClient> {
         if let Some(existing) = self.grpc_clients.read().await.get(&id).cloned() {
             return Some(existing);
         }
-        let port = self.runtimes.read().get(&id).and_then(|r| r.grpc_port())?;
-        let client = EmulatorGrpcClient::connect(port).await.ok()?;
+        let (port, pid) = {
+            let rt = self.runtimes.read();
+            let r = rt.get(&id)?;
+            (r.grpc_port()?, r.pid())
+        };
+        let client = match pid {
+            Some(p) => EmulatorGrpcClient::connect_for_pid(port, p).await.ok()?,
+            None => EmulatorGrpcClient::connect(port).await.ok()?,
+        };
         self.grpc_clients.write().await.insert(id, client.clone());
         Some(client)
     }
@@ -303,15 +312,123 @@ impl DaemonState {
     }
 }
 
-fn save_instances_list(path: &PathBuf, list: &[&InstanceConfig]) -> anyhow::Result<()> {
+fn save_instances_list(path: &Path, list: &[&InstanceConfig]) -> anyhow::Result<()> {
+    // Explicitly honor read-only file attribute/permissions on Windows & Unix (DEF-DATA-002).
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            anyhow::bail!(
+                "refusing to overwrite symlinked instances registry {}",
+                path.display()
+            );
+        }
+        if meta.permissions().readonly() {
+            anyhow::bail!("instances registry {} is read-only", path.display());
+        }
+    }
     let body = serde_json::to_string_pretty(list)?;
     let tmp = path.with_extension(format!("json.{}.tmp", Uuid::new_v4().simple()));
-    fs::write(&tmp, body)?;
-    if let Err(e) = fs::rename(&tmp, path) {
+    {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(body.as_bytes())?;
+        f.flush()?;
+        f.sync_all()?;
+    }
+
+    let mut rename_err = None;
+    for attempt in 0..5 {
+        match fs::rename(&tmp, path) {
+            Ok(()) => {
+                rename_err = None;
+                break;
+            }
+            Err(e) => {
+                let is_ro = fs::symlink_metadata(path)
+                    .map(|m| m.permissions().readonly())
+                    .unwrap_or(false);
+                if is_ro || attempt == 4 {
+                    rename_err = Some(e);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(12));
+            }
+        }
+    }
+    if let Some(e) = rename_err {
         let _ = fs::remove_file(&tmp);
         return Err(e.into());
     }
+
+    // Best-effort verified recovery backup copy (`instances.json.bak`) written atomically (DEF-DATA-002).
+    let bak = path.with_extension("json.bak");
+    let bak_tmp = path.with_extension(format!("json.bak.{}.tmp", Uuid::new_v4().simple()));
+    if let Ok(mut bf) = fs::File::create(&bak_tmp) {
+        if bf.write_all(body.as_bytes()).is_ok() && bf.flush().is_ok() && bf.sync_all().is_ok() {
+            if fs::rename(&bak_tmp, &bak).is_err() {
+                let _ = fs::remove_file(&bak_tmp);
+            }
+        } else {
+            let _ = fs::remove_file(&bak_tmp);
+        }
+    }
     Ok(())
+}
+
+/// Load `instances.json` strictly fail-closed (DEF-DATA-002):
+/// - Missing file -> fresh empty registry.
+/// - Unreadable, symlinked, truncated, or corrupt JSON -> preserves the original file untouched,
+///   quarantines a timestamped `.corrupt.<ts>` copy alongside it, and returns `Err` so the daemon
+///   NEVER boots with 0 instances or silently overwrites user data on subsequent writes.
+fn load_instances_fail_closed(inst_file: &Path) -> anyhow::Result<BTreeMap<Uuid, InstanceConfig>> {
+    match fs::symlink_metadata(inst_file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => {
+            anyhow::bail!(
+                "failed to stat instances registry {}: {e}",
+                inst_file.display()
+            );
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                anyhow::bail!(
+                    "instances registry {} is not a regular file",
+                    inst_file.display()
+                );
+            }
+        }
+    }
+
+    let raw_bytes = fs::read(inst_file).map_err(|e| {
+        anyhow::anyhow!(
+            "failed to read instances registry {}: {e}",
+            inst_file.display()
+        )
+    })?;
+    match serde_json::from_slice::<Vec<InstanceConfig>>(&raw_bytes) {
+        Ok(list) => {
+            let mut map = BTreeMap::new();
+            for item in list {
+                map.insert(item.id, item);
+            }
+            Ok(map)
+        }
+        Err(parse_err) => {
+            let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+            let uniq = &Uuid::new_v4().simple().to_string()[..8];
+            let quarantine = inst_file.with_extension(format!("json.corrupt.{ts}-{uniq}"));
+            let _ = fs::write(&quarantine, &raw_bytes);
+            let bak = inst_file.with_extension("json.bak");
+            let bak_hint = if bak.is_file() {
+                format!("; verified recovery backup available at {}", bak.display())
+            } else {
+                String::new()
+            };
+            anyhow::bail!(
+                "corrupted instances registry {} ({parse_err}); preserved original and quarantined copy at {}{bak_hint} — refusing to boot fail-open",
+                inst_file.display(),
+                quarantine.display()
+            );
+        }
+    }
 }
 
 fn find_aether_home_apk() -> Option<PathBuf> {
@@ -388,6 +505,7 @@ struct BatchReq {
 
 #[derive(Deserialize)]
 struct InstallApkReq {
+    #[serde(alias = "apk_path")]
     path: PathBuf,
 }
 
@@ -432,17 +550,21 @@ fn check_link_device_http_auth(
     method: &axum::http::Method,
     path: &str,
 ) -> Result<(), (StatusCode, &'static str)> {
-    // 1. Host-admin-only control plane endpoints are never accessible by paired remote devices
+    // 1. Host-admin-only control plane & host reconnaissance endpoints are never accessible by paired remote devices (DEF-SEC-004)
     let host_admin_only = path.starts_with("/api/v1/link/config")
         || path.starts_with("/api/v1/link/pair")
         || path.starts_with("/api/v1/link/devices")
+        || path.starts_with("/api/v1/link/logs")
+        || path.starts_with("/api/v1/host")
+        || path.starts_with("/api/v1/profiler")
+        || path.starts_with("/api/v1/bootstrap/")
         || path.starts_with("/api/v1/settings")
         || path.starts_with("/api/v1/plugins")
         || path.starts_with("/api/v1/audit")
         || path.starts_with("/api/v1/whpx")
         || path.starts_with("/api/v1/lab/")
-        || path.starts_with("/api/v1/images/install")
-        || path.starts_with("/api/v1/images/uninstall");
+        || path.starts_with("/api/v1/images")
+        || path.starts_with("/api/v1/runtime/images");
     if host_admin_only {
         return Err((
             StatusCode::FORBIDDEN,
@@ -450,8 +572,10 @@ fn check_link_device_http_auth(
         ));
     }
 
-    // 2. Full Desktop Mode endpoints require explicit per-device desktop authorization
-    if path.starts_with("/api/v1/link/desktop/") && !dev.desktop_authorized {
+    // 2. Full Desktop Mode & host monitor enumeration require explicit per-device desktop authorization (DEF-SEC-004)
+    if (path.starts_with("/api/v1/link/desktop/") || path.starts_with("/api/v1/link/monitors"))
+        && !dev.desktop_authorized
+    {
         return Err((
             StatusCode::FORBIDDEN,
             "paired device is not authorized for Full Desktop Mode",
@@ -471,13 +595,17 @@ fn check_link_device_http_auth(
             || *method == axum::http::Method::DELETE
             || rest.ends_with("/clone")
             || rest.ends_with("/backup")
+            || rest.ends_with("/backup/restore")
             || rest.ends_with("/config")
             || rest.ends_with("/mode")
             || rest.ends_with("/group")
             || rest.ends_with("/install-apk")
             || rest.ends_with("/files")
             || rest.ends_with("/snapshot")
+            || rest.ends_with("/snapshot/restore")
             || rest.ends_with("/restore")
+            || rest.ends_with("/trim")
+            || rest.ends_with("/display-transport")
             || rest.ends_with("/quickboot/reset");
 
         if is_admin_only_route && dev.role != LinkRole::Admin {
@@ -566,7 +694,7 @@ async fn auth_middleware(
         }
     };
 
-    // Enforce centralized RBAC & per-instance isolation for paired AetherLink devices (P0-01)
+    // Enforce centralized RBAC, per-instance isolation, rate limit, and optional replay-nonce check for paired AetherLink devices (P0-01 / DEF-SEC-003)
     if let AuthPrincipal::LinkDevice(ref dev) = principal {
         if let Err((status, reason)) = check_link_device_http_auth(dev, &method, &path) {
             state.audit.record(
@@ -577,6 +705,18 @@ async fn auth_middleware(
                 &format!("device {}: {reason}", dev.device_id),
             );
             return (status, Json(serde_json::json!({ "error": reason }))).into_response();
+        }
+        let req_nonce = headers.get("x-aether-nonce").and_then(|v| v.to_str().ok());
+        if let Err(e) = state
+            .link
+            .check_http_rate_and_nonce(dev.device_id, req_nonce, &path)
+        {
+            let status = match e {
+                aetherdroid_link::LinkError::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+                aetherdroid_link::LinkError::ReplayDetected(_) => StatusCode::CONFLICT,
+                _ => StatusCode::FORBIDDEN,
+            };
+            return (status, Json(serde_json::json!({ "error": e.to_string() }))).into_response();
         }
     }
 
@@ -720,6 +860,52 @@ async fn list_instances(
     Json(out)
 }
 
+async fn get_instance(
+    State(state): State<Arc<DaemonState>>,
+    Extension(principal): Extension<AuthPrincipal>,
+    AxumPath(id): AxumPath<Uuid>,
+) -> Result<Json<InstanceView>, (StatusCode, Json<serde_json::Value>)> {
+    if let AuthPrincipal::LinkDevice(ref dev) = principal {
+        let unscoped_admin = dev.role == LinkRole::Admin && dev.allowed_instances.is_empty();
+        if !unscoped_admin && !dev.allowed_instances.contains(&id) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(
+                    serde_json::json!({ "error": "paired device is not authorized for this instance" }),
+                ),
+            ));
+        }
+    }
+    state.reconcile_dead_runtimes();
+    let cfg = state.instances.read().get(&id).cloned().ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "instance not found" })),
+        )
+    })?;
+    let mut metrics = InstanceMetrics::default();
+    if let Some(rt) = state.runtimes.read().get(&id) {
+        metrics.state = rt.state;
+        metrics.uptime_secs = rt.started_at.elapsed().as_secs();
+        metrics.recovery_count = rt.recovery_count;
+        metrics.last_boot_ms = rt.boot_ms;
+        if let Some(pid) = rt.pid() {
+            metrics.pid = Some(pid);
+            let mut sys = state.sys.lock();
+            sys.refresh_processes(ProcessesToUpdate::All, true);
+            let (cpu, ram_mb) = measure_process_tree(&sys, pid, cfg.network.adb_host_port);
+            metrics.cpu_percent = cpu;
+            metrics.ram_rss_mb = ram_mb;
+        }
+    }
+    metrics.disk_overlay_mb =
+        state.storage.measure_instance_bytes(id).unwrap_or(0) as f64 / (1024.0 * 1024.0);
+    Ok(Json(InstanceView {
+        config: cfg,
+        metrics,
+    }))
+}
+
 async fn create_instance(
     State(state): State<Arc<DaemonState>>,
     Json(req): Json<CreateInstanceReq>,
@@ -781,10 +967,26 @@ async fn create_instance(
         )
     })?;
 
-    // Atomic port reservation + insertion under write lock (P0-03).
+    // Atomic port reservation + candidate-first disk persistence under persist_lock -> instances write lock (P0-03 / DEF-DATA-002).
     {
+        let _persist = state.persist_lock.lock();
         let mut map = state.instances.write();
         cfg.network.adb_host_port = allocate_console_port_locked(&map)?;
+        let mut candidate_list: Vec<&InstanceConfig> = map.values().collect();
+        candidate_list.push(&cfg);
+        save_instances_list(&state.instances_file(), &candidate_list).map_err(|e| {
+            state.audit.record(
+                "api",
+                "instance_create",
+                &cfg.id.to_string(),
+                false,
+                &format!("persist failed: {e}"),
+            );
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("failed to persist instances registry: {e}") })),
+            )
+        })?;
         map.insert(cfg.id, cfg.clone());
     }
 
@@ -799,7 +1001,6 @@ async fn create_instance(
         }
     }
 
-    let _ = state.save_instances();
     state.audit.record(
         "api",
         "instance_create",
@@ -832,12 +1033,30 @@ async fn delete_instance(
                 return Err(StatusCode::INTERNAL_SERVER_ERROR);
             }
         }
-        let removed = st.instances.write().remove(&id);
-        if removed.is_none() {
-            return Err(StatusCode::NOT_FOUND);
+        {
+            let _persist = st.persist_lock.lock();
+            let mut map = st.instances.write();
+            if !map.contains_key(&id) {
+                return Err(StatusCode::NOT_FOUND);
+            }
+            let candidate_list: Vec<&InstanceConfig> = map
+                .iter()
+                .filter(|(k, _)| **k != id)
+                .map(|(_, v)| v)
+                .collect();
+            if let Err(e) = save_instances_list(&st.instances_file(), &candidate_list) {
+                st.audit.record(
+                    "api",
+                    "instance_delete",
+                    &id.to_string(),
+                    false,
+                    &format!("persist failed: {e}"),
+                );
+                return Err(StatusCode::INTERNAL_SERVER_ERROR);
+            }
+            map.remove(&id);
         }
         let _ = fs::remove_dir_all(st.storage.instance_dir(id));
-        let _ = st.save_instances();
         st.audit
             .record("api", "instance_delete", &id.to_string(), true, "deleted");
         Ok(StatusCode::NO_CONTENT)
@@ -2078,20 +2297,23 @@ async fn runtime_images_handler() -> Json<serde_json::Value> {
 async fn trim_instance(
     State(state): State<Arc<DaemonState>>,
     AxumPath(id): AxumPath<Uuid>,
-) -> Json<serde_json::Value> {
-    let pid = state
-        .runtimes
-        .read()
-        .get(&id)
-        .and_then(|rt| rt.pid())
-        .unwrap_or_else(std::process::id);
-    let cfg = state.instances.read().get(&id).cloned();
-    let (mode, aff) = cfg.map(|c| (c.mode, c.cpu_affinity)).unwrap_or((
-        OperatingMode::Afk,
-        aetherdroid_core::CpuAffinityPolicy::Auto,
-    ));
-    let res = aetherdroid_governor::apply_to_process(pid, mode, aff, true);
-    Json(serde_json::to_value(res).unwrap())
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    state.reconcile_dead_runtimes();
+    let cfg = state.instances.read().get(&id).cloned().ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "instance not found" })),
+        )
+    })?;
+    // Strictly require a live VM PID — NEVER fall back to trimming `aetherdroidd` itself (DEF-SEC-004).
+    let Some(pid) = state.runtimes.read().get(&id).and_then(|rt| rt.pid()) else {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": "instance is not running" })),
+        ));
+    };
+    let res = aetherdroid_governor::apply_to_process(pid, cfg.mode, cfg.cpu_affinity, true);
+    Ok(Json(serde_json::to_value(res).unwrap()))
 }
 
 async fn batch_stop(
@@ -2571,12 +2793,16 @@ async fn push_file_handler(
     AxumPath(id): AxumPath<Uuid>,
     Json(req): Json<FilePushReq>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    validate_shared_folder(&aetherdroid_core::SharedFolderGrant {
-        name: "api-push".into(),
-        host_path: req.local_path.clone(),
-        guest_mount: req.remote_path.clone(),
-        writable: false,
-    })
+    let data_dir = state.config.read().data_dir.clone();
+    validate_shared_folder_with_blocked_roots(
+        &aetherdroid_core::SharedFolderGrant {
+            name: "api-push".into(),
+            host_path: req.local_path.clone(),
+            guest_mount: req.remote_path.clone(),
+            writable: false,
+        },
+        &[data_dir],
+    )
     .map_err(|e| {
         (
             StatusCode::FORBIDDEN,
@@ -2778,12 +3004,34 @@ async fn get_settings(State(state): State<Arc<DaemonState>>) -> Json<GlobalConfi
 async fn update_settings(
     State(state): State<Arc<DaemonState>>,
     Json(new_cfg): Json<GlobalConfig>,
-) -> Json<GlobalConfig> {
-    *state.config.write() = new_cfg.clone();
+) -> Result<Json<GlobalConfig>, (StatusCode, Json<serde_json::Value>)> {
+    let mut guard = state.config.write();
+    // Reject runtime mutation of security-critical directories or daemon bind/port (DEF-SEC-009).
+    if new_cfg.data_dir != guard.data_dir
+        || new_cfg.images_dir != guard.images_dir
+        || new_cfg.instances_dir != guard.instances_dir
+        || new_cfg.daemon_bind != guard.daemon_bind
+        || new_cfg.daemon_port != guard.daemon_port
+    {
+        state.audit.record(
+            "api",
+            "settings_update",
+            "global",
+            false,
+            "rejected immutable path/bind mutation",
+        );
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "data_dir, images_dir, instances_dir, daemon_bind, and daemon_port are immutable at runtime"
+            })),
+        ));
+    }
+    *guard = new_cfg.clone();
     state
         .audit
         .record("api", "settings_update", "global", true, "updated");
-    Json(new_cfg)
+    Ok(Json(new_cfg))
 }
 
 async fn list_plugins(State(state): State<Arc<DaemonState>>) -> Json<Vec<PluginManifest>> {
@@ -3212,7 +3460,12 @@ async fn stream_instance_rgba(
     AxumPath(id): AxumPath<Uuid>,
     Query(q): Query<StreamQuery>,
 ) -> Response {
-    let Some(grpc_port) = state.runtimes.read().get(&id).and_then(|r| r.grpc_port()) else {
+    let Some((grpc_port, vm_pid)) = state
+        .runtimes
+        .read()
+        .get(&id)
+        .and_then(|r| Some((r.grpc_port()?, r.pid())))
+    else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "instance gRPC display bridge not available" })),
@@ -3245,7 +3498,7 @@ async fn stream_instance_rgba(
                 }
             }
         });
-    let body = stream::stream_android_rgba_grpc(grpc_port, w, h, is_still_authorized);
+    let body = stream::stream_android_rgba_grpc(grpc_port, vm_pid, w, h, is_still_authorized);
     (
         [
             (header::CONTENT_TYPE, "application/octet-stream"),
@@ -3356,11 +3609,13 @@ async fn stream_instance_h264(
         }
     }
 
-    // 1. Secondary path: hitch-free host-GPU H.264 fed by EmulatorController gRPC RGBA stream
+    // 1. Secondary path: hitch-free host-GPU H.264 fed by authenticated EmulatorController gRPC RGBA stream
+    let grpc_vm_pid = state.runtimes.read().get(&id).and_then(|r| r.pid());
     if let Some(port) = grpc_port {
         match stream::stream_android_h264_from_grpc(
             session_key.clone(),
             port,
+            grpc_vm_pid,
             req_w,
             req_h,
             bitrate,
@@ -3456,11 +3711,17 @@ async fn screen_jpg(
     // 0. Fastest path: direct Win32 SHM v2 framebuffer snapshot (checks producer liveness + generation, P1-04)
     #[cfg(windows)]
     {
-        let shm_pair = state.runtimes.read().get(&id).and_then(|r| r.shm_names());
-        if let Some((shm_map, shm_evt)) = shm_pair {
+        let shm_pair = state
+            .runtimes
+            .read()
+            .get(&id)
+            .and_then(|r| Some((r.shm_names()?, r.pid())));
+        if let Some(((shm_map, shm_evt), rt_pid)) = shm_pair {
             if let Some(jpg) = tokio::task::spawn_blocking(move || {
-                let mut reader =
-                    aetherdroid_core::shm_fb::AetherShmReader::open(&shm_map, &shm_evt).ok()?;
+                let mut reader = aetherdroid_core::shm_fb::AetherShmReader::open_for_pid(
+                    &shm_map, &shm_evt, rt_pid,
+                )
+                .ok()?;
                 if !reader.is_producer_alive() {
                     return None;
                 }
@@ -3820,22 +4081,46 @@ async fn backup_instance_handler(
     State(state): State<Arc<DaemonState>>,
     AxumPath(id): AxumPath<Uuid>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let guard = state.try_lock_instance(id)?;
+    state.reconcile_dead_runtimes();
+    if !state.instances.read().contains_key(&id) {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "instance not found" })),
+        ));
+    }
+    if state.runtimes.read().contains_key(&id) {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": "stop the instance before creating a backup archive"
+            })),
+        ));
+    }
     let backups_dir = state.config.read().data_dir.join("backups");
-    let _ = fs::create_dir_all(&backups_dir);
+    fs::create_dir_all(&backups_dir).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("failed to create backups dir: {e}") })),
+        )
+    })?;
     let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
-    let out_zip = backups_dir.join(format!("instance_{id}_{ts}.zip"));
+    let uniq = &Uuid::new_v4().simple().to_string()[..8];
+    let out_zip = backups_dir.join(format!("instance_{id}_{ts}_{uniq}.zip"));
     let st = state.clone();
     let out_clone = out_zip.clone();
-    // Run recursive archive off Tokio async worker (P1-05)
-    let res =
-        tokio::task::spawn_blocking(move || st.storage.export_instance_backup(id, &out_clone))
-            .await
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({ "error": e.to_string() })),
-                )
-            })?;
+    // Hold owned LifecycleGuard across atomic backup export so concurrent backups never clobber (DEF-DATA-001).
+    let res = tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        st.storage.export_instance_backup(id, &out_clone)
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
     match res {
         Ok(bytes) => {
             state.audit.record(
@@ -3855,6 +4140,112 @@ async fn backup_instance_handler(
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),
         )),
+    }
+}
+
+#[derive(Deserialize)]
+struct RestoreBackupReq {
+    #[serde(alias = "backup_path", alias = "zip_path")]
+    path: PathBuf,
+}
+
+/// Atomically restore an instance directory from a verified backup `.zip` inside `data_dir/backups` (DEF-DATA-003).
+async fn restore_instance_backup_handler(
+    State(state): State<Arc<DaemonState>>,
+    AxumPath(id): AxumPath<Uuid>,
+    Json(req): Json<RestoreBackupReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let guard = state.try_lock_instance(id)?;
+    state.reconcile_dead_runtimes();
+    if !state.instances.read().contains_key(&id) {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "instance not found" })),
+        ));
+    }
+    if state.runtimes.read().contains_key(&id) {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": "stop the instance before restoring a backup archive"
+            })),
+        ));
+    }
+    let backups_dir = state.config.read().data_dir.join("backups");
+    fs::create_dir_all(&backups_dir).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("failed to prepare backups dir: {e}") })),
+        )
+    })?;
+    let canon_backups = fs::canonicalize(&backups_dir).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("cannot resolve backups dir: {e}") })),
+        )
+    })?;
+    let candidate = if req.path.is_absolute() {
+        req.path.clone()
+    } else {
+        backups_dir.join(&req.path)
+    };
+    let canon_zip = fs::canonicalize(&candidate).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": format!("backup archive not found: {e}") })),
+        )
+    })?;
+    if !canon_zip.starts_with(&canon_backups) || !canon_zip.is_file() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "backup restore path must be a regular archive inside the instance backups directory"
+            })),
+        ));
+    }
+    let st = state.clone();
+    let zip_clone = canon_zip.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        st.storage.restore_instance_backup(id, &zip_clone)
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
+    match res {
+        Ok(files) => {
+            state.audit.record(
+                "api",
+                "backup_restore",
+                &id.to_string(),
+                true,
+                &canon_zip.display().to_string(),
+            );
+            Ok(Json(serde_json::json!({
+                "ok": true,
+                "restored_files": files,
+                "path": canon_zip.display().to_string(),
+            })))
+        }
+        Err(e) => {
+            state.audit.record(
+                "api",
+                "backup_restore",
+                &id.to_string(),
+                false,
+                &e.to_string(),
+            );
+            Err((
+                StatusCode::BAD_REQUEST,
+                Json(
+                    serde_json::json!({ "error": format!("corrupt or invalid backup archive: {e}") }),
+                ),
+            ))
+        }
     }
 }
 
@@ -4332,17 +4723,8 @@ async fn main() -> anyhow::Result<()> {
     let audit = AuditLogger::new(data_dir.join("audit.jsonl"));
     let storage = StorageManager::new(cfg.images_dir.clone(), cfg.instances_dir.clone())?;
 
-    let mut loaded_instances = BTreeMap::new();
     let inst_file = data_dir.join("instances.json");
-    if inst_file.exists() {
-        if let Ok(raw) = fs::read_to_string(&inst_file) {
-            if let Ok(list) = serde_json::from_str::<Vec<InstanceConfig>>(&raw) {
-                for item in list {
-                    loaded_instances.insert(item.id, item);
-                }
-            }
-        }
-    }
+    let loaded_instances = load_instances_fail_closed(&inst_file)?;
 
     let state = Arc::new(DaemonState {
         config: RwLock::new(cfg),
@@ -4409,7 +4791,10 @@ async fn main() -> anyhow::Result<()> {
             "/api/v1/instances",
             get(list_instances).post(create_instance),
         )
-        .route("/api/v1/instances/{id}", delete(delete_instance))
+        .route(
+            "/api/v1/instances/{id}",
+            get(get_instance).delete(delete_instance),
+        )
         .route(
             "/api/v1/instances/{id}/config",
             post(update_instance_config),
@@ -4445,6 +4830,14 @@ async fn main() -> anyhow::Result<()> {
         .route(
             "/api/v1/instances/{id}/backup",
             post(backup_instance_handler),
+        )
+        .route(
+            "/api/v1/instances/{id}/restore",
+            post(restore_instance_backup_handler),
+        )
+        .route(
+            "/api/v1/instances/{id}/backup/restore",
+            post(restore_instance_backup_handler),
         )
         .route("/api/v1/instances/{id}/trim", post(trim_instance))
         .route("/api/v1/instances/{id}/screen.png", get(screen_png))
@@ -4700,5 +5093,95 @@ mod tests {
         assert!(!set.lock().insert(id));
         drop(g);
         assert!(set.lock().insert(id));
+    }
+
+    #[test]
+    fn rbac_blocks_viewer_host_recon_and_controller_trim_restore() {
+        let allowed_id = Uuid::new_v4();
+        let viewer = sample_dev(LinkRole::Viewer, vec![allowed_id], false);
+        for p in [
+            "/api/v1/link/logs",
+            "/api/v1/link/monitors",
+            "/api/v1/host",
+            "/api/v1/profiler",
+            "/api/v1/images",
+            "/api/v1/runtime/images",
+            "/api/v1/bootstrap/status",
+        ] {
+            assert_eq!(
+                check_link_device_http_auth(&viewer, &Method::GET, p)
+                    .unwrap_err()
+                    .0,
+                StatusCode::FORBIDDEN,
+                "viewer must be denied {p}"
+            );
+        }
+
+        // Desktop-authorized viewer can inspect monitors
+        let desktop_viewer = sample_dev(LinkRole::Viewer, vec![allowed_id], true);
+        assert!(check_link_device_http_auth(
+            &desktop_viewer,
+            &Method::GET,
+            "/api/v1/link/monitors"
+        )
+        .is_ok());
+
+        // Controller cannot call /trim, /restore, /backup/restore, or /display-transport
+        let ctrl = sample_dev(LinkRole::Controller, vec![allowed_id], false);
+        for suffix in ["trim", "restore", "backup/restore", "display-transport"] {
+            let route = format!("/api/v1/instances/{allowed_id}/{suffix}");
+            assert_eq!(
+                check_link_device_http_auth(&ctrl, &Method::POST, &route)
+                    .unwrap_err()
+                    .0,
+                StatusCode::FORBIDDEN,
+                "controller must be denied {route}"
+            );
+        }
+    }
+
+    #[test]
+    fn instances_registry_fails_closed_on_corrupt_and_readonly_files() {
+        let dir = std::env::temp_dir().join(format!("aether-reg-test-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        let reg = dir.join("instances.json");
+        let cfg = InstanceConfig::new("RegTest", "aetheros-16-gaming", 5554);
+
+        // Save creates both instances.json and instances.json.bak
+        save_instances_list(&reg, &[&cfg]).unwrap();
+        assert!(reg.is_file());
+        assert!(dir.join("instances.json.bak").is_file());
+        let loaded = load_instances_fail_closed(&reg).unwrap();
+        assert_eq!(loaded.len(), 1);
+
+        // Read-only registry rejects writes deterministically without mutating disk
+        let mut perms = fs::metadata(&reg).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&reg, perms).unwrap();
+        let cfg2 = InstanceConfig::new("ShouldNotPersist", "aetheros-16-gaming", 5556);
+        assert!(save_instances_list(&reg, &[&cfg, &cfg2]).is_err());
+        let mut perms = fs::metadata(&reg).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        fs::set_permissions(&reg, perms).unwrap();
+        assert_eq!(load_instances_fail_closed(&reg).unwrap().len(), 1);
+
+        // Truncated JSON fails closed, preserves original, and creates quarantine copy
+        let trunc = b"[{\"id\":\"truncated";
+        fs::write(&reg, trunc).unwrap();
+        assert!(load_instances_fail_closed(&reg).is_err());
+        assert_eq!(fs::read(&reg).unwrap(), trunc);
+        let quar_count = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt."))
+            .count();
+        assert!(quar_count >= 1, "must create quarantine copy on corruption");
+
+        // Binary garbage also fails closed
+        fs::write(&reg, b"\x00\xff\xfe\x89PNG\r\nCORRUPT").unwrap();
+        assert!(load_instances_fail_closed(&reg).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

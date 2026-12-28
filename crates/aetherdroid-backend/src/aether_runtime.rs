@@ -1918,6 +1918,9 @@ impl RunningAetherInstance {
             console_port.to_string(),
             "-grpc".into(),
             grpc_port.to_string(),
+            // DEF-SEC-001: enforce loopback-only binding (127.0.0.1 / [::1]) + StaticTokenAuth
+            // using a fresh 64-byte CSPRNG Bearer token written to the user's discovery file.
+            "-grpc-use-token".into(),
             "-gpu".into(),
             gpu_mode.into(),
             "-cores".into(),
@@ -2244,6 +2247,7 @@ impl RunningAetherInstance {
     pub fn stop(&mut self) -> Result<()> {
         // Check whether VM already exited/crashed BEFORE graceful shutdown was even requested (P1-01).
         if let Ok(Some(pre_status)) = self.child.try_wait() {
+            crate::grpc::cleanup_emulator_discovery_file(self.pid());
             self.watchdog_stop.store(true, Ordering::SeqCst);
             if let Some(g) = self.lease_guard.take() {
                 g.release()?;
@@ -2424,6 +2428,7 @@ impl Drop for RunningAetherInstance {
         // Treat BOTH running (`Ok(None)`) AND uncertain (`Err(_)`) liveness as requiring owned-job
         // termination, and disarm watchdog ONLY AFTER confirmed exit (R4-P1-03).
         if matches!(self.child.try_wait(), Ok(Some(_))) {
+            crate::grpc::cleanup_emulator_discovery_file(self.pid());
             self.watchdog_stop.store(true, Ordering::SeqCst);
             return;
         }
@@ -2431,6 +2436,7 @@ impl Drop for RunningAetherInstance {
         let _ = self.job.terminate();
         let _ = self.child.kill();
         if self.child.wait().is_ok() {
+            crate::grpc::cleanup_emulator_discovery_file(self.pid());
             self.watchdog_stop.store(true, Ordering::SeqCst);
         }
     }

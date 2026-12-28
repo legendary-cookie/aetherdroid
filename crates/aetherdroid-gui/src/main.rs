@@ -442,9 +442,25 @@ impl AetherApp {
                                     }
                                 }
                                 if let Ok(al) = c.get_json("/api/v1/audit") {
-                                    if let Some(arr) = al.as_array() {
-                                        s.lock().audit_logs = arr.clone();
-                                    }
+                                    let parsed: Vec<Value> = if let Some(arr) = al.as_array() {
+                                        arr.clone()
+                                    } else if let Some(entries) =
+                                        al.get("entries").and_then(|v| v.as_array())
+                                    {
+                                        entries
+                                            .iter()
+                                            .filter_map(|item| match item {
+                                                Value::String(line) => {
+                                                    serde_json::from_str::<Value>(line).ok()
+                                                }
+                                                obj @ Value::Object(_) => Some(obj.clone()),
+                                                _ => None,
+                                            })
+                                            .collect()
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    s.lock().audit_logs = parsed;
                                 }
                                 if let Ok(imgs) = c.get_json("/api/v1/images") {
                                     if let Some(arr) = imgs.as_array() {
@@ -975,7 +991,7 @@ impl eframe::App for AetherApp {
                     if let Some(running) = instances.iter().find(|i| is_online(i.metrics.state)) {
                         self.spawn_post(
                             format!("/api/v1/instances/{}/install-apk", running.config.id),
-                            Some(json!({ "apk_path": path.to_string_lossy() })),
+                            Some(json!({ "path": path.to_string_lossy() })),
                             format!("Installed APK on {}", running.config.name),
                         );
                     }
@@ -1571,7 +1587,16 @@ impl AetherApp {
                         ui.close_menu();
                     }
                     if ui.button("Stop all running").clicked() {
-                        self.spawn_post("/api/v1/instances/batch/stop".into(), None, "Stopping running devices…".into());
+                        let running_ids: Vec<String> = instances
+                            .iter()
+                            .filter(|i| is_online(i.metrics.state))
+                            .map(|i| i.config.id.to_string())
+                            .collect();
+                        self.spawn_post(
+                            "/api/v1/instances/batch/stop".into(),
+                            Some(json!({ "ids": running_ids })),
+                            "Stopping running devices…".into(),
+                        );
                         ui.close_menu();
                     }
                     if ui.button("Clear selection").clicked() {
@@ -2199,9 +2224,23 @@ impl AetherApp {
             if accent_btn(ui, p, Some(Icon::Remote), "Generate pairing code").clicked() {
                 let c = self.client.clone();
                 let s = self.shared.clone();
+                let allowed_instances: Vec<String> = self
+                    .shared
+                    .lock()
+                    .instances
+                    .iter()
+                    .map(|i| i.config.id.to_string())
+                    .collect();
                 std::thread::spawn(move || {
                     let _ = c.post_json("/api/v1/link/config", Some(json!({ "enabled": true, "full_desktop_mode_authorized": desktop_auth })));
-                    match c.post_json("/api/v1/link/pair", Some(json!({ "role": "controller", "desktop_authorized": desktop_auth }))) {
+                    match c.post_json(
+                        "/api/v1/link/pair",
+                        Some(json!({
+                            "role": "controller",
+                            "allowed_instances": allowed_instances,
+                            "desktop_authorized": desktop_auth
+                        })),
+                    ) {
                         Ok(v) => {
                             let code = v.get("code").and_then(|x| x.as_str()).unwrap_or("").to_string();
                             let mut g = s.lock();
@@ -2318,7 +2357,16 @@ impl AetherApp {
                         self.arrange_modal.open = true;
                     }
                     if secondary_btn(ui, p, Some(Icon::Stop), "Stop all").clicked() {
-                        self.spawn_post("/api/v1/instances/batch/stop".into(), None, "Stopping all running instances".into());
+                        let running_ids: Vec<String> = instances
+                            .iter()
+                            .filter(|i| is_online(i.metrics.state))
+                            .map(|i| i.config.id.to_string())
+                            .collect();
+                        self.spawn_post(
+                            "/api/v1/instances/batch/stop".into(),
+                            Some(json!({ "ids": running_ids })),
+                            "Stopping all running instances".into(),
+                        );
                     }
                 });
                 ui.add_space(12.0);
@@ -2506,7 +2554,7 @@ impl AetherApp {
                                     if secondary_btn(ui, p, Some(Icon::Apk), "Install").clicked() {
                                         self.spawn_post(
                                             format!("/api/v1/instances/{}/install-apk", inst.config.id),
-                                            Some(json!({ "apk_path": path })),
+                                            Some(json!({ "path": path })),
                                             format!("Installed {name} on {}", inst.config.name),
                                         );
                                     }
@@ -2529,10 +2577,18 @@ impl AetherApp {
                         for entry in audit_logs.iter().rev().take(40) {
                             let line = format!(
                                 "{}  {:10}  {:16}  {}",
-                                entry.get("timestamp").and_then(|v| v.as_str()).unwrap_or(""),
+                                entry
+                                    .get("timestamp")
+                                    .or_else(|| entry.get("ts"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or(""),
                                 entry.get("actor").and_then(|v| v.as_str()).unwrap_or(""),
                                 entry.get("action").and_then(|v| v.as_str()).unwrap_or(""),
-                                entry.get("detail").and_then(|v| v.as_str()).unwrap_or(""),
+                                entry
+                                    .get("detail")
+                                    .or_else(|| entry.get("target"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or(""),
                             );
                             ui.label(RichText::new(line).monospace().size(11.5).color(p.muted));
                         }

@@ -393,33 +393,171 @@ impl Drop for MmapFrameBuffer {
     }
 }
 
-/// Persistent loopback HTTP/2 gRPC client for a single running AOSP `emulator.exe` instance.
+/// Persistent loopback HTTP/2 gRPC client for a single running AOSP/Aether emulator instance.
+/// Attaches `authorization: Bearer <token>` on every RPC when launched with `-grpc-use-token` (DEF-SEC-001).
 #[derive(Clone)]
 pub struct EmulatorGrpcClient {
     grpc: Grpc<Channel>,
     port: u16,
+    bearer_token: Option<String>,
 }
 
 const MAX_FRAME_MSG_BYTES: usize = 32 * 1024 * 1024;
 
+/// Parse `grpc.token` from an emulator discovery INI file (`pid_<vm_pid>.ini`), returning
+/// `Some(token)` ONLY when `grpc.port` matches `expected_port` and `grpc.token` is non-empty.
+pub fn parse_discovery_ini_token(ini_text: &str, expected_port: u16) -> Option<String> {
+    let mut found_port: Option<u16> = None;
+    let mut found_token: Option<String> = None;
+    for raw_line in ini_text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let key = k.trim();
+            let val = v.trim();
+            if key == "grpc.port" {
+                found_port = val.parse::<u16>().ok();
+            } else if key == "grpc.token" && !val.is_empty() {
+                found_token = Some(val.to_string());
+            }
+        }
+    }
+    if found_port == Some(expected_port) {
+        found_token
+    } else {
+        None
+    }
+}
+
+/// Resolve the OS-authoritative emulator discovery directory (`%LOCALAPPDATA%\Temp\avd\running`
+/// on Windows, matching `ConfigDirs::getDiscoveryDirectory()` in `aether-runtime-src`).
+pub fn emulator_discovery_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let base = aetherdroid_lab::resolve_windows_local_app_data_dir()
+            .ok()
+            .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))?;
+        Some(base.join("Temp").join("avd").join("running"))
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("ANDROID_EMULATOR_DISCOVERY_DIR")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from))
+            .map(|p| p.join("avd").join("running"))
+    }
+}
+
+/// Read the per-launch CSPRNG `grpc.token` written by `-grpc-use-token` for `vm_pid` (DEF-SEC-001).
+pub fn discover_emulator_grpc_token(vm_pid: u32, expected_port: u16) -> Option<String> {
+    if vm_pid == 0 {
+        return None;
+    }
+    let ini_path = emulator_discovery_dir()?.join(format!("pid_{vm_pid}.ini"));
+    let meta = std::fs::symlink_metadata(&ini_path).ok()?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return None;
+    }
+    let raw = std::fs::read_to_string(&ini_path).ok()?;
+    parse_discovery_ini_token(&raw, expected_port)
+}
+
+/// Best-effort cleanup of a VM's discovery INI file after process exit.
+pub fn cleanup_emulator_discovery_file(vm_pid: u32) {
+    if vm_pid == 0 {
+        return;
+    }
+    if let Some(dir) = emulator_discovery_dir() {
+        let p = dir.join(format!("pid_{vm_pid}.ini"));
+        let _ = std::fs::remove_file(p);
+    }
+}
+
 impl EmulatorGrpcClient {
-    /// Connect to `emulator.exe`'s loopback `-grpc <port>` endpoint with `TCP_NODELAY`.
+    /// Connect to loopback `-grpc <port>` endpoint with `TCP_NODELAY` and optional Bearer token.
     pub async fn connect(port: u16) -> Result<Self> {
-        let uri = format!("http://127.0.0.1:{port}");
-        let channel = Endpoint::from_shared(uri.clone())
-            .map_err(|_| GrpcError::InvalidEndpoint(uri))?
+        Self::connect_with_token(port, None).await
+    }
+
+    /// Connect to loopback `-grpc <port>` endpoint requiring a non-empty `-grpc-use-token` Bearer secret (DEF-SEC-001).
+    pub async fn connect_authenticated(port: u16, token: String) -> Result<Self> {
+        let trimmed = token.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(GrpcError::InvalidEndpoint(
+                "gRPC bearer token is required for authenticated loopback connection".into(),
+            ));
+        }
+        Self::connect_with_token(port, Some(trimmed)).await
+    }
+
+    /// Connect to loopback `-grpc <port>` by discovering the per-launch `grpc.token` for `vm_pid` (DEF-SEC-001).
+    pub async fn connect_for_pid(port: u16, vm_pid: u32) -> Result<Self> {
+        let token = discover_emulator_grpc_token(vm_pid, port).ok_or_else(|| {
+            GrpcError::InvalidEndpoint(format!(
+                "gRPC auth token not yet available in discovery file for PID {vm_pid} port {port}"
+            ))
+        })?;
+        Self::connect_authenticated(port, token).await
+    }
+
+    /// Connect strictly to loopback (`127.0.0.1` with `[::1]` fallback) with optional Bearer token.
+    pub async fn connect_with_token(port: u16, bearer_token: Option<String>) -> Result<Self> {
+        let v4_uri = format!("http://127.0.0.1:{port}");
+        let channel = match Endpoint::from_shared(v4_uri.clone())
+            .map_err(|_| GrpcError::InvalidEndpoint(v4_uri))?
             .connect_timeout(Duration::from_millis(1200))
             .tcp_nodelay(true)
             .connect()
-            .await?;
+            .await
+        {
+            Ok(ch) => ch,
+            Err(v4_err) => {
+                let v6_uri = format!("http://[::1]:{port}");
+                Endpoint::from_shared(v6_uri.clone())
+                    .map_err(|_| GrpcError::InvalidEndpoint(v6_uri))?
+                    .connect_timeout(Duration::from_millis(1200))
+                    .tcp_nodelay(true)
+                    .connect()
+                    .await
+                    .map_err(|_| GrpcError::Transport(v4_err))?
+            }
+        };
         let grpc = Grpc::new(channel)
             .max_decoding_message_size(MAX_FRAME_MSG_BYTES)
             .max_encoding_message_size(MAX_FRAME_MSG_BYTES);
-        Ok(Self { grpc, port })
+        Ok(Self {
+            grpc,
+            port,
+            bearer_token,
+        })
     }
 
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    pub fn is_authenticated(&self) -> bool {
+        self.bearer_token
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty())
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn build_request<T>(&self, msg: T) -> Result<tonic::Request<T>> {
+        let mut req = tonic::Request::new(msg);
+        if let Some(ref tok) = self.bearer_token {
+            let hdr_val = format!("Bearer {tok}")
+                .parse::<tonic::metadata::MetadataValue<tonic::metadata::Ascii>>()
+                .map_err(|_| {
+                    GrpcError::InvalidEndpoint(
+                        "invalid ASCII characters in gRPC bearer token".into(),
+                    )
+                })?;
+            req.metadata_mut().insert("authorization", hdr_val);
+        }
+        Ok(req)
     }
 
     /// Inject one or more simultaneous multi-touch contact updates (`sendTouch`).
@@ -433,16 +571,11 @@ impl EmulatorGrpcClient {
         let path = tonic::codegen::http::uri::PathAndQuery::from_static(
             "/android.emulation.control.EmulatorController/sendTouch",
         );
-        self.grpc
-            .unary(
-                tonic::Request::new(TouchEvent {
-                    touches,
-                    display: 0,
-                }),
-                path,
-                codec,
-            )
-            .await?;
+        let req = self.build_request(TouchEvent {
+            touches,
+            display: 0,
+        })?;
+        self.grpc.unary(req, path, codec).await?;
         Ok(())
     }
 
@@ -544,19 +677,14 @@ impl EmulatorGrpcClient {
         let path = tonic::codegen::http::uri::PathAndQuery::from_static(
             "/android.emulation.control.EmulatorController/sendKey",
         );
-        self.grpc
-            .unary(
-                tonic::Request::new(KeyboardEvent {
-                    code_type: 0,
-                    event_type,
-                    key_code: 0,
-                    key: key.into(),
-                    text: String::new(),
-                }),
-                path,
-                codec,
-            )
-            .await?;
+        let req = self.build_request(KeyboardEvent {
+            code_type: 0,
+            event_type,
+            key_code: 0,
+            key: key.into(),
+            text: String::new(),
+        })?;
+        self.grpc.unary(req, path, codec).await?;
         Ok(())
     }
 
@@ -571,19 +699,14 @@ impl EmulatorGrpcClient {
         let path = tonic::codegen::http::uri::PathAndQuery::from_static(
             "/android.emulation.control.EmulatorController/sendKey",
         );
-        self.grpc
-            .unary(
-                tonic::Request::new(KeyboardEvent {
-                    code_type: 0,
-                    event_type: 2,
-                    key_code: 0,
-                    key: String::new(),
-                    text: text.into(),
-                }),
-                path,
-                codec,
-            )
-            .await?;
+        let req = self.build_request(KeyboardEvent {
+            code_type: 0,
+            event_type: 2,
+            key_code: 0,
+            key: String::new(),
+            text: text.into(),
+        })?;
+        self.grpc.unary(req, path, codec).await?;
         Ok(())
     }
 
@@ -607,18 +730,13 @@ impl EmulatorGrpcClient {
         let path = tonic::codegen::http::uri::PathAndQuery::from_static(
             "/android.emulation.control.EmulatorController/sendMouse",
         );
-        self.grpc
-            .unary(
-                tonic::Request::new(MouseEvent {
-                    x,
-                    y,
-                    buttons,
-                    display: 0,
-                }),
-                path,
-                codec,
-            )
-            .await?;
+        let req = self.build_request(MouseEvent {
+            x,
+            y,
+            buttons,
+            display: 0,
+        })?;
+        self.grpc.unary(req, path, codec).await?;
         Ok(())
     }
 
@@ -633,13 +751,8 @@ impl EmulatorGrpcClient {
         let path = tonic::codegen::http::uri::PathAndQuery::from_static(
             "/android.emulation.control.EmulatorController/setClipboard",
         );
-        self.grpc
-            .unary(
-                tonic::Request::new(ClipData { text: text.into() }),
-                path,
-                codec,
-            )
-            .await?;
+        let req = self.build_request(ClipData { text: text.into() })?;
+        self.grpc.unary(req, path, codec).await?;
         Ok(())
     }
 
@@ -654,22 +767,15 @@ impl EmulatorGrpcClient {
         let path = tonic::codegen::http::uri::PathAndQuery::from_static(
             "/android.emulation.control.EmulatorController/getScreenshot",
         );
-        let resp = self
-            .grpc
-            .unary(
-                tonic::Request::new(ImageFormat {
-                    format: 1, // RGBA8888
-                    rotation: None,
-                    width,
-                    height,
-                    display: 0,
-                    transport: None,
-                }),
-                path,
-                codec,
-            )
-            .await?
-            .into_inner();
+        let req = self.build_request(ImageFormat {
+            format: 1, // RGBA8888
+            rotation: None,
+            width,
+            height,
+            display: 0,
+            transport: None,
+        })?;
+        let resp = self.grpc.unary(req, path, codec).await?.into_inner();
         let (w, h) = resp.resolved_dims();
         Ok(RawFrame {
             width: w,
@@ -723,21 +829,15 @@ impl EmulatorGrpcClient {
         let path = tonic::codegen::http::uri::PathAndQuery::from_static(
             "/android.emulation.control.EmulatorController/streamScreenshot",
         );
-        let resp = self
-            .grpc
-            .server_streaming(
-                tonic::Request::new(ImageFormat {
-                    format: 1, // RGBA8888
-                    rotation: None,
-                    width,
-                    height,
-                    display: 0,
-                    transport,
-                }),
-                path,
-                codec,
-            )
-            .await?;
+        let req = self.build_request(ImageFormat {
+            format: 1, // RGBA8888
+            rotation: None,
+            width,
+            height,
+            display: 0,
+            transport,
+        })?;
+        let resp = self.grpc.server_streaming(req, path, codec).await?;
         Ok(resp.into_inner())
     }
 }
@@ -840,5 +940,28 @@ mod tests {
         assert_eq!(android_keycode_to_w3c(19), Some("ArrowUp"));
         assert_eq!(android_keycode_to_w3c(66), Some("Enter"));
         assert_eq!(android_keycode_to_w3c(9999), None);
+    }
+
+    #[test]
+    fn grpc_discovery_ini_token_parser_validates_port_and_extracts_secret() {
+        let ini = "port.serial=5554\ngrpc.port=8554\ngrpc.token=abc123XYZ_token==\n";
+        assert_eq!(
+            parse_discovery_ini_token(ini, 8554).as_deref(),
+            Some("abc123XYZ_token==")
+        );
+        assert_eq!(parse_discovery_ini_token(ini, 8562), None);
+        assert_eq!(
+            parse_discovery_ini_token("grpc.port=8554\ngrpc.token=\n", 8554),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn authenticated_grpc_client_rejects_empty_token() {
+        assert!(
+            EmulatorGrpcClient::connect_authenticated(8554, "   ".into())
+                .await
+                .is_err()
+        );
     }
 }

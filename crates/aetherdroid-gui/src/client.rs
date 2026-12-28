@@ -311,29 +311,38 @@ pub fn default_data_dir() -> PathBuf {
 
 pub fn find_daemon_binary() -> Option<PathBuf> {
     let mut candidates = Vec::new();
+    if let Ok(env_bin) = std::env::var("AETHERDROID_DAEMON_BIN") {
+        candidates.push(PathBuf::from(env_bin));
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             candidates.push(dir.join("aetherdroidd.exe"));
             if let Some(p1) = dir.parent() {
                 candidates.push(p1.join("aetherdroidd.exe"));
+                candidates.push(p1.join("bin").join("aetherdroidd.exe"));
             }
         }
     }
-    candidates.push(PathBuf::from(
-        r"C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\target\release\aetherdroidd.exe",
-    ));
-    candidates.into_iter().find(|p| p.exists())
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("target").join("release").join("aetherdroidd.exe"));
+    }
+    candidates.into_iter().find(|p| p.is_file())
 }
 
 pub fn list_local_apks() -> Vec<LocalApk> {
-    let mut dirs = vec![
-        PathBuf::from(r"C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\test-apks"),
-        default_data_dir().join("apks"),
-    ];
+    let mut dirs = vec![default_data_dir().join("apks")];
+    if let Ok(cwd) = std::env::current_dir() {
+        dirs.push(cwd.join("test-apks"));
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(d) = exe.parent() {
             dirs.push(d.join("companion"));
             dirs.push(d.join("apks"));
+            if let Some(p1) = d.parent() {
+                if let Some(p2) = p1.parent() {
+                    dirs.push(p2.join("test-apks"));
+                }
+            }
         }
     }
     let mut out = Vec::new();

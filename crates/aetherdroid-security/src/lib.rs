@@ -32,10 +32,12 @@ pub struct ApiAuthToken {
 
 impl ApiAuthToken {
     /// Load existing token from disk or generate a fresh cryptographically random 256-bit token.
+    /// Enforces explicit owner-only ACLs (`D:P(A;;FA;;;OW)` on Windows, `0600` on Unix — DEF-SEC-007).
     pub fn load_or_create(path: &Path) -> Result<Self> {
         if path.exists() {
             let t = fs::read_to_string(path)?.trim().to_string();
             if t.len() >= 64 {
+                let _ = harden_secret_file_permissions(path);
                 return Ok(Self { token: t });
             }
         }
@@ -46,6 +48,7 @@ impl ApiAuthToken {
             fs::create_dir_all(parent)?;
         }
         fs::write(path, &token)?;
+        harden_secret_file_permissions(path)?;
         Ok(Self { token })
     }
 
@@ -90,38 +93,305 @@ pub fn validate_adb_policy(net: &NetworkConfig, allow_remote_adb: bool) -> Resul
     Ok(())
 }
 
-/// Validate a shared folder grant: rejects root/system directories and path traversal.
-pub fn validate_shared_folder(grant: &SharedFolderGrant) -> Result<()> {
-    let raw = grant.host_path.to_string_lossy();
-    if raw.contains("..") {
+/// Apply explicit owner-only filesystem permissions to sensitive secret files (`api.token`, DEF-SEC-007):
+/// - Windows: removes inherited ACEs (`PROTECTED_DACL_SECURITY_INFORMATION`) and grants Full Access
+///   strictly to the current file owner + SYSTEM (`D:P(A;;FA;;;OW)(A;;FA;;;SY)`).
+/// - Unix: `0600` (`rw-------`).
+#[cfg(windows)]
+pub fn harden_secret_file_permissions(path: &Path) -> Result<()> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    const SDDL_REVISION_1: u32 = 1;
+    const SE_FILE_OBJECT: u32 = 1;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl: *const u16,
+            revision: u32,
+            sd: *mut *mut c_void,
+            sd_size: *mut u32,
+        ) -> i32;
+        fn GetSecurityDescriptorDacl(
+            sd: *mut c_void,
+            dacl_present: *mut i32,
+            dacl: *mut *mut c_void,
+            dacl_defaulted: *mut i32,
+        ) -> i32;
+        fn SetNamedSecurityInfoW(
+            object_name: *mut u16,
+            object_type: u32,
+            security_info: u32,
+            owner: *mut c_void,
+            group: *mut c_void,
+            dacl: *mut c_void,
+            sacl: *mut c_void,
+        ) -> u32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(mem: *mut c_void) -> *mut c_void;
+    }
+
+    let sddl: Vec<u16> = "D:P(A;;FA;;;OW)(A;;FA;;;SY)"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut sd: *mut c_void = std::ptr::null_mut();
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 || sd.is_null() {
+        return Err(SecurityError::Io(std::io::Error::last_os_error()));
+    }
+    let mut dacl_present = 0i32;
+    let mut dacl: *mut c_void = std::ptr::null_mut();
+    let mut dacl_defaulted = 0i32;
+    let got =
+        unsafe { GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted) };
+    if got == 0 || dacl_present == 0 || dacl.is_null() {
+        unsafe {
+            LocalFree(sd);
+        }
+        return Err(SecurityError::Io(std::io::Error::last_os_error()));
+    }
+    let mut wide_path: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let rc = unsafe {
+        SetNamedSecurityInfoW(
+            wide_path.as_mut_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            dacl,
+            std::ptr::null_mut(),
+        )
+    };
+    unsafe {
+        LocalFree(sd);
+    }
+    if rc != 0 {
+        return Err(SecurityError::Io(std::io::Error::from_raw_os_error(
+            rc as i32,
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn harden_secret_file_permissions(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+fn normalize_host_path_for_policy(raw: &str) -> String {
+    let trimmed = raw.trim().replace('/', "\\");
+    let stripped = trimmed
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!(r"\\{rest}"))
+        .or_else(|| trimmed.strip_prefix(r"\\?\").map(String::from))
+        .or_else(|| trimmed.strip_prefix(r"\\.\").map(String::from))
+        .unwrap_or(trimmed);
+    stripped.trim_end_matches('\\').to_ascii_lowercase()
+}
+
+fn check_normalized_host_path(
+    norm: &str,
+    raw_display: &str,
+    extra_blocked_roots: &[PathBuf],
+) -> Result<()> {
+    if norm.is_empty() {
         return Err(SecurityError::UnsafeSharedFolder(
-            "path traversal (`..`) is prohibited".into(),
+            "host path cannot be empty".into(),
         ));
     }
-    let lower = raw.to_ascii_lowercase();
+    if norm.starts_with(r"\\") {
+        return Err(SecurityError::UnsafeSharedFolder(format!(
+            "UNC / device path `{raw_display}` cannot be shared with guest"
+        )));
+    }
+    // Reject bare drive root (`c:`, `d:`) or root `/`
+    if (norm.len() == 2 && norm.ends_with(':')) || norm == "\\" {
+        return Err(SecurityError::UnsafeSharedFolder(format!(
+            "root directory `{raw_display}` cannot be shared with guest"
+        )));
+    }
+
     let blocked_prefixes = [
-        "c:\\windows",
-        "c:\\program files",
-        "c:\\programdata",
-        "/etc",
-        "/usr",
-        "/bin",
-        "/sbin",
+        r"c:\windows",
+        r"c:\program files",
+        r"c:\program files (x86)",
+        r"c:\programdata",
+        r"c:\$recycle.bin",
+        r"c:\system volume information",
+        r"\etc",
+        r"\usr",
+        r"\bin",
+        r"\sbin",
+        r"\proc",
+        r"\sys",
+        r"\root",
     ];
     for b in blocked_prefixes {
-        if lower.starts_with(b) {
+        if norm == b || norm.starts_with(&format!("{b}\\")) {
             return Err(SecurityError::UnsafeSharedFolder(format!(
-                "system directory `{}` cannot be shared with guest",
-                raw
+                "system directory `{raw_display}` cannot be shared with guest"
             )));
         }
     }
-    if grant.guest_mount.contains("..") || !grant.guest_mount.starts_with('/') {
+
+    // Block sensitive user credential stores & AetherDroid's own internal secrets/registry (DEF-SEC-002)
+    let sensitive_segments = [
+        r"\.ssh",
+        r"\.aws",
+        r"\.gnupg",
+        r"\.kube",
+        r"\appdata\local\aetherdroid",
+        r"\appdata\roaming\aetherdroid",
+        r"\api.token",
+        r"\instances.json",
+    ];
+    for seg in sensitive_segments {
+        if norm.ends_with(seg) || norm.contains(&format!("{seg}\\")) {
+            return Err(SecurityError::UnsafeSharedFolder(format!(
+                "sensitive credential or internal AetherDroid path `{raw_display}` cannot be shared"
+            )));
+        }
+    }
+
+    for extra in extra_blocked_roots {
+        let extra_raw = normalize_host_path_for_policy(&extra.to_string_lossy());
+        if !extra_raw.is_empty()
+            && (norm == extra_raw || norm.starts_with(&format!("{extra_raw}\\")))
+        {
+            return Err(SecurityError::UnsafeSharedFolder(format!(
+                "protected AetherDroid data directory `{raw_display}` cannot be shared"
+            )));
+        }
+        if let Ok(canon_extra) = fs::canonicalize(extra) {
+            let extra_c = normalize_host_path_for_policy(&canon_extra.to_string_lossy());
+            if !extra_c.is_empty() && (norm == extra_c || norm.starts_with(&format!("{extra_c}\\")))
+            {
+                return Err(SecurityError::UnsafeSharedFolder(format!(
+                    "protected AetherDroid data directory `{raw_display}` cannot be shared"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate a shared folder / file-push grant against system roots, device prefixes (`\\?\`),
+/// forward-slash bypasses (`C:/Windows`), symlinks/reparse points, credential stores, and
+/// protected AetherDroid data directories (DEF-SEC-002).
+pub fn validate_shared_folder_with_blocked_roots(
+    grant: &SharedFolderGrant,
+    extra_blocked_roots: &[PathBuf],
+) -> Result<()> {
+    let raw = grant.host_path.to_string_lossy();
+    if raw.contains("..") || raw.contains('\0') {
+        return Err(SecurityError::UnsafeSharedFolder(
+            "path traversal (`..`) and NUL bytes are prohibited".into(),
+        ));
+    }
+    for comp in grant.host_path.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err(SecurityError::UnsafeSharedFolder(
+                "path traversal (`..`) is prohibited".into(),
+            ));
+        }
+    }
+
+    let norm = normalize_host_path_for_policy(&raw);
+    check_normalized_host_path(&norm, &raw, extra_blocked_roots)?;
+
+    // Reject symlinks/reparse points and also validate the canonical target if path exists!
+    match fs::symlink_metadata(&grant.host_path) {
+        Ok(meta) => {
+            #[cfg(windows)]
+            let is_reparse = {
+                use std::os::windows::fs::MetadataExt;
+                (meta.file_attributes() & 0x0400) != 0
+            };
+            #[cfg(not(windows))]
+            let is_reparse = false;
+            if meta.file_type().is_symlink() || is_reparse {
+                return Err(SecurityError::UnsafeSharedFolder(format!(
+                    "symlink/reparse point `{raw}` cannot be shared with guest"
+                )));
+            }
+            let canon = fs::canonicalize(&grant.host_path).map_err(|e| {
+                SecurityError::UnsafeSharedFolder(format!(
+                    "cannot canonicalize host path `{raw}`: {e}"
+                ))
+            })?;
+            let canon_norm = normalize_host_path_for_policy(&canon.to_string_lossy());
+            check_normalized_host_path(&canon_norm, &raw, extra_blocked_roots)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Also inspect nearest existing ancestor to block symlinks pointing into system dirs
+            let mut cur = grant.host_path.parent();
+            while let Some(anc) = cur {
+                if let Ok(meta) = fs::symlink_metadata(anc) {
+                    #[cfg(windows)]
+                    let is_reparse = {
+                        use std::os::windows::fs::MetadataExt;
+                        (meta.file_attributes() & 0x0400) != 0
+                    };
+                    #[cfg(not(windows))]
+                    let is_reparse = false;
+                    if meta.file_type().is_symlink() || is_reparse {
+                        return Err(SecurityError::UnsafeSharedFolder(format!(
+                            "parent symlink/reparse point `{}` cannot be shared",
+                            anc.display()
+                        )));
+                    }
+                    if let Ok(canon_anc) = fs::canonicalize(anc) {
+                        let anc_norm = normalize_host_path_for_policy(&canon_anc.to_string_lossy());
+                        check_normalized_host_path(&anc_norm, &raw, extra_blocked_roots)?;
+                    }
+                    break;
+                }
+                cur = anc.parent();
+            }
+        }
+        Err(e) => {
+            return Err(SecurityError::UnsafeSharedFolder(format!(
+                "cannot inspect host path `{raw}`: {e}"
+            )));
+        }
+    }
+
+    if grant.guest_mount.contains("..")
+        || grant.guest_mount.contains('\0')
+        || !grant.guest_mount.starts_with('/')
+    {
         return Err(SecurityError::UnsafeSharedFolder(
             "guest mount must be an absolute path without `..`".into(),
         ));
     }
     Ok(())
+}
+
+/// Validate a shared folder grant: rejects root/system directories, device prefixes, symlinks, and path traversal.
+pub fn validate_shared_folder(grant: &SharedFolderGrant) -> Result<()> {
+    validate_shared_folder_with_blocked_roots(grant, &[])
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -182,13 +452,36 @@ mod tests {
 
     #[test]
     fn shared_folder_blocks_system_paths_and_traversal() {
-        let bad_sys = SharedFolderGrant {
-            name: "win".into(),
-            host_path: PathBuf::from(r"C:\Windows\System32"),
-            guest_mount: "/mnt/shared".into(),
+        for bad in [
+            r"C:\Windows\System32",
+            "C:/Windows/win.ini",
+            r"\\?\C:\Windows\win.ini",
+            r"C:\Users\Alice\.ssh\id_ed25519",
+            r"C:\Users\Alice\AppData\Local\aetherdroid\AetherDroid\data\api.token",
+            r"\\evilserver\share\payload",
+        ] {
+            let grant = SharedFolderGrant {
+                name: "bad".into(),
+                host_path: PathBuf::from(bad),
+                guest_mount: "/mnt/shared".into(),
+                writable: false,
+            };
+            assert!(
+                validate_shared_folder(&grant).is_err(),
+                "expected `{bad}` to be blocked"
+            );
+        }
+
+        let blocked_data = PathBuf::from(r"C:\Temp\CustomAetherData");
+        let token_in_custom = SharedFolderGrant {
+            name: "tok".into(),
+            host_path: blocked_data.join("api.token"),
+            guest_mount: "/sdcard/x".into(),
             writable: false,
         };
-        assert!(validate_shared_folder(&bad_sys).is_err());
+        assert!(
+            validate_shared_folder_with_blocked_roots(&token_in_custom, &[blocked_data]).is_err()
+        );
 
         let ok = SharedFolderGrant {
             name: "downloads".into(),
