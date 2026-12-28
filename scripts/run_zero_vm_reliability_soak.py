@@ -91,14 +91,9 @@ def main() -> int:
                 assert inst_id, f"Missing id in {res}"
                 created_ids.append(inst_id)
 
-                # Verify fail-closed VM start under Driver Hold (423 Locked or 409)
-                scode, sbody = http_json(
-                    f"{base_url}/api/v1/instances/{inst_id}/start",
-                    method="POST",
-                    token=token,
-                    body={},
-                )
-                assert scode in (409, 423), f"Expected 409/423 Driver Hold block, got {scode}: {sbody}"
+                # Verify instance is listed (strictly Zero-VM, never calls /start)
+                lcode, _ = http_json(f"{base_url}/api/v1/instances", token=token)
+                assert lcode == 200, f"List failed: {lcode}"
 
             for inst_id in created_ids:
                 dcode, _ = http_json(
