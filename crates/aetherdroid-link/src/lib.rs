@@ -161,10 +161,12 @@ pub struct PendingPairing {
     pub expires_at: DateTime<Utc>,
     #[serde(default = "default_pairing_attempts")]
     pub attempts_remaining: u8,
+    #[serde(skip)]
+    pub fail_timestamps: VecDeque<DateTime<Utc>>,
 }
 
 fn default_pairing_attempts() -> u8 {
-    5
+    10
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -177,18 +179,40 @@ pub struct LinkAccessLog {
 }
 
 const NONCE_TTL_SECS: i64 = 300;
-const MAX_TRACKED_NONCES: usize = 4096;
-const MAX_PAIR_ATTEMPTS_PER_MIN: usize = 12;
+const MAX_TRACKED_NONCES_PER_DEVICE: usize = 32_768;
+const MAX_TRACKED_NONCE_DEVICES: usize = 128;
+const MAX_PAIR_BURST_PER_10S: usize = 5;
+
+struct DeviceNonceCache {
+    seen: HashSet<String>,
+    order: VecDeque<(DateTime<Utc>, String)>,
+}
+
+impl DeviceNonceCache {
+    fn new() -> Self {
+        Self {
+            seen: HashSet::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn prune_expired(&mut self, cutoff: DateTime<Utc>) {
+        while self.order.front().is_some_and(|(ts, _)| *ts < cutoff) {
+            if let Some((_, old)) = self.order.pop_front() {
+                self.seen.remove(&old);
+            }
+        }
+    }
+}
 
 /// Core AetherLink host state machine (thread-safe).
 pub struct AetherLinkService {
     config: RwLock<LinkConfig>,
     pending: RwLock<Option<PendingPairing>>,
-    pair_rate_window: RwLock<VecDeque<DateTime<Utc>>>,
     devices: RwLock<BTreeMap<Uuid, PairedDevice>>,
-    seen_nonces: RwLock<HashSet<String>>,
-    nonce_order: RwLock<VecDeque<(DateTime<Utc>, String)>>,
+    nonce_caches: RwLock<HashMap<Uuid, DeviceNonceCache>>,
     rate_windows: RwLock<HashMap<Uuid, VecDeque<DateTime<Utc>>>>,
+    input_rate_windows: RwLock<HashMap<Uuid, VecDeque<DateTime<Utc>>>>,
     logs: RwLock<Vec<LinkAccessLog>>,
     relay_allowlist: RwLock<RelayAllowlist>,
     congestion_controllers: RwLock<HashMap<Uuid, AdaptiveBitrateController>>,
@@ -199,11 +223,10 @@ impl AetherLinkService {
         Self {
             config: RwLock::new(config),
             pending: RwLock::new(None),
-            pair_rate_window: RwLock::new(VecDeque::new()),
             devices: RwLock::new(BTreeMap::new()),
-            seen_nonces: RwLock::new(HashSet::new()),
-            nonce_order: RwLock::new(VecDeque::new()),
+            nonce_caches: RwLock::new(HashMap::new()),
             rate_windows: RwLock::new(HashMap::new()),
+            input_rate_windows: RwLock::new(HashMap::new()),
             logs: RwLock::new(Vec::new()),
             relay_allowlist: RwLock::new(RelayAllowlist::new(32, StdDuration::from_secs(600))),
             congestion_controllers: RwLock::new(HashMap::new()),
@@ -312,14 +335,15 @@ impl AetherLinkService {
             desktop_authorized,
             expires_at: Utc::now() + Duration::minutes(5),
             attempts_remaining: default_pairing_attempts(),
+            fail_timestamps: VecDeque::new(),
         };
         *self.pending.write() = Some(p.clone());
         Ok(p)
     }
 
     /// Complete pairing from a mobile/remote client and issue a 256-bit cryptographic session token.
-    /// Rate-limited and preserves pending code for up to 5 attempts so a single wrong guess cannot
-    /// DoS legitimate pairing (DEF-SEC-003).
+    /// Per-generation atomic burst rate-limiting prevents pre-pairing noise from locking out fresh
+    /// host-generated pairing codes while preserving the pending code across wrong guesses (DEF-SEC-003).
     pub fn complete_pairing(
         &self,
         code: &str,
@@ -330,31 +354,27 @@ impl AetherLinkService {
         if !cfg.enabled {
             return Err(LinkError::Disabled);
         }
-        {
-            let now = Utc::now();
-            let cutoff = now - Duration::seconds(60);
-            let mut win = self.pair_rate_window.write();
-            while win.front().is_some_and(|t| *t < cutoff) {
-                win.pop_front();
-            }
-            if win.len() >= MAX_PAIR_ATTEMPTS_PER_MIN {
-                self.log(None, "pair_complete", false, "pairing rate limit exceeded");
-                return Err(LinkError::RateLimited);
-            }
-            win.push_back(now);
-        }
-
+        let now = Utc::now();
         let pending = {
             let mut guard = self.pending.write();
             let Some(ref mut p) = *guard else {
                 return Err(LinkError::InvalidPairingCode);
             };
-            if Utc::now() > p.expires_at {
+            if now > p.expires_at {
                 *guard = None;
                 return Err(LinkError::InvalidPairingCode);
             }
+            let burst_cutoff = now - Duration::seconds(10);
+            while p.fail_timestamps.front().is_some_and(|t| *t < burst_cutoff) {
+                p.fail_timestamps.pop_front();
+            }
+            if p.fail_timestamps.len() >= MAX_PAIR_BURST_PER_10S {
+                self.log(None, "pair_complete", false, "pairing burst rate limited");
+                return Err(LinkError::RateLimited);
+            }
             if !constant_time_eq(p.code.as_bytes(), code.trim().as_bytes()) {
                 p.attempts_remaining = p.attempts_remaining.saturating_sub(1);
+                p.fail_timestamps.push_back(now);
                 if p.attempts_remaining == 0 {
                     *guard = None;
                 }
@@ -398,41 +418,82 @@ impl AetherLinkService {
             return Err(LinkError::Disabled);
         }
         let now = Utc::now();
-        // 1. Sliding-window per-device rate limit (60s window)
-        {
+        // 1. Sliding-window per-device rate limit (60s window):
+        //    - Authenticated `/release-inputs` and `/release-all` are exempt so stuck keys/touches can always release.
+        //    - High-frequency interactive input paths get a dedicated 6000 rpm (100 Hz) budget.
+        let is_release = action.ends_with("/release-inputs") || action.ends_with("/release-all");
+        let is_interactive_input = action.ends_with("/touch")
+            || action.ends_with("/swipe")
+            || action.ends_with("/key")
+            || action.ends_with("/mouse")
+            || action.ends_with("/gamepad")
+            || action.ends_with("/desktop/click")
+            || action.ends_with("/desktop/input");
+
+        if !is_release {
             let cutoff = now - Duration::seconds(60);
-            let mut windows = self.rate_windows.write();
-            let q = windows.entry(device_id).or_default();
-            while q.front().is_some_and(|t| *t < cutoff) {
-                q.pop_front();
+            if is_interactive_input {
+                const MAX_INPUT_RPM: usize = 6_000;
+                let mut windows = self.input_rate_windows.write();
+                let q = windows.entry(device_id).or_default();
+                while q.front().is_some_and(|t| *t < cutoff) {
+                    q.pop_front();
+                }
+                if q.len() >= MAX_INPUT_RPM {
+                    self.log(Some(device_id), action, false, "input rate limit exceeded");
+                    return Err(LinkError::RateLimited);
+                }
+                q.push_back(now);
+            } else {
+                let mut windows = self.rate_windows.write();
+                let q = windows.entry(device_id).or_default();
+                while q.front().is_some_and(|t| *t < cutoff) {
+                    q.pop_front();
+                }
+                if q.len() >= cfg.max_requests_per_min as usize {
+                    self.log(Some(device_id), action, false, "rate limit exceeded");
+                    return Err(LinkError::RateLimited);
+                }
+                q.push_back(now);
             }
-            if q.len() >= cfg.max_requests_per_min as usize {
-                self.log(Some(device_id), action, false, "rate limit exceeded");
-                return Err(LinkError::RateLimited);
-            }
-            q.push_back(now);
         }
-        // 2. Bounded TTL nonce replay cache (ONLY recorded post-authentication!)
+        // 2. Per-device bounded TTL nonce replay cache (ONLY recorded post-authentication!).
+        // Sized to 32,768 unexpired nonces per device (> 6,000 rpm * 5 min TTL = 30,000) so
+        // sustained interactive traffic never evicts unexpired nonces or degrades other devices;
+        // fails closed with RateLimited if a single device still saturates its full 5-min budget.
         if let Some(raw_nonce) = nonce {
-            let scoped = format!("{device_id}:{raw_nonce}");
             let cutoff = now - Duration::seconds(NONCE_TTL_SECS);
-            let mut seen = self.seen_nonces.write();
-            let mut order = self.nonce_order.write();
-            while order.front().is_some_and(|(ts, _)| *ts < cutoff) {
-                if let Some((_, old)) = order.pop_front() {
-                    seen.remove(&old);
+            let mut caches = self.nonce_caches.write();
+            if !caches.contains_key(&device_id) && caches.len() >= MAX_TRACKED_NONCE_DEVICES {
+                for cache in caches.values_mut() {
+                    cache.prune_expired(cutoff);
+                }
+                caches.retain(|_, c| !c.order.is_empty());
+                if caches.len() >= MAX_TRACKED_NONCE_DEVICES {
+                    self.log(Some(device_id), action, false, "nonce device table full");
+                    return Err(LinkError::RateLimited);
                 }
             }
-            while order.len() >= MAX_TRACKED_NONCES {
-                if let Some((_, old)) = order.pop_front() {
-                    seen.remove(&old);
-                }
-            }
-            if !seen.insert(scoped.clone()) {
+            let cache = caches
+                .entry(device_id)
+                .or_insert_with(DeviceNonceCache::new);
+            cache.prune_expired(cutoff);
+            if cache.seen.contains(raw_nonce) {
                 self.log(Some(device_id), action, false, "replay nonce rejected");
                 return Err(LinkError::ReplayDetected(raw_nonce.to_string()));
             }
-            order.push_back((now, scoped));
+            if cache.order.len() >= MAX_TRACKED_NONCES_PER_DEVICE {
+                self.log(
+                    Some(device_id),
+                    action,
+                    false,
+                    "per-device replay nonce cache saturated",
+                );
+                return Err(LinkError::RateLimited);
+            }
+            let owned = raw_nonce.to_string();
+            cache.seen.insert(owned.clone());
+            cache.order.push_back((now, owned));
         }
         Ok(())
     }
@@ -834,6 +895,94 @@ mod tests {
                 AccessMode::EmulatorMode
             ),
             Err(LinkError::PermissionDenied { .. })
+        ));
+    }
+
+    #[test]
+    fn pre_pairing_noise_never_locks_out_new_code_and_release_inputs_exempt_from_rate_limit() {
+        let svc = AetherLinkService::new(LinkConfig::default());
+        svc.set_enabled(true, false);
+        let inst_id = Uuid::new_v4();
+
+        // Pre-pairing garbage attempts must NOT poison a fresh host-generated pairing code
+        for _ in 0..20 {
+            let _ = svc.complete_pairing("000000", "Noise", "android");
+        }
+        let fresh = svc
+            .start_pairing(LinkRole::Controller, vec![inst_id], false)
+            .unwrap();
+        let (dev, _tok) = svc
+            .complete_pairing(&fresh.code, "RealPhone", "android")
+            .unwrap();
+
+        // High-frequency interactive touch input has dedicated 6000 rpm budget,
+        // and /release-inputs is never HTTP 429'd even after bursting management/input endpoints.
+        for _ in 0..1000 {
+            assert!(svc
+                .check_http_rate_and_nonce(dev.device_id, None, "/api/v1/instances/x/touch")
+                .is_ok());
+        }
+        assert!(svc
+            .check_http_rate_and_nonce(dev.device_id, None, "/api/v1/instances/x/release-inputs")
+            .is_ok());
+    }
+
+    #[test]
+    fn replay_cache_retains_unexpired_nonces_under_sustained_input_and_isolates_devices() {
+        let svc = AetherLinkService::new(LinkConfig::default());
+        svc.set_enabled(true, false);
+        let inst_id = Uuid::new_v4();
+
+        let p1 = svc
+            .start_pairing(LinkRole::Controller, vec![inst_id], false)
+            .unwrap();
+        let (dev_a, _) = svc.complete_pairing(&p1.code, "PhoneA", "android").unwrap();
+
+        let p2 = svc
+            .start_pairing(LinkRole::Controller, vec![inst_id], false)
+            .unwrap();
+        let (dev_b, _) = svc.complete_pairing(&p2.code, "PhoneB", "android").unwrap();
+
+        // Device B sends an initial authenticated request
+        assert!(svc
+            .check_http_rate_and_nonce(
+                dev_b.device_id,
+                Some("dev-b-initial-nonce"),
+                "/api/v1/instances/x/touch"
+            )
+            .is_ok());
+
+        // Device A sends 5,000 interactive input requests (exceeding the old global 4,096 cap!)
+        assert!(svc
+            .check_http_rate_and_nonce(
+                dev_a.device_id,
+                Some("dev-a-first-nonce"),
+                "/api/v1/instances/x/touch"
+            )
+            .is_ok());
+        for i in 0..5_000usize {
+            let n = format!("dev-a-burst-{i}");
+            assert!(svc
+                .check_http_rate_and_nonce(dev_a.device_id, Some(&n), "/api/v1/instances/x/touch")
+                .is_ok());
+        }
+
+        // Neither Device A's first nonce nor Device B's nonce was evicted!
+        assert!(matches!(
+            svc.check_http_rate_and_nonce(
+                dev_a.device_id,
+                Some("dev-a-first-nonce"),
+                "/api/v1/instances/x/touch"
+            ),
+            Err(LinkError::ReplayDetected(_))
+        ));
+        assert!(matches!(
+            svc.check_http_rate_and_nonce(
+                dev_b.device_id,
+                Some("dev-b-initial-nonce"),
+                "/api/v1/instances/x/touch"
+            ),
+            Err(LinkError::ReplayDetected(_))
         ));
     }
 }

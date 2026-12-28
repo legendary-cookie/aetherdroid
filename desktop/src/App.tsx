@@ -807,8 +807,10 @@ export const App: React.FC = () => {
                       enabled: true,
                       full_desktop_mode_authorized: Boolean(linkCfg?.full_desktop_mode_authorized),
                     });
+                    const allowedIds = instances.map((i) => i.config.id);
                     const res = await client.post<any>('/api/v1/link/pair', {
-                      role: 'Operator',
+                      role: 'controller',
+                      allowed_instances: allowedIds,
                       desktop_authorized: Boolean(linkCfg?.full_desktop_mode_authorized),
                     });
                     setPairingCode(res.code);
@@ -840,6 +842,12 @@ export const App: React.FC = () => {
                   <div style={{ fontFamily: 'var(--font-mono)', fontSize: 32, fontWeight: 800, letterSpacing: '0.2em', color: 'var(--accent)' }}>
                     {pairingCode}
                   </div>
+                  {linkCfg?.tls_fingerprint_sha256 && (
+                    <div className="muted" style={{ marginTop: 8, fontSize: 11, wordBreak: 'break-all' }}>
+                      LAN HTTPS{linkCfg?.tls_port ? ` (port ${linkCfg.tls_port})` : ''} TLS SHA-256 Pin:{' '}
+                      <code style={{ fontFamily: 'var(--font-mono)' }}>{linkCfg.tls_fingerprint_sha256}</code>
+                    </div>
+                  )}
                 </div>
               )}
 
