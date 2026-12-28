@@ -1,0 +1,20 @@
+[package]
+name = "aetherdroid-gaming"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Backend-agnostic Rust gaming input engine: 10-kind keymaps, QtScrcpy/AndroidBox import, native Windows XInput gamepad, visual macro engine, multi-instance input sync, and device utilities."
+
+[dependencies]
+aetherdroid-contracts = { path = "../aetherdroid-contracts" }
+aetherdroid-core = { path = "../aetherdroid-core" }
+aetherdroid-input = { path = "../aetherdroid-input" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+zip = { workspace = true }
+tempfile = { workspace = true }
+
+[dev-dependencies]
