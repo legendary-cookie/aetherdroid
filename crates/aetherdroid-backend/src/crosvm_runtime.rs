@@ -148,7 +148,12 @@ pub fn preflight_crosvm_launch(spec: &CrosvmLaunchSpec, _instance_id: &str) -> R
         )));
     }
 
-    let coordinator = LabCoordinator::open_default()?;
+    if std::env::var_os("AETHERDROID_CROSVM_ALLOW_EXPERIMENTAL").is_none() {
+        return Err(BackendError::Unavailable(
+            "crosvm.exe lacks virgl_renderer/gfxstream native GPU backends; set AETHERDROID_CROSVM_ALLOW_EXPERIMENTAL=1 only for headless bring-up"
+                .to_string(),
+        ));
+    }
     let status = coordinator.status()?;
     if status.emergency_stop_active
         || status.driver_hold_blocks_hw_qa

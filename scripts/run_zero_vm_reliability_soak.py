@@ -75,7 +75,8 @@ def main() -> int:
 
             # 1. Verify unauthenticated rejection (DEF-SEC-001)
             code, _ = http_json(f"{base_url}/api/v1/instances")
-            assert code in (401, 403), f"Expected 401/403 without token, got {code}"
+            if code not in (401, 403):
+                raise RuntimeError(f"Expected 401/403 without token, got {code}")
 
             # 2. Soak 50 cycles of instance create/list/delete + catalog query
             created_ids = []
@@ -86,19 +87,23 @@ def main() -> int:
                     token=token,
                     body={"name": f"soak-{i}", "vcpus": 2, "ram_mb": 1536},
                 )
-                assert code in (200, 201), f"Create failed: {code} {res}"
+                if code not in (200, 201):
+                    raise RuntimeError(f"Create failed: {code} {res}")
                 inst_id = res.get("id") or res.get("instance", {}).get("id")
-                assert inst_id, f"Missing id in {res}"
+                if not inst_id:
+                    raise RuntimeError(f"Missing id in {res}")
                 created_ids.append(inst_id)
 
                 # Verify instance is listed (strictly Zero-VM, never calls /start)
                 lcode, lres = http_json(f"{base_url}/api/v1/instances", token=token)
-                assert lcode == 200, f"List failed: {lcode}"
+                if lcode != 200:
+                    raise RuntimeError(f"List failed: {lcode}")
                 items = lres if isinstance(lres, list) else lres.get("instances", [])
-                assert any(
+                if not any(
                     item.get("id") == inst_id or item.get("config", {}).get("id") == inst_id
                     for item in items
-                ), f"Created id {inst_id} missing from list"
+                ):
+                    raise RuntimeError(f"Created id {inst_id} missing from list")
 
             for inst_id in created_ids:
                 dcode, _ = http_json(
@@ -106,7 +111,8 @@ def main() -> int:
                     method="DELETE",
                     token=token,
                 )
-                assert dcode in (200, 204), f"Delete failed: {dcode}"
+                if dcode not in (200, 204):
+                    raise RuntimeError(f"Delete failed: {dcode}")
 
             print(f"ZERO_VM_RELIABILITY_SOAK: PASS (20 create/list/delete cycles, auth enforced, PID={proc.pid})")
             return 0
