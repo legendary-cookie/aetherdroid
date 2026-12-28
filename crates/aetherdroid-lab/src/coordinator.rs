@@ -917,8 +917,35 @@ impl LabCoordinator {
         }
         for path in candidates {
             if let Some(parent) = path.parent() {
+                if let Err(e) = ensure_not_reparse_if_exists(parent) {
+                    errors.push(format!("parent {} unsafe: {e}", parent.display()));
+                    continue;
+                }
                 if let Err(e) = fs::create_dir_all(parent) {
                     errors.push(format!("mkdir {} failed: {e}", parent.display()));
+                    continue;
+                }
+                if let Err(e) = ensure_not_reparse_if_exists(parent) {
+                    errors.push(format!(
+                        "parent {} became unsafe after mkdir: {e}",
+                        parent.display()
+                    ));
+                    continue;
+                }
+            }
+            if let Ok(meta) = fs::symlink_metadata(&path) {
+                #[cfg(windows)]
+                let is_reparse = {
+                    use std::os::windows::fs::MetadataExt;
+                    (meta.file_attributes() & 0x0400) != 0
+                };
+                #[cfg(not(windows))]
+                let is_reparse = false;
+                if meta.file_type().is_symlink() || is_reparse || !meta.is_file() {
+                    errors.push(format!(
+                        "sentinel {} is a symlink/reparse point or non-regular file",
+                        path.display()
+                    ));
                     continue;
                 }
             }
@@ -1047,12 +1074,14 @@ impl LabCoordinator {
         }
         // Durably persist state FIRST; only release the in-memory latch after commit succeeds.
         self.save_state_locked(state)?;
-        if need_sentinel_backfill {
+        let (backfilled_sentinels, backfill_errors) = if need_sentinel_backfill {
             let body = format!(
                 "reason={backfill_summary}\ntriggered_by=aetherdroid-lab-drop-failsafe-recovery\nutc={now}\n"
             );
-            let _ = self.write_emergency_stop_sentinels(&body);
-        }
+            self.write_emergency_stop_sentinels(&body)
+        } else {
+            (Vec::new(), Vec::new())
+        };
         let key = coordinator_root_key(&self.root_dir);
         let mut guard = pending_device_loss_store()
             .lock()
@@ -1070,6 +1099,8 @@ impl LabCoordinator {
             serde_json::json!({
                 "flushed_count": pending.len(),
                 "sentinel_backfilled": need_sentinel_backfill,
+                "backfilled_sentinels": backfilled_sentinels,
+                "backfill_errors": backfill_errors,
             }),
         );
         Ok(true)

@@ -2,9 +2,9 @@
 
 **Tested Candidate:** `release/v0.9.2-rc` (combined 20-crate integrated workspace)  
 **Verified Release Binaries:**
-- `aetherdroidd.exe`: SHA-256 prefix `47a78eabfc8314f1`
+- `aetherdroidd.exe`: SHA-256 prefix `ee7afc2f8c7856bc`
 - `AetherDroid-Setup.exe`: SHA-256 prefix `1f4f2397d28ae1df`
-- `aether-lab.exe`: SHA-256 prefix `d155ca41c2535848`
+- `aether-lab.exe`: SHA-256 prefix `f4ccef33ebbadabb`
 **Automated Reproducers & Gates (Zero-VM, Safe During Host Gaming):**
 - `scripts/verify_v092_zero_vm_regressions.py` -> `benchmarks/v092_zero_vm_regression_results.json` (`19/19` check groups PASS, `vm_launched: false`, `overall_pass: true`, `failed_checks: []`)
 - `scripts/run_agent4_zero_vm_suite.py` -> `benchmarks/v092_agent4_zero_vm_suite_results.json` (`29/29` protocol/security fuzz vectors 0 crashes / 0 HTTP 500s + `17/17` Agent 4 security live probe + `13/13` Agent 4 installer suite including `--purge-data`)
