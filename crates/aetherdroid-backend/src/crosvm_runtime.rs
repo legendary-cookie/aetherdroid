@@ -51,6 +51,25 @@ impl CrosvmGpuMode {
     }
 }
 
+/// Security profile for `crosvm` launches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CrosvmSecurityProfile {
+    /// Production default: sandbox enabled, `androidboot.selinux=enforcing`.
+    Production,
+    /// Experimental/headless bring-up only: `--disable-sandbox`, `androidboot.selinux=permissive`.
+    ExperimentalBringup,
+}
+
+impl CrosvmSecurityProfile {
+    pub fn from_env() -> Self {
+        if std::env::var("AETHERDROID_CROSVM_ALLOW_EXPERIMENTAL").as_deref() == Ok("1") {
+            Self::ExperimentalBringup
+        } else {
+            Self::Production
+        }
+    }
+}
+
 /// Configuration for launching an Android guest under `crosvm` WHPX.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CrosvmLaunchSpec {
@@ -65,6 +84,7 @@ pub struct CrosvmLaunchSpec {
     /// lands at `vdf` (`0000:00:06.0`) matching `/vendor/etc/fstab.ranchu`.
     pub stub_disk_img: Option<PathBuf>,
     pub vbmeta_params: Option<String>,
+    pub security_profile: CrosvmSecurityProfile,
     pub cpus: u32,
     pub mem_mb: u32,
     pub width: u32,
@@ -120,6 +140,7 @@ impl CrosvmLaunchSpec {
             userdata_img,
             stub_disk_img: None,
             vbmeta_params,
+            security_profile: CrosvmSecurityProfile::from_env(),
             cpus: config.vcpus.max(1),
             mem_mb: config.ram_mb.max(512),
             width: config.display.width.max(320),
@@ -157,9 +178,11 @@ impl CrosvmLaunchSpec {
                 if ro { "true" } else { "false" }
             )
         };
-        let mut args = vec![
-            subcmd.to_string(),
-            "--disable-sandbox".to_string(),
+        let mut args = vec![subcmd.to_string()];
+        if self.security_profile == CrosvmSecurityProfile::ExperimentalBringup {
+            args.push("--disable-sandbox".to_string());
+        }
+        args.extend([
             "--hypervisor".to_string(),
             "whpx".to_string(),
             "--cpus".to_string(),
@@ -224,9 +247,13 @@ impl CrosvmLaunchSpec {
             .as_deref()
             .map(|s| format!(" {s}"))
             .unwrap_or_default();
+        let selinux_mode = match self.security_profile {
+            CrosvmSecurityProfile::Production => "enforcing",
+            CrosvmSecurityProfile::ExperimentalBringup => "permissive",
+        };
         args.push(format!(
-            "console=ttyS0 earlycon=uart8250,io,0x3f8,115200n8 androidboot.hardware=ranchu androidboot.selinux=permissive androidboot.boot_devices=pci0000:00/0000:00:01.0,pci0000:00/0000:00:02.0,pci0000:00/0000:00:03.0,pci0000:00/0000:00:04.0,pci0000:00/0000:00:05.0,pci0000:00/0000:00:06.0 androidboot.lcd_density=240 androidboot.qemu=1 aetherdroid.width={} aetherdroid.height={}{}",
-            self.width, self.height, vbmeta_extra
+            "console=ttyS0 earlycon=uart8250,io,0x3f8,115200n8 androidboot.hardware=ranchu androidboot.selinux={} androidboot.boot_devices=pci0000:00/0000:00:01.0,pci0000:00/0000:00:02.0,pci0000:00/0000:00:03.0,pci0000:00/0000:00:04.0,pci0000:00/0000:00:05.0,pci0000:00/0000:00:06.0 androidboot.lcd_density=240 androidboot.qemu=1 aetherdroid.width={} aetherdroid.height={}{}",
+            selinux_mode, self.width, self.height, vbmeta_extra
         ));
         args.push(self.kernel_path.display().to_string());
         args
@@ -503,6 +530,10 @@ pub fn spawn_crosvm_instance(
     let args = launch_spec.build_args();
     let mut cmd = std::process::Command::new(&spec.crosvm_bin);
     cmd.args(&args);
+    if let Some(crosvm_dir) = spec.crosvm_bin.parent() {
+        let cur_path = std::env::var("PATH").unwrap_or_default();
+        cmd.env("PATH", format!("{};{}", crosvm_dir.display(), cur_path));
+    }
     for rm_key in &lease_guard.graphics_plan.env_remove {
         cmd.env_remove(rm_key);
     }
@@ -627,6 +658,7 @@ mod tests {
             userdata_img: PathBuf::from(r"C:\nonexistent\userdata.img"),
             stub_disk_img: None,
             vbmeta_params: None,
+            security_profile: CrosvmSecurityProfile::Production,
             cpus: 4,
             mem_mb: 2048,
             width: 1280,
@@ -661,6 +693,8 @@ mod tests {
             args.get(args.len() - 3).map(String::as_str),
             Some("--params")
         );
+        assert!(!args.contains(&"--disable-sandbox".to_string()));
+        assert!(args.iter().any(|a| a.contains("androidboot.selinux=enforcing")));
     }
 
     #[test]

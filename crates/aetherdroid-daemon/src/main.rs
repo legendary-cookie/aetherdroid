@@ -4028,28 +4028,29 @@ async fn link_p2p_info(State(state): State<Arc<DaemonState>>) -> impl IntoRespon
     let cfg = state.link.config();
     let relays = state.link.active_relays();
     let mut lan_ips = Vec::new();
-    let mut tailscale_ips = Vec::new();
-    if let Ok(ifaces) = std::net::UdpSocket::bind("0.0.0.0:0")
-        .and_then(|s| s.connect("8.8.8.8:80").map(|_| s))
-        .and_then(|s| s.local_addr())
-    {
-        let ip = ifaces.ip();
-        if aetherdroid_link::p2p::is_tailscale_cgnat(ip) {
-            tailscale_ips.push(ip.to_string());
-        } else if !ip.is_loopback() {
-            lan_ips.push(ip.to_string());
+    if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+        if sock.connect("8.8.8.8:80").is_ok() {
+            if let Ok(addr) = sock.local_addr() {
+                let ip = addr.ip();
+                if !ip.is_loopback() && !aetherdroid_link::p2p::is_cgnat_range(ip) {
+                    lan_ips.push(ip.to_string());
+                }
+            }
         }
     }
-    let stun_reflexive_addr = cfg.stun_servers.first().and_then(|s| {
-        aetherdroid_link::p2p::discover_stun_reflexive_addr(
-            s,
-            std::time::Duration::from_millis(800),
-        )
-        .map(|a| a.to_string())
-    });
+    let tailscale = aetherdroid_link::p2p::detect_tailscale_status();
+    let stun_reflexive_addr =
+        aetherdroid_link::p2p::PersistentP2pEndpoint::bind("0.0.0.0:0", [0u8; 32])
+            .ok()
+            .and_then(|ep| {
+                cfg.stun_servers.first().and_then(|s| {
+                    ep.discover_srflx(s, std::time::Duration::from_millis(800))
+                        .map(|a| a.to_string())
+                })
+            });
     Json(aetherdroid_link::p2p::P2pConnectivityInfo {
         lan_ips,
-        tailscale_ips,
+        tailscale,
         stun_reflexive_addr,
         stun_servers: cfg.stun_servers,
         configured_relays: relays,

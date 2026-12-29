@@ -38,3 +38,10 @@
   - `/metadata` is hardcoded to `/dev/block/pci/pci0000:00/0000:00:06.0/by-name/metadata`, whereas under `crosvm.exe run-mp` PCI enumeration `0000:00:06.0` is `virtio_net` (`[1af4:1041]`) and `encryptionkey.img` (`vdb`) is at `0000:00:02.0`.
   - `crosvm.exe` is currently built without `virgl_renderer` or `gfxstream` 3D GPU backends (`--features "whpx,balloon,gpu"` only), so `SurfaceFlinger` / `hwcomposer` cannot initialize a 3D display surface.
 - **Fixed in `crosvm_runtime.rs` & `aetherdroid-daemon`**: removed stray positional `androidboot.hardware=ranchu` arg after `--params`, allowed `SoftwareVirgl` preflight during hardware-only driver holds, and wired `ramdisk.img` / `system.img` / `encryptionkey.img` / `userdata.img` resolution in `BackendKind::CrosvmWhpx`.
+
+## Update: 6-Slot `ranchu` PCI Mapping & `/metadata` + `aconfigd` Success (2026-12-29)
+- Padded `crosvm.exe run-mp` block layout with 4 MiB stub disks at `vdb`, `vdd`, `vde` so `userdata.img` lands at `vdc` (`0000:00:03.0`) and `encryptionkey.img` (`metadata`) lands at `vdf` (`0000:00:06.0`).
+- **Observed**:
+  - `init: [libfs_mgr] __mount(source=/dev/block/pci/pci0000:00/0000:00:06.0/by-name/metadata,target=/metadata,type=ext4)=0: Success`
+  - `aconfigd_rust::storage_files_manager[251]: writing updated storage records /metadata/aconfig/platform_storage_records.pb`
+  - Remaining blocker for full `sys.boot_completed=1`: `crosvm.exe` lacks `virgl_renderer`/`gfxstream` 3D GPU backend (`SurfaceFlinger` / `hwcomposer`).
