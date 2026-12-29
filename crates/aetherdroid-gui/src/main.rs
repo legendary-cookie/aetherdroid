@@ -3072,17 +3072,51 @@ impl AetherApp {
                     settings_group_row(
                         ui,
                         p,
-                        "Quick-pair URI",
-                        Some("Paste into AetherLink Settings -> Quick pair URI for 1-step setup"),
+                        "Quick-pair URI & QR",
+                        Some("Scan with AetherLink or paste into Quick pair URI for 1-step setup"),
                         tls_fingerprint.is_none(),
                         |ui| {
-                            if secondary_btn(ui, p, None, "Copy URI").clicked() {
-                                ui.ctx().copy_text(uri.clone());
-                                self.shared.lock().toast = Some((
-                                    "Copied AetherLink quick-pair URI".into(),
-                                    Instant::now(),
-                                ));
-                            }
+                            ui.horizontal(|ui| {
+                                if let Ok(code) = qrcode::QrCode::new(uri.as_bytes()) {
+                                    let w = code.width();
+                                    let quiet = 2usize;
+                                    let total = w + quiet * 2;
+                                    let cell = 3.0f32;
+                                    let size = total as f32 * cell;
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(size, size),
+                                        egui::Sense::hover(),
+                                    );
+                                    let painter = ui.painter();
+                                    painter.rect_filled(rect, 4.0, egui::Color32::WHITE);
+                                    for y in 0..w {
+                                        for x in 0..w {
+                                            if code[(x, y)] == qrcode::Color::Dark {
+                                                let min = rect.min
+                                                    + egui::vec2(
+                                                        (x + quiet) as f32 * cell,
+                                                        (y + quiet) as f32 * cell,
+                                                    );
+                                                painter.rect_filled(
+                                                    egui::Rect::from_min_size(
+                                                        min,
+                                                        egui::vec2(cell, cell),
+                                                    ),
+                                                    0.0,
+                                                    egui::Color32::BLACK,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                if secondary_btn(ui, p, None, "Copy URI").clicked() {
+                                    ui.ctx().copy_text(uri.clone());
+                                    self.shared.lock().toast = Some((
+                                        "Copied AetherLink quick-pair URI".into(),
+                                        Instant::now(),
+                                    ));
+                                }
+                            });
                         },
                     );
                 }

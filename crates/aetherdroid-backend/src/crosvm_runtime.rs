@@ -111,6 +111,7 @@ impl CrosvmLaunchSpec {
     pub fn build_args_with_gpu(&self, include_gpu: bool) -> Vec<String> {
         let mut args = vec![
             "run".to_string(),
+            "--disable-sandbox".to_string(),
             "--hypervisor".to_string(),
             "whpx".to_string(),
             "--cpus".to_string(),

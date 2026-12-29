@@ -25,3 +25,4 @@ uuid.workspace = true
 image.workspace = true
 parking_lot.workspace = true
 directories.workspace = true
+qrcode = { version = "0.14", default-features = false }

@@ -1,0 +1,21 @@
+# crosvm WHPX Headless Serial Boot Evidence (AetherOS 16)
+
+- **Date**: 2026-12-29
+- **Binary**: `runtime/crosvm/crosvm.exe` (built from `aether-crosvm-src` @ `e300759`)
+- **Kernel**: `runtime/aether-os/aetheros-16/kernel-ranchu` (`Linux version 6.12.38-android16-aetheros+`)
+- **Initrd**: `runtime/aether-os/aetheros-16/ramdisk.img`
+- **Hypervisor**: Windows WHPX (`--disable-sandbox --hypervisor whpx --cpus 2 --mem 1024`)
+- **GPU**: None (headless/serial only; `Driver Hold: true` respected)
+
+## Observed Serial Output (`--serial type=file,path=...,console,earlycon`)
+```
+[    0.000000] Linux version 6.12.38-android16-aetheros+ (root@DESKTOP-TB2N34G) (Debian clang version 19.1.7 (3+b1), Debian LLD 19.1.7) #1 SMP PREEMPT Mon Dec 28 12:51:59 +08 2026
+[    0.000000] Command line: panic=-1 console=ttyS0 earlycon=uart8250,io,0x3f8 console=ttyS0 earlycon=uart8250,io,0x3f8,115200n8 androidboot.hardware=ranchu
+[    0.000000] earlycon: uart8250 at I/O port 0x3f8 (options '')
+[    0.000000] printk: legacy bootconsole [uart8250] enabled
+[    0.000000] NX (Execute Disable) protection: active
+```
+
+## Discovered Windows `crosvm.exe` Blocker for Full Disk Boot
+- Passing `--block` on Windows `crosvm.exe` panics at `src/sys/windows.rs:435:5` (`cfg.block_vhost_user_tube.len() == cfg.disks_auto_vhost_user.len()`, `0 != 1`).
+- Next `aether-crosvm-src` fix: wire `block_vhost_user_tube` / in-process `virtio-blk` fallback when `--disable-sandbox` is active so `--block` attaches `system.img` and `userdata.img`.
