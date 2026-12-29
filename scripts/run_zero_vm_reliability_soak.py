@@ -114,6 +114,17 @@ def main() -> int:
                 if dcode not in (200, 204):
                     raise RuntimeError(f"Delete failed: {dcode}")
 
+            fcode, fres = http_json(f"{base_url}/api/v1/instances", token=token)
+            if fcode != 200:
+                raise RuntimeError(f"Final list failed: {fcode}")
+            fitems = fres if isinstance(fres, list) else fres.get("instances", [])
+            for inst_id in created_ids:
+                if any(
+                    item.get("id") == inst_id or item.get("config", {}).get("id") == inst_id
+                    for item in fitems
+                ):
+                    raise RuntimeError(f"Deleted id {inst_id} still present in final list")
+
             print(f"ZERO_VM_RELIABILITY_SOAK: PASS (20 create/list/delete cycles, auth enforced, PID={proc.pid})")
             return 0
         finally:

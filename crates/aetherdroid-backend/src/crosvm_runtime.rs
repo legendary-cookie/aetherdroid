@@ -62,6 +62,7 @@ pub struct CrosvmLaunchSpec {
     pub enable_balloon: bool,
     pub enable_free_page_reporting: bool,
     pub adb_port: u16,
+    pub host_guid: String,
     pub shm_fb_name: Option<String>,
 }
 
@@ -89,6 +90,7 @@ impl CrosvmLaunchSpec {
             enable_balloon: true,
             enable_free_page_reporting: true,
             adb_port,
+            host_guid: config.id.to_string(),
             shm_fb_name: Some(format!("aether_crosvm_fb_{}", config.id)),
         }
     }
@@ -119,6 +121,8 @@ impl CrosvmLaunchSpec {
             format!("path={},ro=false", self.userdata_img.display()),
             "--vsock".to_string(),
             format!("cid={}", 3 + (self.adb_port % 1000)),
+            "--host-guid".to_string(),
+            self.host_guid.clone(),
         ];
 
         if include_gpu {
@@ -213,6 +217,7 @@ mod tests {
             enable_balloon: true,
             enable_free_page_reporting: true,
             adb_port: 5555,
+            host_guid: "00000000-0000-0000-0000-000000000001".to_string(),
             shm_fb_name: Some("aether_crosvm_fb_test".to_string()),
         }
     }
@@ -221,6 +226,7 @@ mod tests {
     fn builds_whpx_balloon_and_software_virgl_args() {
         let args = sample_spec(CrosvmGpuMode::SoftwareVirgl).build_args_with_gpu(true);
         assert!(args.windows(2).any(|w| w == ["--hypervisor", "whpx"]));
+        assert!(args.windows(2).any(|w| w == ["--host-guid", "00000000-0000-0000-0000-000000000001"]));
         assert!(!args.contains(&"--no-balloon".to_string()));
         assert!(args.contains(&"--balloon-page-reporting".to_string()));
         assert!(args
