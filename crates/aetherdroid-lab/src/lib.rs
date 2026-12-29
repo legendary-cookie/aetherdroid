@@ -42,7 +42,8 @@ pub use win_probe::{
     query_exact_process_identity, query_host_vulkan_loader_version, query_listening_pid_for_port,
     query_process_liveness, query_process_parent_pid, query_vulkan_loader_version,
     resolve_windows_local_app_data_dir, resolve_windows_program_data_dir, resume_suspended_process,
-    scan_recent_driver_events, terminate_verified_process_handle, verify_direct_parent_process,
+    scan_recent_driver_events, terminate_verified_process_handle,
+    try_detect_active_gaming_processes, verify_direct_parent_process,
     verify_process_tree_no_hw_vulkan, DriverEventRecord, ObservedProcess, ProcessDllAudit,
     ProcessLiveness, WinProcessIdentity,
 };

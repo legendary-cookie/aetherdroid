@@ -114,6 +114,79 @@ pub fn is_approved_vm_executable_name(exe_name: &str) -> bool {
     AETHER_VM_PROCESS_STEMS.contains(&stem.as_str())
 }
 
+/// Fallible active-game detection using Win32 `TH32CS_SNAPPROCESS` on Windows.
+/// Never conflates process enumeration failure with an empty active-game list.
+#[cfg(windows)]
+pub fn try_detect_active_gaming_processes() -> Result<Vec<ObservedProcess>> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    let snap = unsafe {
+        win32_snap_proc::CreateToolhelp32Snapshot(win32_snap_proc::TH32CS_SNAPPROCESS, 0)
+    };
+    if snap.is_null() || snap == win32_snap_proc::INVALID_HANDLE_VALUE {
+        return Err(LabError::SafetyBlocked(format!(
+            "CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS) failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    struct HandleGuard(*mut std::ffi::c_void);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            unsafe {
+                win32_snap_proc::CloseHandle(self.0);
+            }
+        }
+    }
+    let _guard = HandleGuard(snap);
+
+    let mut entry: win32_snap_proc::ProcessEntry32W = unsafe { std::mem::zeroed() };
+    entry.dw_size = std::mem::size_of::<win32_snap_proc::ProcessEntry32W>() as u32;
+    if unsafe { win32_snap_proc::Process32FirstW(snap, &mut entry) } == 0 {
+        return Err(LabError::SafetyBlocked(format!(
+            "Process32FirstW failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+
+    let mut out = Vec::new();
+    loop {
+        let len = entry
+            .sz_exe_file
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(entry.sz_exe_file.len());
+        let raw_name = OsString::from_wide(&entry.sz_exe_file[..len])
+            .to_string_lossy()
+            .to_string();
+        let stem = normalize_proc_stem(&raw_name);
+        if GAMING_PROCESS_STEMS.contains(&stem.as_str()) {
+            out.push(ObservedProcess {
+                pid: entry.th32_process_id,
+                name: raw_name,
+                start_time_unix: 0,
+                memory_mb: 0,
+            });
+        }
+        if unsafe { win32_snap_proc::Process32NextW(snap, &mut entry) } == 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(18) {
+                return Err(LabError::SafetyBlocked(format!(
+                    "Process32NextW failed: {err}"
+                )));
+            }
+            break;
+        }
+    }
+    out.sort_by_key(|p| p.pid);
+    Ok(out)
+}
+
+#[cfg(not(windows))]
+pub fn try_detect_active_gaming_processes() -> Result<Vec<ObservedProcess>> {
+    Ok(detect_active_gaming_processes())
+}
+
 /// Detect currently running user games so automated QA, snapshots, GPU teardowns, and
 /// multi-instance benchmarks never interrupt the user's gameplay.
 pub fn detect_active_gaming_processes() -> Vec<ObservedProcess> {

@@ -165,7 +165,23 @@ impl CrosvmLaunchSpec {
 /// Fail-closed preflight check before any `crosvm` launch:
 /// 1. Verifies `crosvm.exe` and `kernel_path` exist on disk.
 /// 2. Enforces `LabCoordinator` safety policy (Driver Hold / Active Games).
-pub fn preflight_crosvm_launch(spec: &CrosvmLaunchSpec, _instance_id: &str) -> Result<()> {
+pub fn preflight_crosvm_launch(spec: &CrosvmLaunchSpec, instance_id: &str) -> Result<()> {
+    let allow_experimental =
+        std::env::var("AETHERDROID_CROSVM_ALLOW_EXPERIMENTAL").as_deref() == Ok("1");
+    preflight_crosvm_launch_with_probe(spec, instance_id, allow_experimental, || {
+        aetherdroid_lab::try_detect_active_gaming_processes().map_err(|e| e.to_string())
+    })
+}
+
+pub fn preflight_crosvm_launch_with_probe<F>(
+    spec: &CrosvmLaunchSpec,
+    _instance_id: &str,
+    allow_experimental: bool,
+    active_games_probe: F,
+) -> Result<()>
+where
+    F: FnOnce() -> std::result::Result<Vec<aetherdroid_lab::ObservedProcess>, String>,
+{
     if !spec.crosvm_bin.exists() {
         return Err(BackendError::Unavailable(format!(
             "experimental crosvm binary not found at {}",
@@ -179,7 +195,7 @@ pub fn preflight_crosvm_launch(spec: &CrosvmLaunchSpec, _instance_id: &str) -> R
         )));
     }
 
-    if std::env::var("AETHERDROID_CROSVM_ALLOW_EXPERIMENTAL").as_deref() != Ok("1") {
+    if !allow_experimental {
         return Err(BackendError::Unavailable(
             "crosvm.exe lacks virgl_renderer/gfxstream native GPU backends; set AETHERDROID_CROSVM_ALLOW_EXPERIMENTAL=1 only for headless bring-up"
                 .to_string(),
@@ -187,10 +203,12 @@ pub fn preflight_crosvm_launch(spec: &CrosvmLaunchSpec, _instance_id: &str) -> R
     }
     let coordinator = LabCoordinator::open_default()?;
     let status = coordinator.status()?;
-    if status.emergency_stop_active
-        || status.driver_hold_blocks_hw_qa
-        || !aetherdroid_lab::detect_active_gaming_processes().is_empty()
-    {
+    let active_games = active_games_probe().map_err(|e| {
+        BackendError::Unavailable(format!(
+            "LabCoordinator active-game enumeration failed (failing closed): {e}"
+        ))
+    })?;
+    if status.emergency_stop_active || status.driver_hold_blocks_hw_qa || !active_games.is_empty() {
         return Err(BackendError::Unavailable(
             "LabCoordinator blocked crosvm launch (Emergency Stop, Driver Hold, or Active Game)"
                 .to_string(),
@@ -267,5 +285,20 @@ mod tests {
         assert!(err
             .to_string()
             .contains("experimental crosvm binary not found"));
+    }
+
+    #[test]
+    fn preflight_fails_closed_when_active_game_probe_errors() {
+        let mut spec = sample_spec(CrosvmGpuMode::SoftwareVirgl);
+        let exe = std::env::current_exe().unwrap();
+        spec.crosvm_bin = exe.clone();
+        spec.kernel_path = exe;
+        let err = preflight_crosvm_launch_with_probe(&spec, "test-inst", true, || {
+            Err("CreateToolhelp32Snapshot failed".to_string())
+        })
+        .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("active-game enumeration failed (failing closed)"));
     }
 }
