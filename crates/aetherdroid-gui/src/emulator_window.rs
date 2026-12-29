@@ -1,22 +1,27 @@
-//! Independent Native OS Emulator Window (`show_viewport_immediate`) — v0.6.0.
+//! Independent Native OS Emulator Window (`show_viewport_immediate`) — v1.0 Direction C.
 //! Features:
-//! - Single clean frameless native Win32 window per running Android instance (no duplicate OS title bar!)
-//! - Zero duplicate bottom Android navigation bar (Android display dominates ~95% of window)
-//! - Real-time H.264 stream decoding via FFmpeg pipe to raw RGBA frames (with instant JPEG bootstrap)
-//! - Scaling modes (Fit / Native 1:1 / Integer / Fill), Always-on-Top pin, collapsible/repositionable toolbar,
-//!   two-column More Tools flyout, and drag-and-drop Keymapping Editor.
+//! - Single clean 34px frameless Windows 11 rounded OS window per running Android instance
+//! - Dominant Android display canvas (>=94% area) with exact aspect-ratio preservation
+//! - Zero duplicated Android navigation bars by default (opt-in sidebar nav toggle in More Tools)
+//! - Event-driven SHM v2 / gRPC / H.264 stream rendering (zero idle 60Hz CPU busy-loop)
+//! - Collapsible, repositionable, customizable & auto-hiding side toolbar + 2-column More Tools flyout
+//! - Progressive-disclosure Visual Keymapping Editor (Tap, WASD D-Pad, Aim/Mouse-Look, Opacity).
 
 use crate::client::{ApiClient, InstanceView};
+use crate::components::{fluent_slider_f32, toggle_switch};
 use crate::icons::{paint_icon, Icon};
-use crate::theme::Palette;
+use crate::theme::{semibold_font, Palette};
 use crate::widgets::{
     accent_btn, handle_frameless_resize, icon_ghost_btn, secondary_btn, win_control_btn,
 };
+use crate::win32_dwm::apply_windows11_chrome;
 use egui::{
-    Color32, ColorImage, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, Vec2,
+    Color32, ColorImage, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, StrokeKind,
+    TextureHandle, Vec2,
 };
 use parking_lot::Mutex;
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::io::Read;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -28,10 +33,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinKind {
+    Tap,
+    Dpad,
+    Aim,
+}
+
 #[derive(Debug, Clone)]
 pub struct KeyPin {
     pub label: String,
-    pub is_dpad: bool,
+    pub kind: PinKind,
     pub x: f32,
     pub y: f32,
 }
@@ -40,7 +52,107 @@ pub struct KeyPin {
 pub enum ToolbarSide {
     Right,
     Left,
+    AutoHideRight,
     Hidden,
+}
+
+impl ToolbarSide {
+    pub fn next(self) -> Self {
+        match self {
+            ToolbarSide::Right => ToolbarSide::Left,
+            ToolbarSide::Left => ToolbarSide::AutoHideRight,
+            ToolbarSide::AutoHideRight => ToolbarSide::Hidden,
+            ToolbarSide::Hidden => ToolbarSide::Right,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ToolbarSide::Right => "Toolbar: Right",
+            ToolbarSide::Left => "Toolbar: Left",
+            ToolbarSide::AutoHideRight => "Toolbar: Auto-hide",
+            ToolbarSide::Hidden => "Toolbar: Hidden",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ToolbarTool {
+    Keymap,
+    Gamepad,
+    Macros,
+    Sync,
+    Screenshot,
+    Record,
+    Volume,
+    Rotate,
+    Fullscreen,
+    Apk,
+    Folder,
+    Remote,
+    Settings,
+}
+
+impl ToolbarTool {
+    pub fn default_order() -> Vec<Self> {
+        vec![
+            Self::Keymap,
+            Self::Gamepad,
+            Self::Macros,
+            Self::Sync,
+            Self::Screenshot,
+            Self::Record,
+            Self::Volume,
+            Self::Rotate,
+            Self::Fullscreen,
+            Self::Apk,
+            Self::Folder,
+            Self::Remote,
+            Self::Settings,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Keymap => "Keymapping",
+            Self::Gamepad => "Gamepad overlay",
+            Self::Macros => "Macros",
+            Self::Sync => "Multi-instance sync",
+            Self::Screenshot => "Screenshot",
+            Self::Record => "Screen recording",
+            Self::Volume => "Volume / Mute",
+            Self::Rotate => "Rotate display",
+            Self::Fullscreen => "Fullscreen",
+            Self::Apk => "Install APK",
+            Self::Folder => "Shared folder",
+            Self::Remote => "AetherLink remote",
+            Self::Settings => "Device settings",
+        }
+    }
+
+    pub fn icon(self, muted: bool) -> Icon {
+        match self {
+            Self::Keymap => Icon::Keyboard,
+            Self::Gamepad => Icon::Gamepad,
+            Self::Macros => Icon::Macro,
+            Self::Sync => Icon::Sync,
+            Self::Screenshot => Icon::Camera,
+            Self::Record => Icon::Video,
+            Self::Volume => {
+                if muted {
+                    Icon::VolumeOff
+                } else {
+                    Icon::Volume
+                }
+            }
+            Self::Rotate => Icon::Rotate,
+            Self::Fullscreen => Icon::Fullscreen,
+            Self::Apk => Icon::Apk,
+            Self::Folder => Icon::Folder,
+            Self::Remote => Icon::Remote,
+            Self::Settings => Icon::Settings,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,20 +216,28 @@ pub struct EmulatorWindowState {
     pub width: u32,
     pub height: u32,
     pub toolbar_side: ToolbarSide,
+    pub toolbar_order: Vec<ToolbarTool>,
+    pub hidden_tools: BTreeSet<ToolbarTool>,
+    pub show_customize_toolbar: bool,
+    pub show_sidebar_nav: bool, // Off by default to avoid duplicating Android gesture nav
+    pub show_fps_badge: bool,
     pub scale_mode: ScaleMode,
     pub always_on_top: bool,
     pub show_more_tools: bool,
     pub keymap_mode: bool,
+    pub keymap_advanced: bool,
     pub fullscreen: bool,
     pub sync_all: bool,
     pub muted: bool,
     pub overlay_opacity: f32,
+    pub gamepad_deadzone: f32,
     pub pins: Vec<KeyPin>,
     pub drag_start: Option<(i32, i32, Instant)>,
     pub tex: Option<TextureHandle>,
     pub stream_buf: Arc<Mutex<LiveStreamBuffer>>,
     pub stop_flag: Arc<AtomicBool>,
     pub was_focused: bool,
+    pub dwm_applied: bool,
 }
 
 impl Drop for EmulatorWindowState {
@@ -139,7 +259,7 @@ pub enum EmulatorAction {
 }
 
 impl EmulatorWindowState {
-    pub fn open(inst: &InstanceView, client: ApiClient) -> Self {
+    pub fn open(inst: &InstanceView, client: ApiClient, ctx: egui::Context) -> Self {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stream_buf = Arc::new(Mutex::new(LiveStreamBuffer {
             latest_frame: None,
@@ -149,48 +269,92 @@ impl EmulatorWindowState {
         }));
 
         let id = inst.config.id.to_string();
+        let vp_id = egui::ViewportId::from_hash_of(("aether_emu_win", &id));
         let w = inst.config.display.width.clamp(360, 1280);
         let h = inst.config.display.height.clamp(360, 1280);
         let buf_bg = stream_buf.clone();
         let stop_bg = stop_flag.clone();
         let id_bg = id.clone();
 
-        // Spawn dedicated H.264-to-RGB live decoder worker (falls back to fast JPEG if ffmpeg unavailable)
         std::thread::spawn(move || {
-            run_stream_worker(client, id_bg, w, h, buf_bg, stop_bg);
+            run_stream_worker(client, id_bg, w, h, buf_bg, stop_bg, ctx, vp_id);
         });
 
+        Self::with_defaults(
+            id,
+            inst.config.name.clone(),
+            inst.config.display.width,
+            inst.config.display.height,
+            stream_buf,
+            stop_flag,
+        )
+    }
+
+    /// Offline visual QA preview window using an explicit fixture frame (NEVER used in normal launch).
+    pub fn open_qa_preview(inst: &InstanceView, preview_frame: ColorImage) -> Self {
+        let stop_flag = Arc::new(AtomicBool::new(true));
+        let stream_buf = Arc::new(Mutex::new(LiveStreamBuffer {
+            latest_frame: Some(preview_frame),
+            fps: 60.0,
+            stream_mode: "SHM · 0.4ms".into(),
+            dirty: true,
+        }));
+        Self::with_defaults(
+            inst.config.id.to_string(),
+            inst.config.name.clone(),
+            inst.config.display.width,
+            inst.config.display.height,
+            stream_buf,
+            stop_flag,
+        )
+    }
+
+    fn with_defaults(
+        id: String,
+        title: String,
+        width: u32,
+        height: u32,
+        stream_buf: Arc<Mutex<LiveStreamBuffer>>,
+        stop_flag: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             instance_id: id,
-            title: inst.config.name.clone(),
-            width: inst.config.display.width,
-            height: inst.config.display.height,
+            title,
+            width,
+            height,
             toolbar_side: ToolbarSide::Right,
+            toolbar_order: ToolbarTool::default_order(),
+            hidden_tools: BTreeSet::new(),
+            show_customize_toolbar: false,
+            show_sidebar_nav: false,
+            show_fps_badge: true,
             scale_mode: ScaleMode::Fit,
             always_on_top: false,
             show_more_tools: false,
             keymap_mode: false,
+            keymap_advanced: false,
             fullscreen: false,
             sync_all: false,
             muted: false,
-            overlay_opacity: 0.75,
+            overlay_opacity: 0.72,
+            gamepad_deadzone: 0.15,
             pins: vec![
                 KeyPin {
                     label: "WASD".into(),
-                    is_dpad: true,
+                    kind: PinKind::Dpad,
                     x: 0.16,
                     y: 0.72,
                 },
                 KeyPin {
                     label: "Space".into(),
-                    is_dpad: false,
+                    kind: PinKind::Tap,
                     x: 0.85,
                     y: 0.78,
                 },
                 KeyPin {
                     label: "E".into(),
-                    is_dpad: false,
-                    x: 0.80,
+                    kind: PinKind::Tap,
+                    x: 0.79,
                     y: 0.58,
                 },
             ],
@@ -199,258 +363,454 @@ impl EmulatorWindowState {
             stream_buf,
             stop_flag,
             was_focused: true,
+            dwm_applied: false,
         }
     }
 
     /// Render this instance as a TRUE separate native Win32 OS window!
     pub fn show_viewport(&mut self, ctx: &egui::Context, p: &Palette) -> EmulatorAction {
         let vp_id = egui::ViewportId::from_hash_of(("aether_emu_win", &self.instance_id));
-        let win_w = if self.width >= self.height {
-            1020.0
+        let (win_w, win_h) = if self.width >= self.height {
+            (1000.0, 574.0) // 960x540 exact 16:9 canvas + 40px toolbar + 34px titlebar
         } else {
-            520.0
-        };
-        let win_h = if self.width >= self.height {
-            620.0
-        } else {
-            820.0
+            (472.0, 802.0)
         };
         let builder = egui::ViewportBuilder::default()
             .with_title(format!("AetherDroid — {}", self.title))
             .with_decorations(false)
             .with_inner_size([win_w, win_h])
-            .with_min_inner_size([420.0, 320.0]);
+            .with_min_inner_size([420.0, 300.0]);
 
         let mut action = EmulatorAction::None;
         ctx.show_viewport_immediate(vp_id, builder, |vctx, _class| {
-            handle_frameless_resize(vctx);
-            if vctx.input(|i| i.viewport().close_requested()) {
-                action = EmulatorAction::CloseWindow;
-                return;
-            }
-            // Automatically release active touches/keys if window loses OS focus (prevents stuck inputs!)
-            let is_focused = vctx.input(|i| i.viewport().focused.unwrap_or(true));
-            if self.was_focused && !is_focused {
-                self.drag_start = None;
-                action = EmulatorAction::ApiPost(
-                    format!("/api/v1/instances/{}/release-inputs", self.instance_id),
-                    None,
-                    String::new(),
-                );
-            }
-            self.was_focused = is_focused;
-            if vctx.input(|i| i.key_pressed(egui::Key::F11)) {
-                self.fullscreen = !self.fullscreen;
-                vctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
-            }
-            if vctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                if self.show_more_tools {
-                    self.show_more_tools = false;
-                } else if self.keymap_mode {
-                    self.keymap_mode = false;
-                }
-            }
+            action = self.render_viewport_ui(vctx, p);
+        });
+        action
+    }
 
-            // Pull latest decoded frame from H.264/JPEG worker
-            let (fps, mode) = {
-                let mut g = self.stream_buf.lock();
-                if g.dirty {
-                    if let Some(img) = g.latest_frame.take() {
-                        match &mut self.tex {
-                            Some(t) => t.set(img, egui::TextureOptions::LINEAR),
-                            None => {
-                                self.tex = Some(vctx.load_texture(
-                                    format!("emu_live_{}", self.instance_id),
-                                    img,
-                                    egui::TextureOptions::LINEAR,
-                                ));
-                            }
+    /// Core emulator player UI shared by secondary Win32 viewports and QA root-viewport capture.
+    pub fn render_viewport_ui(&mut self, vctx: &egui::Context, p: &Palette) -> EmulatorAction {
+        let mut action = EmulatorAction::None;
+        handle_frameless_resize(vctx);
+        if !self.dwm_applied {
+            apply_windows11_chrome(!p.is_light, p.border);
+            self.dwm_applied = true;
+        }
+        if vctx.input(|i| i.viewport().close_requested()) {
+            return EmulatorAction::CloseWindow;
+        }
+        let is_focused = vctx.input(|i| i.viewport().focused.unwrap_or(true));
+        if self.was_focused && !is_focused {
+            self.drag_start = None;
+            action = EmulatorAction::ApiPost(
+                format!("/api/v1/instances/{}/release-inputs", self.instance_id),
+                None,
+                String::new(),
+            );
+        }
+        self.was_focused = is_focused;
+        if vctx.input(|i| i.key_pressed(egui::Key::F11)) {
+            self.fullscreen = !self.fullscreen;
+            vctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+        }
+        if vctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.show_customize_toolbar {
+                self.show_customize_toolbar = false;
+            } else if self.show_more_tools {
+                self.show_more_tools = false;
+            } else if self.keymap_mode {
+                self.keymap_mode = false;
+            }
+        }
+
+        // Pull latest decoded frame from SHM v2 / gRPC / H.264 / JPEG worker
+        let (fps, mode) = {
+            let mut g = self.stream_buf.lock();
+            if g.dirty {
+                if let Some(img) = g.latest_frame.take() {
+                    match &mut self.tex {
+                        Some(t) => t.set(img, egui::TextureOptions::LINEAR),
+                        None => {
+                            self.tex = Some(vctx.load_texture(
+                                format!("emu_live_{}", self.instance_id),
+                                img,
+                                egui::TextureOptions::LINEAR,
+                            ));
                         }
                     }
-                    g.dirty = false;
                 }
-                (g.fps, g.stream_mode.clone())
-            };
+                g.dirty = false;
+            }
+            (g.fps, g.stream_mode.clone())
+        };
 
-            // 1. Single Clean 36px Frameless Title Bar (quiet bottom hairline, NO 4-sided box!)
-            egui::TopBottomPanel::top("emu_top")
-                .exact_height(36.0)
-                .frame(
-                    egui::Frame::new()
-                        .fill(p.rail)
-                        .inner_margin(egui::Margin::symmetric(10, 3)),
-                )
-                .show(vctx, |ui| {
-                    let tr = ui.max_rect();
-                    ui.painter().line_segment(
-                        [Pos2::new(tr.left() - 10.0, tr.bottom() + 3.0), Pos2::new(tr.right() + 10.0, tr.bottom() + 3.0)],
-                        Stroke::new(1.0, p.divider),
+        // 1. Single Clean 34px Frameless Title Bar (NO raw gRPC/SHM jargon in visible UI!)
+        egui::TopBottomPanel::top("emu_top")
+            .exact_height(34.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(p.rail)
+                    .inner_margin(egui::Margin::symmetric(10, 2)),
+            )
+            .show(vctx, |ui| {
+                let tr = ui.max_rect();
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(tr.left() - 10.0, tr.bottom() + 2.0),
+                        Pos2::new(tr.right() + 10.0, tr.bottom() + 2.0),
+                    ],
+                    Stroke::new(1.0, p.divider),
+                );
+                ui.horizontal_centered(|ui| {
+                    let (ir, _) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
+                    paint_icon(ui.painter(), ir, Icon::BrandA, p.accent);
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(&self.title)
+                            .font(semibold_font(12.5))
+                            .color(p.text),
                     );
-                    ui.horizontal_centered(|ui| {
-                        let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                        paint_icon(ui.painter(), ir, Icon::BrandA, p.accent);
-                        ui.label(RichText::new(&self.title).strong().size(13.0).color(p.text));
+                    if self.show_fps_badge && fps > 0.5 {
                         ui.add_space(6.0);
-                        let fps_txt = if fps > 0.5 {
-                            format!("{fps:.0} FPS · {mode}")
-                        } else {
-                            mode.clone()
-                        };
-                        ui.label(RichText::new(fps_txt).monospace().size(11.0).color(p.muted));
+                        let fps_label = format!("{fps:.0} FPS");
+                        let (fr, fresp) =
+                            ui.allocate_exact_size(Vec2::new(48.0, 18.0), Sense::hover());
+                        ui.painter()
+                            .rect_filled(fr, CornerRadius::same(4), p.tag_bg);
+                        ui.painter().text(
+                            fr.center(),
+                            egui::Align2::CENTER_CENTER,
+                            fps_label,
+                            egui::FontId::monospace(10.5),
+                            p.online,
+                        );
+                        fresp.on_hover_text(format!("Display transport: {mode}"));
+                    }
 
-                        // Draggable middle spacer (native window drag + double-click maximize)
-                        let drag_w = (ui.available_width() - 245.0).max(24.0);
-                        let (_dr, drag_resp) =
-                            ui.allocate_exact_size(Vec2::new(drag_w, 28.0), Sense::click_and_drag());
-                        if drag_resp.drag_started_by(egui::PointerButton::Primary) {
-                            vctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    // Native frameless drag-to-move & double-click maximize spacer
+                    let drag_w = (ui.available_width() - 255.0).max(24.0);
+                    let (_dr, drag_resp) =
+                        ui.allocate_exact_size(Vec2::new(drag_w, 28.0), Sense::click_and_drag());
+                    if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                        vctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    }
+                    if drag_resp.double_clicked() {
+                        let is_max = vctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                        vctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
+                    }
+
+                    let is_max = vctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if win_control_btn(ui, p, Icon::Close, true, "Close window").clicked() {
+                            action = EmulatorAction::CloseWindow;
                         }
-                        if drag_resp.double_clicked() {
-                            let is_max = vctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                        if win_control_btn(
+                            ui,
+                            p,
+                            if is_max {
+                                Icon::Restore
+                            } else {
+                                Icon::Maximize
+                            },
+                            false,
+                            if is_max { "Restore" } else { "Maximize" },
+                        )
+                        .clicked()
+                        {
                             vctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
                         }
-
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if win_control_btn(ui, p, Icon::Close, true, "Close window").clicked() {
-                                action = EmulatorAction::CloseWindow;
-                            }
-                            if win_control_btn(ui, p, Icon::Maximize, false, "Maximize / Restore")
-                                .clicked()
-                            {
-                                let is_max =
-                                    vctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                                vctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
-                            }
-                            if win_control_btn(ui, p, Icon::Minimize, false, "Minimize").clicked() {
-                                vctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                            }
-                            ui.add_space(4.0);
-                            if icon_ghost_btn(
-                                ui,
-                                p,
-                                Icon::Pin,
-                                self.always_on_top,
-                                "Always on top",
-                            )
+                        if win_control_btn(ui, p, Icon::Minimize, false, "Minimize").clicked() {
+                            vctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                        }
+                        ui.add_space(4.0);
+                        if icon_ghost_btn(ui, p, Icon::Pin, self.always_on_top, "Always on top")
                             .clicked()
-                            {
-                                self.always_on_top = !self.always_on_top;
-                                vctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
-                                    if self.always_on_top {
-                                        egui::WindowLevel::AlwaysOnTop
-                                    } else {
-                                        egui::WindowLevel::Normal
-                                    },
-                                ));
-                            }
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(self.scale_mode.label())
-                                            .size(11.0)
-                                            .color(p.text_sec),
-                                    )
-                                    .fill(p.surface)
-                                    .corner_radius(CornerRadius::same(5)),
-                                )
-                                .on_hover_text("Cycle display scaling (Fit / 1:1 / Integer / Fill)")
-                                .clicked()
-                            {
-                                self.scale_mode = self.scale_mode.next();
-                            }
-                            if icon_ghost_btn(
-                                ui,
-                                p,
-                                Icon::Sliders,
-                                self.toolbar_side == ToolbarSide::Hidden,
-                                "Cycle toolbar position (Right / Left / Hidden)",
-                            )
+                        {
+                            self.always_on_top = !self.always_on_top;
+                            vctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                                if self.always_on_top {
+                                    egui::WindowLevel::AlwaysOnTop
+                                } else {
+                                    egui::WindowLevel::Normal
+                                },
+                            ));
+                        }
+                        let (sr, sresp) =
+                            ui.allocate_exact_size(Vec2::new(34.0, 22.0), Sense::click());
+                        ui.painter().rect_filled(
+                            sr,
+                            CornerRadius::same(5),
+                            if sresp.hovered() {
+                                p.surface_hover
+                            } else {
+                                p.surface
+                            },
+                        );
+                        ui.painter().text(
+                            sr.center(),
+                            egui::Align2::CENTER_CENTER,
+                            self.scale_mode.label(),
+                            egui::FontId::proportional(11.0),
+                            p.text_sec,
+                        );
+                        if sresp
+                            .on_hover_text("Cycle display scaling (Fit / 1:1 / Integer / Fill)")
                             .clicked()
-                            {
-                                self.toolbar_side = match self.toolbar_side {
-                                    ToolbarSide::Right => ToolbarSide::Left,
-                                    ToolbarSide::Left => ToolbarSide::Hidden,
-                                    ToolbarSide::Hidden => ToolbarSide::Right,
-                                };
-                            }
-                        });
+                        {
+                            self.scale_mode = self.scale_mode.next();
+                        }
+                        if icon_ghost_btn(
+                            ui,
+                            p,
+                            Icon::Sliders,
+                            self.toolbar_side != ToolbarSide::Right,
+                            self.toolbar_side.label(),
+                        )
+                        .clicked()
+                        {
+                            self.toolbar_side = self.toolbar_side.next();
+                        }
                     });
                 });
+            });
 
-            // 2. Thin 42px Collapsible & Repositionable Icon Toolbar (NO duplicate bottom Android bar!)
-            if self.toolbar_side != ToolbarSide::Hidden {
-                let side_panel = if self.toolbar_side == ToolbarSide::Right {
-                    egui::SidePanel::right("emu_tools")
-                } else {
-                    egui::SidePanel::left("emu_tools")
-                };
-                side_panel
-                    .exact_width(42.0)
+        // 2. Collapsible, Repositionable, Customizable & Auto-Hiding 40px Side Toolbar
+        let pointer_near_right = vctx.input(|i| {
+            i.pointer
+                .hover_pos()
+                .is_some_and(|pos| pos.x >= vctx.screen_rect().right() - 48.0)
+        });
+        let show_toolbar_panel = match self.toolbar_side {
+            ToolbarSide::Right | ToolbarSide::Left => true,
+            ToolbarSide::AutoHideRight => {
+                pointer_near_right || self.show_more_tools || self.show_customize_toolbar
+            }
+            ToolbarSide::Hidden => false,
+        };
+
+        if show_toolbar_panel {
+            let side_panel = if self.toolbar_side == ToolbarSide::Left {
+                egui::SidePanel::left("emu_tools")
+            } else {
+                egui::SidePanel::right("emu_tools")
+            };
+            side_panel
+                    .exact_width(40.0)
                     .resizable(false)
                     .frame(
                         egui::Frame::new()
                             .fill(p.rail)
-                            .stroke(Stroke::new(1.0, p.border))
                             .inner_margin(egui::Margin::symmetric(5, 8)),
                     )
                     .show(vctx, |ui| {
+                        let r = ui.max_rect();
+                        let line_x = if self.toolbar_side == ToolbarSide::Left {
+                            r.right() + 5.0
+                        } else {
+                            r.left() - 5.0
+                        };
+                        ui.painter().line_segment(
+                            [Pos2::new(line_x, r.top() - 8.0), Pos2::new(line_x, r.bottom() + 8.0)],
+                            Stroke::new(1.0, p.divider),
+                        );
+
+                        let bottom_reserved = if self.show_sidebar_nav { 132.0 } else { 36.0 };
+                        let tools_h = (ui.available_height() - bottom_reserved).max(40.0);
+
                         ui.vertical_centered(|ui| {
-                            if icon_ghost_btn(ui, p, Icon::Fullscreen, self.fullscreen, "Fullscreen (F11)").clicked() {
-                                self.fullscreen = !self.fullscreen;
-                                vctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
-                            }
-                            if icon_ghost_btn(ui, p, Icon::Keyboard, self.keymap_mode, "Keymapping Editor").clicked() {
-                                self.keymap_mode = !self.keymap_mode;
-                            }
-                            if icon_ghost_btn(ui, p, Icon::Gamepad, self.overlay_opacity > 0.05, "Toggle Gamepad Overlay").clicked() {
-                                self.overlay_opacity = if self.overlay_opacity > 0.05 { 0.0 } else { 0.75 };
-                            }
-                            if icon_ghost_btn(ui, p, Icon::Rotate, false, "Rotate Display").clicked() {
-                                std::mem::swap(&mut self.width, &mut self.height);
-                                action = EmulatorAction::ApiPost(
-                                    format!("/api/v1/instances/{}/config", self.instance_id),
-                                    Some(json!({ "width": self.width, "height": self.height })),
-                                    "Display rotated (restart to apply)".into(),
-                                );
-                            }
-                            if icon_ghost_btn(ui, p, Icon::Camera, false, "Save screenshot (F9)").clicked() {
-                                action = EmulatorAction::SaveScreenshot(self.instance_id.clone(), self.title.clone());
-                            }
-                            if icon_ghost_btn(ui, p, Icon::Apk, false, "Install APK").clicked() {
-                                action = EmulatorAction::OpenApksTab;
-                            }
-                            if icon_ghost_btn(ui, p, Icon::Volume, self.muted, "Mute / Unmute").clicked() {
-                                self.muted = !self.muted;
-                                action = EmulatorAction::ApiPost(
-                                    format!("/api/v1/instances/{}/config", self.instance_id),
-                                    Some(json!({ "audio_enabled": !self.muted })),
-                                    if self.muted { "Audio muted".into() } else { "Audio enabled".into() },
-                                );
-                            }
-                            if icon_ghost_btn(ui, p, Icon::Folder, false, "Open shared folder").clicked() {
-                                action = EmulatorAction::OpenSharedFolder(self.instance_id.clone());
-                            }
+                            ui.spacing_mut().item_spacing.y = 3.0;
+                            egui::ScrollArea::vertical()
+                                .id_salt(("emu_tb_scroll", &self.instance_id))
+                                .max_height(tools_h)
+                                .scroll_bar_visibility(
+                                    egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                                )
+                                .show(ui, |ui| {
+                                    ui.vertical_centered(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 3.0;
+                                        let tools: Vec<ToolbarTool> = self
+                                            .toolbar_order
+                                            .iter()
+                                            .copied()
+                                            .filter(|t| !self.hidden_tools.contains(t))
+                                            .collect();
+                                        for (idx, tool) in tools.iter().copied().enumerate() {
+                                            if idx == 4 || idx == 9 {
+                                                ui.add_space(3.0);
+                                                let (dr, _) = ui.allocate_exact_size(
+                                                    Vec2::new(22.0, 1.0),
+                                                    Sense::hover(),
+                                                );
+                                                ui.painter().rect_filled(
+                                                    dr,
+                                                    CornerRadius::ZERO,
+                                                    p.divider,
+                                                );
+                                                ui.add_space(3.0);
+                                            }
+                                            if tool == ToolbarTool::Record {
+                                                // Honest progressive disclosure: screen recording pipeline not yet active in daemon.
+                                                ui.add_enabled_ui(false, |ui| {
+                                                    let _ = icon_ghost_btn(
+                                                        ui,
+                                                        p,
+                                                        tool.icon(self.muted),
+                                                        false,
+                                                        "Screen recording (daemon capture API pending)",
+                                                    );
+                                                });
+                                                continue;
+                                            }
+                                            let active = match tool {
+                                                ToolbarTool::Keymap => self.keymap_mode,
+                                                ToolbarTool::Gamepad => {
+                                                    self.overlay_opacity > 0.05 && self.keymap_mode
+                                                }
+                                                ToolbarTool::Sync => self.sync_all,
+                                                ToolbarTool::Volume => self.muted,
+                                                ToolbarTool::Fullscreen => self.fullscreen,
+                                                _ => false,
+                                            };
+                                            if icon_ghost_btn(
+                                                ui,
+                                                p,
+                                                tool.icon(self.muted),
+                                                active,
+                                                tool.label(),
+                                            )
+                                            .clicked()
+                                            {
+                                                match tool {
+                                                    ToolbarTool::Keymap => {
+                                                        self.keymap_mode = !self.keymap_mode
+                                                    }
+                                                    ToolbarTool::Gamepad => {
+                                                        self.overlay_opacity =
+                                                            if self.overlay_opacity > 0.05 {
+                                                                0.0
+                                                            } else {
+                                                                0.72
+                                                            };
+                                                    }
+                                                    ToolbarTool::Macros => {
+                                                        action = EmulatorAction::OpenMacrosTab
+                                                    }
+                                                    ToolbarTool::Sync => {
+                                                        self.sync_all = !self.sync_all
+                                                    }
+                                                    ToolbarTool::Screenshot => {
+                                                        action = EmulatorAction::SaveScreenshot(
+                                                            self.instance_id.clone(),
+                                                            self.title.clone(),
+                                                        );
+                                                    }
+                                                    ToolbarTool::Record => {}
+                                                    ToolbarTool::Volume => {
+                                                        self.muted = !self.muted;
+                                                        action = EmulatorAction::ApiPost(
+                                                            format!(
+                                                                "/api/v1/instances/{}/config",
+                                                                self.instance_id
+                                                            ),
+                                                            Some(json!({
+                                                                "audio_enabled": !self.muted
+                                                            })),
+                                                            if self.muted {
+                                                                "Audio muted".into()
+                                                            } else {
+                                                                "Audio enabled".into()
+                                                            },
+                                                        );
+                                                    }
+                                                    ToolbarTool::Rotate => {
+                                                        // Do not mutate local touch-mapping dimensions until guest restarts.
+                                                        action = EmulatorAction::ApiPost(
+                                                            format!(
+                                                                "/api/v1/instances/{}/config",
+                                                                self.instance_id
+                                                            ),
+                                                            Some(json!({
+                                                                "width": self.height,
+                                                                "height": self.width
+                                                            })),
+                                                            "Orientation saved — restart device to apply"
+                                                                .into(),
+                                                        );
+                                                    }
+                                                    ToolbarTool::Fullscreen => {
+                                                        self.fullscreen = !self.fullscreen;
+                                                        vctx.send_viewport_cmd(
+                                                            egui::ViewportCommand::Fullscreen(
+                                                                self.fullscreen,
+                                                            ),
+                                                        );
+                                                    }
+                                                    ToolbarTool::Apk => {
+                                                        action = EmulatorAction::OpenApksTab
+                                                    }
+                                                    ToolbarTool::Folder => {
+                                                        action = EmulatorAction::OpenSharedFolder(
+                                                            self.instance_id.clone(),
+                                                        );
+                                                    }
+                                                    ToolbarTool::Remote => {
+                                                        action = EmulatorAction::OpenRemoteTab
+                                                    }
+                                                    ToolbarTool::Settings => {
+                                                        action = EmulatorAction::OpenSettings(
+                                                            self.instance_id.clone(),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    });
+                                });
+
                             ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
-                                if icon_ghost_btn(ui, p, Icon::More, self.show_more_tools, "More tools").clicked() {
+                                if icon_ghost_btn(
+                                    ui,
+                                    p,
+                                    Icon::More,
+                                    self.show_more_tools,
+                                    "More tools & customize",
+                                )
+                                .clicked()
+                                {
                                     self.show_more_tools = !self.show_more_tools;
+                                    self.show_customize_toolbar = false;
                                 }
-                                ui.add_space(4.0);
-                                if icon_ghost_btn(ui, p, Icon::Recents, false, "Android Recents").clicked() {
-                                    action = self.key_action(187, "Recents");
-                                }
-                                if icon_ghost_btn(ui, p, Icon::Home, false, "Android Home (Ctrl+H)").clicked() {
-                                    action = self.key_action(3, "Home");
-                                }
-                                if icon_ghost_btn(ui, p, Icon::Back, false, "Android Back").clicked() {
-                                    action = self.key_action(4, "Back");
+                                if self.show_sidebar_nav {
+                                    ui.add_space(4.0);
+                                    if icon_ghost_btn(ui, p, Icon::Recents, false, "Android Recents")
+                                        .clicked()
+                                    {
+                                        action = self.key_action(187, "Recents");
+                                    }
+                                    if icon_ghost_btn(
+                                        ui,
+                                        p,
+                                        Icon::Home,
+                                        false,
+                                        "Android Home (Ctrl+H)",
+                                    )
+                                    .clicked()
+                                    {
+                                        action = self.key_action(3, "Home");
+                                    }
+                                    if icon_ghost_btn(ui, p, Icon::Back, false, "Android Back")
+                                        .clicked()
+                                    {
+                                        action = self.key_action(4, "Back");
+                                    }
                                 }
                             });
                         });
                     });
-            }
+        }
 
-            // 3. Dominant Hardware-Rendered Android Display Canvas (~95% of window!)
-            egui::CentralPanel::default()
+        // 3. Dominant Hardware-Rendered Android Display Canvas (~95% of window!)
+        egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(Color32::BLACK).inner_margin(0))
                 .show(vctx, |ui| {
                     let avail = ui.available_size();
@@ -576,25 +936,61 @@ impl EmulatorWindowState {
                             }
                         }
 
-                        // NoxPlayer-Style Drag-and-Drop Keymapping Overlay
+                        // Progressive-Disclosure Drag-and-Drop Visual Keymapping Overlay
                         if self.keymap_mode {
+                            let fill_alpha = (self.overlay_opacity * 115.0).clamp(24.0, 140.0) as u8;
+                            let stroke_alpha = (self.overlay_opacity * 255.0).clamp(90.0, 255.0) as u8;
                             for (idx, pin) in self.pins.iter_mut().enumerate() {
                                 let center = Pos2::new(
                                     draw_rect.left() + pin.x * draw_rect.width(),
                                     draw_rect.top() + pin.y * draw_rect.height(),
                                 );
-                                let radius = if pin.is_dpad { 38.0 } else { 19.0 };
+                                let radius = match pin.kind {
+                                    PinKind::Dpad => 38.0,
+                                    PinKind::Aim => 26.0,
+                                    PinKind::Tap => 19.0,
+                                };
+                                let ring_col = match pin.kind {
+                                    PinKind::Aim => Color32::from_rgba_unmultiplied(
+                                        p.warn.r(),
+                                        p.warn.g(),
+                                        p.warn.b(),
+                                        stroke_alpha,
+                                    ),
+                                    _ => Color32::from_rgba_unmultiplied(
+                                        p.accent.r(),
+                                        p.accent.g(),
+                                        p.accent.b(),
+                                        stroke_alpha,
+                                    ),
+                                };
                                 painter.circle(
                                     center,
                                     radius,
-                                    Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 65),
-                                    Stroke::new(2.0, p.accent),
+                                    Color32::from_rgba_unmultiplied(14, 17, 22, fill_alpha),
+                                    Stroke::new(1.8, ring_col),
                                 );
+                                if pin.kind == PinKind::Aim {
+                                    painter.line_segment(
+                                        [
+                                            Pos2::new(center.x - 10.0, center.y),
+                                            Pos2::new(center.x + 10.0, center.y),
+                                        ],
+                                        Stroke::new(1.2, ring_col),
+                                    );
+                                    painter.line_segment(
+                                        [
+                                            Pos2::new(center.x, center.y - 10.0),
+                                            Pos2::new(center.x, center.y + 10.0),
+                                        ],
+                                        Stroke::new(1.2, ring_col),
+                                    );
+                                }
                                 painter.text(
                                     center,
                                     egui::Align2::CENTER_CENTER,
                                     &pin.label,
-                                    egui::FontId::proportional(12.0),
+                                    semibold_font(11.5),
                                     Color32::WHITE,
                                 );
                                 let pr = Rect::from_center_size(center, Vec2::splat(radius * 2.0));
@@ -617,36 +1013,110 @@ impl EmulatorWindowState {
                     }
                 });
 
-            // 5. Keymapping Floating Editor Bar (only when keymap_mode active)
-            if self.keymap_mode {
-                egui::Area::new(egui::Id::new(("km_bar", &self.instance_id)))
-                    .anchor(egui::Align2::CENTER_TOP, [0.0, 44.0])
+        // 5. Keymapping Floating Editor Bar (Progressive Disclosure: Basic + Advanced)
+        if self.keymap_mode {
+            egui::Area::new(egui::Id::new(("km_bar", &self.instance_id)))
+                    .anchor(egui::Align2::CENTER_TOP, [0.0, 42.0])
                     .show(vctx, |ui| {
                         egui::Frame::new()
-                            .fill(p.surface)
-                            .stroke(Stroke::new(1.0, p.border_strong))
+                            .fill(p.surface_elevated)
+                            .stroke(Stroke::new(1.0, p.border))
                             .corner_radius(CornerRadius::same(8))
-                            .inner_margin(egui::Margin::symmetric(12, 8))
+                            .inner_margin(egui::Margin::symmetric(12, 7))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    ui.label(RichText::new("Keymapping").strong());
+                                    ui.label(
+                                        RichText::new("Keymapping")
+                                            .font(semibold_font(12.5))
+                                            .color(p.text),
+                                    );
                                     if secondary_btn(ui, p, None, "+ Tap").clicked() {
-                                        self.pins.push(KeyPin { label: "F".into(), is_dpad: false, x: 0.5, y: 0.5 });
+                                        self.pins.push(KeyPin {
+                                            label: "F".into(),
+                                            kind: PinKind::Tap,
+                                            x: 0.5,
+                                            y: 0.5,
+                                        });
                                     }
-                                    if secondary_btn(ui, p, None, "+ D-Pad").clicked() {
-                                        self.pins.push(KeyPin { label: "WASD".into(), is_dpad: true, x: 0.2, y: 0.7 });
+                                    if secondary_btn(ui, p, None, "+ WASD").clicked() {
+                                        self.pins.push(KeyPin {
+                                            label: "WASD".into(),
+                                            kind: PinKind::Dpad,
+                                            x: 0.2,
+                                            y: 0.7,
+                                        });
+                                    }
+                                    if self.keymap_advanced {
+                                        if secondary_btn(ui, p, None, "+ Aim").clicked() {
+                                            self.pins.push(KeyPin {
+                                                label: "Aim".into(),
+                                                kind: PinKind::Aim,
+                                                x: 0.62,
+                                                y: 0.45,
+                                            });
+                                        }
+                                        ui.label(
+                                            RichText::new("Opacity").size(11.5).color(p.muted),
+                                        );
+                                        fluent_slider_f32(
+                                            ui,
+                                            p,
+                                            "km_op",
+                                            &mut self.overlay_opacity,
+                                            0.2..=1.0,
+                                            72.0,
+                                        );
+                                        ui.label(
+                                            RichText::new("Deadzone").size(11.5).color(p.muted),
+                                        );
+                                        fluent_slider_f32(
+                                            ui,
+                                            p,
+                                            ("km_dz", &self.instance_id),
+                                            &mut self.gamepad_deadzone,
+                                            0.05..=0.35,
+                                            68.0,
+                                        );
+                                    }
+                                    if secondary_btn(
+                                        ui,
+                                        p,
+                                        None,
+                                        if self.keymap_advanced { "Simple" } else { "Advanced" },
+                                    )
+                                    .clicked()
+                                    {
+                                        self.keymap_advanced = !self.keymap_advanced;
                                     }
                                     if accent_btn(ui, p, None, "Save").clicked() {
-                                        let bindings: Vec<Value> = self.pins.iter().map(|kp| {
-                                            if kp.is_dpad {
-                                                json!({ "type": "dpad", "up": "W", "down": "S", "left": "A", "right": "D", "center": { "x": kp.x, "y": kp.y }, "radius": 0.12 })
-                                            } else {
-                                                json!({ "type": "tap", "key": kp.label, "pos": { "x": kp.x, "y": kp.y } })
-                                            }
-                                        }).collect();
+                                        let bindings: Vec<Value> = self
+                                            .pins
+                                            .iter()
+                                            .map(|kp| match kp.kind {
+                                                PinKind::Dpad => json!({
+                                                    "type": "dpad", "up": "W", "down": "S", "left": "A", "right": "D",
+                                                    "center": { "x": kp.x, "y": kp.y }, "radius": 0.12
+                                                }),
+                                                PinKind::Aim => json!({
+                                                    "type": "aim", "toggle_key": "RightClick",
+                                                    "center": { "x": kp.x, "y": kp.y }, "sensitivity": 1.0
+                                                }),
+                                                PinKind::Tap => json!({
+                                                    "type": "tap", "key": kp.label, "pos": { "x": kp.x, "y": kp.y }
+                                                }),
+                                            })
+                                            .collect();
                                         action = EmulatorAction::ApiPost(
                                             "/api/v1/keymaps".into(),
-                                            Some(json!({ "name": format!("{} Profile", self.title), "package_name": null, "mouse_sensitivity": 1.0, "stick_deadzone": 0.12, "vibration_enabled": true, "bindings": bindings, "gamepad_map": {} })),
+                                            Some(json!({
+                                                "name": format!("{} Profile", self.title),
+                                                "package_name": null,
+                                                "mouse_sensitivity": 1.0,
+                                                "stick_deadzone": 0.12,
+                                                "vibration_enabled": true,
+                                                "bindings": bindings,
+                                                "gamepad_map": {}
+                                            })),
                                             "Keymap saved".into(),
                                         );
                                         self.keymap_mode = false;
@@ -657,88 +1127,233 @@ impl EmulatorWindowState {
                                 });
                             });
                     });
-            }
+        }
 
-            // 6. Clean Two-Column More Tools Flyout (`media_1798391184934_0d331413.png`)
-            if self.show_more_tools {
-                egui::Area::new(egui::Id::new(("more_tools_flyout", &self.instance_id)))
-                    .anchor(egui::Align2::RIGHT_BOTTOM, [-52.0, -44.0])
-                    .show(vctx, |ui| {
-                        egui::Frame::new()
-                            .fill(p.surface)
-                            .stroke(Stroke::new(1.0, p.border_strong))
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(egui::Margin::same(10))
-                            .show(ui, |ui| {
-                                ui.horizontal_top(|ui| {
-                                    // Left column
-                                    ui.vertical(|ui| {
-                                        ui.set_width(196.0);
-                                        if flyout_item(ui, p, Icon::Keyboard, "Keyboard and gamepad", None) {
-                                            self.keymap_mode = true;
-                                            self.show_more_tools = false;
-                                        }
-                                        if flyout_item(ui, p, Icon::Macro, "Macro recorder", None) {
-                                            action = EmulatorAction::OpenMacrosTab;
-                                            self.show_more_tools = false;
-                                        }
-                                        if flyout_item(ui, p, Icon::Sync, if self.sync_all { "Synchronizer (On)" } else { "Synchronizer" }, None) {
-                                            self.sync_all = !self.sync_all;
-                                        }
-                                        if flyout_item(ui, p, Icon::Remote, "Remote control", None) {
-                                            action = EmulatorAction::OpenRemoteTab;
-                                            self.show_more_tools = false;
-                                        }
-                                        ui.separator();
-                                        if flyout_item(ui, p, Icon::Settings, "Device settings", None) {
-                                            action = EmulatorAction::OpenSettings(self.instance_id.clone());
-                                            self.show_more_tools = false;
-                                        }
-                                        if flyout_item(ui, p, Icon::Restart, "Restart device", None) {
-                                            action = EmulatorAction::ApiPost(
-                                                format!("/api/v1/instances/{}/restart", self.instance_id),
-                                                None,
-                                                format!("Restarting {}…", self.title),
-                                            );
-                                            self.show_more_tools = false;
-                                        }
-                                    });
+        // 6. Clean Two-Column More Tools Flyout + Toolbar Customization Toggle
+        if self.show_more_tools {
+            egui::Area::new(egui::Id::new(("more_tools_flyout", &self.instance_id)))
+                .anchor(egui::Align2::RIGHT_BOTTOM, [-48.0, -14.0])
+                .show(vctx, |ui| {
+                    egui::Frame::new()
+                        .fill(p.surface_elevated)
+                        .stroke(Stroke::new(1.0, p.border))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(egui::Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.horizontal_top(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.set_width(196.0);
+                                    if flyout_item(
+                                        ui,
+                                        p,
+                                        Icon::Keyboard,
+                                        "Keyboard & gamepad",
+                                        Some("Ctrl+K"),
+                                    ) {
+                                        self.keymap_mode = true;
+                                        self.show_more_tools = false;
+                                    }
+                                    if flyout_item(ui, p, Icon::Macro, "Macro recorder", None) {
+                                        action = EmulatorAction::OpenMacrosTab;
+                                        self.show_more_tools = false;
+                                    }
+                                    if flyout_item(
+                                        ui,
+                                        p,
+                                        Icon::Sync,
+                                        if self.sync_all {
+                                            "Synchronizer (On)"
+                                        } else {
+                                            "Synchronizer"
+                                        },
+                                        None,
+                                    ) {
+                                        self.sync_all = !self.sync_all;
+                                    }
+                                    if flyout_item(ui, p, Icon::Remote, "AetherLink remote", None) {
+                                        action = EmulatorAction::OpenRemoteTab;
+                                        self.show_more_tools = false;
+                                    }
                                     ui.separator();
-                                    // Right column
-                                    ui.vertical(|ui| {
-                                        ui.set_width(196.0);
-                                        if flyout_item(ui, p, Icon::Camera, "Screenshot", Some("F9")) {
-                                            action = EmulatorAction::SaveScreenshot(self.instance_id.clone(), self.title.clone());
-                                            self.show_more_tools = false;
-                                        }
-                                        if flyout_item(ui, p, Icon::Apk, "Install APK", None) {
-                                            action = EmulatorAction::OpenApksTab;
-                                            self.show_more_tools = false;
-                                        }
-                                        if flyout_item(ui, p, Icon::Volume, if self.muted { "Unmute volume" } else { "Mute volume" }, None) {
-                                            self.muted = !self.muted;
-                                        }
-                                        if flyout_item(ui, p, Icon::Shake, "Shake device", None) {
-                                            action = EmulatorAction::ApiPost(
-                                                format!("/api/v1/instances/{}/shake", self.instance_id),
-                                                None,
-                                                "Shake event sent".into(),
-                                            );
-                                            self.show_more_tools = false;
-                                        }
-                                        if flyout_item(ui, p, Icon::Folder, "Shared folder", None) {
-                                            action = EmulatorAction::OpenSharedFolder(self.instance_id.clone());
-                                            self.show_more_tools = false;
-                                        }
+                                    if flyout_item(ui, p, Icon::Settings, "Device settings", None) {
+                                        action =
+                                            EmulatorAction::OpenSettings(self.instance_id.clone());
+                                        self.show_more_tools = false;
+                                    }
+                                    if flyout_item(ui, p, Icon::Restart, "Restart device", None) {
+                                        action = EmulatorAction::ApiPost(
+                                            format!(
+                                                "/api/v1/instances/{}/restart",
+                                                self.instance_id
+                                            ),
+                                            None,
+                                            format!("Restarting {}…", self.title),
+                                        );
+                                        self.show_more_tools = false;
+                                    }
+                                });
+                                ui.separator();
+                                ui.vertical(|ui| {
+                                    ui.set_width(196.0);
+                                    if flyout_item(ui, p, Icon::Camera, "Screenshot", Some("F9")) {
+                                        action = EmulatorAction::SaveScreenshot(
+                                            self.instance_id.clone(),
+                                            self.title.clone(),
+                                        );
+                                        self.show_more_tools = false;
+                                    }
+                                    ui.add_enabled_ui(false, |ui| {
+                                        let _ = flyout_item(
+                                            ui,
+                                            p,
+                                            Icon::Video,
+                                            "Screen recording (Pending)",
+                                            None,
+                                        );
                                     });
+                                    if flyout_item(ui, p, Icon::Apk, "Install APK", None) {
+                                        action = EmulatorAction::OpenApksTab;
+                                        self.show_more_tools = false;
+                                    }
+                                    if flyout_item(ui, p, Icon::Shake, "Shake device", None) {
+                                        action = EmulatorAction::ApiPost(
+                                            format!("/api/v1/instances/{}/shake", self.instance_id),
+                                            None,
+                                            "Shake event sent".into(),
+                                        );
+                                        self.show_more_tools = false;
+                                    }
+                                    if flyout_item(ui, p, Icon::Folder, "Shared folder", None) {
+                                        action = EmulatorAction::OpenSharedFolder(
+                                            self.instance_id.clone(),
+                                        );
+                                        self.show_more_tools = false;
+                                    }
+                                    ui.separator();
+                                    if flyout_item(ui, p, Icon::Sliders, "Customize toolbar…", None)
+                                    {
+                                        self.show_customize_toolbar = true;
+                                        self.show_more_tools = false;
+                                    }
                                 });
                             });
-                    });
-            }
+                        });
+                });
+        }
 
-            vctx.request_repaint_after(Duration::from_millis(16));
-        });
-
+        // 7. Toolbar Customization Popover (visibility, reordering, FPS badge, optional sidebar nav)
+        if self.show_customize_toolbar {
+            egui::Area::new(egui::Id::new(("cust_tb", &self.instance_id)))
+                .anchor(egui::Align2::RIGHT_BOTTOM, [-48.0, -14.0])
+                .show(vctx, |ui| {
+                    egui::Frame::new()
+                        .fill(p.surface_elevated)
+                        .stroke(Stroke::new(1.0, p.border))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(egui::Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.set_width(248.0);
+                            ui.label(
+                                RichText::new("Customize toolbar")
+                                    .font(semibold_font(13.5))
+                                    .color(p.text),
+                            );
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Show FPS indicator")
+                                        .size(12.0)
+                                        .color(p.text_sec),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        toggle_switch(ui, p, &mut self.show_fps_badge);
+                                    },
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Sidebar Android nav")
+                                        .size(12.0)
+                                        .color(p.text_sec),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        toggle_switch(ui, p, &mut self.show_sidebar_nav);
+                                    },
+                                );
+                            });
+                            ui.separator();
+                            egui::ScrollArea::vertical()
+                                .max_height(210.0)
+                                .show(ui, |ui| {
+                                    let len = self.toolbar_order.len();
+                                    let mut swap_idx: Option<(usize, usize)> = None;
+                                    for i in 0..len {
+                                        let t = self.toolbar_order[i];
+                                        let mut visible = !self.hidden_tools.contains(&t);
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(t.label()).size(12.0).color(p.text),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if toggle_switch(ui, p, &mut visible).clicked()
+                                                    {
+                                                        if visible {
+                                                            self.hidden_tools.remove(&t);
+                                                        } else {
+                                                            self.hidden_tools.insert(t);
+                                                        }
+                                                    }
+                                                    if i + 1 < len
+                                                        && icon_ghost_btn(
+                                                            ui,
+                                                            p,
+                                                            Icon::ChevronDown,
+                                                            false,
+                                                            "Move down",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        swap_idx = Some((i, i + 1));
+                                                    }
+                                                    if i > 0
+                                                        && icon_ghost_btn(
+                                                            ui,
+                                                            p,
+                                                            Icon::ChevronUp,
+                                                            false,
+                                                            "Move up",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        swap_idx = Some((i, i - 1));
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    }
+                                    if let Some((a, b)) = swap_idx {
+                                        self.toolbar_order.swap(a, b);
+                                    }
+                                });
+                            ui.add_space(6.0);
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if secondary_btn(ui, p, None, "Done").clicked() {
+                                        self.show_customize_toolbar = false;
+                                    }
+                                },
+                            );
+                        });
+                });
+        }
+        let _ = StrokeKind::Inside;
         action
     }
 
@@ -797,6 +1412,7 @@ fn flyout_item(
 /// `/api/v1/instances/{id}/stream.rgba` (backed by `emulator.exe`'s native gRPC
 /// `EmulatorController::streamScreenshot` — 60+ FPS, zero FFmpeg, zero encode/decode latency!).
 /// Gracefully falls back to H.264 / JPEG if the gRPC stream is unavailable.
+#[allow(clippy::too_many_arguments)]
 fn run_stream_worker(
     client: ApiClient,
     id: String,
@@ -804,8 +1420,9 @@ fn run_stream_worker(
     h: u32,
     buf: Arc<Mutex<LiveStreamBuffer>>,
     stop: Arc<AtomicBool>,
+    ctx: egui::Context,
+    vp_id: egui::ViewportId,
 ) {
-    // Preserve exact aspect ratio when downscaling for UI texture
     let (dec_w, dec_h) = if w >= h && w > 960 {
         (960u32, ((h * 960) / w.max(1)).max(2) & !1)
     } else if h > w && h > 960 {
@@ -814,12 +1431,12 @@ fn run_stream_worker(
         (w.max(2) & !1, h.max(2) & !1)
     };
 
-    // Immediately fetch 1 fast frame so display appears in <120ms while stream connects
     if let Ok(img) = client.fetch_image(&format!("/api/v1/instances/{id}/screen.jpg?q=78")) {
         let mut g = buf.lock();
         g.latest_frame = Some(img);
         g.stream_mode = "Live".into();
         g.dirty = true;
+        ctx.request_repaint_of(vp_id);
     }
 
     // 0. Primary zero-HTTP direct Win32 Named Shared Memory framebuffer (AetherRuntime <1 ms path!)
@@ -888,6 +1505,7 @@ fn run_stream_worker(
                                     g.fps = f;
                                 }
                                 g.dirty = true;
+                                ctx.request_repaint_of(vp_id);
                             }
                             aetherdroid_core::shm_fb::ShmReadOutcome::NoNewFrame => {}
                             aetherdroid_core::shm_fb::ShmReadOutcome::Closed => {
@@ -908,94 +1526,85 @@ fn run_stream_worker(
     }
 
     // 1. Secondary zero-FFmpeg 60+ FPS native gRPC RGBA stream (SDK Compatibility / fallback)
-    let rgba_url = format!(
-        "{}/api/v1/instances/{id}/stream.rgba?width={dec_w}&height={dec_h}",
-        client.base_url()
-    );
-    let stream_http = reqwest::blocking::Client::builder()
-        .timeout(None)
-        .connect_timeout(Duration::from_secs(3))
-        .build()
-        .ok();
+    // Always routes through `client.open_verified_stream` so daemon listener identity is verified
+    // BEFORE transmitting HostAdmin credentials (P0-1).
+    let rgba_path = format!("/api/v1/instances/{id}/stream.rgba?width={dec_w}&height={dec_h}");
 
-    if let Some(ref http) = stream_http {
-        while !stop.load(Ordering::Relaxed) {
-            let resp = http.get(&rgba_url).bearer_auth(client.token()).send();
-            if let Ok(mut r) = resp {
-                if r.status().is_success() {
-                    let mut hdr = [0u8; 16];
-                    let mut raw = Vec::new();
-                    let mut frames = 0u32;
-                    let mut fps_t0 = Instant::now();
-                    let mut got_any = false;
-                    while !stop.load(Ordering::Relaxed) {
-                        if r.read_exact(&mut hdr).is_err() {
-                            break;
-                        }
-                        let fw = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
-                        let fh = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
-                        let _seq = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
-                        let len = u32::from_le_bytes(hdr[12..16].try_into().unwrap()) as usize;
-                        let expected = (fw as usize).saturating_mul(fh as usize).saturating_mul(4);
-                        if fw == 0
-                            || fh == 0
-                            || len == 0
-                            || len != expected
-                            || len > 32 * 1024 * 1024
-                        {
-                            break;
-                        }
-                        if raw.len() != len {
-                            raw.resize(len, 0);
-                        }
-                        if r.read_exact(&mut raw).is_err() {
-                            break;
-                        }
-                        got_any = true;
-                        frames += 1;
-                        let elapsed = fps_t0.elapsed().as_secs_f32();
-                        let cur_fps = if elapsed >= 0.8 {
-                            let f = frames as f32 / elapsed;
-                            frames = 0;
-                            fps_t0 = Instant::now();
-                            Some(f)
-                        } else {
-                            None
-                        };
-                        let img =
-                            ColorImage::from_rgba_unmultiplied([fw as usize, fh as usize], &raw);
-                        let mut g = buf.lock();
-                        g.latest_frame = Some(img);
-                        g.stream_mode = "gRPC".into();
-                        if let Some(f) = cur_fps {
-                            g.fps = f;
-                        }
-                        g.dirty = true;
-                    }
-                    if got_any {
-                        std::thread::sleep(Duration::from_millis(120));
-                        continue;
-                    }
+    while !stop.load(Ordering::Relaxed) {
+        if let Ok(mut r) = client.open_verified_stream(&rgba_path) {
+            let mut hdr = [0u8; 16];
+            let mut raw = Vec::new();
+            let mut frames = 0u32;
+            let mut fps_t0 = Instant::now();
+            let mut got_any = false;
+            while !stop.load(Ordering::Relaxed) {
+                if r.read_exact(&mut hdr).is_err() {
+                    break;
                 }
+                let fw = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+                let fh = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+                let _seq = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+                let len = u32::from_le_bytes(hdr[12..16].try_into().unwrap()) as usize;
+                let expected = (fw as usize).saturating_mul(fh as usize).saturating_mul(4);
+                if fw == 0 || fh == 0 || len == 0 || len != expected || len > 32 * 1024 * 1024 {
+                    break;
+                }
+                if raw.len() != len {
+                    raw.resize(len, 0);
+                }
+                if r.read_exact(&mut raw).is_err() {
+                    break;
+                }
+                got_any = true;
+                frames += 1;
+                let elapsed = fps_t0.elapsed().as_secs_f32();
+                let cur_fps = if elapsed >= 0.8 {
+                    let f = frames as f32 / elapsed;
+                    frames = 0;
+                    fps_t0 = Instant::now();
+                    Some(f)
+                } else {
+                    None
+                };
+                let img = ColorImage::from_rgba_unmultiplied([fw as usize, fh as usize], &raw);
+                let mut g = buf.lock();
+                g.latest_frame = Some(img);
+                g.stream_mode = "gRPC".into();
+                if let Some(f) = cur_fps {
+                    g.fps = f;
+                }
+                g.dirty = true;
+                ctx.request_repaint_of(vp_id);
             }
-            // If gRPC stream didn't deliver frames, break out to H.264/JPEG fallback
-            break;
+            if got_any {
+                std::thread::sleep(Duration::from_millis(120));
+                continue;
+            }
         }
+        // If gRPC stream didn't deliver frames, break out to H.264/JPEG fallback
+        break;
     }
 
-    let url = format!(
-        "{}/api/v1/instances/{id}/stream.h264?bitrate=6000000",
-        client.base_url()
-    );
-    let auth_header = format!("Authorization: Bearer {}\r\n", client.token());
+    let h264_path = format!("/api/v1/instances/{id}/stream.h264?bitrate=6000000");
 
-    // 2. Fallback: low-latency H.264 pipe via ffmpeg
-    let ffmpeg = [
-        "ffmpeg.exe",
-        r"C:\Users\Zhen Li\AppData\Local\Microsoft\WinGet\Links\ffmpeg.exe",
-    ]
-    .into_iter()
-    .find(|p| {
+    // 2. Fallback: low-latency H.264 pipe via portable ffmpeg discovery.
+    // Opens the verified authenticated HTTP stream in Rust and pipes H.264 bytes to ffmpeg `pipe:0`
+    // so FFmpeg NEVER receives the HostAdmin bearer token in argv AND listener identity is verified first (P0-1).
+    let mut ffmpeg_candidates: Vec<std::path::PathBuf> = vec![std::path::PathBuf::from("ffmpeg")];
+    #[cfg(windows)]
+    {
+        ffmpeg_candidates.insert(0, std::path::PathBuf::from("ffmpeg.exe"));
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            ffmpeg_candidates.push(
+                std::path::PathBuf::from(local_app_data)
+                    .join("Microsoft")
+                    .join("WinGet")
+                    .join("Links")
+                    .join("ffmpeg.exe"),
+            );
+        }
+    }
+    let ffmpeg = ffmpeg_candidates.into_iter().find(|p| {
         let mut cmd = Command::new(p);
         cmd.arg("-version")
             .stdout(Stdio::null())
@@ -1007,7 +1616,11 @@ fn run_stream_worker(
 
     if let Some(ff) = ffmpeg {
         while !stop.load(Ordering::Relaxed) {
-            let mut cmd = Command::new(ff);
+            let Ok(mut http_resp) = client.open_verified_stream(&h264_path) else {
+                std::thread::sleep(Duration::from_millis(400));
+                continue;
+            };
+            let mut cmd = Command::new(&ff);
             cmd.args([
                 "-hide_banner",
                 "-loglevel",
@@ -1020,12 +1633,10 @@ fn run_stream_worker(
                 "32768",
                 "-analyzeduration",
                 "0",
-                "-headers",
-                &auth_header,
                 "-f",
                 "h264",
                 "-i",
-                &url,
+                "pipe:0",
                 "-vf",
                 &format!("scale={dec_w}:{dec_h}"),
                 "-f",
@@ -1034,7 +1645,7 @@ fn run_stream_worker(
                 "rgba",
                 "pipe:1",
             ])
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
             #[cfg(windows)]
@@ -1042,6 +1653,23 @@ fn run_stream_worker(
             let child = cmd.spawn();
 
             if let Ok(mut proc_h) = child {
+                let pump_stop = Arc::clone(&stop);
+                let _pump_handle = proc_h.stdin.take().map(|mut stdin_pipe| {
+                    std::thread::spawn(move || {
+                        use std::io::Write;
+                        let mut chunk = [0u8; 16 * 1024];
+                        while !pump_stop.load(Ordering::Relaxed) {
+                            match http_resp.read(&mut chunk) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    if stdin_pipe.write_all(&chunk[..n]).is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    })
+                });
                 if let Some(mut stdout) = proc_h.stdout.take() {
                     let frame_bytes = (dec_w * dec_h * 4) as usize;
                     let mut raw = vec![0u8; frame_bytes];
@@ -1074,6 +1702,7 @@ fn run_stream_worker(
                             g.fps = f;
                         }
                         g.dirty = true;
+                        ctx.request_repaint_of(vp_id);
                     }
                     let _ = proc_h.kill();
                     let _ = proc_h.wait();
@@ -1090,6 +1719,7 @@ fn run_stream_worker(
                 g.stream_mode = "JPEG".into();
                 g.fps = 8.0;
                 g.dirty = true;
+                ctx.request_repaint_of(vp_id);
             }
             std::thread::sleep(Duration::from_millis(180));
         }
@@ -1101,6 +1731,7 @@ fn run_stream_worker(
                 g.latest_frame = Some(img);
                 g.stream_mode = "JPEG".into();
                 g.dirty = true;
+                ctx.request_repaint_of(vp_id);
             }
             std::thread::sleep(Duration::from_millis(120));
         }

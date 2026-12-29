@@ -3,7 +3,7 @@
   "host": "AMD Ryzen 7 9700X | AMD Radeon RX 9070 XT 16 GB | 32 GB DDR5 | Windows 11",
   "daemon_hw_encoder": "h264_amf",
   "phone": {
-    "serial": "R5CT43RHBYV",
+    "serial": "<REDACTED_S22U_SERIAL>",
     "model": "SM-S908E",
     "android_version": "14",
     "security_patch": "2024-07-01",

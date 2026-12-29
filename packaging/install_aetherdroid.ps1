@@ -1,60 +1,54 @@
-# AetherDroid Windows User-Level Installer (Zero UAC / Zero Kernel Drivers)
-# Supports: Fresh Install, Repair, Offline Install, Version Migration, Start Menu Shortcut, Clean Uninstall.
+﻿# AetherDroid Windows User-Level Installer Wrapper (v0.9.2, Zero UAC / Zero Kernel Drivers)
+# Delegates installation, repair, and clean uninstall directly to native `AetherDroid-Setup.exe`
+# (pure Rust native desktop installer — no Tauri/WebView2/browser batch wrapper).
 param(
     [ValidateSet("install","repair","uninstall")]
     [string]$Action = "install",
     [string]$InstallDir = "$env:LOCALAPPDATA\AetherDroid",
-    [switch]$InstallRuntime,
-    [switch]$Yes
+    [string]$PayloadZip = "",
+    [string]$ChecksumsFile = "",
+    [switch]$PurgeData
 )
 
 $ErrorActionPreference = "Stop"
 $root = Resolve-Path "$PSScriptRoot\.."
-$startMenu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\AetherDroid"
+
+$setupCandidates = @(
+    (Join-Path $root "target\release\AetherDroid-Setup.exe"),
+    (Join-Path $root "dist\AetherDroid-Setup.exe"),
+    (Join-Path $InstallDir "AetherDroid-Setup.exe")
+)
+$setupExe = $setupCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $setupExe) {
+    throw "AetherDroid-Setup.exe not found. Build it first with: cargo build --release -p aetherdroid-setup"
+}
 
 if ($Action -eq "uninstall") {
-    Get-Process -Name "aetherdroidd" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-    if (Test-Path $startMenu) { Remove-Item -Recurse -Force $startMenu }
-    if (Test-Path $InstallDir) { Remove-Item -Recurse -Force $InstallDir }
-    Write-Host "Cleanly uninstalled AetherDroid from $InstallDir"
+    $uArgs = @("uninstall", "--dir", $InstallDir)
+    if ($PurgeData) { $uArgs += "--purge-data" }
+    & $setupExe @uArgs
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     exit 0
 }
 
-Write-Host "=== AetherDroid Windows Installer ($Action) ==="
-Write-Host "Target Directory: $InstallDir"
-New-Item -ItemType Directory -Force -Path "$InstallDir\bin", "$InstallDir\ui\dist", "$InstallDir\scripts", "$InstallDir\companion", "$InstallDir\docs" | Out-Null
-
-$rel = Join-Path $root "target\release"
-Copy-Item -Force (Join-Path $rel "aetherdroidd.exe") "$InstallDir\bin\"
-Copy-Item -Force (Join-Path $rel "aetherdroid.exe") "$InstallDir\bin\"
-$deskExe = Join-Path $root "desktop\src-tauri\target\release\aetherdroid-desktop.exe"
-if (Test-Path $deskExe) {
-    Copy-Item -Force $deskExe "$InstallDir\AetherDroid.exe"
+if ([string]::IsNullOrWhiteSpace($PayloadZip)) {
+    $PayloadZip = Get-ChildItem -Path (Join-Path $root "dist") -Filter "AetherDroid-*-windows-*-portable.zip" -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending |
+        Select-Object -First 1 -ExpandProperty FullName
 }
-Copy-Item -Force (Join-Path $root "ui\dist\index.html") "$InstallDir\ui\dist\"
-Copy-Item -Force "$PSScriptRoot\bootstrap_runtime.ps1" "$InstallDir\scripts\"
-$apk = Join-Path $root "aetherlink-android\app\build\outputs\apk\debug\app-debug.apk"
-if (Test-Path $apk) { Copy-Item -Force $apk "$InstallDir\companion\AetherLink.apk" }
-
-@"
-@echo off
-setlocal
-start "AetherDroid Daemon" /B "%~dp0bin\aetherdroidd.exe" --data-dir "%~dp0data" --ui-dir "%~dp0ui\dist" --port 47290
-timeout /t 1 /nobreak >nul
-start "" "http://127.0.0.1:47290"
-"@ | Set-Content -Path "$InstallDir\AetherDroid.bat" -Encoding ASCII
-
-# Create Start Menu shortcut
-New-Item -ItemType Directory -Force -Path $startMenu | Out-Null
-$ws = New-Object -ComObject WScript.Shell
-$sc = $ws.CreateShortcut("$startMenu\AetherDroid.lnk")
-$sc.TargetPath = "$InstallDir\AetherDroid.bat"
-$sc.WorkingDirectory = $InstallDir
-$sc.Save()
-
-Write-Host "[OK] Installed AetherDroid management application to $InstallDir"
-if ($InstallRuntime) {
-    $argsList = @("-Action", "install", "-InstallDir", "$InstallDir\runtime\android-sdk")
-    if ($Yes) { $argsList += "-Yes" }
-    & "$InstallDir\scripts\bootstrap_runtime.ps1" @argsList
+if ([string]::IsNullOrWhiteSpace($ChecksumsFile)) {
+    $defaultSums = Join-Path $root "dist\SHA256SUMS.txt"
+    if (Test-Path $defaultSums) { $ChecksumsFile = $defaultSums }
 }
+
+if ([string]::IsNullOrWhiteSpace($PayloadZip) -or -not (Test-Path $PayloadZip)) {
+    throw "Portable payload ZIP not found. Pass -PayloadZip <path> (and -ChecksumsFile <SHA256SUMS.txt>)."
+}
+if ([string]::IsNullOrWhiteSpace($ChecksumsFile) -or -not (Test-Path $ChecksumsFile)) {
+    throw "FAIL-CLOSED: SHA256SUMS.txt manifest is required for verified installation. Pass -ChecksumsFile <path>."
+}
+
+$iArgs = @($Action, "--payload", $PayloadZip, "--checksums", $ChecksumsFile, "--dir", $InstallDir)
+& $setupExe @iArgs
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+Write-Host "[OK] Native AetherDroid ($Action) complete via AetherDroid-Setup.exe at $InstallDir"

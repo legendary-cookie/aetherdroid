@@ -85,13 +85,93 @@ fn validate_steps(steps: &[MacroStep], depth: usize) -> Result<()> {
         ));
     }
     for s in steps {
-        if let MacroStep::Loop { iterations, body } = s {
-            if *iterations > 100_000 {
-                return Err(AutomationError::InvalidMacro(
-                    "loop iterations capped at 100,000 for safety".into(),
-                ));
+        match s {
+            MacroStep::Loop { iterations, body } => {
+                if *iterations > 100_000 {
+                    return Err(AutomationError::InvalidMacro(
+                        "loop iterations capped at 100,000 for safety".into(),
+                    ));
+                }
+                validate_steps(body, depth + 1)?;
             }
-            validate_steps(body, depth + 1)?;
+            MacroStep::NotifyWebhook { url, .. } => {
+                let parsed = reqwest::Url::parse(url.trim()).map_err(|e| {
+                    AutomationError::InvalidMacro(format!("invalid webhook URL `{url}`: {e}"))
+                })?;
+                if parsed.scheme() != "https" {
+                    return Err(AutomationError::InvalidMacro(
+                        "webhook URL must use https:// scheme (SSRF protection)".into(),
+                    ));
+                }
+                if !parsed.username().is_empty() || parsed.password().is_some() {
+                    return Err(AutomationError::InvalidMacro(
+                        "webhook URL must not embed credentials".into(),
+                    ));
+                }
+                let raw_host = parsed.host_str().unwrap_or("");
+                let host = raw_host
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .to_ascii_lowercase();
+                let is_blocked_v4 = |v4: std::net::Ipv4Addr| -> bool {
+                    let o = v4.octets();
+                    v4.is_loopback()
+                        || v4.is_private()
+                        || v4.is_link_local()
+                        || v4.is_unspecified()
+                        || v4.is_broadcast()
+                        || v4.is_multicast()
+                        || v4.is_documentation()
+                        || (o[0] == 100 && (64..=127).contains(&o[1]))
+                        || o[0] == 0
+                        || o[0] >= 240
+                };
+                let blocked_host = if host.is_empty() {
+                    true
+                } else if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+                    match ip {
+                        std::net::IpAddr::V4(v4) => is_blocked_v4(v4),
+                        std::net::IpAddr::V6(v6) => {
+                            let segs = v6.segments();
+                            let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+                            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+                            let mapped_blocked = v6.to_ipv4_mapped().is_some_and(is_blocked_v4);
+                            v6.is_loopback()
+                                || v6.is_unspecified()
+                                || v6.is_multicast()
+                                || is_ula
+                                || is_link_local
+                                || mapped_blocked
+                        }
+                    }
+                } else {
+                    host == "localhost"
+                        || host.ends_with(".localhost")
+                        || host.ends_with(".local")
+                        || host.ends_with(".internal")
+                        || host.ends_with(".home.arpa")
+                        || !host.contains('.')
+                };
+                if blocked_host {
+                    return Err(AutomationError::InvalidMacro(format!(
+                        "webhook target `{host}` is a blocked loopback/private/metadata address"
+                    )));
+                }
+            }
+            MacroStep::WaitForImage { template_path, .. } => {
+                let norm = template_path.replace('/', "\\").to_ascii_lowercase();
+                if template_path.contains("..")
+                    || template_path.contains('\0')
+                    || norm.starts_with(r"\\")
+                    || norm.starts_with(r"c:\windows")
+                    || norm.starts_with(r"c:\programdata")
+                {
+                    return Err(AutomationError::InvalidMacro(format!(
+                        "unsafe template_path rejected: `{template_path}`"
+                    )));
+                }
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -293,5 +373,58 @@ mod tests {
             &[PluginPermission::ReadScreen, PluginPermission::SendInput]
         )
         .is_ok());
+    }
+
+    #[test]
+    fn macro_validation_blocks_ssrf_webhooks_and_template_traversal() {
+        let mk = |name: &str, steps: Vec<MacroStep>| MacroScript {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            description: String::new(),
+            steps,
+        };
+        let s = mk(
+            "BadWebhook",
+            vec![MacroStep::NotifyWebhook {
+                url: "http://127.0.0.1:47290/api/v1/host".into(),
+                message: "ssrf".into(),
+            }],
+        );
+        assert!(s.validate().is_err());
+
+        let s2 = mk(
+            "MetadataSsrf",
+            vec![MacroStep::NotifyWebhook {
+                url: "https://169.254.169.254/latest/meta-data".into(),
+                message: "ssrf".into(),
+            }],
+        );
+        assert!(s2.validate().is_err());
+
+        let s3 = mk(
+            "BadTemplate",
+            vec![MacroStep::WaitForImage {
+                template_path: "..\\..\\Windows\\win.ini".into(),
+                threshold: 0.9,
+                timeout_ms: 1000,
+            }],
+        );
+        assert!(s3.validate().is_err());
+
+        let ok = mk(
+            "GoodMacro",
+            vec![
+                MacroStep::NotifyWebhook {
+                    url: "https://hooks.example.com/notify".into(),
+                    message: "done".into(),
+                },
+                MacroStep::WaitForImage {
+                    template_path: "templates/victory.png".into(),
+                    threshold: 0.95,
+                    timeout_ms: 5000,
+                },
+            ],
+        );
+        assert!(ok.validate().is_ok());
     }
 }

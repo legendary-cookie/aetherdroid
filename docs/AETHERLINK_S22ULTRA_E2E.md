@@ -4,7 +4,7 @@ Raw machine-captured JSON artifact: `benchmarks/v09x_s22ultra_e2e.json` (generat
 
 ## Test Hardware & Security Posture
 
-- **Mobile Client:** Samsung Galaxy S22 Ultra (`SM-S908E`, USB serial `R5CT43RHBYV`)
+- **Mobile Client:** Samsung Galaxy S22 Ultra (`SM-S908E`, USB serial `<REDACTED_S22U_SERIAL>`)
 - **Client OS:** Android 14 (API 34, Security Patch `2024-07-01`, SELinux `Enforcing`, unrooted, bootloader locked)
 - **Client Battery / Thermal:** `80%` charge, `28.6 °C`
 - **Installed Companion App:** `dev.aetherdroid.link` (native Kotlin + Jetpack Compose)

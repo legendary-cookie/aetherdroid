@@ -4,7 +4,11 @@
 //! CoW storage, resource governor, AFK watchdogs, AetherLink remote companion host,
 //! and exposes a token-authenticated `127.0.0.1` REST API + desktop management UI.
 
+mod audio;
+mod integrated_api;
+mod runtime_adapter;
 mod stream;
+mod tls;
 
 use aetherdroid_automation::{
     verify_plugin_sandbox, MacroScript, PluginManifest, PluginPermission,
@@ -12,12 +16,13 @@ use aetherdroid_automation::{
 use aetherdroid_backend::{
     adb_gfxinfo, adb_gpu_info, adb_guest_meminfo, adb_launch_package, adb_list_packages,
     adb_push_file, adb_screencap_png, adb_send_key, adb_send_touch, adb_set_clipboard, adb_swipe,
-    adb_vulkan_vkjson, aether_os_image_catalog, begin_quickboot_mode_transition,
-    capture_windows_desktop_png, clone_avd_userdata, create_avd_userdata_snapshot,
+    adb_vulkan_vkjson, aether_os_image_catalog, begin_quickboot_mode_transition_with_policy,
+    capture_windows_desktop_png, clone_avd_userdata, create_avd_userdata_snapshot_with_policy,
     install_android_package, install_sdk_image, list_avd_snapshots, official_sdk_image_catalog,
-    provision_aether_home, resolve_aether_os_image, restore_avd_userdata_snapshot,
-    uninstall_sdk_image, BackendProbe, EmulatorGrpcClient, GrpcTouch, RunningAetherInstance,
-    RunningAospInstance, RunningQemuInstance, CONSOLE_PORT_MAX, CONSOLE_PORT_MIN,
+    provision_aether_home, reset_quickboot_snapshots_with_policy, resolve_aether_os_image,
+    restore_avd_userdata_snapshot_with_policy, uninstall_sdk_image, BackendProbe,
+    EmulatorGrpcClient, GrpcTouch, RunningAetherInstance, RunningAospInstance, RunningQemuInstance,
+    CONSOLE_PORT_MAX, CONSOLE_PORT_MIN,
 };
 use aetherdroid_core::{
     BackendKind, GlobalConfig, GraphicsBackend, InstanceConfig, InstanceMetrics, InstanceState,
@@ -25,11 +30,16 @@ use aetherdroid_core::{
 };
 use aetherdroid_governor::{sample_system_profile_with_goal, HostResources, SchedulingGoal};
 use aetherdroid_input::{KeymapProfile, TouchEvent};
+use aetherdroid_lab::{
+    verify_binary_not_quarantined, verify_process_tree_no_hw_vulkan, GraphicsPolicyMode,
+    LabCoordinator, SnapshotPreflightRequest,
+};
 use aetherdroid_link::{
     AetherLinkService, LinkConfig, LinkRole, PairedDevice, StreamQualityProfile,
 };
 use aetherdroid_security::{
-    validate_loopback_bind, validate_shared_folder, ApiAuthToken, AuditLogger,
+    acquire_exclusive_data_dir_lock, harden_secret_file_permissions, validate_file_push_source,
+    validate_loopback_bind, ApiAuthToken, AuditLogger, DataDirLock,
 };
 use aetherdroid_storage::StorageManager;
 use axum::{
@@ -45,8 +55,10 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
+use std::io::Write;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use sysinfo::{Pid, ProcessesToUpdate, System};
@@ -76,22 +88,42 @@ struct Args {
     /// Allow non-loopback bind (explicit security opt-in).
     #[arg(long, default_value_t = false)]
     allow_remote: bool,
+    /// Explicit unsafe opt-in to bind plaintext HTTP on a non-loopback address alongside/instead
+    /// of HTTPS TLS. Disabled by default so `--allow-remote` keeps plaintext HTTP loopback-only
+    /// while serving remote AetherLink strictly over pinned HTTPS TLS (P1-02).
+    #[arg(long, default_value_t = false)]
+    allow_insecure_remote_http: bool,
+    /// Optional HTTPS TLS port with built-in self-signed ECDSA P-256 cert + SHA-256 pinning (DEF-LINK-002).
+    /// When omitted and `--allow-remote` is set, defaults automatically to `port + 1`.
+    #[arg(long)]
+    tls_port: Option<u16>,
+    /// Centralized graphics compatibility policy (`safe_software_qa` | `single_instance_hardware_test` | `approved_multi_instance_hardware_test` | `normal_consumer_gaming`).
+    #[arg(long)]
+    graphics_policy: Option<String>,
+    /// Enable optional Aether Agent subsystem (`/agent/v1/*`, disabled by default).
+    #[arg(long, default_value_t = false)]
+    enable_agent: bool,
+    /// Approved host directory for Aether Agent `install_apk` staging (unset = disabled).
+    #[arg(long)]
+    approved_apk_root: Option<PathBuf>,
 }
 
-struct LiveRuntime {
-    started_at: Instant,
+pub(crate) struct LiveRuntime {
+    pub(crate) generation: u64,
+    pub(crate) started_at: Instant,
+    effective_policy: GraphicsPolicyMode,
     aether: Option<RunningAetherInstance>,
     aosp: Option<RunningAospInstance>,
     qemu: Option<RunningQemuInstance>,
     #[allow(dead_code)]
     whpx_serial: Option<String>,
     boot_ms: Option<u64>,
-    state: InstanceState,
+    pub(crate) state: InstanceState,
     recovery_count: u32,
 }
 
 impl LiveRuntime {
-    fn pid(&self) -> Option<u32> {
+    pub(crate) fn pid(&self) -> Option<u32> {
         self.aether
             .as_ref()
             .map(|a| a.pid())
@@ -99,7 +131,7 @@ impl LiveRuntime {
             .or_else(|| self.qemu.as_ref().map(|q| q.pid()))
     }
 
-    fn adb_pair(&self) -> Option<(PathBuf, String)> {
+    pub(crate) fn adb_pair(&self) -> Option<(PathBuf, String)> {
         self.aether
             .as_ref()
             .map(|a| (a.adb_bin.clone(), a.adb_serial.clone()))
@@ -110,14 +142,14 @@ impl LiveRuntime {
             })
     }
 
-    fn grpc_port(&self) -> Option<u16> {
+    pub(crate) fn grpc_port(&self) -> Option<u16> {
         self.aether
             .as_ref()
             .map(|a| a.grpc_port)
             .or_else(|| self.aosp.as_ref().map(|a| a.grpc_port))
     }
 
-    fn shm_names(&self) -> Option<(String, String)> {
+    pub(crate) fn shm_names(&self) -> Option<(String, String)> {
         self.aether
             .as_ref()
             .map(|a| (a.shm_mapping_name.clone(), a.shm_event_name.clone()))
@@ -130,20 +162,48 @@ impl LiveRuntime {
             .or_else(|| self.aosp.as_ref().map(|a| a.console_port))
     }
 
+    fn lease_id(&self) -> Option<Uuid> {
+        self.aether
+            .as_ref()
+            .and_then(|a| a.lease_id())
+            .or_else(|| self.aosp.as_ref().and_then(|a| a.lease_id()))
+            .or_else(|| self.qemu.as_ref().and_then(|q| q.lease_id()))
+    }
+
+    /// Non-blocking liveness poll: treats uncertain `try_wait()` errors conservatively as ALIVE so
+    /// reconciliation NEVER cleans up or releases leases without confirmed exit (R7-P1-01).
     fn is_alive(&mut self) -> bool {
         if let Some(ref mut a) = self.aether {
             return a.is_alive();
         }
         if let Some(ref mut a) = self.aosp {
-            return matches!(a.child.try_wait(), Ok(None));
+            return !matches!(a.child.try_wait(), Ok(Some(_)));
         }
         if let Some(ref mut q) = self.qemu {
-            return matches!(q.child.try_wait(), Ok(None));
+            return !matches!(q.child.try_wait(), Ok(Some(_)));
         }
         true
     }
 
-    fn backend_label(&self) -> &'static str {
+    fn handle_confirmed_unexpected_exit(&mut self, id: Uuid) {
+        if let Some(ref mut a) = self.aether {
+            match a.handle_unexpected_exit() {
+                Ok(Some(sig)) => warn!(
+                    instance_id = %id,
+                    signature = %sig,
+                    "persisted GPU device-loss / abnormal hardware VM exit interlock in LabCoordinator"
+                ),
+                Ok(None) => {}
+                Err(e) => warn!(
+                    instance_id = %id,
+                    error = %e,
+                    "CRITICAL: failed persisting GPU device-loss interlock on unexpected VM exit"
+                ),
+            }
+        }
+    }
+
+    pub(crate) fn backend_label(&self) -> &'static str {
         if self.aether.is_some() {
             "aether_runtime"
         } else if self.aosp.is_some() {
@@ -155,7 +215,7 @@ impl LiveRuntime {
         }
     }
 
-    fn stop(&mut self) -> anyhow::Result<()> {
+    pub(crate) fn stop(&mut self) -> anyhow::Result<()> {
         if let Some(ref mut a) = self.aether {
             a.stop()?;
         }
@@ -171,7 +231,7 @@ impl LiveRuntime {
 
 /// Owned `'static` per-instance lifecycle reservation that can be moved into blocking stop tasks
 /// so HTTP cancellation can NEVER release the lock while a VM is still terminating (P1-04).
-struct LifecycleGuard {
+pub(crate) struct LifecycleGuard {
     set: Arc<parking_lot::Mutex<HashSet<Uuid>>>,
     id: Uuid,
 }
@@ -182,31 +242,100 @@ impl Drop for LifecycleGuard {
     }
 }
 
-struct DaemonState {
-    config: RwLock<GlobalConfig>,
+pub(crate) type GamepadSlotTable = BTreeMap<u8, (u8, i32, i32)>;
+
+pub(crate) struct DaemonState {
+    pub(crate) config: RwLock<GlobalConfig>,
     token: ApiAuthToken,
-    audit: AuditLogger,
+    pub(crate) audit: AuditLogger,
     storage: StorageManager,
-    link: AetherLinkService,
-    instances: RwLock<BTreeMap<Uuid, InstanceConfig>>,
+    pub(crate) link: AetherLinkService,
+    pub(crate) catalog: parking_lot::Mutex<aetherdroid_catalog::ImageCatalogManager>,
+    coordinator: LabCoordinator,
+    graphics_policy: GraphicsPolicyMode,
+    daemon_sha256: String,
+    pub(crate) instances: RwLock<BTreeMap<Uuid, InstanceConfig>>,
     persist_lock: parking_lot::Mutex<()>,
-    runtimes: RwLock<BTreeMap<Uuid, LiveRuntime>>,
+    pub(crate) runtimes: RwLock<BTreeMap<Uuid, LiveRuntime>>,
+    next_runtime_gen: AtomicU64,
     mutating: Arc<parking_lot::Mutex<HashSet<Uuid>>>,
-    grpc_clients: tokio::sync::RwLock<BTreeMap<Uuid, EmulatorGrpcClient>>,
-    keymaps: RwLock<Vec<KeymapProfile>>,
+    grpc_clients: tokio::sync::RwLock<BTreeMap<Uuid, (u64, EmulatorGrpcClient)>>,
+    _data_dir_lock: DataDirLock,
+    pub(crate) keymaps: RwLock<Vec<KeymapProfile>>,
     macros: RwLock<Vec<MacroScript>>,
+    pub(crate) visual_macros: RwLock<Vec<aetherdroid_gaming::VisualMacro>>,
+    pub(crate) macro_stops: RwLock<BTreeMap<String, (Uuid, Arc<std::sync::atomic::AtomicBool>)>>,
+    pub(crate) gamepad_slots: parking_lot::Mutex<BTreeMap<Uuid, GamepadSlotTable>>,
+    pub(crate) input_locks: parking_lot::Mutex<BTreeMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
+    pub(crate) agent_coordinator: RwLock<
+        Option<Arc<aetherdroid_agent::AgentCoordinator<runtime_adapter::DaemonRuntimeAdapter>>>,
+    >,
     plugins: RwLock<Vec<PluginManifest>>,
-    sys: parking_lot::Mutex<System>,
+    pub(crate) sys: parking_lot::Mutex<System>,
+    tls_port: Option<u16>,
+    tls_fingerprint_sha256: Option<String>,
+    http_loopback_only: bool,
+    tls_loopback_only: bool,
+    remote_tls_required: bool,
 }
 
-/// Atomically select an unused even console port strictly inside `5554..=5682` (65 slots max).
-/// Rejects exhausted port pools instead of colliding on 5682 (resolves P0-03).
+/// Atomically select an unused even console port strictly inside `5554..=5682` (or configured
+/// disjoint `AETHERDROID_CONSOLE_PORT_MIN..=AETHERDROID_CONSOLE_PORT_MAX`), checking host TCP availability.
 fn allocate_console_port_locked(
     instances: &BTreeMap<Uuid, InstanceConfig>,
 ) -> Result<u16, (StatusCode, Json<serde_json::Value>)> {
-    let mut port = CONSOLE_PORT_MIN;
-    while port <= CONSOLE_PORT_MAX {
-        if !instances.values().any(|i| i.network.adb_host_port == port) {
+    let base = std::env::var("AETHERDROID_CONSOLE_PORT_MIN")
+        .ok()
+        .and_then(|s| s.parse::<u16>().ok())
+        .map(|p| {
+            let clamped = p.clamp(CONSOLE_PORT_MIN, CONSOLE_PORT_MAX);
+            if clamped.is_multiple_of(2) {
+                clamped
+            } else {
+                clamped.saturating_add(1).min(CONSOLE_PORT_MAX)
+            }
+        })
+        .unwrap_or(CONSOLE_PORT_MIN);
+    let max_port = std::env::var("AETHERDROID_CONSOLE_PORT_MAX")
+        .ok()
+        .and_then(|s| s.parse::<u16>().ok())
+        .map(|p| p.clamp(base, CONSOLE_PORT_MAX))
+        .unwrap_or(CONSOLE_PORT_MAX);
+    allocate_console_port_range(instances, base, max_port, true)
+}
+
+fn host_console_slot_free(port: u16) -> bool {
+    let grpc_port = 8554 + (port - CONSOLE_PORT_MIN);
+    std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+        && std::net::TcpListener::bind(("127.0.0.1", port + 1)).is_ok()
+        && std::net::TcpListener::bind(("127.0.0.1", grpc_port)).is_ok()
+}
+
+fn ensure_host_console_slot_free(port: u16) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    if !host_console_slot_free(port) {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": format!(
+                    "console/ADB/gRPC port slot {port} is already bound on 127.0.0.1 by another process; configure a disjoint AETHERDROID_CONSOLE_PORT_MIN..MAX range"
+                )
+            })),
+        ));
+    }
+    Ok(())
+}
+
+fn allocate_console_port_range(
+    instances: &BTreeMap<Uuid, InstanceConfig>,
+    start_port: u16,
+    max_port: u16,
+    check_host_ports: bool,
+) -> Result<u16, (StatusCode, Json<serde_json::Value>)> {
+    let mut port = start_port;
+    while port <= max_port {
+        let in_registry = instances.values().any(|i| i.network.adb_host_port == port);
+        let host_free = !check_host_ports || host_console_slot_free(port);
+        if !in_registry && host_free {
             return Ok(port);
         }
         port = port.saturating_add(2);
@@ -215,14 +344,38 @@ fn allocate_console_port_locked(
         StatusCode::CONFLICT,
         Json(serde_json::json!({
             "error": format!(
-                "console port pool exhausted ({CONSOLE_PORT_MIN}..={CONSOLE_PORT_MAX}, max 65 instances); delete an unused instance first"
+                "console port pool exhausted ({start_port}..={max_port}); delete an unused instance first"
             )
         })),
     ))
 }
 
 impl DaemonState {
-    fn try_lock_instance(
+    pub(crate) fn alloc_runtime_gen(&self) -> u64 {
+        self.next_runtime_gen.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub(crate) fn input_lock(&self, id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
+        self.input_locks
+            .lock()
+            .entry(id)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    pub(crate) fn stop_macros_for_instance(&self, id: Uuid) -> usize {
+        let stops = self.macro_stops.read();
+        let mut stopped = 0usize;
+        for (target_id, flag) in stops.values() {
+            if *target_id == id {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                stopped += 1;
+            }
+        }
+        stopped
+    }
+
+    pub(crate) fn try_lock_instance(
         &self,
         id: Uuid,
     ) -> Result<LifecycleGuard, (StatusCode, Json<serde_json::Value>)> {
@@ -241,18 +394,34 @@ impl DaemonState {
         })
     }
 
-    /// Reap any VM runtimes whose child process exited unexpectedly so daemon state stays accurate (P1-05).
-    fn reconcile_dead_runtimes(&self) {
-        let mut runtimes = self.runtimes.write();
-        let mut dead = Vec::new();
-        for (id, rt) in runtimes.iter_mut() {
-            if !rt.is_alive() {
-                dead.push(*id);
+    /// Reap any VM runtimes whose child process is CONFIRMED exited, performing blocking log,
+    /// Quickboot, and LabCoordinator cleanup strictly OUTSIDE `runtimes.write()` (R7-P2-04 / R7-P1-01).
+    pub(crate) fn reconcile_dead_runtimes(&self) {
+        let mut dead_ids = Vec::new();
+        let mut removed_handles = Vec::new();
+        {
+            let mut runtimes = self.runtimes.write();
+            for (id, rt) in runtimes.iter_mut() {
+                if !rt.is_alive() {
+                    dead_ids.push(*id);
+                }
+            }
+            for id in &dead_ids {
+                warn!("reaping confirmed-exited VM runtime for instance {id}");
+                if let Some(handle) = runtimes.remove(id) {
+                    removed_handles.push((*id, handle));
+                }
             }
         }
-        for id in dead {
-            warn!("reaping exited VM runtime for instance {id}");
-            runtimes.remove(&id);
+        if !dead_ids.is_empty() {
+            if let Ok(mut clients) = self.grpc_clients.try_write() {
+                for id in dead_ids {
+                    clients.remove(&id);
+                }
+            }
+        }
+        for (id, mut handle) in removed_handles {
+            handle.handle_confirmed_unexpected_exit(id);
         }
     }
 
@@ -260,38 +429,203 @@ impl DaemonState {
         self.config.read().data_dir.join("instances.json")
     }
 
+    #[allow(dead_code)]
     fn save_instances(&self) -> anyhow::Result<()> {
         let _persist = self.persist_lock.lock();
         let map = self.instances.read();
         let list: Vec<&InstanceConfig> = map.values().collect();
-        save_instances_list(&self.instances_file(), &list)
+        save_instances_list(&self.instances_file(), &list).map(|_| ())
     }
 
-    /// Return a persistent pooled gRPC client for `id`, connecting lazily on first call.
-    async fn get_or_connect_grpc(&self, id: Uuid) -> Option<EmulatorGrpcClient> {
-        if let Some(existing) = self.grpc_clients.read().await.get(&id).cloned() {
-            return Some(existing);
+    /// Return a persistent pooled authenticated gRPC client bound strictly to the current
+    /// runtime generation (DEF-SEC-001 / P2-6). Revalidates generation INSIDE the `grpc_clients`
+    /// write lock so concurrent stop/reap invalidation can never race with publication.
+    pub(crate) async fn get_or_connect_grpc(&self, id: Uuid) -> Option<EmulatorGrpcClient> {
+        let (current_gen, port, pid) = {
+            let rt = self.runtimes.read();
+            let r = rt.get(&id)?;
+            (r.generation, r.grpc_port()?, r.pid())
+        };
+        if let Some((cached_gen, existing)) = self.grpc_clients.read().await.get(&id).cloned() {
+            if cached_gen == current_gen {
+                return Some(existing);
+            }
         }
-        let port = self.runtimes.read().get(&id).and_then(|r| r.grpc_port())?;
-        let client = EmulatorGrpcClient::connect(port).await.ok()?;
-        self.grpc_clients.write().await.insert(id, client.clone());
+        let client = match pid {
+            Some(p) => EmulatorGrpcClient::connect_for_pid(port, p).await.ok()?,
+            None => EmulatorGrpcClient::connect(port).await.ok()?,
+        };
+        let mut cache = self.grpc_clients.write().await;
+        // Lock order: `grpc_clients` -> `runtimes` (never held across `.await`).
+        // Keep `runtimes` read guard held across `cache.insert` so stop/reap cannot remove the
+        // runtime between the generation check and publication (P2-6).
+        let runtimes = self.runtimes.read();
+        let still_current = runtimes
+            .get(&id)
+            .is_some_and(|r| r.generation == current_gen);
+        if !still_current {
+            cache.remove(&id);
+            return None;
+        }
+        cache.insert(id, (current_gen, client.clone()));
+        drop(runtimes);
         Some(client)
     }
 
-    async fn drop_grpc_client(&self, id: Uuid) {
+    pub(crate) async fn drop_grpc_client(&self, id: Uuid) {
         self.grpc_clients.write().await.remove(&id);
     }
 }
 
-fn save_instances_list(path: &PathBuf, list: &[&InstanceConfig]) -> anyhow::Result<()> {
+/// Atomically persist `instances.json` and update its verified recovery backup `instances.json.bak`.
+/// Returns `Ok(true)` when BOTH primary commit and `.bak` readback verification succeed;
+/// `Ok(false)` when primary commit succeeded but `.bak` verification degraded (logged loudly via `warn!`
+/// without rolling back or diverging committed disk vs. in-memory state, P1-NEW / P2-5);
+/// `Err(e)` ONLY when the primary `instances.json` commit itself failed (leaving disk & memory unchanged).
+fn save_instances_list(path: &Path, list: &[&InstanceConfig]) -> anyhow::Result<bool> {
+    // Explicitly honor read-only file attribute/permissions on Windows & Unix (DEF-DATA-002).
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            anyhow::bail!(
+                "refusing to overwrite symlinked instances registry {}",
+                path.display()
+            );
+        }
+        if meta.permissions().readonly() {
+            anyhow::bail!("instances registry {} is read-only", path.display());
+        }
+    }
     let body = serde_json::to_string_pretty(list)?;
     let tmp = path.with_extension(format!("json.{}.tmp", Uuid::new_v4().simple()));
-    fs::write(&tmp, body)?;
-    if let Err(e) = fs::rename(&tmp, path) {
+    {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(body.as_bytes())?;
+        f.flush()?;
+        f.sync_all()?;
+    }
+
+    let mut rename_err = None;
+    for attempt in 0..5 {
+        match fs::rename(&tmp, path) {
+            Ok(()) => {
+                rename_err = None;
+                break;
+            }
+            Err(e) => {
+                let is_ro = fs::symlink_metadata(path)
+                    .map(|m| m.permissions().readonly())
+                    .unwrap_or(false);
+                if is_ro || attempt == 4 {
+                    rename_err = Some(e);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(12));
+            }
+        }
+    }
+    if let Some(e) = rename_err {
         let _ = fs::remove_file(&tmp);
         return Err(e.into());
     }
-    Ok(())
+
+    // Verified atomic recovery backup copy (`instances.json.bak`) with readback check (DEF-DATA-002 / P1-NEW / P2-5).
+    // Because the primary commit above has already succeeded, surface backup degradation loudly via
+    // `Ok(false)` + warning rather than returning `Err` and causing callers to diverge in-memory state.
+    let bak = path.with_extension("json.bak");
+    let bak_tmp = path.with_extension(format!("json.bak.{}.tmp", Uuid::new_v4().simple()));
+    let bak_res: anyhow::Result<()> = (|| {
+        let mut bf = fs::File::create(&bak_tmp)?;
+        bf.write_all(body.as_bytes())?;
+        bf.flush()?;
+        bf.sync_all()?;
+        drop(bf);
+        fs::rename(&bak_tmp, &bak)?;
+        let readback = fs::read(&bak)?;
+        if readback != body.as_bytes() {
+            anyhow::bail!("recovery backup readback mismatch at {}", bak.display());
+        }
+        Ok(())
+    })();
+    if let Err(e) = bak_res {
+        let _ = fs::remove_file(&bak_tmp);
+        warn!(
+            "DEGRADED RECOVERY BACKUP: instances.json committed cleanly, but verified recovery backup {} failed: {e}",
+            bak.display()
+        );
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Load `instances.json` strictly fail-closed, returning `(instances, registry_present)` derived
+/// from the single load operation (DEF-DATA-002 / P0-NEW / P2-5):
+/// - Missing file -> `Ok((empty, false))`.
+/// - Unreadable, symlinked, vanished mid-read, truncated, duplicate-UUID, or corrupt JSON ->
+///   preserves original untouched, quarantines a `.corrupt.<ts>` copy when readable, and returns `Err`.
+fn load_instances_fail_closed_with_presence(
+    inst_file: &Path,
+) -> anyhow::Result<(BTreeMap<Uuid, InstanceConfig>, bool)> {
+    match fs::symlink_metadata(inst_file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((BTreeMap::new(), false)),
+        Err(e) => {
+            anyhow::bail!(
+                "failed to stat instances registry {}: {e}",
+                inst_file.display()
+            );
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                anyhow::bail!(
+                    "instances registry {} is not a regular file",
+                    inst_file.display()
+                );
+            }
+        }
+    }
+
+    let raw_bytes = fs::read(inst_file).map_err(|e| {
+        anyhow::anyhow!(
+            "failed to read instances registry {}: {e}",
+            inst_file.display()
+        )
+    })?;
+    match serde_json::from_slice::<Vec<InstanceConfig>>(&raw_bytes) {
+        Ok(list) => {
+            let mut map = BTreeMap::new();
+            for item in list {
+                let dup_id = item.id;
+                if map.insert(dup_id, item).is_some() {
+                    let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+                    let uniq = &Uuid::new_v4().simple().to_string()[..8];
+                    let quarantine = inst_file.with_extension(format!("json.corrupt.{ts}-{uniq}"));
+                    let _ = fs::write(&quarantine, &raw_bytes);
+                    anyhow::bail!(
+                        "instances registry {} contains duplicate instance UUID {dup_id}; quarantined copy at {} — refusing to boot fail-open",
+                        inst_file.display(),
+                        quarantine.display()
+                    );
+                }
+            }
+            Ok((map, true))
+        }
+        Err(parse_err) => {
+            let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+            let uniq = &Uuid::new_v4().simple().to_string()[..8];
+            let quarantine = inst_file.with_extension(format!("json.corrupt.{ts}-{uniq}"));
+            let _ = fs::write(&quarantine, &raw_bytes);
+            let bak = inst_file.with_extension("json.bak");
+            let bak_hint = if bak.is_file() {
+                format!("; verified recovery backup available at {}", bak.display())
+            } else {
+                String::new()
+            };
+            anyhow::bail!(
+                "corrupted instances registry {} ({parse_err}); preserved original and quarantined copy at {}{bak_hint} — refusing to boot fail-open",
+                inst_file.display(),
+                quarantine.display()
+            );
+        }
+    }
 }
 
 fn find_aether_home_apk() -> Option<PathBuf> {
@@ -368,6 +702,7 @@ struct BatchReq {
 
 #[derive(Deserialize)]
 struct InstallApkReq {
+    #[serde(alias = "apk_path")]
     path: PathBuf,
 }
 
@@ -393,14 +728,67 @@ struct LinkCompleteReq {
 
 #[derive(Deserialize)]
 struct QualityReq {
+    instance_id: Option<Uuid>,
     rtt_ms: u32,
     packet_loss: f32,
 }
 
 #[derive(Clone)]
-enum AuthPrincipal {
+pub(crate) enum AuthPrincipal {
     HostAdmin,
     LinkDevice(PairedDevice),
+}
+
+/// Enforce per-instance RBAC authorization on request-body target UUIDs (leader, followers,
+/// macro target, quality telemetry target) so scoped Admin/Controller devices can NEVER reach
+/// unauthorized instances via body payloads (P0-01).
+pub(crate) fn verify_principal_instances(
+    principal: &AuthPrincipal,
+    target_ids: &[Uuid],
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    if let AuthPrincipal::LinkDevice(dev) = principal {
+        let is_unscoped_admin = dev.role == LinkRole::Admin && dev.allowed_instances.is_empty();
+        if !is_unscoped_admin {
+            for id in target_ids {
+                if !dev.allowed_instances.contains(id) {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        Json(serde_json::json!({
+                            "error": format!("paired device is not authorized for instance {id}")
+                        })),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Persist a secret token file atomically with restrictive owner-only Win32/POSIX ACLs (DEF-SEC-007).
+pub(crate) fn write_owner_only_token(path: &Path, token: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("token.{}.tmp", Uuid::new_v4().simple()));
+    {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        harden_secret_file_permissions(&tmp).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            std::io::Error::other(e.to_string())
+        })?;
+        f.write_all(token.as_bytes())?;
+        f.flush()?;
+        f.sync_all()?;
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    harden_secret_file_permissions(path).map_err(|e| std::io::Error::other(e.to_string()))?;
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -412,16 +800,29 @@ fn check_link_device_http_auth(
     method: &axum::http::Method,
     path: &str,
 ) -> Result<(), (StatusCode, &'static str)> {
-    // 1. Host-admin-only control plane endpoints are never accessible by paired remote devices
-    let host_admin_only = path.starts_with("/api/v1/link/config")
+    // 1. Host-admin-only control plane, restore, & host reconnaissance endpoints are never accessible by paired remote devices (DEF-SEC-004 / P0-3)
+    let is_backup_restore = path.starts_with("/api/v1/instances/")
+        && (path.ends_with("/restore") || path.ends_with("/backup/restore"));
+    let host_admin_only = is_backup_restore
+        || path.starts_with("/api/v1/link/config")
         || path.starts_with("/api/v1/link/pair")
         || path.starts_with("/api/v1/link/devices")
+        || path.starts_with("/api/v1/link/logs")
+        || path.starts_with("/api/v1/link/relay")
+        || path.starts_with("/api/v1/agent/")
+        || path.starts_with("/api/v1/catalog")
+        || path.starts_with("/api/v1/apks/")
+        || path.starts_with("/api/v1/capabilities")
+        || path.starts_with("/api/v1/host")
+        || path.starts_with("/api/v1/profiler")
+        || path.starts_with("/api/v1/bootstrap/")
         || path.starts_with("/api/v1/settings")
         || path.starts_with("/api/v1/plugins")
         || path.starts_with("/api/v1/audit")
         || path.starts_with("/api/v1/whpx")
-        || path.starts_with("/api/v1/images/install")
-        || path.starts_with("/api/v1/images/uninstall");
+        || path.starts_with("/api/v1/lab/")
+        || path.starts_with("/api/v1/images")
+        || path.starts_with("/api/v1/runtime/images");
     if host_admin_only {
         return Err((
             StatusCode::FORBIDDEN,
@@ -429,11 +830,22 @@ fn check_link_device_http_auth(
         ));
     }
 
-    // 2. Full Desktop Mode endpoints require explicit per-device desktop authorization
-    if path.starts_with("/api/v1/link/desktop/") && !dev.desktop_authorized {
+    // 2. Full Desktop Mode & host monitor enumeration require explicit per-device desktop authorization (DEF-SEC-004).
+    // Host desktop audio additionally requires Admin or Controller role (never Viewer).
+    if (path.starts_with("/api/v1/link/desktop/") || path.starts_with("/api/v1/link/monitors"))
+        && !dev.desktop_authorized
+    {
         return Err((
             StatusCode::FORBIDDEN,
             "paired device is not authorized for Full Desktop Mode",
+        ));
+    }
+    if path == "/api/v1/link/desktop/stream.audio"
+        && !matches!(dev.role, LinkRole::Admin | LinkRole::Controller)
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "host desktop audio requires Admin or Controller role",
         ));
     }
 
@@ -450,13 +862,18 @@ fn check_link_device_http_auth(
             || *method == axum::http::Method::DELETE
             || rest.ends_with("/clone")
             || rest.ends_with("/backup")
+            || rest.ends_with("/backup/restore")
             || rest.ends_with("/config")
             || rest.ends_with("/mode")
             || rest.ends_with("/group")
             || rest.ends_with("/install-apk")
             || rest.ends_with("/files")
             || rest.ends_with("/snapshot")
-            || rest.ends_with("/restore");
+            || rest.ends_with("/snapshot/restore")
+            || rest.ends_with("/restore")
+            || rest.ends_with("/trim")
+            || rest.ends_with("/display-transport")
+            || rest.ends_with("/quickboot/reset");
 
         if is_admin_only_route && dev.role != LinkRole::Admin {
             return Err((
@@ -465,9 +882,22 @@ fn check_link_device_http_auth(
             ));
         }
 
-        // Enforce `allowed_instances` isolation on every `/api/v1/instances/{uuid}...` route
+        // Enforce `allowed_instances` isolation fail-closed on every `/api/v1/instances/{uuid}...` route (P1-1).
+        // Reject percent-encoded, non-canonical, or unparseable instance segments instead of failing open!
         if let Some(seg) = rest.strip_prefix('/').and_then(|s| s.split('/').next()) {
-            if let Ok(target_id) = Uuid::parse_str(seg) {
+            if !seg.is_empty() && seg != "batch" && seg != "sync" {
+                if seg.contains('%') {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        "encoded or non-canonical instance identifier rejected",
+                    ));
+                }
+                let Ok(target_id) = Uuid::parse_str(seg) else {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        "invalid instance identifier rejected by authorization middleware",
+                    ));
+                };
                 let is_unscoped_admin =
                     dev.role == LinkRole::Admin && dev.allowed_instances.is_empty();
                 if !is_unscoped_admin && !dev.allowed_instances.contains(&target_id) {
@@ -480,10 +910,11 @@ fn check_link_device_http_auth(
         }
     }
 
-    // 5. Window arrangement, macros, keymaps mutations require Admin role
+    // 5. Window arrangement, macros, visual-macros, keymaps mutations require Admin role
     if (*method != axum::http::Method::GET)
         && (path.starts_with("/api/v1/windows/")
             || path.starts_with("/api/v1/macros")
+            || path.starts_with("/api/v1/visual-macros")
             || path.starts_with("/api/v1/keymaps"))
         && dev.role != LinkRole::Admin
     {
@@ -544,7 +975,21 @@ async fn auth_middleware(
         }
     };
 
-    // Enforce centralized RBAC & per-instance isolation for paired AetherLink devices (P0-01)
+    // Enforce centralized RBAC, per-instance isolation, rate limit, and optional replay-nonce check for paired AetherLink devices (P0-01 / DEF-SEC-003)
+    if path == "/api/v1/link/desktop/stream.audio"
+        && !can_access_desktop_audio(&principal, &state.link.config())
+    {
+        let reason =
+            "host desktop audio requires global desktop authorization and Admin/Controller role";
+        state
+            .audit
+            .record("aetherlink", "rbac_deny", &path, false, reason);
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": reason })),
+        )
+            .into_response();
+    }
     if let AuthPrincipal::LinkDevice(ref dev) = principal {
         if let Err((status, reason)) = check_link_device_http_auth(dev, &method, &path) {
             state.audit.record(
@@ -556,6 +1001,18 @@ async fn auth_middleware(
             );
             return (status, Json(serde_json::json!({ "error": reason }))).into_response();
         }
+        let req_nonce = headers.get("x-aether-nonce").and_then(|v| v.to_str().ok());
+        if let Err(e) = state
+            .link
+            .check_http_rate_and_nonce(dev.device_id, req_nonce, &path)
+        {
+            let status = match e {
+                aetherdroid_link::LinkError::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+                aetherdroid_link::LinkError::ReplayDetected(_) => StatusCode::CONFLICT,
+                _ => StatusCode::FORBIDDEN,
+            };
+            return (status, Json(serde_json::json!({ "error": e.to_string() }))).into_response();
+        }
     }
 
     req.extensions_mut().insert(principal);
@@ -563,13 +1020,16 @@ async fn auth_middleware(
     next.run(req).await
 }
 
-async fn health_handler() -> Json<serde_json::Value> {
+async fn health_handler(State(state): State<Arc<DaemonState>>) -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "status": "ok",
         "service": "aetherdroidd",
         "version": env!("CARGO_PKG_VERSION"),
         "telemetry": false,
         "ads": false,
+        "tls_port": state.tls_port,
+        "tls_fingerprint_sha256": state.tls_fingerprint_sha256,
+        "audio_streaming": true,
     }))
 }
 
@@ -577,30 +1037,51 @@ async fn host_handler(State(state): State<Arc<DaemonState>>) -> Json<serde_json:
     let host = HostResources::probe();
     let probe = BackendProbe::detect();
     let cfg = state.config.read().clone();
-    let max_balanced =
-        host.estimate_max_instances(4096, cfg.host_reserved_ram_mb, OperatingMode::Balanced);
-    let max_multi =
-        host.estimate_max_instances(2048, cfg.host_reserved_ram_mb, OperatingMode::MultiInstance);
     let daemon_pid = std::process::id();
+    let host_commit = aetherdroid_governor::query_host_commit_charge();
+    let max_balanced = host.estimate_max_instances_with_commit(
+        4096,
+        cfg.host_reserved_ram_mb,
+        OperatingMode::Balanced,
+        Some(&host_commit),
+    );
+    let max_multi = host.estimate_max_instances_with_commit(
+        2048,
+        cfg.host_reserved_ram_mb,
+        OperatingMode::MultiInstance,
+        Some(&host_commit),
+    );
+    let daemon_mem = aetherdroid_governor::query_process_memory(daemon_pid);
     let mut sys = System::new();
     sys.refresh_processes(ProcessesToUpdate::Some(&[Pid::from_u32(daemon_pid)]), true);
-    let daemon_rss_mb = sys
-        .process(Pid::from_u32(daemon_pid))
-        .map(|p| p.memory() as f64 / (1024.0 * 1024.0))
-        .unwrap_or(0.0);
+    let daemon_rss_mb = daemon_mem.map(|m| m.working_set_mb).unwrap_or_else(|| {
+        sys.process(Pid::from_u32(daemon_pid))
+            .map(|p| p.memory() as f64 / (1024.0 * 1024.0))
+            .unwrap_or(0.0)
+    });
+    let daemon_private_commit_mb =
+        daemon_mem.map(|m| (m.private_commit_mb * 100.0).round() / 100.0);
 
     Json(serde_json::json!({
         "host": host,
+        "host_commit": host_commit,
         "backends": probe,
         "daemon_pid": daemon_pid,
         "daemon_rss_mb": (daemon_rss_mb * 100.0).round() / 100.0,
+        "daemon_private_commit_mb": daemon_private_commit_mb,
         "capacity_estimate": {
             "balanced_4gb": max_balanced,
             "multi_instance_2gb": max_multi,
+            "basis": "private_commit_charge_and_system_commit_headroom",
+            "estimate_status": "unvalidated_heuristic",
         },
         "aetherlink": state.link.config(),
         "security": {
-            "loopback_only": true,
+            "loopback_only": state.http_loopback_only && state.tls_loopback_only,
+            "http_loopback_only": state.http_loopback_only,
+            "tls_loopback_only": state.tls_loopback_only,
+            "tls_enabled": state.tls_port.is_some(),
+            "remote_tls_required": state.remote_tls_required,
             "telemetry_enabled": cfg.telemetry_enabled,
             "root_default": false,
             "cors_localhost_only": true,
@@ -608,7 +1089,15 @@ async fn host_handler(State(state): State<Arc<DaemonState>>) -> Json<serde_json:
     }))
 }
 
-fn measure_process_tree(sys: &System, root_pid: u32, adb_port: u16) -> (f32, f64) {
+async fn profiles_handler() -> Json<Vec<aetherdroid_core::OperatingProfileSpec>> {
+    Json(aetherdroid_core::OperatingProfileSpec::catalog())
+}
+
+pub(crate) fn measure_process_tree_detailed(
+    sys: &System,
+    root_pid: u32,
+    adb_port: u16,
+) -> (f32, f64, Option<f64>) {
     let mut tree_pids = std::collections::HashSet::new();
     tree_pids.insert(Pid::from_u32(root_pid));
     // Collect direct & transitive child processes (e.g. emulator.exe -> qemu-system-x86_64.exe)
@@ -643,14 +1132,34 @@ fn measure_process_tree(sys: &System, root_pid: u32, adb_port: u16) -> (f32, f64
         }
     }
     let mut total_cpu = 0.0f32;
-    let mut total_mem = 0u64;
+    let mut total_ws_mb = 0.0f64;
+    let mut total_priv_mb = 0.0f64;
+    let mut all_priv_measured = true;
+    let mut any_proc = false;
     for pid in tree_pids {
         if let Some(p) = sys.process(pid) {
+            any_proc = true;
             total_cpu += p.cpu_usage();
-            total_mem = total_mem.saturating_add(p.memory());
+            if let Some(exact) = aetherdroid_governor::query_process_memory(pid.as_u32()) {
+                total_ws_mb += exact.working_set_mb;
+                total_priv_mb += exact.private_commit_mb;
+            } else {
+                total_ws_mb += p.memory() as f64 / (1024.0 * 1024.0);
+                all_priv_measured = false;
+            }
         }
     }
-    (total_cpu, total_mem as f64 / (1024.0 * 1024.0))
+    let priv_out = if any_proc && all_priv_measured {
+        Some((total_priv_mb * 100.0).round() / 100.0)
+    } else {
+        None
+    };
+    (total_cpu, (total_ws_mb * 100.0).round() / 100.0, priv_out)
+}
+
+pub(crate) fn measure_process_tree(sys: &System, root_pid: u32, adb_port: u16) -> (f32, f64) {
+    let (cpu, ws, _priv_c) = measure_process_tree_detailed(sys, root_pid, adb_port);
+    (cpu, ws)
 }
 
 async fn list_instances(
@@ -683,9 +1192,11 @@ async fn list_instances(
             metrics.last_boot_ms = rt.boot_ms;
             if let Some(pid) = rt.pid() {
                 metrics.pid = Some(pid);
-                let (cpu, ram_mb) = measure_process_tree(&sys, pid, cfg.network.adb_host_port);
+                let (cpu, ram_mb, priv_mb) =
+                    measure_process_tree_detailed(&sys, pid, cfg.network.adb_host_port);
                 metrics.cpu_percent = cpu;
                 metrics.ram_rss_mb = ram_mb;
+                metrics.private_commit_mb = priv_mb;
             }
         }
         metrics.disk_overlay_mb =
@@ -696,6 +1207,54 @@ async fn list_instances(
         });
     }
     Json(out)
+}
+
+async fn get_instance(
+    State(state): State<Arc<DaemonState>>,
+    Extension(principal): Extension<AuthPrincipal>,
+    AxumPath(id): AxumPath<Uuid>,
+) -> Result<Json<InstanceView>, (StatusCode, Json<serde_json::Value>)> {
+    if let AuthPrincipal::LinkDevice(ref dev) = principal {
+        let unscoped_admin = dev.role == LinkRole::Admin && dev.allowed_instances.is_empty();
+        if !unscoped_admin && !dev.allowed_instances.contains(&id) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(
+                    serde_json::json!({ "error": "paired device is not authorized for this instance" }),
+                ),
+            ));
+        }
+    }
+    state.reconcile_dead_runtimes();
+    let cfg = state.instances.read().get(&id).cloned().ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "instance not found" })),
+        )
+    })?;
+    let mut metrics = InstanceMetrics::default();
+    if let Some(rt) = state.runtimes.read().get(&id) {
+        metrics.state = rt.state;
+        metrics.uptime_secs = rt.started_at.elapsed().as_secs();
+        metrics.recovery_count = rt.recovery_count;
+        metrics.last_boot_ms = rt.boot_ms;
+        if let Some(pid) = rt.pid() {
+            metrics.pid = Some(pid);
+            let mut sys = state.sys.lock();
+            sys.refresh_processes(ProcessesToUpdate::All, true);
+            let (cpu, ram_mb, priv_mb) =
+                measure_process_tree_detailed(&sys, pid, cfg.network.adb_host_port);
+            metrics.cpu_percent = cpu;
+            metrics.ram_rss_mb = ram_mb;
+            metrics.private_commit_mb = priv_mb;
+        }
+    }
+    metrics.disk_overlay_mb =
+        state.storage.measure_instance_bytes(id).unwrap_or(0) as f64 / (1024.0 * 1024.0);
+    Ok(Json(InstanceView {
+        config: cfg,
+        metrics,
+    }))
 }
 
 async fn create_instance(
@@ -759,10 +1318,26 @@ async fn create_instance(
         )
     })?;
 
-    // Atomic port reservation + insertion under write lock (P0-03).
+    // Atomic port reservation + candidate-first disk persistence under persist_lock -> instances write lock (P0-03 / DEF-DATA-002).
     {
+        let _persist = state.persist_lock.lock();
         let mut map = state.instances.write();
         cfg.network.adb_host_port = allocate_console_port_locked(&map)?;
+        let mut candidate_list: Vec<&InstanceConfig> = map.values().collect();
+        candidate_list.push(&cfg);
+        save_instances_list(&state.instances_file(), &candidate_list).map_err(|e| {
+            state.audit.record(
+                "api",
+                "instance_create",
+                &cfg.id.to_string(),
+                false,
+                &format!("persist failed: {e}"),
+            );
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("failed to persist instances registry: {e}") })),
+            )
+        })?;
         map.insert(cfg.id, cfg.clone());
     }
 
@@ -777,7 +1352,6 @@ async fn create_instance(
         }
     }
 
-    let _ = state.save_instances();
     state.audit.record(
         "api",
         "instance_create",
@@ -790,16 +1364,26 @@ async fn create_instance(
 
 async fn delete_instance(
     State(state): State<Arc<DaemonState>>,
+    Extension(principal): Extension<AuthPrincipal>,
     AxumPath(id): AxumPath<Uuid>,
 ) -> Result<StatusCode, StatusCode> {
+    if verify_principal_instances(&principal, &[id]).is_err() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    // Enforce machine-wide EMERGENCY_STOP on destructive instance deletion (P1-14).
+    if state.coordinator.check_emergency_stop_only().is_err() {
+        return Err(StatusCode::LOCKED);
+    }
     let guard = state
         .try_lock_instance(id)
         .map_err(|_| StatusCode::CONFLICT)?;
-    state.drop_grpc_client(id).await;
+    // Remove from `runtimes` BEFORE invalidating `grpc_clients` so concurrent `get_or_connect_grpc`
+    // (which locks `grpc_clients` -> `runtimes`) can never publish a stale client after removal (P2-6).
     let rt = state.runtimes.write().remove(&id);
+    state.drop_grpc_client(id).await;
     let st = state.clone();
-    // Keep the SAME owned LifecycleGuard continuously held across stop + config/disk removal
-    // with zero release-and-reacquire gap (resolves P1-04).
+    // Keep the SAME owned LifecycleGuard continuously held across stop + disk/config removal
+    // with zero release-and-reacquire gap (resolves P1-04 / P2-5).
     let del_res = tokio::task::spawn_blocking(move || -> Result<StatusCode, StatusCode> {
         let _guard = guard;
         if let Some(mut rt) = rt {
@@ -810,14 +1394,115 @@ async fn delete_instance(
                 return Err(StatusCode::INTERNAL_SERVER_ERROR);
             }
         }
-        let removed = st.instances.write().remove(&id);
-        if removed.is_none() {
+        if !st.instances.read().contains_key(&id) {
             return Err(StatusCode::NOT_FOUND);
         }
-        let _ = fs::remove_dir_all(st.storage.instance_dir(id));
-        let _ = st.save_instances();
+        // P0-NEW: Stage live instance directory into a reversible sibling tombstone BEFORE
+        // committing registry removal so a persistence failure NEVER destroys live instance data!
+        let inst_dir = st.storage.instance_dir(id);
+        let tombstone = if inst_dir.exists() {
+            let Some(parent) = inst_dir.parent() else {
+                return Err(StatusCode::INTERNAL_SERVER_ERROR);
+            };
+            let tomb = parent.join(format!(".deleting-{id}-{}", Uuid::new_v4().simple()));
+            if let Err(e) = fs::rename(&inst_dir, &tomb) {
+                st.audit.record(
+                    "api",
+                    "instance_delete",
+                    &id.to_string(),
+                    false,
+                    &format!("staging rename failed for {}: {e}", inst_dir.display()),
+                );
+                return Err(StatusCode::INTERNAL_SERVER_ERROR);
+            }
+            Some(tomb)
+        } else {
+            None
+        };
+        let bak_ok = {
+            let _persist = st.persist_lock.lock();
+            let mut map = st.instances.write();
+            if !map.contains_key(&id) {
+                if let Some(ref tomb) = tombstone {
+                    let _ = fs::rename(tomb, &inst_dir);
+                }
+                return Err(StatusCode::NOT_FOUND);
+            }
+            let candidate_list: Vec<&InstanceConfig> = map
+                .iter()
+                .filter(|(k, _)| **k != id)
+                .map(|(_, v)| v)
+                .collect();
+            match save_instances_list(&st.instances_file(), &candidate_list) {
+                Ok(bak_verified) => {
+                    map.remove(&id);
+                    bak_verified
+                }
+                Err(e) => {
+                    // Roll back staged tombstone back to live `inst_dir` so ZERO user data is lost!
+                    if let Some(ref tomb) = tombstone {
+                        if let Err(rb_err) = fs::rename(tomb, &inst_dir) {
+                            st.audit.record(
+                                "api",
+                                "instance_delete",
+                                &id.to_string(),
+                                false,
+                                &format!(
+                                    "persist failed ({e}) AND rollback rename from {} failed ({rb_err})",
+                                    tomb.display()
+                                ),
+                            );
+                            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+                        }
+                    }
+                    st.audit.record(
+                        "api",
+                        "instance_delete",
+                        &id.to_string(),
+                        false,
+                        &format!("persist failed (instance directory preserved intact): {e}"),
+                    );
+                    return Err(StatusCode::INTERNAL_SERVER_ERROR);
+                }
+            }
+        };
+        if let Some(tomb) = tombstone {
+            let mut cleanup_err = None;
+            for attempt in 0..3 {
+                match fs::remove_dir_all(&tomb) {
+                    Ok(()) => {
+                        cleanup_err = None;
+                        break;
+                    }
+                    Err(e) => {
+                        cleanup_err = Some(e);
+                        if attempt < 2 {
+                            std::thread::sleep(std::time::Duration::from_millis(75));
+                        }
+                    }
+                }
+            }
+            if let Some(e) = cleanup_err {
+                st.audit.record(
+                    "api",
+                    "instance_delete",
+                    &id.to_string(),
+                    false,
+                    &format!(
+                        "instance unregistered from registry, but tombstone disk cleanup failed at {}: {e}",
+                        tomb.display()
+                    ),
+                );
+                return Err(StatusCode::INTERNAL_SERVER_ERROR);
+            }
+        }
+        let detail = if bak_ok {
+            "deleted"
+        } else {
+            "deleted (recovery backup degraded)"
+        };
         st.audit
-            .record("api", "instance_delete", &id.to_string(), true, "deleted");
+            .record("api", "instance_delete", &id.to_string(), true, detail);
         Ok(StatusCode::NO_CONTENT)
     })
     .await
@@ -933,11 +1618,181 @@ async fn clone_instance(
     Ok((StatusCode::CREATED, Json(cloned)))
 }
 
+#[derive(Deserialize, Default)]
+struct StartInstanceReq {
+    graphics_policy: Option<String>,
+    hw_reservation_token: Option<Uuid>,
+    /// Deterministic zero-VM contract/preflight validation mode (`R8-P1-02`): validates payload
+    /// schema, RBAC, instance existence, policy parsing, and Lab Coordinator gate WITHOUT ever
+    /// spawning a VM process.
+    #[serde(default)]
+    validate_only: bool,
+}
+
+/// Resolve server-side effective policy for a start/restart request (P0-1 / NEW-P1-02):
+/// - QA daemons NEVER permit escalation to `normal_consumer_gaming`.
+/// - Consumer daemons ALWAYS honor an explicit QA policy request (`safe_software_qa` etc.)
+///   so QA scripts can never silently run hardware Vulkan through a GUI-launched consumer daemon.
+fn resolve_effective_start_policy(
+    daemon_policy: GraphicsPolicyMode,
+    requested: Option<&str>,
+) -> Result<GraphicsPolicyMode, (StatusCode, Json<serde_json::Value>)> {
+    let Some(raw) = requested.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(daemon_policy);
+    };
+    let parsed = GraphicsPolicyMode::parse_str(raw).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
+    if daemon_policy.is_qa_mode() && parsed == GraphicsPolicyMode::NormalConsumerGaming {
+        return Err((
+            StatusCode::LOCKED,
+            Json(serde_json::json!({
+                "error": format!(
+                    "daemon running in QA policy `{}` refuses escalation to `normal_consumer_gaming`",
+                    daemon_policy.as_str()
+                )
+            })),
+        ));
+    }
+    Ok(parsed)
+}
+
+/// Protocol-v2 QA-specific start endpoint (`POST /api/v1/lab/instances/{id}/start`, P0-1):
+/// Unavailable (HTTP 404) on legacy pre-coordinator daemons; requires explicit `graphics_policy`
+/// and returns verified `daemon_pid`, `daemon_sha256`, `graphics_policy`, and `lease_id`.
+async fn lab_start_instance_handler(
+    State(state): State<Arc<DaemonState>>,
+    AxumPath(id): AxumPath<Uuid>,
+    Json(req): Json<StartInstanceReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let raw_policy = req
+        .graphics_policy
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "explicit graphics_policy is required on /api/v1/lab/instances/{id}/start"
+                })),
+            )
+        })?;
+    let effective_policy = resolve_effective_start_policy(state.graphics_policy, Some(raw_policy))?;
+    if req.validate_only {
+        let inst_exists = state.instances.read().contains_key(&id);
+        if !inst_exists {
+            return Err((
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "instance not found" })),
+            ));
+        }
+        let coord_status = aetherdroid_lab::LabCoordinator::open_default()
+            .and_then(|c| c.status())
+            .map_err(|e| {
+                (
+                    StatusCode::LOCKED,
+                    Json(serde_json::json!({
+                        "validated_only": true,
+                        "vm_launched": false,
+                        "block_reason": "coordinator_unavailable",
+                        "error": format!("Lab Coordinator unavailable (fail-closed): {e}")
+                    })),
+                )
+            })?;
+        if coord_status.emergency_stop_active {
+            return Err((
+                StatusCode::LOCKED,
+                Json(serde_json::json!({
+                    "validated_only": true,
+                    "vm_launched": false,
+                    "graphics_policy": effective_policy.as_str(),
+                    "block_reason": "emergency_stop",
+                    "error": "EMERGENCY_STOP active"
+                })),
+            ));
+        }
+        if !coord_status.active_gaming_processes.is_empty() {
+            return Err((
+                StatusCode::LOCKED,
+                Json(serde_json::json!({
+                    "validated_only": true,
+                    "vm_launched": false,
+                    "graphics_policy": effective_policy.as_str(),
+                    "block_reason": "active_host_gaming",
+                    "error": "active user gaming process detected on host"
+                })),
+            ));
+        }
+        if effective_policy.uses_host_vulkan()
+            && (coord_status.driver_hold_blocks_hw_qa
+                || coord_status
+                    .state
+                    .driver_health_hold
+                    .runtime_device_loss_active)
+        {
+            return Err((
+                StatusCode::LOCKED,
+                Json(serde_json::json!({
+                    "validated_only": true,
+                    "vm_launched": false,
+                    "graphics_policy": effective_policy.as_str(),
+                    "block_reason": "driver_health_hold",
+                    "error": "driver_health_hold / runtime device-loss interlock active"
+                })),
+            ));
+        }
+        return Ok(Json(serde_json::json!({
+            "validated_only": true,
+            "vm_launched": false,
+            "instance_id": id,
+            "graphics_policy": effective_policy.as_str(),
+            "block_reason": serde_json::Value::Null,
+        })));
+    }
+    start_instance_with_policy(state, id, effective_policy, req.hw_reservation_token).await
+}
+
 async fn start_instance(
     State(state): State<Arc<DaemonState>>,
     AxumPath(id): AxumPath<Uuid>,
+    body: axum::body::Bytes,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let _guard = state.try_lock_instance(id)?;
+    let req: StartInstanceReq = if body.is_empty() {
+        StartInstanceReq::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": format!("invalid start payload: {e}") })),
+            )
+        })?
+    };
+    let effective_policy =
+        resolve_effective_start_policy(state.graphics_policy, req.graphics_policy.as_deref())?;
+    start_instance_with_policy(state, id, effective_policy, req.hw_reservation_token).await
+}
+
+async fn start_instance_with_policy(
+    state: Arc<DaemonState>,
+    id: Uuid,
+    effective_policy: GraphicsPolicyMode,
+    hw_reservation_token: Option<Uuid>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let guard = state.try_lock_instance(id)?;
+    start_instance_holding_guard(state, id, effective_policy, hw_reservation_token, &guard).await
+}
+
+async fn start_instance_holding_guard(
+    state: Arc<DaemonState>,
+    id: Uuid,
+    effective_policy: GraphicsPolicyMode,
+    hw_reservation_token: Option<Uuid>,
+    _guard: &LifecycleGuard,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     state.reconcile_dead_runtimes();
 
     let cfg = state.instances.read().get(&id).cloned().ok_or_else(|| {
@@ -994,21 +1849,28 @@ async fn start_instance(
                     )
                 })?;
             let inst_dir = state.storage.instance_dir(id);
-            let running = RunningAetherInstance::spawn(
+            ensure_host_console_slot_free(cfg.network.adb_host_port)?;
+            let running = RunningAetherInstance::spawn_with_policy_and_token(
                 &rt,
                 &os_img.image_dir,
                 os_img.api_level,
                 &os_img.edition,
                 &inst_dir,
                 &cfg,
+                Some(effective_policy),
+                hw_reservation_token,
             )
             .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({ "error": e.to_string() })),
-                )
+                let code = match &e {
+                    aetherdroid_backend::BackendError::Lab(_) => StatusCode::LOCKED,
+                    _ => StatusCode::INTERNAL_SERVER_ERROR,
+                };
+                (code, Json(serde_json::json!({ "error": e.to_string() })))
             })?;
             let pid = running.pid();
+            let expected_lease_id = running.lease_id();
+            let eff_policy = running.effective_graphics_policy;
+            let eff_gpu = running.effective_gpu_arg.clone();
             let serial = running.adb_serial.clone();
             let grpc_port = running.grpc_port;
             let shm_map = running.shm_mapping_name.clone();
@@ -1024,7 +1886,9 @@ async fn start_instance(
             state.runtimes.write().insert(
                 id,
                 LiveRuntime {
+                    generation: state.alloc_runtime_gen(),
                     started_at: Instant::now(),
+                    effective_policy: eff_policy,
                     aether: Some(running),
                     aosp: None,
                     qemu: None,
@@ -1036,10 +1900,111 @@ async fn start_instance(
             );
             let st_bg = state.clone();
             tokio::spawn(async move {
+                // Bounded 45s deadline for positive SafeSoftwareQa DLL tree verification (P1-8)
+                // bound strictly to `expected_lease_id` (P2-21 / P2-21A). Note: RunningAetherInstance
+                // ALSO runs an independent OS watchdog thread directly inside the backend lifecycle!
+                let audit_deadline = Instant::now() + std::time::Duration::from_secs(45);
+                let mut sw_icd_verified = eff_policy != GraphicsPolicyMode::SafeSoftwareQa;
                 for _ in 0..90 {
-                    if !st_bg.runtimes.read().contains_key(&id) {
+                    let same_lease = st_bg
+                        .runtimes
+                        .read()
+                        .get(&id)
+                        .is_some_and(|r| r.lease_id() == expected_lease_id);
+                    if !same_lease {
                         return;
                     }
+
+                    if !sw_icd_verified {
+                        let coord = st_bg.coordinator.clone();
+                        let audit_res = tokio::task::spawn_blocking(move || {
+                            let manifest = coord.load_manifest()?;
+                            Ok::<_, aetherdroid_lab::LabError>(verify_process_tree_no_hw_vulkan(
+                                pid,
+                                &manifest.blocked_hw_vulkan_dlls_in_software_mode,
+                                true,
+                            ))
+                        })
+                        .await;
+                        let violation: Option<(String, bool)> = match audit_res {
+                            Ok(Ok(audit)) => {
+                                if !audit.blocked_hw_vulkan_dlls_loaded.is_empty() {
+                                    Some((
+                                        format!(
+                                            "SafeSoftwareQa VM PID {pid} loaded blocked HW GPU DLLs: {:?}",
+                                            audit.blocked_hw_vulkan_dlls_loaded
+                                        ),
+                                        true,
+                                    ))
+                                } else if Instant::now() >= audit_deadline {
+                                    // Check deadline BEFORE accepting audit.passed (P1-8)!
+                                    Some((
+                                        format!(
+                                            "SafeSoftwareQa VM PID {pid} failed positive SW Vulkan ICD audit within 45s deadline: errors={:?}",
+                                            audit.errors
+                                        ),
+                                        false,
+                                    ))
+                                } else if audit.passed {
+                                    sw_icd_verified = true;
+                                    None
+                                } else {
+                                    None
+                                }
+                            }
+                            Ok(Err(e)) => Some((
+                                format!(
+                                    "SafeSoftwareQa audit manifest/coordinator failure for PID {pid}: {e}"
+                                ),
+                                true,
+                            )),
+                            Err(e) => Some((
+                                format!(
+                                    "SafeSoftwareQa audit task join failure for PID {pid}: {e}"
+                                ),
+                                true,
+                            )),
+                        };
+                        if let Some((reason, arm_global_estop)) = violation {
+                            // Acquire LifecycleGuard & revalidate lease identity BEFORE stopping (P1-7 / P2-21A)
+                            // so concurrent backup/restore/delete can NEVER observe an offline slot while terminating.
+                            let mut acquired_guard = None;
+                            for _ in 0..100 {
+                                if let Ok(g) = st_bg.try_lock_instance(id) {
+                                    acquired_guard = Some(g);
+                                    break;
+                                }
+                                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                            }
+                            let still_matches = st_bg
+                                .runtimes
+                                .read()
+                                .get(&id)
+                                .is_some_and(|r| r.lease_id() == expected_lease_id);
+                            if still_matches {
+                                warn!("CRITICAL {reason}");
+                                if arm_global_estop {
+                                    let _ = st_bg
+                                        .coordinator
+                                        .trigger_emergency_stop(&reason, "aetherdroidd-sw-audit");
+                                }
+                                if let Some(guard) = acquired_guard {
+                                    let _ =
+                                        stop_instance_with_guard(st_bg.clone(), id, guard).await;
+                                } else {
+                                    // Lifecycle lock was held continuously >5s; arm EStop defensively rather than unsafely detaching runtime.
+                                    let _ = st_bg.coordinator.trigger_emergency_stop(
+                                        &format!(
+                                            "{reason} (lifecycle lock busy during forced stop)"
+                                        ),
+                                        "aetherdroidd-sw-audit",
+                                    );
+                                }
+                            }
+                            return;
+                        }
+                    }
+
                     let _ = st_bg.get_or_connect_grpc(id).await;
                     let adb_c = adb_bin_bg.clone();
                     let ser_c = serial_bg.clone();
@@ -1052,7 +2017,7 @@ async fn start_instance(
                     })
                     .await
                     .unwrap_or(false);
-                    if booted {
+                    if booted && sw_icd_verified {
                         let _ = st_bg.get_or_connect_grpc(id).await;
                         if let Some(apk) = find_aether_home_apk() {
                             let adb_p = adb_bin_bg.clone();
@@ -1072,11 +2037,21 @@ async fn start_instance(
                 "instance_start",
                 &id.to_string(),
                 true,
-                "aether_runtime",
+                &format!(
+                    "aether_runtime policy={} gpu={}",
+                    eff_policy.as_str(),
+                    eff_gpu
+                ),
             );
             Ok(Json(serde_json::json!({
                 "status": "started",
                 "backend": "aether_runtime",
+                "instance_id": id,
+                "graphics_policy": eff_policy.as_str(),
+                "gpu_mode": eff_gpu,
+                "lease_id": expected_lease_id,
+                "daemon_pid": std::process::id(),
+                "daemon_sha256": state.daemon_sha256,
                 "image": os_img.id,
                 "native_bridge": os_img.native_bridge,
                 "pid": pid,
@@ -1095,13 +2070,23 @@ async fn start_instance(
                 )
             })?;
             let inst_dir = state.storage.instance_dir(id);
-            let running = RunningAospInstance::spawn(&sdk_root, &inst_dir, &cfg).map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({ "error": e.to_string() })),
-                )
+            ensure_host_console_slot_free(cfg.network.adb_host_port)?;
+            let running = RunningAospInstance::spawn_with_policy(
+                &sdk_root,
+                &inst_dir,
+                &cfg,
+                Some(effective_policy),
+            )
+            .map_err(|e| {
+                let code = match &e {
+                    aetherdroid_backend::BackendError::Lab(_) => StatusCode::LOCKED,
+                    _ => StatusCode::INTERNAL_SERVER_ERROR,
+                };
+                (code, Json(serde_json::json!({ "error": e.to_string() })))
             })?;
             let pid = running.pid();
+            let aosp_lease_id = running.lease_id();
+            let aosp_policy = running.effective_graphics_policy;
             let serial = running.adb_serial.clone();
             let grpc_port = running.grpc_port;
             let adb_bin_bg = running.adb_bin.clone();
@@ -1115,7 +2100,9 @@ async fn start_instance(
             state.runtimes.write().insert(
                 id,
                 LiveRuntime {
+                    generation: state.alloc_runtime_gen(),
                     started_at: Instant::now(),
+                    effective_policy: aosp_policy,
                     aether: None,
                     aosp: Some(running),
                     qemu: None,
@@ -1166,6 +2153,11 @@ async fn start_instance(
             Ok(Json(serde_json::json!({
                 "status": "started",
                 "backend": "aosp_whpx",
+                "instance_id": id,
+                "graphics_policy": aosp_policy.as_str(),
+                "lease_id": aosp_lease_id,
+                "daemon_pid": std::process::id(),
+                "daemon_sha256": state.daemon_sha256,
                 "pid": pid,
                 "adb_serial": serial,
                 "grpc_port": grpc_port,
@@ -1199,14 +2191,23 @@ async fn start_instance(
                 );
             }
             let qmp_port = 44000 + (cfg.network.adb_host_port % 1000);
-            let running = RunningQemuInstance::spawn(&qemu_bin, &cfg, &base, &overlay, qmp_port)
-                .map_err(|e| {
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(serde_json::json!({ "error": e.to_string() })),
-                    )
-                })?;
+            let running = RunningQemuInstance::spawn_with_policy(
+                &qemu_bin,
+                &cfg,
+                &base,
+                &overlay,
+                qmp_port,
+                Some(effective_policy),
+            )
+            .map_err(|e| {
+                let code = match &e {
+                    aetherdroid_backend::BackendError::Lab(_) => StatusCode::LOCKED,
+                    _ => StatusCode::INTERNAL_SERVER_ERROR,
+                };
+                (code, Json(serde_json::json!({ "error": e.to_string() })))
+            })?;
             let pid = running.pid();
+            let qemu_lease_id = running.lease_id();
             let boot_ms = start.elapsed().as_millis() as u64;
             let live_state = if cfg.display.headless {
                 InstanceState::AfkHeadless
@@ -1216,7 +2217,9 @@ async fn start_instance(
             state.runtimes.write().insert(
                 id,
                 LiveRuntime {
+                    generation: state.alloc_runtime_gen(),
                     started_at: Instant::now(),
+                    effective_policy,
                     aether: None,
                     aosp: None,
                     qemu: Some(running),
@@ -1229,12 +2232,27 @@ async fn start_instance(
             Ok(Json(serde_json::json!({
                 "status": "started",
                 "backend": "qemu_whpx",
+                "instance_id": id,
+                "graphics_policy": effective_policy.as_str(),
+                "lease_id": qemu_lease_id,
+                "daemon_pid": std::process::id(),
+                "daemon_sha256": state.daemon_sha256,
                 "pid": pid,
                 "boot_ms": boot_ms,
                 "adb": format!("{}:{}", cfg.network.adb_bind_address, cfg.network.adb_host_port),
             })))
         }
         BackendKind::WhpxNative | BackendKind::Auto | BackendKind::Kvm => {
+            // Hold exclusive coordinator WHPX execution guard continuously across partition execution (P1-4).
+            let _whpx_guard = state
+                .coordinator
+                .acquire_whpx_execution_guard()
+                .map_err(|e| {
+                    (
+                        StatusCode::LOCKED,
+                        Json(serde_json::json!({ "error": e.to_string() })),
+                    )
+                })?;
             #[cfg(windows)]
             {
                 let report = run_whpx_selftest_payload().map_err(|e| {
@@ -1252,7 +2270,9 @@ async fn start_instance(
                 state.runtimes.write().insert(
                     id,
                     LiveRuntime {
+                        generation: state.alloc_runtime_gen(),
                         started_at: Instant::now(),
+                        effective_policy,
                         aether: None,
                         aosp: None,
                         qemu: None,
@@ -1265,6 +2285,10 @@ async fn start_instance(
                 Ok(Json(serde_json::json!({
                     "status": "started",
                     "backend": "whpx_native",
+                    "instance_id": id,
+                    "graphics_policy": effective_policy.as_str(),
+                    "daemon_pid": std::process::id(),
+                    "daemon_sha256": state.daemon_sha256,
                     "boot_ms": boot_ms,
                     "whpx_report": report,
                 })))
@@ -1285,19 +2309,30 @@ async fn stop_instance(
     AxumPath(id): AxumPath<Uuid>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let guard = state.try_lock_instance(id)?;
-    state.drop_grpc_client(id).await;
+    stop_instance_with_guard(state, id, guard).await?;
+    Ok(Json(serde_json::json!({ "status": "stopped", "id": id })))
+}
+
+/// Stop an instance while holding an owned `LifecycleGuard`, returning the guard back to the caller
+/// so multi-step operations like `restart_instance_handler` NEVER release the per-instance lock
+/// between policy capture, stop, and restart (R3-P1-10).
+async fn stop_instance_with_guard(
+    state: Arc<DaemonState>,
+    id: Uuid,
+    guard: LifecycleGuard,
+) -> Result<LifecycleGuard, (StatusCode, Json<serde_json::Value>)> {
     let rt = state.runtimes.write().remove(&id);
+    state.drop_grpc_client(id).await;
     if let Some(mut rt) = rt {
         let st = state.clone();
         // Move owned LifecycleGuard into spawn_blocking so HTTP cancellation cannot release
-        // the reservation while the VM is still terminating (resolves P1-04).
-        let res = tokio::task::spawn_blocking(move || {
-            let _guard = guard;
+        // the reservation while the VM is still terminating (resolves P1-04 / R3-P1-10).
+        let (guard, res) = tokio::task::spawn_blocking(move || {
             let stop_res = rt.stop();
             if stop_res.is_err() && rt.is_alive() {
                 st.runtimes.write().insert(id, rt);
             }
-            stop_res
+            (guard, stop_res)
         })
         .await
         .map_err(|e| {
@@ -1312,14 +2347,19 @@ async fn stop_instance(
                 Json(serde_json::json!({ "error": format!("failed to stop VM cleanly: {e}") })),
             ));
         }
+        return Ok(guard);
     }
-    Ok(Json(serde_json::json!({ "status": "stopped", "id": id })))
+    Ok(guard)
 }
 
 async fn screen_png(
     State(state): State<Arc<DaemonState>>,
+    Extension(principal): Extension<AuthPrincipal>,
     AxumPath(id): AxumPath<Uuid>,
 ) -> Response {
+    if let Err(err) = verify_principal_instances(&principal, &[id]) {
+        return err.into_response();
+    }
     let pair = state.runtimes.read().get(&id).and_then(|r| r.adb_pair());
     let Some((adb_bin, serial)) = pair else {
         return (
@@ -1378,32 +2418,64 @@ enum TouchInputPayload {
     Legacy(TouchEvent),
 }
 
+fn split_grpc_touch_batches(touches: &[TouchPointInput]) -> Vec<Vec<GrpcTouch>> {
+    let mut batches: Vec<Vec<GrpcTouch>> = Vec::new();
+    let mut current: Vec<GrpcTouch> = Vec::new();
+    let mut seen: HashSet<i32> = HashSet::new();
+    for t in touches {
+        let id = t.pointer_id.unwrap_or(0).clamp(0, 9);
+        if !current.is_empty() && seen.contains(&id) {
+            batches.push(std::mem::take(&mut current));
+            seen.clear();
+        }
+        seen.insert(id);
+        let is_up = t.action.as_deref() == Some("up");
+        current.push(GrpcTouch {
+            x: t.x,
+            y: t.y,
+            identifier: id,
+            pressure: if is_up { 0 } else { t.pressure.unwrap_or(1024) },
+            touch_major: if is_up { 0 } else { 16 },
+            touch_minor: if is_up { 0 } else { 16 },
+            expiration: 0,
+            orientation: 0,
+        });
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    batches
+}
+
 async fn send_touch(
     State(state): State<Arc<DaemonState>>,
     AxumPath(id): AxumPath<Uuid>,
     Json(payload): Json<TouchInputPayload>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let input_lock = state.input_lock(id);
+    let _input_guard = input_lock.lock().await;
+
     // 1. Primary path: persistent loopback gRPC `EmulatorController::sendTouch` (<5 ms, true multi-touch!)
     if let Some(mut grpc) = state.get_or_connect_grpc(id).await {
+        let mut partial_batch_sent = false;
         let grpc_res = match &payload {
             TouchInputPayload::Multi { touches } => {
-                let list: Vec<GrpcTouch> = touches
-                    .iter()
-                    .map(|t| {
-                        let is_up = t.action.as_deref() == Some("up");
-                        GrpcTouch {
-                            x: t.x,
-                            y: t.y,
-                            identifier: t.pointer_id.unwrap_or(0).clamp(0, 9),
-                            pressure: if is_up { 0 } else { t.pressure.unwrap_or(1024) },
-                            touch_major: if is_up { 0 } else { 16 },
-                            touch_minor: if is_up { 0 } else { 16 },
-                            expiration: 0,
-                            orientation: 0,
-                        }
-                    })
-                    .collect();
-                grpc.send_touch(list).await
+                let batches = split_grpc_touch_batches(touches);
+                let mut res = Ok(());
+                for (idx, batch) in batches.into_iter().enumerate() {
+                    if idx > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(12)).await;
+                    }
+                    if let Err(e) = grpc.send_touch(batch).await {
+                        res = Err(e);
+                        break;
+                    }
+                    partial_batch_sent = true;
+                }
+                if res.is_err() && partial_batch_sent {
+                    let _ = grpc.release_all_touches().await;
+                }
+                res
             }
             TouchInputPayload::Single(t) => match t.action.as_deref().unwrap_or("tap") {
                 "down" | "move" => {
@@ -1470,10 +2542,20 @@ async fn send_touch(
                 } => grpc.send_swipe(x1, y1, x2, y2, duration_ms).await,
             },
         };
-        if grpc_res.is_ok() {
-            return Ok(Json(serde_json::json!({ "ok": true, "transport": "grpc" })));
+        match grpc_res {
+            Ok(()) => return Ok(Json(serde_json::json!({ "ok": true, "transport": "grpc" }))),
+            Err(e) => {
+                state.drop_grpc_client(id).await;
+                if partial_batch_sent {
+                    return Err((
+                        StatusCode::BAD_GATEWAY,
+                        Json(serde_json::json!({
+                            "error": format!("partial multi-touch gRPC failure after Down batch (released, not replayed): {e}")
+                        })),
+                    ));
+                }
+            }
         }
-        state.drop_grpc_client(id).await;
     }
 
     // 2. Fallback: ADB subprocess when gRPC is unavailable
@@ -1532,15 +2614,21 @@ async fn install_apk_handler(
             Json(serde_json::json!({ "error": "instance not running on ADB-capable backend" })),
         ));
     };
+    let abi_report = aetherdroid_catalog::inspect_apk_file(&req.path).ok();
     let out = install_android_package(&adb_bin, &serial, &req.path).map_err(|e| {
         (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": e.to_string() })),
+            Json(serde_json::json!({
+                "error": e.to_string(),
+                "abi_report": abi_report,
+            })),
         )
     })?;
-    Ok(Json(
-        serde_json::json!({ "installed": true, "output": out }),
-    ))
+    Ok(Json(serde_json::json!({
+        "installed": true,
+        "output": out,
+        "abi_report": abi_report,
+    })))
 }
 
 async fn set_mode(
@@ -1602,15 +2690,22 @@ async fn snapshot_instance(
         .aether_runtime
         .and_then(|r| r.qemu_img);
 
-    // Fail closed for AetherRuntime / AOSP AVD instances: NEVER fall back to stub overlay.qcow2 (P0-05).
+    // Fail closed for AetherRuntime / AOSP AVD instances: shared backend holds SnapshotLeaseGuard
+    // and verifies pinned `aether-qemu-img.exe` SHA-256 across the full transaction (P0-05 / P1-12).
     if cfg.backend != BackendKind::QemuWhpx || inst_dir.join("avd").is_dir() {
-        let rec =
-            create_avd_userdata_snapshot(&inst_dir, &req.name, qimg.as_deref()).map_err(|e| {
-                (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({ "error": e.to_string() })),
-                )
-            })?;
+        let rec = create_avd_userdata_snapshot_with_policy(
+            &inst_dir,
+            &req.name,
+            qimg.as_deref(),
+            state.graphics_policy,
+        )
+        .map_err(|e| {
+            let code = match &e {
+                aetherdroid_backend::BackendError::Lab(_) => StatusCode::LOCKED,
+                _ => StatusCode::BAD_REQUEST,
+            };
+            (code, Json(serde_json::json!({ "error": e.to_string() })))
+        })?;
         state.audit.record(
             "api",
             "snapshot_create",
@@ -1630,6 +2725,24 @@ async fn snapshot_instance(
         })));
     }
 
+    let _snap_lease = state
+        .coordinator
+        .acquire_snapshot_lease(&SnapshotPreflightRequest {
+            agent_id: "aetherdroidd".into(),
+            instance_id: id.to_string(),
+            policy_mode: state.graphics_policy,
+            operation: "qemu_storage_snapshot".into(),
+            qemu_img_path: qimg,
+            is_quickboot_save: false,
+            owning_vm_lease_id: None,
+            owning_vm_owner_token: None,
+        })
+        .map_err(|e| {
+            (
+                StatusCode::LOCKED,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
     let rec = state.storage.create_snapshot(id, req.name).map_err(|e| {
         (
             StatusCode::BAD_REQUEST,
@@ -1708,13 +2821,19 @@ async fn restore_snapshot_instance(
     let qimg = BackendProbe::detect()
         .aether_runtime
         .and_then(|r| r.qemu_img);
-    let rec =
-        restore_avd_userdata_snapshot(&inst_dir, &snap_key, qimg.as_deref()).map_err(|e| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-        })?;
+    let rec = restore_avd_userdata_snapshot_with_policy(
+        &inst_dir,
+        &snap_key,
+        qimg.as_deref(),
+        state.graphics_policy,
+    )
+    .map_err(|e| {
+        let code = match &e {
+            aetherdroid_backend::BackendError::Lab(_) => StatusCode::LOCKED,
+            _ => StatusCode::BAD_REQUEST,
+        };
+        (code, Json(serde_json::json!({ "error": e.to_string() })))
+    })?;
     state.audit.record(
         "api",
         "snapshot_restore",
@@ -1771,26 +2890,68 @@ async fn runtime_images_handler() -> Json<serde_json::Value> {
 async fn trim_instance(
     State(state): State<Arc<DaemonState>>,
     AxumPath(id): AxumPath<Uuid>,
-) -> Json<serde_json::Value> {
-    let pid = state
-        .runtimes
-        .read()
-        .get(&id)
-        .and_then(|rt| rt.pid())
-        .unwrap_or_else(std::process::id);
-    let cfg = state.instances.read().get(&id).cloned();
-    let (mode, aff) = cfg.map(|c| (c.mode, c.cpu_affinity)).unwrap_or((
-        OperatingMode::Afk,
-        aetherdroid_core::CpuAffinityPolicy::Auto,
-    ));
-    let res = aetherdroid_governor::apply_to_process(pid, mode, aff, true);
-    Json(serde_json::to_value(res).unwrap())
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    state.reconcile_dead_runtimes();
+    let cfg = state.instances.read().get(&id).cloned().ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "instance not found" })),
+        )
+    })?;
+    // Strictly require a live VM PID — NEVER fall back to trimming `aetherdroidd` itself (DEF-SEC-004).
+    let Some(pid) = state.runtimes.read().get(&id).and_then(|rt| rt.pid()) else {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": "instance is not running" })),
+        ));
+    };
+    let before = aetherdroid_governor::query_process_memory(pid);
+    let res = aetherdroid_governor::apply_to_process(pid, cfg.mode, cfg.cpu_affinity, true);
+    let after = aetherdroid_governor::query_process_memory(pid);
+    let mut val = serde_json::to_value(res).unwrap();
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "working_set_before_mb".into(),
+            serde_json::json!(before.map(|m| m.working_set_mb)),
+        );
+        obj.insert(
+            "working_set_after_mb".into(),
+            serde_json::json!(after.map(|m| m.working_set_mb)),
+        );
+        obj.insert(
+            "private_commit_before_mb".into(),
+            serde_json::json!(before.map(|m| m.private_commit_mb)),
+        );
+        obj.insert(
+            "private_commit_after_mb".into(),
+            serde_json::json!(after.map(|m| m.private_commit_mb)),
+        );
+        let commit_delta: Option<f64> = match (before, after) {
+            (Some(b), Some(a)) => {
+                Some(((b.private_commit_mb - a.private_commit_mb) * 100.0).round() / 100.0)
+            }
+            _ => None,
+        };
+        obj.insert(
+            "private_commit_delta_mb".into(),
+            serde_json::json!(commit_delta),
+        );
+        obj.insert(
+            "note".into(),
+            serde_json::json!(
+                "EmptyWorkingSet trims Windows Working Set (Standby/Modified lists); true guest Private Commit reduction requires active virtio-balloon free-page reporting."
+            ),
+        );
+    }
+    Ok(Json(val))
 }
 
 async fn batch_stop(
     State(state): State<Arc<DaemonState>>,
+    Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<BatchReq>,
-) -> Json<serde_json::Value> {
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    verify_principal_instances(&principal, &req.ids)?;
     let mut stopped = 0usize;
     let mut failed = 0usize;
     for id in &req.ids {
@@ -1798,8 +2959,8 @@ async fn batch_stop(
             failed += 1;
             continue;
         };
-        state.drop_grpc_client(*id).await;
         let rt = state.runtimes.write().remove(id);
+        state.drop_grpc_client(*id).await;
         if let Some(mut rt) = rt {
             let st = state.clone();
             let target_id = *id;
@@ -1819,10 +2980,24 @@ async fn batch_stop(
             }
         }
     }
-    Json(serde_json::json!({ "stopped": stopped, "failed": failed }))
+    Ok(Json(
+        serde_json::json!({ "stopped": stopped, "failed": failed }),
+    ))
 }
 
-async fn whpx_selftest() -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+async fn whpx_selftest(
+    State(state): State<Arc<DaemonState>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    // Hold exclusive coordinator WHPX execution guard continuously across partition execution (P1-4).
+    let _whpx_guard = state
+        .coordinator
+        .acquire_whpx_execution_guard()
+        .map_err(|e| {
+            (
+                StatusCode::LOCKED,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
     #[cfg(windows)]
     {
         let report = run_whpx_selftest_payload().map_err(|e| {
@@ -2031,8 +3206,17 @@ async fn save_macro(
 
 // --- AetherLink Remote Companion Handlers ---
 
-async fn link_get_config(State(state): State<Arc<DaemonState>>) -> Json<LinkConfig> {
-    Json(state.link.config())
+async fn link_get_config(State(state): State<Arc<DaemonState>>) -> Json<serde_json::Value> {
+    let mut val = serde_json::to_value(state.link.config()).unwrap();
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("tls_port".into(), serde_json::json!(state.tls_port));
+        obj.insert(
+            "tls_fingerprint_sha256".into(),
+            serde_json::json!(state.tls_fingerprint_sha256),
+        );
+        obj.insert("audio_streaming".into(), serde_json::json!(true));
+    }
+    Json(val)
 }
 
 async fn link_set_config(
@@ -2072,21 +3256,66 @@ async fn link_start_pair(
                 Json(serde_json::json!({ "error": e.to_string() })),
             )
         })?;
-    Ok(Json(serde_json::to_value(pending).unwrap()))
+    let mut val = serde_json::to_value(pending).unwrap();
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("tls_port".into(), serde_json::json!(state.tls_port));
+        obj.insert(
+            "tls_fingerprint_sha256".into(),
+            serde_json::json!(state.tls_fingerprint_sha256),
+        );
+    }
+    Ok(Json(val))
 }
 
 async fn link_complete_pair(
     State(state): State<Arc<DaemonState>>,
-    Json(req): Json<LinkCompleteReq>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    // P1-01: Atomically reserve a single-use PairingAttemptPermit BEFORE deserializing untrusted JSON!
+    let permit = state.link.reserve_pairing_attempt_slot().map_err(|e| {
+        let status = match e {
+            aetherdroid_link::LinkError::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+            aetherdroid_link::LinkError::Disabled => StatusCode::FORBIDDEN,
+            _ => StatusCode::UNAUTHORIZED,
+        };
+        (status, Json(serde_json::json!({ "error": e.to_string() })))
+    })?;
+    let ct_ok = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| {
+            let media = s.split(';').next().unwrap_or("").trim();
+            media.eq_ignore_ascii_case("application/json")
+        })
+        .unwrap_or(false);
+    if !ct_ok {
+        state.link.log_malformed_pairing_payload(permit);
+        return Err((
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Json(serde_json::json!({ "error": "Content-Type must be application/json" })),
+        ));
+    }
+    let req: LinkCompleteReq = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(_) => {
+            state.link.log_malformed_pairing_payload(permit);
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "invalid pairing payload" })),
+            ));
+        }
+    };
     let (dev, session_token) = state
         .link
-        .complete_pairing(&req.code, req.device_name, req.platform)
+        .complete_pairing_with_reserved_slot(permit, &req.code, req.device_name, req.platform)
         .map_err(|e| {
-            (
-                StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
+            let status = match e {
+                aetherdroid_link::LinkError::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+                aetherdroid_link::LinkError::Disabled => StatusCode::FORBIDDEN,
+                _ => StatusCode::UNAUTHORIZED,
+            };
+            (status, Json(serde_json::json!({ "error": e.to_string() })))
         })?;
     Ok(Json(serde_json::json!({
         "device": dev,
@@ -2249,21 +3478,21 @@ async fn clipboard_handler(
 
 async fn push_file_handler(
     State(state): State<Arc<DaemonState>>,
+    Extension(principal): Extension<AuthPrincipal>,
     AxumPath(id): AxumPath<Uuid>,
     Json(req): Json<FilePushReq>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    validate_shared_folder(&aetherdroid_core::SharedFolderGrant {
-        name: "api-push".into(),
-        host_path: req.local_path.clone(),
-        guest_mount: req.remote_path.clone(),
-        writable: false,
-    })
-    .map_err(|e| {
-        (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "error": format!("blocked host path: {e}") })),
-        )
-    })?;
+    verify_principal_instances(&principal, &[id])?;
+    let data_dir = state.config.read().data_dir.clone();
+    // Strictly require a canonical regular non-symlink file outside blocked roots so recursive
+    // `adb push` on a parent directory cannot sweep up credentials or daemon secrets (P0-2).
+    let canon_file = validate_file_push_source(&req.local_path, &req.remote_path, &[data_dir])
+        .map_err(|e| {
+            (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": format!("blocked host file path: {e}") })),
+            )
+        })?;
     let pair = state.runtimes.read().get(&id).and_then(|r| r.adb_pair());
     let Some((adb_bin, serial)) = pair else {
         return Err((
@@ -2271,7 +3500,7 @@ async fn push_file_handler(
             Json(serde_json::json!({ "error": "instance not running" })),
         ));
     };
-    let out = adb_push_file(&adb_bin, &serial, &req.local_path, &req.remote_path).map_err(|e| {
+    let out = adb_push_file(&adb_bin, &serial, &canon_file, &req.remote_path).map_err(|e| {
         (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),
@@ -2319,50 +3548,109 @@ struct ProfilerQuery {
 
 async fn sync_touch_handler(
     State(state): State<Arc<DaemonState>>,
+    Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<SyncTouchReq>,
-) -> Json<serde_json::Value> {
-    let pairs: Vec<(Uuid, PathBuf, String)> = {
-        let rt = state.runtimes.read();
-        req.ids
-            .iter()
-            .filter_map(|id| {
-                rt.get(id)
-                    .and_then(|r| r.adb_pair())
-                    .map(|(a, s)| (*id, a, s))
-            })
-            .collect()
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    verify_principal_instances(&principal, &req.ids)?;
+    let cmd = match req.event {
+        TouchEvent::Down { pointer_id, x, y } => aetherdroid_contracts::InputCommand::TouchBatch {
+            points: vec![aetherdroid_contracts::MultiTouchPoint {
+                pointer_id,
+                x,
+                y,
+                pressure: 1024,
+                phase: aetherdroid_contracts::TouchPhase::Down,
+            }],
+        },
+        TouchEvent::Move { pointer_id, x, y } => aetherdroid_contracts::InputCommand::TouchBatch {
+            points: vec![aetherdroid_contracts::MultiTouchPoint {
+                pointer_id,
+                x,
+                y,
+                pressure: 1024,
+                phase: aetherdroid_contracts::TouchPhase::Move,
+            }],
+        },
+        TouchEvent::Up { pointer_id, x, y } => aetherdroid_contracts::InputCommand::TouchBatch {
+            points: vec![aetherdroid_contracts::MultiTouchPoint {
+                pointer_id,
+                x,
+                y,
+                pressure: 0,
+                phase: aetherdroid_contracts::TouchPhase::Up,
+            }],
+        },
+        TouchEvent::Swipe {
+            x1,
+            y1,
+            x2,
+            y2,
+            duration_ms,
+        } => aetherdroid_contracts::InputCommand::Swipe {
+            x1,
+            y1,
+            x2,
+            y2,
+            duration_ms,
+        },
     };
-    let mut delivered = 0usize;
-    for (_, adb_bin, serial) in pairs {
-        if adb_send_touch(&adb_bin, &serial, &req.event).is_ok() {
-            delivered += 1;
-        }
-    }
-    Json(serde_json::json!({ "synced": delivered }))
+    let rt_handle = tokio::runtime::Handle::current();
+    let adapter = runtime_adapter::DaemonRuntimeAdapter::new(state.clone(), rt_handle);
+    let ids = req.ids;
+    let delivered = tokio::task::spawn_blocking(move || {
+        use aetherdroid_contracts::InputProvider;
+        ids.iter()
+            .filter(|id| adapter.send_input(**id, cmd.clone()).is_ok())
+            .count()
+    })
+    .await
+    .unwrap_or(0);
+    Ok(Json(
+        serde_json::json!({ "synced": delivered, "transport": "grpc_preferred" }),
+    ))
 }
 
 async fn sync_key_handler(
     State(state): State<Arc<DaemonState>>,
+    Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<SyncKeyReq>,
-) -> Json<serde_json::Value> {
-    let pairs: Vec<(Uuid, PathBuf, String)> = {
-        let rt = state.runtimes.read();
-        req.ids
-            .iter()
-            .filter_map(|id| {
-                rt.get(id)
-                    .and_then(|r| r.adb_pair())
-                    .map(|(a, s)| (*id, a, s))
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    verify_principal_instances(&principal, &req.ids)?;
+    let rt_handle = tokio::runtime::Handle::current();
+    let adapter = runtime_adapter::DaemonRuntimeAdapter::new(state.clone(), rt_handle);
+    let ids = req.ids;
+    let kc = req.keycode;
+    let delivered = tokio::task::spawn_blocking(move || {
+        use aetherdroid_contracts::InputProvider;
+        ids.iter()
+            .filter(|id| {
+                let d_ok = adapter
+                    .send_input(
+                        **id,
+                        aetherdroid_contracts::InputCommand::Key {
+                            keycode: kc,
+                            down: true,
+                        },
+                    )
+                    .is_ok();
+                let u_ok = adapter
+                    .send_input(
+                        **id,
+                        aetherdroid_contracts::InputCommand::Key {
+                            keycode: kc,
+                            down: false,
+                        },
+                    )
+                    .is_ok();
+                d_ok && u_ok
             })
-            .collect()
-    };
-    let mut delivered = 0usize;
-    for (_, adb_bin, serial) in pairs {
-        if adb_send_key(&adb_bin, &serial, req.keycode).is_ok() {
-            delivered += 1;
-        }
-    }
-    Json(serde_json::json!({ "synced": delivered, "keycode": req.keycode }))
+            .count()
+    })
+    .await
+    .unwrap_or(0);
+    Ok(Json(
+        serde_json::json!({ "synced": delivered, "keycode": kc, "transport": "grpc_preferred" }),
+    ))
 }
 
 async fn meminfo_handler(
@@ -2459,12 +3747,34 @@ async fn get_settings(State(state): State<Arc<DaemonState>>) -> Json<GlobalConfi
 async fn update_settings(
     State(state): State<Arc<DaemonState>>,
     Json(new_cfg): Json<GlobalConfig>,
-) -> Json<GlobalConfig> {
-    *state.config.write() = new_cfg.clone();
+) -> Result<Json<GlobalConfig>, (StatusCode, Json<serde_json::Value>)> {
+    let mut guard = state.config.write();
+    // Reject runtime mutation of security-critical directories or daemon bind/port (DEF-SEC-009).
+    if new_cfg.data_dir != guard.data_dir
+        || new_cfg.images_dir != guard.images_dir
+        || new_cfg.instances_dir != guard.instances_dir
+        || new_cfg.daemon_bind != guard.daemon_bind
+        || new_cfg.daemon_port != guard.daemon_port
+    {
+        state.audit.record(
+            "api",
+            "settings_update",
+            "global",
+            false,
+            "rejected immutable path/bind mutation",
+        );
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "data_dir, images_dir, instances_dir, daemon_bind, and daemon_port are immutable at runtime"
+            })),
+        ));
+    }
+    *guard = new_cfg.clone();
     state
         .audit
         .record("api", "settings_update", "global", true, "updated");
-    Json(new_cfg)
+    Ok(Json(new_cfg))
 }
 
 async fn list_plugins(State(state): State<Arc<DaemonState>>) -> Json<Vec<PluginManifest>> {
@@ -2527,8 +3837,36 @@ async fn bootstrap_status_handler() -> Json<serde_json::Value> {
     }))
 }
 
-async fn link_quality(Json(req): Json<QualityReq>) -> Json<StreamQualityProfile> {
-    Json(StreamQualityProfile::adapt(req.rtt_ms, req.packet_loss))
+async fn link_quality(
+    State(state): State<Arc<DaemonState>>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<QualityReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    if let Some(inst_id) = req.instance_id {
+        verify_principal_instances(&principal, &[inst_id])?;
+        if !state.instances.read().contains_key(&inst_id) {
+            return Err((
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "instance not found" })),
+            ));
+        }
+        let decision = state
+            .link
+            .record_stream_telemetry(inst_id, req.rtt_ms, req.packet_loss);
+        return Ok(Json(serde_json::json!({
+            "label": decision.recommended_profile.label,
+            "width": decision.recommended_profile.width,
+            "height": decision.recommended_profile.height,
+            "fps": decision.recommended_profile.fps,
+            "bitrate_kbps": decision.target_bitrate_kbps,
+            "codec": decision.recommended_profile.codec,
+            "request_idr": decision.request_idr,
+            "ewma_rtt_ms": decision.ewma_rtt_ms,
+            "ewma_loss": decision.ewma_loss,
+        })));
+    }
+    let profile = StreamQualityProfile::adapt(req.rtt_ms, req.packet_loss);
+    Ok(Json(serde_json::to_value(profile).unwrap()))
 }
 
 #[derive(Deserialize)]
@@ -2588,7 +3926,13 @@ async fn update_instance_config(
             let qimg = BackendProbe::detect()
                 .aether_runtime
                 .and_then(|r| r.qemu_img);
-            match begin_quickboot_mode_transition(&inst_dir, new_qb, qimg.as_deref()) {
+            match begin_quickboot_mode_transition_with_policy(
+                &inst_dir,
+                new_qb,
+                qimg.as_deref(),
+                state.graphics_policy,
+                None,
+            ) {
                 Ok(txn) => qb_txn = Some(txn),
                 Err(e) => {
                     tracing::error!(instance = %id, error = %e, "quickboot mode transition rejected");
@@ -2599,7 +3943,10 @@ async fn update_instance_config(
                         false,
                         &format!("quickboot transition failed: {e}"),
                     );
-                    return Err(StatusCode::CONFLICT);
+                    return Err(match e {
+                        aetherdroid_backend::BackendError::Lab(_) => StatusCode::LOCKED,
+                        _ => StatusCode::CONFLICT,
+                    });
                 }
             }
         }
@@ -2673,7 +4020,7 @@ async fn update_instance_config(
                     .map(|(k, v)| if *k == id { &merged } else { v })
                     .collect();
                 match save_instances_list(&state.instances_file(), &candidate_list) {
-                    Ok(()) => {
+                    Ok(_) => {
                         instances.insert(id, merged.clone());
                         Ok(merged)
                     }
@@ -2780,6 +4127,8 @@ async fn swipe_instance(
     AxumPath(id): AxumPath<Uuid>,
     Json(req): Json<SwipeReq>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let input_lock = state.input_lock(id);
+    let _input_guard = input_lock.lock().await;
     let dur = req.duration_ms.unwrap_or(180);
     if let Some(mut grpc) = state.get_or_connect_grpc(id).await {
         if grpc
@@ -2871,11 +4220,23 @@ async fn release_inputs_handler(
     State(state): State<Arc<DaemonState>>,
     AxumPath(id): AxumPath<Uuid>,
 ) -> Json<serde_json::Value> {
+    let input_lock = state.input_lock(id);
+    let _input_guard = input_lock.lock().await;
+    let macros_stopped = state.stop_macros_for_instance(id);
+    state.gamepad_slots.lock().remove(&id);
     if let Some(mut grpc) = state.get_or_connect_grpc(id).await {
         let ok = grpc.release_all_touches().await.is_ok();
-        return Json(serde_json::json!({ "released": ok, "transport": "grpc" }));
+        return Json(serde_json::json!({
+            "released": ok,
+            "macros_stopped": macros_stopped,
+            "transport": "grpc"
+        }));
     }
-    Json(serde_json::json!({ "released": false, "transport": "none" }))
+    Json(serde_json::json!({
+        "released": false,
+        "macros_stopped": macros_stopped,
+        "transport": "none"
+    }))
 }
 
 async fn stream_instance_rgba(
@@ -2884,7 +4245,12 @@ async fn stream_instance_rgba(
     AxumPath(id): AxumPath<Uuid>,
     Query(q): Query<StreamQuery>,
 ) -> Response {
-    let Some(grpc_port) = state.runtimes.read().get(&id).and_then(|r| r.grpc_port()) else {
+    let Some((grpc_port, vm_pid)) = state
+        .runtimes
+        .read()
+        .get(&id)
+        .and_then(|r| Some((r.grpc_port()?, r.pid())))
+    else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "instance gRPC display bridge not available" })),
@@ -2917,7 +4283,7 @@ async fn stream_instance_rgba(
                 }
             }
         });
-    let body = stream::stream_android_rgba_grpc(grpc_port, w, h, is_still_authorized);
+    let body = stream::stream_android_rgba_grpc(grpc_port, vm_pid, w, h, is_still_authorized);
     (
         [
             (header::CONTENT_TYPE, "application/octet-stream"),
@@ -2995,17 +4361,22 @@ async fn stream_instance_h264(
             .await
             {
                 Ok(Some(res)) => {
+                    let clock = audio::stream_clock_us().to_string();
                     return (
                         [
-                            (header::CONTENT_TYPE, "video/h264"),
-                            (header::CACHE_CONTROL, "no-store"),
+                            (header::CONTENT_TYPE, "video/h264".to_string()),
+                            (header::CACHE_CONTROL, "no-store".to_string()),
                             (
                                 header::HeaderName::from_static("x-aether-stream-transport"),
-                                res.transport,
+                                res.transport.to_string(),
                             ),
                             (
                                 header::HeaderName::from_static("x-aether-stream-encoder"),
-                                res.encoder,
+                                res.encoder.to_string(),
+                            ),
+                            (
+                                header::HeaderName::from_static("x-aether-stream-clock-us"),
+                                clock,
                             ),
                         ],
                         res.body,
@@ -3028,11 +4399,13 @@ async fn stream_instance_h264(
         }
     }
 
-    // 1. Secondary path: hitch-free host-GPU H.264 fed by EmulatorController gRPC RGBA stream
+    // 1. Secondary path: hitch-free host-GPU H.264 fed by authenticated EmulatorController gRPC RGBA stream
+    let grpc_vm_pid = state.runtimes.read().get(&id).and_then(|r| r.pid());
     if let Some(port) = grpc_port {
         match stream::stream_android_h264_from_grpc(
             session_key.clone(),
             port,
+            grpc_vm_pid,
             req_w,
             req_h,
             bitrate,
@@ -3041,17 +4414,22 @@ async fn stream_instance_h264(
         .await
         {
             Ok(Some(res)) => {
+                let clock = audio::stream_clock_us().to_string();
                 return (
                     [
-                        (header::CONTENT_TYPE, "video/h264"),
-                        (header::CACHE_CONTROL, "no-store"),
+                        (header::CONTENT_TYPE, "video/h264".to_string()),
+                        (header::CACHE_CONTROL, "no-store".to_string()),
                         (
                             header::HeaderName::from_static("x-aether-stream-transport"),
-                            res.transport,
+                            res.transport.to_string(),
                         ),
                         (
                             header::HeaderName::from_static("x-aether-stream-encoder"),
-                            res.encoder,
+                            res.encoder.to_string(),
+                        ),
+                        (
+                            header::HeaderName::from_static("x-aether-stream-clock-us"),
+                            clock,
                         ),
                     ],
                     res.body,
@@ -3100,17 +4478,22 @@ async fn stream_instance_h264(
                 .into_response();
         }
     };
+    let clock = audio::stream_clock_us().to_string();
     (
         [
-            (header::CONTENT_TYPE, "video/h264"),
-            (header::CACHE_CONTROL, "no-store"),
+            (header::CONTENT_TYPE, "video/h264".to_string()),
+            (header::CACHE_CONTROL, "no-store".to_string()),
             (
                 header::HeaderName::from_static("x-aether-stream-transport"),
-                "adb_screenrecord",
+                "adb_screenrecord".to_string(),
             ),
             (
                 header::HeaderName::from_static("x-aether-stream-encoder"),
-                "guest_screenrecord",
+                "guest_screenrecord".to_string(),
+            ),
+            (
+                header::HeaderName::from_static("x-aether-stream-clock-us"),
+                clock,
             ),
         ],
         body,
@@ -3120,19 +4503,29 @@ async fn stream_instance_h264(
 
 async fn screen_jpg(
     State(state): State<Arc<DaemonState>>,
+    Extension(principal): Extension<AuthPrincipal>,
     AxumPath(id): AxumPath<Uuid>,
     Query(q): Query<StreamQuery>,
 ) -> Response {
+    if let Err(err) = verify_principal_instances(&principal, &[id]) {
+        return err.into_response();
+    }
     state.reconcile_dead_runtimes();
     let quality = q.q.unwrap_or(75);
     // 0. Fastest path: direct Win32 SHM v2 framebuffer snapshot (checks producer liveness + generation, P1-04)
     #[cfg(windows)]
     {
-        let shm_pair = state.runtimes.read().get(&id).and_then(|r| r.shm_names());
-        if let Some((shm_map, shm_evt)) = shm_pair {
+        let shm_pair = state
+            .runtimes
+            .read()
+            .get(&id)
+            .and_then(|r| Some((r.shm_names()?, r.pid())));
+        if let Some(((shm_map, shm_evt), rt_pid)) = shm_pair {
             if let Some(jpg) = tokio::task::spawn_blocking(move || {
-                let mut reader =
-                    aetherdroid_core::shm_fb::AetherShmReader::open(&shm_map, &shm_evt).ok()?;
+                let mut reader = aetherdroid_core::shm_fb::AetherShmReader::open_for_pid(
+                    &shm_map, &shm_evt, rt_pid,
+                )
+                .ok()?;
                 if !reader.is_producer_alive() {
                     return None;
                 }
@@ -3264,22 +4657,29 @@ async fn desktop_stream_h264(
         }
     });
     match stream::stream_desktop_h264(w, h, fps, mbps, ox, oy, src_sz, is_still_authorized).await {
-        Ok(Some(res)) => (
-            [
-                (header::CONTENT_TYPE, "video/h264"),
-                (header::CACHE_CONTROL, "no-store"),
-                (
-                    header::HeaderName::from_static("x-aether-stream-transport"),
-                    res.transport,
-                ),
-                (
-                    header::HeaderName::from_static("x-aether-stream-encoder"),
-                    res.encoder,
-                ),
-            ],
-            res.body,
-        )
-            .into_response(),
+        Ok(Some(res)) => {
+            let clock = audio::stream_clock_us().to_string();
+            (
+                [
+                    (header::CONTENT_TYPE, "video/h264".to_string()),
+                    (header::CACHE_CONTROL, "no-store".to_string()),
+                    (
+                        header::HeaderName::from_static("x-aether-stream-transport"),
+                        res.transport.to_string(),
+                    ),
+                    (
+                        header::HeaderName::from_static("x-aether-stream-encoder"),
+                        res.encoder.to_string(),
+                    ),
+                    (
+                        header::HeaderName::from_static("x-aether-stream-clock-us"),
+                        clock,
+                    ),
+                ],
+                res.body,
+            )
+                .into_response()
+        }
         Err(stream::StreamStartError::TooManySessions) => (
             StatusCode::TOO_MANY_REQUESTS,
             Json(serde_json::json!({
@@ -3290,6 +4690,241 @@ async fn desktop_stream_h264(
         Ok(None) => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "FFmpeg H.264 encoder unavailable on host" })),
+        )
+            .into_response(),
+    }
+}
+
+fn matches_runtime_binding(
+    actual: Option<(u64, u32)>,
+    expected_generation: u64,
+    expected_pid: u32,
+) -> bool {
+    actual == Some((expected_generation, expected_pid))
+}
+
+fn is_runtime_bound_to_generation_and_pid(
+    runtimes: &BTreeMap<Uuid, LiveRuntime>,
+    id: Uuid,
+    expected_generation: u64,
+    expected_pid: u32,
+) -> bool {
+    let actual = runtimes
+        .get(&id)
+        .and_then(|r| r.pid().map(|pid| (r.generation, pid)));
+    matches_runtime_binding(actual, expected_generation, expected_pid)
+}
+
+fn can_access_desktop_audio(principal: &AuthPrincipal, cfg: &aetherdroid_link::LinkConfig) -> bool {
+    if !cfg.enabled || !cfg.full_desktop_mode_authorized {
+        return false;
+    }
+    match principal {
+        AuthPrincipal::HostAdmin => true,
+        AuthPrincipal::LinkDevice(dev) => {
+            dev.desktop_authorized && matches!(dev.role, LinkRole::Admin | LinkRole::Controller)
+        }
+    }
+}
+
+fn is_desktop_audio_session_authorized(
+    link: &aetherdroid_link::AetherLinkService,
+    sess_tok: Option<&str>,
+) -> bool {
+    let c = link.config();
+    if !c.enabled || !c.full_desktop_mode_authorized {
+        return false;
+    }
+    match sess_tok {
+        None => true,
+        Some(t) => link.verify_session_token(t).is_some_and(|dev| {
+            dev.desktop_authorized && matches!(dev.role, LinkRole::Admin | LinkRole::Controller)
+        }),
+    }
+}
+
+async fn stream_instance_audio(
+    State(state): State<Arc<DaemonState>>,
+    Extension(sess_tok): Extension<AuthSessionToken>,
+    AxumPath(id): AxumPath<Uuid>,
+) -> Response {
+    state.reconcile_dead_runtimes();
+    let Some((runtime_gen, vm_pid)) = state
+        .runtimes
+        .read()
+        .get(&id)
+        .and_then(|r| r.pid().map(|pid| (r.generation, pid)))
+    else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "instance not running" })),
+        )
+            .into_response();
+    };
+    let st_chk = state.clone();
+    let tok_chk = sess_tok.0;
+    let is_still_authorized: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+        if !is_runtime_bound_to_generation_and_pid(&st_chk.runtimes.read(), id, runtime_gen, vm_pid)
+        {
+            return false;
+        }
+        match &tok_chk {
+            None => true,
+            Some(t) => {
+                if !st_chk.link.config().enabled {
+                    return false;
+                }
+                match st_chk.link.verify_session_token(t) {
+                    Some(dev) => {
+                        (dev.role == LinkRole::Admin && dev.allowed_instances.is_empty())
+                            || dev.allowed_instances.contains(&id)
+                    }
+                    None => false,
+                }
+            }
+        }
+    });
+
+    match audio::start_audio_stream(
+        format!("audio-inst:{id}"),
+        audio::AudioCaptureTarget::GuestProcess(vm_pid),
+        is_still_authorized,
+    )
+    .await
+    {
+        Ok(res) => (
+            [
+                (
+                    header::CONTENT_TYPE,
+                    "application/vnd.aetherdroid.audio-pcm".to_string(),
+                ),
+                (header::CACHE_CONTROL, "no-store".to_string()),
+                (
+                    header::HeaderName::from_static("x-aether-audio-format"),
+                    "pcm_s16le".to_string(),
+                ),
+                (
+                    header::HeaderName::from_static("x-aether-audio-sample-rate"),
+                    audio::AUDIO_SAMPLE_RATE.to_string(),
+                ),
+                (
+                    header::HeaderName::from_static("x-aether-audio-channels"),
+                    audio::AUDIO_CHANNELS.to_string(),
+                ),
+                (
+                    header::HeaderName::from_static("x-aether-audio-frame-ms"),
+                    audio::AUDIO_FRAME_MS.to_string(),
+                ),
+                (
+                    header::HeaderName::from_static("x-aether-audio-source"),
+                    res.source_label.to_string(),
+                ),
+                (
+                    header::HeaderName::from_static("x-aether-stream-clock-us"),
+                    res.clock_us.to_string(),
+                ),
+            ],
+            res.body,
+        )
+            .into_response(),
+        Err(audio::AudioStartError::TooManySessions) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({
+                "error": "Concurrent audio streaming session limit exceeded"
+            })),
+        )
+            .into_response(),
+        Err(audio::AudioStartError::WorkerUnavailable) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": "Host audio capture worker thread unavailable"
+            })),
+        )
+            .into_response(),
+    }
+}
+
+async fn desktop_stream_audio(
+    State(state): State<Arc<DaemonState>>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Extension(sess_tok): Extension<AuthSessionToken>,
+) -> Response {
+    let cfg = state.link.config();
+    if !can_access_desktop_audio(&principal, &cfg) {
+        state.audit.record(
+            "aetherlink",
+            "desktop_stream_audio",
+            "host",
+            false,
+            "full desktop audio requires explicit desktop authorization and Admin/Controller role",
+        );
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "Full Desktop Mode audio is disabled by default and requires Admin or Controller authorization"
+            })),
+        )
+            .into_response();
+    }
+    let st_chk = state.clone();
+    let tok_chk = sess_tok.0;
+    let is_still_authorized: Arc<dyn Fn() -> bool + Send + Sync> =
+        Arc::new(move || is_desktop_audio_session_authorized(&st_chk.link, tok_chk.as_deref()));
+
+    match audio::start_audio_stream(
+        "audio-desktop".to_string(),
+        audio::AudioCaptureTarget::Desktop,
+        is_still_authorized,
+    )
+    .await
+    {
+        Ok(res) => (
+            [
+                (
+                    header::CONTENT_TYPE,
+                    "application/vnd.aetherdroid.audio-pcm".to_string(),
+                ),
+                (header::CACHE_CONTROL, "no-store".to_string()),
+                (
+                    header::HeaderName::from_static("x-aether-audio-format"),
+                    "pcm_s16le".to_string(),
+                ),
+                (
+                    header::HeaderName::from_static("x-aether-audio-sample-rate"),
+                    audio::AUDIO_SAMPLE_RATE.to_string(),
+                ),
+                (
+                    header::HeaderName::from_static("x-aether-audio-channels"),
+                    audio::AUDIO_CHANNELS.to_string(),
+                ),
+                (
+                    header::HeaderName::from_static("x-aether-audio-frame-ms"),
+                    audio::AUDIO_FRAME_MS.to_string(),
+                ),
+                (
+                    header::HeaderName::from_static("x-aether-audio-source"),
+                    res.source_label.to_string(),
+                ),
+                (
+                    header::HeaderName::from_static("x-aether-stream-clock-us"),
+                    res.clock_us.to_string(),
+                ),
+            ],
+            res.body,
+        )
+            .into_response(),
+        Err(audio::AudioStartError::TooManySessions) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({
+                "error": "Concurrent desktop audio streaming session limit exceeded"
+            })),
+        )
+            .into_response(),
+        Err(audio::AudioStartError::WorkerUnavailable) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": "Host audio capture worker thread unavailable"
+            })),
         )
             .into_response(),
     }
@@ -3435,44 +5070,105 @@ async fn desktop_input_handler(
 
 async fn batch_restart_handler(
     State(state): State<Arc<DaemonState>>,
+    Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<BatchStartReq>,
-) -> Json<serde_json::Value> {
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    verify_principal_instances(&principal, &req.ids)?;
+    let explicit_policy = match req.graphics_policy.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => Some(resolve_effective_start_policy(
+            state.graphics_policy,
+            Some(raw),
+        )?),
+        _ => None,
+    };
     let interval = req.interval_secs.unwrap_or(3).min(60);
     let mut restarted = 0usize;
+    let mut locked_failures = 0usize;
+    let mut results = Vec::new();
     for (idx, id) in req.ids.into_iter().enumerate() {
         if idx > 0 && interval > 0 {
             tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
         }
-        if restart_instance_handler(State(state.clone()), AxumPath(id))
-            .await
-            .is_ok()
-        {
-            restarted += 1;
+        let body = explicit_policy
+            .map(|p| {
+                axum::body::Bytes::from(
+                    serde_json::json!({ "graphics_policy": p.as_str() }).to_string(),
+                )
+            })
+            .unwrap_or_default();
+        match restart_instance_handler(State(state.clone()), AxumPath(id), body).await {
+            Ok(_) => {
+                restarted += 1;
+                results.push(serde_json::json!({ "id": id, "ok": true, "status": 200 }));
+            }
+            Err((code, Json(err_body))) => {
+                if code == StatusCode::LOCKED {
+                    locked_failures += 1;
+                }
+                results.push(serde_json::json!({
+                    "id": id,
+                    "ok": false,
+                    "status": code.as_u16(),
+                    "error": err_body.get("error").cloned().unwrap_or(err_body),
+                }));
+            }
         }
     }
-    Json(serde_json::json!({ "restarted": restarted }))
+    let payload = serde_json::json!({
+        "restarted": restarted,
+        "failed": results.len().saturating_sub(restarted),
+        "results": results,
+    });
+    if restarted == 0 && locked_failures > 0 {
+        return Err((StatusCode::LOCKED, Json(payload)));
+    }
+    Ok(Json(payload))
 }
 
 async fn backup_instance_handler(
     State(state): State<Arc<DaemonState>>,
     AxumPath(id): AxumPath<Uuid>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let guard = state.try_lock_instance(id)?;
+    state.reconcile_dead_runtimes();
+    if !state.instances.read().contains_key(&id) {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "instance not found" })),
+        ));
+    }
+    if state.runtimes.read().contains_key(&id) {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": "stop the instance before creating a backup archive"
+            })),
+        ));
+    }
     let backups_dir = state.config.read().data_dir.join("backups");
-    let _ = fs::create_dir_all(&backups_dir);
+    fs::create_dir_all(&backups_dir).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("failed to create backups dir: {e}") })),
+        )
+    })?;
     let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
-    let out_zip = backups_dir.join(format!("instance_{id}_{ts}.zip"));
+    let uniq = &Uuid::new_v4().simple().to_string()[..8];
+    let out_zip = backups_dir.join(format!("instance_{id}_{ts}_{uniq}.zip"));
     let st = state.clone();
     let out_clone = out_zip.clone();
-    // Run recursive archive off Tokio async worker (P1-05)
-    let res =
-        tokio::task::spawn_blocking(move || st.storage.export_instance_backup(id, &out_clone))
-            .await
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({ "error": e.to_string() })),
-                )
-            })?;
+    // Hold owned LifecycleGuard across atomic backup export so concurrent backups never clobber (DEF-DATA-001).
+    let res = tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        st.storage.export_instance_backup(id, &out_clone)
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
     match res {
         Ok(bytes) => {
             state.audit.record(
@@ -3492,6 +5188,127 @@ async fn backup_instance_handler(
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),
         )),
+    }
+}
+
+#[derive(Deserialize)]
+struct RestoreBackupReq {
+    #[serde(alias = "backup_path", alias = "zip_path")]
+    path: PathBuf,
+}
+
+/// Atomically restore an instance directory from a verified backup `.zip` inside `data_dir/backups` (DEF-DATA-003 / P0-3 / P1-14).
+async fn restore_instance_backup_handler(
+    State(state): State<Arc<DaemonState>>,
+    Extension(principal): Extension<AuthPrincipal>,
+    AxumPath(id): AxumPath<Uuid>,
+    Json(req): Json<RestoreBackupReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    if !matches!(principal, AuthPrincipal::HostAdmin) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(
+                serde_json::json!({ "error": "host administrator authorization required for backup restore" }),
+            ),
+        ));
+    }
+    state.coordinator.check_emergency_stop_only().map_err(|e| {
+        (
+            StatusCode::LOCKED,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
+    let guard = state.try_lock_instance(id)?;
+    state.reconcile_dead_runtimes();
+    if !state.instances.read().contains_key(&id) {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "instance not found" })),
+        ));
+    }
+    if state.runtimes.read().contains_key(&id) {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": "stop the instance before restoring a backup archive"
+            })),
+        ));
+    }
+    let backups_dir = state.config.read().data_dir.join("backups");
+    fs::create_dir_all(&backups_dir).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("failed to prepare backups dir: {e}") })),
+        )
+    })?;
+    let canon_backups = fs::canonicalize(&backups_dir).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("cannot resolve backups dir: {e}") })),
+        )
+    })?;
+    let candidate = if req.path.is_absolute() {
+        req.path.clone()
+    } else {
+        backups_dir.join(&req.path)
+    };
+    let canon_zip = fs::canonicalize(&candidate).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": format!("backup archive not found: {e}") })),
+        )
+    })?;
+    if !canon_zip.starts_with(&canon_backups) || !canon_zip.is_file() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "backup restore path must be a regular archive inside the instance backups directory"
+            })),
+        ));
+    }
+    let st = state.clone();
+    let zip_clone = canon_zip.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        st.storage.restore_instance_backup(id, &zip_clone)
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
+    match res {
+        Ok(files) => {
+            state.audit.record(
+                "api",
+                "backup_restore",
+                &id.to_string(),
+                true,
+                &canon_zip.display().to_string(),
+            );
+            Ok(Json(serde_json::json!({
+                "ok": true,
+                "restored_files": files,
+                "path": canon_zip.display().to_string(),
+            })))
+        }
+        Err(e) => {
+            state.audit.record(
+                "api",
+                "backup_restore",
+                &id.to_string(),
+                false,
+                &e.to_string(),
+            );
+            Err((
+                StatusCode::BAD_REQUEST,
+                Json(
+                    serde_json::json!({ "error": format!("corrupt or invalid backup archive: {e}") }),
+                ),
+            ))
+        }
     }
 }
 
@@ -3554,35 +5371,384 @@ async fn set_instance_group(
 struct BatchStartReq {
     ids: Vec<Uuid>,
     interval_secs: Option<u64>,
+    graphics_policy: Option<String>,
+    hw_reservation_token: Option<Uuid>,
 }
 
 async fn batch_start_handler(
     State(state): State<Arc<DaemonState>>,
+    Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<BatchStartReq>,
-) -> Json<serde_json::Value> {
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    verify_principal_instances(&principal, &req.ids)?;
+    let effective_policy =
+        resolve_effective_start_policy(state.graphics_policy, req.graphics_policy.as_deref())?;
+    if req.ids.len() > 1
+        && effective_policy.is_qa_mode()
+        && effective_policy != GraphicsPolicyMode::ApprovedMultiInstanceHardwareTest
+    {
+        return Err((
+            StatusCode::LOCKED,
+            Json(serde_json::json!({
+                "error": format!(
+                    "multi-instance batch start ({} VMs) blocked under graphics policy `{}`",
+                    req.ids.len(),
+                    effective_policy.as_str()
+                )
+            })),
+        ));
+    }
     let interval = req.interval_secs.unwrap_or(5).min(60);
     let mut started = 0usize;
+    let mut locked_failures = 0usize;
+    let mut results = Vec::new();
     for (idx, id) in req.ids.into_iter().enumerate() {
         if idx > 0 && interval > 0 {
             tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
         }
-        if start_instance(State(state.clone()), AxumPath(id))
-            .await
-            .is_ok()
+        match start_instance_with_policy(
+            state.clone(),
+            id,
+            effective_policy,
+            req.hw_reservation_token,
+        )
+        .await
         {
-            started += 1;
+            Ok(_) => {
+                started += 1;
+                results.push(serde_json::json!({ "id": id, "ok": true, "status": 200 }));
+            }
+            Err((code, Json(err_body))) => {
+                if code == StatusCode::LOCKED {
+                    locked_failures += 1;
+                }
+                results.push(serde_json::json!({
+                    "id": id,
+                    "ok": false,
+                    "status": code.as_u16(),
+                    "error": err_body.get("error").cloned().unwrap_or(err_body),
+                }));
+            }
         }
     }
-    Json(serde_json::json!({ "started": started }))
+    let payload = serde_json::json!({
+        "started": started,
+        "failed": results.len().saturating_sub(started),
+        "results": results,
+    });
+    if started == 0 && locked_failures > 0 {
+        return Err((StatusCode::LOCKED, Json(payload)));
+    }
+    Ok(Json(payload))
 }
 
-async fn restart_instance_handler(
+#[derive(Deserialize)]
+struct EmergencyStopReq {
+    reason: String,
+    by: Option<String>,
+}
+
+async fn lab_status_handler(
+    State(state): State<Arc<DaemonState>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let coord = state.coordinator.clone();
+    let policy = state.graphics_policy;
+    let sha = state.daemon_sha256.clone();
+    let report = tokio::task::spawn_blocking(move || coord.status())
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
+    Ok(Json(serde_json::json!({
+        "protocol_version": 2,
+        "daemon_pid": std::process::id(),
+        "daemon_graphics_policy": policy.as_str(),
+        "daemon_sha256": sha,
+        "coordinator": report,
+    })))
+}
+
+async fn lab_emergency_stop_handler(
+    State(state): State<Arc<DaemonState>>,
+    Json(req): Json<EmergencyStopReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let by = req.by.unwrap_or_else(|| "daemon-admin".into());
+    let res = state
+        .coordinator
+        .trigger_emergency_stop(&req.reason, &by)
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
+    state.audit.record(
+        "api",
+        "lab_emergency_stop",
+        "coordinator",
+        true,
+        &req.reason,
+    );
+    Ok(Json(serde_json::to_value(res).unwrap()))
+}
+
+async fn lab_clear_emergency_stop_handler(
+    State(state): State<Arc<DaemonState>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let rem = state
+        .coordinator
+        .clear_emergency_stop("daemon-admin")
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
+    state.audit.record(
+        "api",
+        "lab_clear_emergency_stop",
+        "coordinator",
+        true,
+        "cleared",
+    );
+    Ok(Json(
+        serde_json::json!({ "cleared": rem.is_empty(), "remaining_sentinels": rem }),
+    ))
+}
+
+#[derive(Deserialize)]
+struct AdoptInstanceReq {
+    expected_policy: String,
+    expected_serial: Option<String>,
+}
+
+/// Daemon-backed atomic existing-VM adoption verifier (`POST /api/v1/lab/instances/{id}/adopt`, R3-P0-01):
+/// verifies daemon runtime liveness, effective policy, exact ADB serial, coordinator Committed lease,
+/// daemon owner PID, and live OS process identity (`pid`, `creation_filetime`, `image_path`).
+async fn lab_adopt_instance_handler(
+    State(state): State<Arc<DaemonState>>,
+    AxumPath(id): AxumPath<Uuid>,
+    Json(req): Json<AdoptInstanceReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let expected_policy = GraphicsPolicyMode::parse_str(&req.expected_policy).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
+    // Serialize adoption with the per-instance lifecycle guard so concurrent /stop cannot race (R4-P0-01).
+    let _guard = state.try_lock_instance(id)?;
+
+    let mut exited_handle = None;
+    let adopt_res = {
+        let mut runtimes = state.runtimes.write();
+        let Some(rt) = runtimes.get_mut(&id) else {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({ "adopted": false, "error": "instance is not running" })),
+            ));
+        };
+        if !rt.is_alive() {
+            exited_handle = runtimes.remove(&id);
+            Err((
+                StatusCode::CONFLICT,
+                Json(
+                    serde_json::json!({ "adopted": false, "error": "instance process has exited" }),
+                ),
+            ))
+        } else {
+            Ok((rt.pid(), rt.lease_id(), rt.effective_policy, rt.adb_pair()))
+        }
+    };
+    if let Some(mut dead_rt) = exited_handle {
+        if let Ok(mut clients) = state.grpc_clients.try_write() {
+            clients.remove(&id);
+        }
+        dead_rt.handle_confirmed_unexpected_exit(id);
+    }
+    let (pid_opt, lid_opt, effective_policy, adb_opt) = adopt_res?;
+    let Some(vm_pid) = pid_opt else {
+        return Err((
+            StatusCode::LOCKED,
+            Json(serde_json::json!({ "adopted": false, "error": "runtime has no tracked VM PID" })),
+        ));
+    };
+    let Some(lease_id) = lid_opt else {
+        return Err((
+            StatusCode::LOCKED,
+            Json(
+                serde_json::json!({ "adopted": false, "error": "runtime has no active coordinator lease" }),
+            ),
+        ));
+    };
+    let Some((_, adb_serial)) = adb_opt else {
+        return Err((
+            StatusCode::LOCKED,
+            Json(
+                serde_json::json!({ "adopted": false, "error": "runtime has no authoritative ADB serial" }),
+            ),
+        ));
+    };
+    if adb_serial.trim().is_empty() {
+        return Err((
+            StatusCode::LOCKED,
+            Json(serde_json::json!({ "adopted": false, "error": "runtime has empty ADB serial" })),
+        ));
+    }
+
+    if effective_policy != expected_policy {
+        return Err((
+            StatusCode::LOCKED,
+            Json(serde_json::json!({
+                "adopted": false,
+                "error": format!(
+                    "running instance policy `{}` != requested `{}`",
+                    effective_policy.as_str(),
+                    expected_policy.as_str()
+                )
+            })),
+        ));
+    }
+    if let Some(ref exp_serial) = req.expected_serial {
+        if !exp_serial.is_empty() && adb_serial != *exp_serial {
+            return Err((
+                StatusCode::LOCKED,
+                Json(serde_json::json!({
+                    "adopted": false,
+                    "error": format!(
+                        "running instance ADB serial `{adb_serial}` != expected `{exp_serial}`"
+                    )
+                })),
+            ));
+        }
+    }
+
+    let coord = state.coordinator.clone();
+    let inst_str = id.to_string();
+    let daemon_pid = std::process::id();
+    let adopted = tokio::task::spawn_blocking(move || {
+        coord.verify_committed_vm_lease(lease_id, &inst_str, vm_pid, expected_policy, daemon_pid)
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "adopted": false, "error": e.to_string() })),
+        )
+    })?
+    .map_err(|e| {
+        (
+            StatusCode::LOCKED,
+            Json(serde_json::json!({ "adopted": false, "error": e.to_string() })),
+        )
+    })?;
+
+    Ok(Json(serde_json::json!({
+        "adopted": true,
+        "instance_id": id,
+        "lease_id": adopted.lease_id,
+        "vm_pid": adopted.vm_pid,
+        "vm_creation_filetime": adopted.vm_creation_filetime,
+        "vm_image_path": adopted.vm_image_path,
+        "adb_serial": adb_serial,
+        "graphics_policy": adopted.mode.as_str(),
+        "daemon_pid": daemon_pid,
+        "daemon_sha256": state.daemon_sha256,
+    })))
+}
+
+/// Protected offline Quickboot snapshot reset (`POST /api/v1/instances/{id}/quickboot/reset`, R3-P1-05).
+async fn reset_quickboot_handler(
     State(state): State<Arc<DaemonState>>,
     AxumPath(id): AxumPath<Uuid>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let _ = stop_instance(State(state.clone()), AxumPath(id)).await;
+    let guard = state.try_lock_instance(id)?;
+    state.reconcile_dead_runtimes();
+    if state.runtimes.read().contains_key(&id) {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(
+                serde_json::json!({ "error": "stop the instance before resetting Quickboot snapshots" }),
+            ),
+        ));
+    }
+    if !state.instances.read().contains_key(&id) {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "instance not found" })),
+        ));
+    }
+    let inst_dir = state.storage.instance_dir(id);
+    let policy = state.graphics_policy;
+    let removed = tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        reset_quickboot_snapshots_with_policy(&inst_dir, policy)
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?
+    .map_err(|e| {
+        let code = match e {
+            aetherdroid_backend::BackendError::Lab(_) => StatusCode::LOCKED,
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        (code, Json(serde_json::json!({ "error": e.to_string() })))
+    })?;
+    state.audit.record(
+        "api",
+        "quickboot_reset",
+        &id.to_string(),
+        true,
+        &format!("removed={removed}"),
+    );
+    Ok(Json(serde_json::json!({ "ok": true, "removed": removed })))
+}
+
+/// Restart an instance while strictly holding ONE lifecycle guard across policy capture -> stop -> start,
+/// preserving its prior effective QA policy AND propagating any stop failure (NEW-P1-02 / R3-P1-10).
+async fn restart_instance_handler(
+    State(state): State<Arc<DaemonState>>,
+    AxumPath(id): AxumPath<Uuid>,
+    body: axum::body::Bytes,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let req: StartInstanceReq = if body.is_empty() {
+        StartInstanceReq::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": format!("invalid restart payload: {e}") })),
+            )
+        })?
+    };
+    let guard = state.try_lock_instance(id)?;
+    let prev_policy = state.runtimes.read().get(&id).map(|r| r.effective_policy);
+    let baseline_policy = prev_policy.unwrap_or(state.graphics_policy);
+    let effective_policy =
+        resolve_effective_start_policy(baseline_policy, req.graphics_policy.as_deref())?;
+    let guard = stop_instance_with_guard(state.clone(), id, guard).await?;
     tokio::time::sleep(std::time::Duration::from_millis(700)).await;
-    start_instance(State(state), AxumPath(id)).await
+    start_instance_holding_guard(
+        state,
+        id,
+        effective_policy,
+        req.hw_reservation_token,
+        &guard,
+    )
+    .await
 }
 
 #[tokio::main]
@@ -3596,12 +5762,31 @@ async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     validate_loopback_bind(&args.bind, args.allow_remote)?;
 
+    let coordinator = LabCoordinator::open_default()?;
+    let manifest = coordinator.load_manifest()?;
+    let self_exe = std::env::current_exe()?;
+    let daemon_sha256 = verify_binary_not_quarantined(&self_exe, &manifest)?;
+    let graphics_policy = match args.graphics_policy.as_deref() {
+        Some(raw) => GraphicsPolicyMode::parse_str(raw)?,
+        None => GraphicsPolicyMode::resolve_from_env(None)?,
+    };
+    info!(
+        "Aether Lab Coordinator active at {} | graphics_policy={} | daemon_sha256={}",
+        coordinator.root_dir().display(),
+        graphics_policy.as_str(),
+        &daemon_sha256[..16.min(daemon_sha256.len())]
+    );
+
     let data_dir = args.data_dir.unwrap_or_else(|| {
         directories::ProjectDirs::from("dev", "aetherdroid", "AetherDroid")
             .map(|d| d.data_local_dir().to_path_buf())
             .unwrap_or_else(|| PathBuf::from(".aetherdroid-data"))
     });
     fs::create_dir_all(&data_dir)?;
+    // Acquire an exclusive lifetime-held OS lock on the canonical data directory BEFORE reading
+    // credentials or registry state so a second daemon cannot overwrite mutations or operate on
+    // live instances owned by another daemon process (P0-4).
+    let data_dir_lock = acquire_exclusive_data_dir_lock(&data_dir)?;
 
     let mut cfg = GlobalConfig::default_for_dir(&data_dir);
     cfg.daemon_bind = args.bind.clone();
@@ -3612,34 +5797,106 @@ async fn main() -> anyhow::Result<()> {
     let audit = AuditLogger::new(data_dir.join("audit.jsonl"));
     let storage = StorageManager::new(cfg.images_dir.clone(), cfg.instances_dir.clone())?;
 
-    let mut loaded_instances = BTreeMap::new();
     let inst_file = data_dir.join("instances.json");
-    if inst_file.exists() {
-        if let Ok(raw) = fs::read_to_string(&inst_file) {
-            if let Ok(list) = serde_json::from_str::<Vec<InstanceConfig>>(&raw) {
-                for item in list {
-                    loaded_instances.insert(item.id, item);
-                }
-            }
-        }
+    let (loaded_instances, registry_present) =
+        load_instances_fail_closed_with_presence(&inst_file)?;
+    // P0-NEW: Reconcile any interrupted `.deleting-{uuid}-{nonce}` tombstones against the single
+    // load operation's `(loaded_instances, registry_present)` while holding the exclusive `data_dir` OS lock.
+    let registered_ids: HashSet<Uuid> = loaded_instances.keys().copied().collect();
+    let recovered_deletions =
+        storage.recover_interrupted_deletions(&registered_ids, registry_present)?;
+    if recovered_deletions > 0 {
+        info!("Reconciled {recovered_deletions} interrupted deletion tombstone(s) at startup");
     }
 
+    let bindings = resolve_listener_bindings(
+        &args.bind,
+        args.port,
+        args.tls_port,
+        args.allow_remote,
+        args.allow_insecure_remote_http,
+    )?;
+    let effective_tls_port = bindings.tls_addr.map(|a| a.port());
+    let tls_identity = if effective_tls_port.is_some() {
+        Some(tls::TlsIdentity::load_or_create(&data_dir.join("tls"))?)
+    } else {
+        None
+    };
+
+    let catalog = integrated_api::init_catalog(&data_dir)?;
     let state = Arc::new(DaemonState {
         config: RwLock::new(cfg),
         token,
         audit,
         storage,
         link: AetherLinkService::new(LinkConfig::default()),
+        catalog: parking_lot::Mutex::new(catalog),
+        coordinator,
+        graphics_policy,
+        daemon_sha256,
         instances: RwLock::new(loaded_instances),
         persist_lock: parking_lot::Mutex::new(()),
         runtimes: RwLock::new(BTreeMap::new()),
+        next_runtime_gen: AtomicU64::new(0),
         mutating: Arc::new(parking_lot::Mutex::new(HashSet::new())),
         grpc_clients: tokio::sync::RwLock::new(BTreeMap::new()),
+        _data_dir_lock: data_dir_lock,
         keymaps: RwLock::new(vec![KeymapProfile::default_fps_profile()]),
         macros: RwLock::new(Vec::new()),
+        visual_macros: RwLock::new(Vec::new()),
+        macro_stops: RwLock::new(BTreeMap::new()),
+        gamepad_slots: parking_lot::Mutex::new(BTreeMap::new()),
+        input_locks: parking_lot::Mutex::new(BTreeMap::new()),
+        agent_coordinator: RwLock::new(None),
         plugins: RwLock::new(Vec::new()),
         sys: parking_lot::Mutex::new(System::new()),
+        tls_port: effective_tls_port,
+        tls_fingerprint_sha256: tls_identity.as_ref().map(|t| t.fingerprint_sha256.clone()),
+        http_loopback_only: bindings.http_loopback_only,
+        tls_loopback_only: bindings.tls_loopback_only,
+        remote_tls_required: bindings.remote_tls_required,
     });
+
+    // Initialize opt-in Aether Agent coordinator (strictly disabled by default unless `--enable-agent`).
+    let agent_adapter = Arc::new(runtime_adapter::DaemonRuntimeAdapter::new(
+        state.clone(),
+        tokio::runtime::Handle::current(),
+    ));
+    let agent_cfg = aetherdroid_agent::AgentConfig {
+        enabled: args.enable_agent,
+        audit_log_path: Some(data_dir.join("agent-audit.jsonl")),
+        approved_apk_root: args.approved_apk_root.clone(),
+        ..Default::default()
+    };
+    let agent_coord = Arc::new(aetherdroid_agent::AgentCoordinator::new(
+        agent_cfg,
+        agent_adapter,
+    ));
+    let agent_token_path = data_dir.join("agent.token");
+    if args.enable_agent {
+        let bytes: [u8; 32] = rand::random();
+        let raw_tok = format!("aether_agent_{}", hex::encode(bytes));
+        write_owner_only_token(&agent_token_path, &raw_tok)?;
+        let grant = aetherdroid_agent::AgentTokenGrant::from_raw_token(
+            "local-owner-admin",
+            &raw_tok,
+            [
+                aetherdroid_agent::AgentScope::Observe,
+                aetherdroid_agent::AgentScope::Input,
+                aetherdroid_agent::AgentScope::AppManage,
+                aetherdroid_agent::AgentScope::AutomationRun,
+                aetherdroid_agent::AgentScope::Admin,
+            ],
+            vec![],
+        );
+        agent_coord.replace_token(&raw_tok, grant);
+        info!(
+            "Aether Agent enabled (opt-in) on /agent/v1/* (owner-only token at {})",
+            agent_token_path.display()
+        );
+    }
+    *state.agent_coordinator.write() = Some(agent_coord.clone());
+    let agent_router = aetherdroid_agent::build_agent_router(agent_coord);
 
     let cors = CorsLayer::new()
         .allow_origin([
@@ -3658,18 +5915,65 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/v1/health", get(health_handler))
         .route("/api/v1/ping", get(ping_handler))
         .route("/api/v1/host", get(host_handler))
+        .route("/api/v1/profiles", get(profiles_handler))
+        .route(
+            "/api/v1/capabilities",
+            get(integrated_api::capabilities_handler),
+        )
+        .route("/api/v1/catalog", get(integrated_api::list_catalog_handler))
+        .route(
+            "/api/v1/catalog/import",
+            post(integrated_api::import_catalog_zip_handler),
+        )
+        .route(
+            "/api/v1/catalog/validate-launch",
+            post(integrated_api::validate_catalog_launch_handler),
+        )
+        .route(
+            "/api/v1/catalog/{id}",
+            delete(integrated_api::remove_catalog_image_handler),
+        )
+        .route(
+            "/api/v1/apks/inspect",
+            post(integrated_api::inspect_apk_handler),
+        )
+        .route(
+            "/api/v1/agent/config",
+            get(integrated_api::agent_get_config_handler)
+                .post(integrated_api::agent_set_config_handler),
+        )
         .route("/api/v1/profiler", get(profiler_handler))
         .route("/api/v1/settings", get(get_settings).post(update_settings))
         .route("/api/v1/plugins", get(list_plugins))
         .route("/api/v1/plugins/validate", post(validate_plugin_handler))
         .route("/api/v1/audit", get(audit_tail_handler))
         .route("/api/v1/bootstrap/status", get(bootstrap_status_handler))
+        .route("/api/v1/lab/status", get(lab_status_handler))
+        .route(
+            "/api/v1/lab/instances/{id}/start",
+            post(lab_start_instance_handler),
+        )
+        .route(
+            "/api/v1/lab/instances/{id}/adopt",
+            post(lab_adopt_instance_handler),
+        )
+        .route(
+            "/api/v1/lab/emergency-stop",
+            post(lab_emergency_stop_handler),
+        )
+        .route(
+            "/api/v1/lab/clear-emergency-stop",
+            post(lab_clear_emergency_stop_handler),
+        )
         .route("/api/v1/whpx/selftest", post(whpx_selftest))
         .route(
             "/api/v1/instances",
             get(list_instances).post(create_instance),
         )
-        .route("/api/v1/instances/{id}", delete(delete_instance))
+        .route(
+            "/api/v1/instances/{id}",
+            get(get_instance).delete(delete_instance),
+        )
         .route(
             "/api/v1/instances/{id}/config",
             post(update_instance_config),
@@ -3694,6 +5998,10 @@ async fn main() -> anyhow::Result<()> {
             post(restore_snapshot_instance),
         )
         .route(
+            "/api/v1/instances/{id}/quickboot/reset",
+            post(reset_quickboot_handler),
+        )
+        .route(
             "/api/v1/instances/{id}/display-transport",
             get(display_transport_handler),
         )
@@ -3701,6 +6009,14 @@ async fn main() -> anyhow::Result<()> {
         .route(
             "/api/v1/instances/{id}/backup",
             post(backup_instance_handler),
+        )
+        .route(
+            "/api/v1/instances/{id}/restore",
+            post(restore_instance_backup_handler),
+        )
+        .route(
+            "/api/v1/instances/{id}/backup/restore",
+            post(restore_instance_backup_handler),
         )
         .route("/api/v1/instances/{id}/trim", post(trim_instance))
         .route("/api/v1/instances/{id}/screen.png", get(screen_png))
@@ -3712,6 +6028,10 @@ async fn main() -> anyhow::Result<()> {
         .route(
             "/api/v1/instances/{id}/stream.h264",
             get(stream_instance_h264),
+        )
+        .route(
+            "/api/v1/instances/{id}/stream.audio",
+            get(stream_instance_audio),
         )
         .route("/api/v1/instances/{id}/apps", get(list_instance_apps))
         .route(
@@ -3736,8 +6056,20 @@ async fn main() -> anyhow::Result<()> {
             "/api/v1/instances/{id}/install-apk",
             post(install_apk_handler),
         )
+        .route(
+            "/api/v1/instances/{id}/gamepad",
+            post(integrated_api::instance_gamepad_handler),
+        )
         .route("/api/v1/instances/sync/touch", post(sync_touch_handler))
         .route("/api/v1/instances/sync/key", post(sync_key_handler))
+        .route(
+            "/api/v1/instances/sync/batch",
+            post(integrated_api::sync_batch_handler),
+        )
+        .route(
+            "/api/v1/instances/sync/release-all",
+            post(integrated_api::sync_release_all_handler),
+        )
         .route("/api/v1/instances/batch/start", post(batch_start_handler))
         .route(
             "/api/v1/instances/batch/restart",
@@ -3749,19 +6081,52 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/v1/link/desktop/info", get(desktop_info_handler))
         .route("/api/v1/link/desktop/screen.png", get(desktop_screen_png))
         .route("/api/v1/link/desktop/stream.h264", get(desktop_stream_h264))
+        .route(
+            "/api/v1/link/desktop/stream.audio",
+            get(desktop_stream_audio),
+        )
         .route("/api/v1/link/desktop/click", post(desktop_click_handler))
         .route("/api/v1/link/desktop/input", post(desktop_input_handler))
         .route("/api/v1/images", get(list_images))
         .route("/api/v1/images/install", post(install_image_handler))
         .route("/api/v1/images/uninstall", post(uninstall_image_handler))
         .route("/api/v1/keymaps", get(list_keymaps).post(save_keymap))
+        .route(
+            "/api/v1/keymaps/templates",
+            get(integrated_api::keymap_templates_handler),
+        )
+        .route(
+            "/api/v1/keymaps/import",
+            post(integrated_api::import_keymap_handler),
+        )
         .route("/api/v1/macros", get(list_macros).post(save_macro))
+        .route(
+            "/api/v1/visual-macros",
+            get(integrated_api::list_visual_macros_handler)
+                .post(integrated_api::save_visual_macro_handler),
+        )
+        .route(
+            "/api/v1/visual-macros/{name}/run",
+            post(integrated_api::run_visual_macro_handler),
+        )
+        .route(
+            "/api/v1/visual-macros/{name}/stop",
+            post(integrated_api::stop_visual_macro_handler),
+        )
+        .route(
+            "/api/v1/link/relay",
+            get(integrated_api::link_list_relays_handler)
+                .post(integrated_api::link_register_relay_handler),
+        )
         .route(
             "/api/v1/link/config",
             get(link_get_config).post(link_set_config),
         )
         .route("/api/v1/link/pair", post(link_start_pair))
-        .route("/api/v1/link/complete", post(link_complete_pair))
+        .route(
+            "/api/v1/link/complete",
+            post(link_complete_pair).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
         .route("/api/v1/link/devices", get(link_list_devices))
         .route("/api/v1/link/devices/{id}/revoke", post(link_revoke_device))
         .route("/api/v1/link/logs", get(link_logs))
@@ -3771,7 +6136,8 @@ async fn main() -> anyhow::Result<()> {
             auth_middleware,
         ))
         .layer(cors)
-        .with_state(state.clone());
+        .with_state(state.clone())
+        .merge(agent_router);
 
     if let Some(ui_dir) = args.ui_dir {
         if ui_dir.exists() {
@@ -3785,15 +6151,99 @@ async fn main() -> anyhow::Result<()> {
     }
 
     stream::warm_hw_encoder_async();
-    let addr: SocketAddr = format!("{}:{}", args.bind, args.port).parse()?;
+    let addr = bindings.http_addr;
     info!(
-        "aetherdroidd listening on http://{} (token stored at {})",
+        "aetherdroidd plaintext HTTP listening on http://{} (loopback_only={}, token stored at {})",
         addr,
+        bindings.http_loopback_only,
         token_path.display()
     );
+    if let (Some(tls_addr), Some(id)) = (bindings.tls_addr, tls_identity) {
+        let tls_listener = tokio::net::TcpListener::bind(tls_addr).await?;
+        info!(
+            "aetherdroidd HTTPS pinned-TLS listening on https://{} (sha256={})",
+            tls_addr, id.fingerprint_sha256
+        );
+        let tls_app = app.clone();
+        tokio::spawn(tls::serve_https(tls_listener, id.acceptor, tls_app));
+    }
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ListenerBindings {
+    http_addr: SocketAddr,
+    tls_addr: Option<SocketAddr>,
+    http_loopback_only: bool,
+    tls_loopback_only: bool,
+    remote_tls_required: bool,
+}
+
+/// Resolve HTTP and HTTPS listener bind addresses enforcing TLS-only remote exposure by default (P1-02).
+/// - Loopback bind: HTTP binds to `<bind>:<port>`, optional HTTPS binds to `<bind>:<tls_port>`.
+/// - Remote bind (`--allow-remote` with non-loopback `--bind`): plaintext HTTP is pinned strictly to
+///   `127.0.0.1:<port>` (local desktop GUI/CLI only) while HTTPS pinned-TLS binds to `<bind>:<tls_port>`.
+/// - Disabling TLS on a remote bind (`--allow-remote --tls-port 0`) fails closed unless
+///   `--allow-insecure-remote-http` is explicitly set.
+fn resolve_listener_bindings(
+    bind: &str,
+    port: u16,
+    tls_port: Option<u16>,
+    allow_remote: bool,
+    allow_insecure_remote_http: bool,
+) -> anyhow::Result<ListenerBindings> {
+    let bind_ip: std::net::IpAddr = if bind == "localhost" {
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+    } else {
+        bind.parse()
+            .map_err(|_| anyhow::anyhow!("invalid --bind IP address: {bind}"))?
+    };
+    let bind_is_loopback = bind_ip.is_loopback();
+    if !bind_is_loopback && !allow_remote {
+        anyhow::bail!("non-loopback --bind {bind} requires --allow-remote");
+    }
+
+    let effective_tls_port = match tls_port {
+        Some(0) => None,
+        Some(p) => Some(p),
+        None if allow_remote || !bind_is_loopback => Some(
+            port.checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("--port {port} overflowed default --tls-port"))?,
+        ),
+        None => None,
+    };
+
+    if !bind_is_loopback && effective_tls_port.is_none() && !allow_insecure_remote_http {
+        anyhow::bail!(
+            "refusing non-loopback plaintext HTTP on {bind}:{port} with TLS disabled; omit `--tls-port 0` to serve remote clients over pinned HTTPS TLS (or pass `--allow-insecure-remote-http` explicitly)"
+        );
+    }
+
+    let http_ip = if !bind_is_loopback && !allow_insecure_remote_http {
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+    } else {
+        bind_ip
+    };
+    let http_addr = SocketAddr::new(http_ip, port);
+    let tls_addr = effective_tls_port.map(|p| SocketAddr::new(bind_ip, p));
+    let http_loopback_only = http_ip.is_loopback();
+    let tls_loopback_only = tls_addr.map(|a| a.ip().is_loopback()).unwrap_or(true);
+    let remote_tls_required = !bind_is_loopback && http_loopback_only && tls_addr.is_some();
+
+    Ok(ListenerBindings {
+        http_addr,
+        tls_addr,
+        http_loopback_only,
+        tls_loopback_only,
+        remote_tls_required,
+    })
+}
+
+#[cfg(test)]
+fn load_instances_fail_closed(inst_file: &Path) -> anyhow::Result<BTreeMap<Uuid, InstanceConfig>> {
+    load_instances_fail_closed_with_presence(inst_file).map(|(map, _)| map)
 }
 
 #[cfg(test)]
@@ -3890,6 +6340,19 @@ mod tests {
             check_link_device_http_auth(&admin, &Method::POST, "/api/v1/link/desktop/input")
                 .is_err()
         );
+        // Paired remote devices must NEVER access or tamper with host Aether Lab Coordinator safety gates.
+        assert_eq!(
+            check_link_device_http_auth(&admin, &Method::GET, "/api/v1/lab/status")
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            check_link_device_http_auth(&admin, &Method::POST, "/api/v1/lab/clear-emergency-stop")
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN
+        );
     }
 
     #[test]
@@ -3922,12 +6385,14 @@ mod tests {
     fn console_port_pool_rejects_exhaustion_after_65_slots() {
         let mut map = BTreeMap::new();
         for idx in 0..65usize {
-            let port = allocate_console_port_locked(&map).expect("slot available");
+            let port = allocate_console_port_range(&map, CONSOLE_PORT_MIN, CONSOLE_PORT_MAX, false)
+                .expect("slot available");
             assert_eq!(port, CONSOLE_PORT_MIN + (idx as u16) * 2);
             let cfg = InstanceConfig::new(format!("inst-{idx}"), "aetheros-16-gaming", port);
             map.insert(cfg.id, cfg);
         }
-        let err = allocate_console_port_locked(&map).expect_err("66th slot must be rejected");
+        let err = allocate_console_port_range(&map, CONSOLE_PORT_MIN, CONSOLE_PORT_MAX, false)
+            .expect_err("66th slot must be rejected");
         assert_eq!(err.0, StatusCode::CONFLICT);
     }
 
@@ -3943,5 +6408,216 @@ mod tests {
         assert!(!set.lock().insert(id));
         drop(g);
         assert!(set.lock().insert(id));
+    }
+
+    #[test]
+    fn rbac_blocks_viewer_host_recon_and_controller_trim_restore() {
+        let allowed_id = Uuid::new_v4();
+        let viewer = sample_dev(LinkRole::Viewer, vec![allowed_id], false);
+        for p in [
+            "/api/v1/link/logs",
+            "/api/v1/link/monitors",
+            "/api/v1/host",
+            "/api/v1/profiler",
+            "/api/v1/images",
+            "/api/v1/runtime/images",
+            "/api/v1/bootstrap/status",
+        ] {
+            assert_eq!(
+                check_link_device_http_auth(&viewer, &Method::GET, p)
+                    .unwrap_err()
+                    .0,
+                StatusCode::FORBIDDEN,
+                "viewer must be denied {p}"
+            );
+        }
+
+        // Desktop-authorized viewer can inspect monitors
+        let desktop_viewer = sample_dev(LinkRole::Viewer, vec![allowed_id], true);
+        assert!(check_link_device_http_auth(
+            &desktop_viewer,
+            &Method::GET,
+            "/api/v1/link/monitors"
+        )
+        .is_ok());
+
+        // Controller cannot call /trim, /restore, /backup/restore, or /display-transport
+        let ctrl = sample_dev(LinkRole::Controller, vec![allowed_id], false);
+        for suffix in ["trim", "restore", "backup/restore", "display-transport"] {
+            let route = format!("/api/v1/instances/{allowed_id}/{suffix}");
+            assert_eq!(
+                check_link_device_http_auth(&ctrl, &Method::POST, &route)
+                    .unwrap_err()
+                    .0,
+                StatusCode::FORBIDDEN,
+                "controller must be denied {route}"
+            );
+        }
+    }
+
+    #[test]
+    fn instances_registry_fails_closed_on_corrupt_and_readonly_files() {
+        let dir = std::env::temp_dir().join(format!("aether-reg-test-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        let reg = dir.join("instances.json");
+        let cfg = InstanceConfig::new("RegTest", "aetheros-16-gaming", 5554);
+
+        // Save creates both instances.json and instances.json.bak
+        save_instances_list(&reg, &[&cfg]).unwrap();
+        assert!(reg.is_file());
+        assert!(dir.join("instances.json.bak").is_file());
+        let loaded = load_instances_fail_closed(&reg).unwrap();
+        assert_eq!(loaded.len(), 1);
+
+        // Read-only registry rejects writes deterministically without mutating disk
+        let mut perms = fs::metadata(&reg).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&reg, perms).unwrap();
+        let cfg2 = InstanceConfig::new("ShouldNotPersist", "aetheros-16-gaming", 5556);
+        assert!(save_instances_list(&reg, &[&cfg, &cfg2]).is_err());
+        let mut perms = fs::metadata(&reg).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        fs::set_permissions(&reg, perms).unwrap();
+        assert_eq!(load_instances_fail_closed(&reg).unwrap().len(), 1);
+
+        // Truncated JSON fails closed, preserves original, and creates quarantine copy
+        let trunc = b"[{\"id\":\"truncated";
+        fs::write(&reg, trunc).unwrap();
+        assert!(load_instances_fail_closed(&reg).is_err());
+        assert_eq!(fs::read(&reg).unwrap(), trunc);
+        let quar_count = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt."))
+            .count();
+        assert!(quar_count >= 1, "must create quarantine copy on corruption");
+
+        // Binary garbage also fails closed
+        fs::write(&reg, b"\x00\xff\xfe\x89PNG\r\nCORRUPT").unwrap();
+        assert!(load_instances_fail_closed(&reg).is_err());
+
+        // P2-5: Duplicate instance UUID in instances.json fails closed instead of silently dropping earlier entry
+        let dup_json = serde_json::to_string_pretty(&vec![&cfg, &cfg]).unwrap();
+        fs::write(&reg, dup_json).unwrap();
+        assert!(load_instances_fail_closed(&reg).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rbac_rejects_encoded_instance_segments_and_restore_from_paired_admin() {
+        let allowed_id = Uuid::new_v4();
+        let other_id = Uuid::new_v4();
+        let scoped_admin = sample_dev(LinkRole::Admin, vec![allowed_id], false);
+        let unscoped_admin = sample_dev(LinkRole::Admin, vec![], false);
+
+        // P1-1: Percent-encoded UUID segment MUST be rejected fail-closed instead of bypassing allowed_instances
+        let encoded_other = format!(
+            "/api/v1/instances/%3{}%30/screen.png",
+            &other_id.to_string()[2..]
+        );
+        assert_eq!(
+            check_link_device_http_auth(&scoped_admin, &Method::GET, &encoded_other)
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            check_link_device_http_auth(
+                &scoped_admin,
+                &Method::GET,
+                "/api/v1/instances/not-a-uuid/screen.png"
+            )
+            .unwrap_err()
+            .0,
+            StatusCode::FORBIDDEN
+        );
+
+        // P0-3: Even an unscoped paired Admin is denied /restore and /backup/restore (HostAdmin only)
+        for suffix in ["restore", "backup/restore"] {
+            let route = format!("/api/v1/instances/{allowed_id}/{suffix}");
+            assert_eq!(
+                check_link_device_http_auth(&unscoped_admin, &Method::POST, &route)
+                    .unwrap_err()
+                    .0,
+                StatusCode::FORBIDDEN
+            );
+        }
+    }
+
+    #[test]
+    fn verify_principal_instances_and_owner_token_and_multitouch_batching() {
+        let owned = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        assert!(verify_principal_instances(&AuthPrincipal::HostAdmin, &[owned, other]).is_ok());
+        let scoped = AuthPrincipal::LinkDevice(sample_dev(LinkRole::Controller, vec![owned], true));
+        assert!(verify_principal_instances(&scoped, &[owned]).is_ok());
+        assert_eq!(
+            verify_principal_instances(&scoped, &[owned, other])
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN
+        );
+
+        let tmp = std::env::temp_dir().join(format!("aetherdroid-tok-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let tok_path = tmp.join("agent.token");
+        write_owner_only_token(&tok_path, "tok_first_secret_1234567890").unwrap();
+        assert_eq!(
+            fs::read_to_string(&tok_path).unwrap(),
+            "tok_first_secret_1234567890"
+        );
+        write_owner_only_token(&tok_path, "tok_rotated_secret_0987654321").unwrap();
+        assert_eq!(
+            fs::read_to_string(&tok_path).unwrap(),
+            "tok_rotated_secret_0987654321"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+
+        let pts = vec![
+            TouchPointInput {
+                pointer_id: Some(1),
+                x: 100,
+                y: 200,
+                action: Some("down".into()),
+                pressure: Some(1024),
+            },
+            TouchPointInput {
+                pointer_id: Some(1),
+                x: 100,
+                y: 200,
+                action: Some("up".into()),
+                pressure: Some(0),
+            },
+        ];
+        assert_eq!(split_grpc_touch_batches(&pts).len(), 2);
+    }
+
+    #[test]
+    fn remote_bind_keeps_plaintext_http_loopback_only_and_requires_tls() {
+        // Default loopback bind: HTTP on loopback, no TLS unless requested
+        let local = resolve_listener_bindings("127.0.0.1", 47290, None, false, false).unwrap();
+        assert!(local.http_loopback_only);
+        assert!(local.tls_loopback_only);
+        assert_eq!(local.http_addr.to_string(), "127.0.0.1:47290");
+        assert!(local.tls_addr.is_none());
+
+        // Remote bind: plaintext HTTP MUST stay pinned to 127.0.0.1 while HTTPS binds to 0.0.0.0:47291!
+        let remote = resolve_listener_bindings("0.0.0.0", 47290, None, true, false).unwrap();
+        assert_eq!(remote.http_addr.to_string(), "127.0.0.1:47290");
+        assert_eq!(remote.tls_addr.unwrap().to_string(), "0.0.0.0:47291");
+        assert!(remote.http_loopback_only);
+        assert!(!remote.tls_loopback_only);
+        assert!(remote.remote_tls_required);
+
+        // Disabling TLS on remote bind MUST fail closed unless --allow-insecure-remote-http is set
+        assert!(resolve_listener_bindings("0.0.0.0", 47290, Some(0), true, false).is_err());
+
+        // Explicit insecure opt-in permits plaintext remote bind and accurately reports http_loopback_only=false
+        let insecure = resolve_listener_bindings("0.0.0.0", 47290, Some(0), true, true).unwrap();
+        assert_eq!(insecure.http_addr.to_string(), "0.0.0.0:47290");
+        assert!(!insecure.http_loopback_only);
+        assert!(!insecure.remote_tls_required);
     }
 }

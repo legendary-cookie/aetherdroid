@@ -11,13 +11,30 @@ use crate::icons::{paint_icon, Icon};
 use crate::theme::{semibold_font, Palette};
 use egui::{
     Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, Pos2, Rect, Response, RichText,
-    Sense, Shape, Stroke, StrokeKind, Ui, Vec2,
+    Sense, Shape, Stroke, StrokeKind, Ui, Vec2, WidgetInfo, WidgetType,
 };
 
-pub const CTRL_H: f32 = 32.0;
+pub const CTRL_H: f32 = 30.0;
 pub const RADIUS_SM: u8 = 5;
 pub const RADIUS_MD: u8 = 6;
 pub const RADIUS_LG: u8 = 8;
+
+/// Render a high-visibility WCAG 2.4.7 keyboard focus ring around any focused Fluent control.
+fn paint_focus_ring(ui: &Ui, rect: Rect, radius: u8, p: &Palette, on_accent: bool) {
+    let col = if on_accent { p.text } else { p.accent };
+    ui.painter().rect_stroke(
+        rect.expand(2.0),
+        CornerRadius::same(radius.saturating_add(2)),
+        Stroke::new(2.0, col),
+        StrokeKind::Outside,
+    );
+}
+
+/// True when the user activates a keyboard-focused custom control via Space or Enter.
+fn keyboard_activated(ui: &Ui, resp: &Response) -> bool {
+    resp.has_focus()
+        && ui.input(|i| i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Enter))
+}
 
 /// Measure exact proportional text width so buttons & pills never clip or leave awkward gaps.
 fn measure_text(ui: &mut Ui, text: &str, font: FontId) -> f32 {
@@ -81,12 +98,7 @@ pub fn primary_button(
     ui.painter()
         .rect_filled(rect, CornerRadius::same(RADIUS_MD), bg);
     if enabled && resp.has_focus() {
-        ui.painter().rect_stroke(
-            rect.expand(2.0),
-            CornerRadius::same(RADIUS_LG),
-            Stroke::new(2.0, p.text),
-            StrokeKind::Outside,
-        );
+        paint_focus_ring(ui, rect, RADIUS_MD, p, true);
     }
 
     let content_w = tw + icon_w;
@@ -103,6 +115,7 @@ pub fn primary_button(
         font,
         fg,
     );
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, label));
     resp
 }
 
@@ -152,12 +165,7 @@ pub fn secondary_button(
         StrokeKind::Inside,
     );
     if enabled && resp.has_focus() {
-        ui.painter().rect_stroke(
-            rect.expand(2.0),
-            CornerRadius::same(RADIUS_LG),
-            Stroke::new(1.5, p.accent),
-            StrokeKind::Outside,
-        );
+        paint_focus_ring(ui, rect, RADIUS_MD, p, false);
     }
 
     let content_w = tw + icon_w;
@@ -179,6 +187,7 @@ pub fn secondary_button(
         font,
         fg,
     );
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, label));
     resp
 }
 
@@ -195,6 +204,9 @@ pub fn subtle_button(ui: &mut Ui, p: &Palette, icon: Option<Icon>, label: &str) 
     } else if resp.hovered() {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(RADIUS_MD), p.surface_hover);
+    }
+    if resp.has_focus() {
+        paint_focus_ring(ui, rect, RADIUS_MD, p, false);
     }
     let fg = if resp.hovered() { p.text } else { p.text_sec };
     let mut x = rect.left() + 9.0;
@@ -214,6 +226,7 @@ pub fn subtle_button(ui: &mut Ui, p: &Palette, icon: Option<Icon>, label: &str) 
         font,
         fg,
     );
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
     resp
 }
 
@@ -231,6 +244,9 @@ pub fn danger_button(ui: &mut Ui, p: &Palette, icon: Option<Icon>, label: &str) 
     };
     ui.painter()
         .rect_filled(rect, CornerRadius::same(RADIUS_MD), bg);
+    if resp.has_focus() {
+        paint_focus_ring(ui, rect, RADIUS_MD, p, true);
+    }
     let content_w = tw + icon_w;
     let mut x = rect.center().x - content_w * 0.5;
     if let Some(ic) = icon {
@@ -249,6 +265,7 @@ pub fn danger_button(ui: &mut Ui, p: &Palette, icon: Option<Icon>, label: &str) 
         font,
         Color32::WHITE,
     );
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
     resp
 }
 
@@ -266,6 +283,9 @@ pub fn icon_button(ui: &mut Ui, p: &Palette, icon: Icon, active: bool, tooltip: 
         ui.painter()
             .rect_filled(rect, CornerRadius::same(RADIUS_MD), bg);
     }
+    if resp.has_focus() {
+        paint_focus_ring(ui, rect, RADIUS_MD, p, false);
+    }
     let fg = if active {
         p.accent
     } else if resp.hovered() {
@@ -274,6 +294,7 @@ pub fn icon_button(ui: &mut Ui, p: &Palette, icon: Icon, active: bool, tooltip: 
         p.muted
     };
     paint_icon(ui.painter(), rect.shrink(7.0), icon, fg);
+    resp.widget_info(|| WidgetInfo::selected(WidgetType::Button, ui.is_enabled(), active, tooltip));
     resp.on_hover_text(tooltip)
 }
 
@@ -306,9 +327,10 @@ pub fn circle_action_button(
     ui.painter().circle_filled(rect.center(), 16.0, bg);
     if resp.has_focus() {
         ui.painter()
-            .circle_stroke(rect.center(), 18.0, Stroke::new(1.8, p.accent));
+            .circle_stroke(rect.center(), 18.0, Stroke::new(2.0, p.accent));
     }
     paint_icon(ui.painter(), rect.shrink(8.5), icon, fg);
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), tooltip));
     resp.on_hover_text(tooltip)
 }
 
@@ -317,10 +339,10 @@ pub fn close_icon_button(ui: &mut Ui, p: &Palette) -> Response {
     icon_button(ui, p, Icon::Close, false, "Close (Esc)")
 }
 
-/// Windows 11 Fluent animated pill toggle switch (`40x20`, smooth animated thumb).
+/// Windows 11 Fluent animated pill toggle switch (`40x20`, smooth animated thumb + keyboard/a11y support).
 pub fn toggle_switch(ui: &mut Ui, p: &Palette, value: &mut bool) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(40.0, 20.0), Sense::click());
-    if resp.clicked() {
+    if resp.clicked() || keyboard_activated(ui, &resp) {
         *value = !*value;
     }
     let t = ui.ctx().animate_bool_responsive(resp.id, *value);
@@ -352,6 +374,9 @@ pub fn toggle_switch(ui: &mut Ui, p: &Palette, value: &mut bool) -> Response {
             StrokeKind::Inside,
         );
     }
+    if resp.has_focus() {
+        paint_focus_ring(ui, rect, 10, p, false);
+    }
     let knob_r = if resp.is_pointer_button_down_on() {
         7.0
     } else {
@@ -361,6 +386,18 @@ pub fn toggle_switch(ui: &mut Ui, p: &Palette, value: &mut bool) -> Response {
     let knob_col = if *value { p.accent_fg } else { p.text_sec };
     ui.painter()
         .circle_filled(Pos2::new(cx, rect.center().y), knob_r, knob_col);
+    resp.widget_info(|| {
+        WidgetInfo::selected(
+            WidgetType::Checkbox,
+            ui.is_enabled(),
+            *value,
+            if *value {
+                "Toggle switch on"
+            } else {
+                "Toggle switch off"
+            },
+        )
+    });
     resp
 }
 
@@ -376,7 +413,7 @@ pub fn fluent_checkbox(
         .map(|txt| measure_text(ui, txt, font.clone()) + 8.0)
         .unwrap_or(0.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(18.0 + label_w, 20.0), Sense::click());
-    if resp.clicked() {
+    if resp.clicked() || keyboard_activated(ui, &resp) {
         *checked = !*checked;
     }
     let box_rect = Rect::from_min_size(
@@ -409,6 +446,9 @@ pub fn fluent_checkbox(
         Stroke::new(1.1, border),
         StrokeKind::Inside,
     );
+    if resp.has_focus() {
+        paint_focus_ring(ui, box_rect, 4, p, false);
+    }
     if *checked {
         paint_icon(ui.painter(), box_rect.shrink(3.0), Icon::Check, p.accent_fg);
     }
@@ -421,6 +461,14 @@ pub fn fluent_checkbox(
             p.text,
         );
     }
+    resp.widget_info(|| {
+        WidgetInfo::selected(
+            WidgetType::Checkbox,
+            ui.is_enabled(),
+            *checked,
+            label.unwrap_or("Select item"),
+        )
+    });
     resp
 }
 
@@ -440,6 +488,9 @@ pub fn fluent_radio_row(
             CornerRadius::same(RADIUS_MD),
             if selected { p.surface_hover } else { p.surface },
         );
+    }
+    if resp.has_focus() {
+        paint_focus_ring(ui, rect, RADIUS_MD, p, false);
     }
     let cc = Pos2::new(rect.left() + 16.0, rect.center().y);
     if selected {
@@ -479,6 +530,9 @@ pub fn fluent_radio_row(
             p.muted,
         );
     }
+    resp.widget_info(|| {
+        WidgetInfo::selected(WidgetType::RadioButton, ui.is_enabled(), selected, title)
+    });
     resp
 }
 
@@ -544,7 +598,13 @@ pub fn segmented_control<T: Copy + PartialEq>(
             },
             if active { p.text } else { p.muted },
         );
-        if resp.clicked() && !active {
+        if resp.has_focus() {
+            paint_focus_ring(ui, seg_rect, RADIUS_SM, p, false);
+        }
+        resp.widget_info(|| {
+            WidgetInfo::selected(WidgetType::RadioButton, ui.is_enabled(), active, *lbl)
+        });
+        if (resp.clicked() || keyboard_activated(ui, &resp)) && !active {
             *value = *opt;
             changed = true;
         }
@@ -554,43 +614,39 @@ pub fn segmented_control<T: Copy + PartialEq>(
 }
 
 /// Slim Windows 11 Fluent track slider (4px track, accent fill, 16px circular thumb with accent core).
-pub fn fluent_slider_f32(
+fn fluent_slider_f32_with_step(
     ui: &mut Ui,
     p: &Palette,
     id_salt: impl std::hash::Hash,
     value: &mut f32,
     range: std::ops::RangeInclusive<f32>,
     width: f32,
+    key_step: f32,
 ) -> bool {
-    let (rect, resp) =
-        ui.allocate_exact_size(Vec2::new(width.max(80.0), 24.0), Sense::click_and_drag());
-    let mut changed = false;
     let min = *range.start();
     let max = *range.end();
-    let pad = 8.0;
-    let track_l = rect.left() + pad;
-    let track_r = rect.right() - pad;
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(width.max(80.0), 24.0), Sense::click_and_drag());
+    let track_l = rect.left() + 8.0;
+    let track_r = rect.right() - 8.0;
+    let cy = rect.center().y;
+    let mut changed = false;
 
-    if (resp.clicked() || resp.dragged()) && track_r > track_l {
+    if resp.dragged() || resp.clicked() {
         if let Some(pos) = resp.interact_pointer_pos() {
-            let norm = ((pos.x - track_l) / (track_r - track_l)).clamp(0.0, 1.0);
-            let next = min + norm * (max - min);
-            if (next - *value).abs() > f32::EPSILON {
+            let t = ((pos.x - track_l) / (track_r - track_l).max(1.0)).clamp(0.0, 1.0);
+            let next = min + t * (max - min);
+            if (next - *value).abs() > 1e-4 {
                 *value = next;
                 changed = true;
             }
         }
     }
 
-    let norm = if (max - min).abs() > f32::EPSILON {
-        ((*value - min) / (max - min)).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let cy = rect.center().y;
-    let kx = egui::lerp(track_l..=track_r, norm);
+    let frac = ((*value - min) / (max - min).max(1e-5)).clamp(0.0, 1.0);
+    let kx = track_l + frac * (track_r - track_l);
 
-    // Background track
+    // Track background
     ui.painter().rect_filled(
         Rect::from_min_max(Pos2::new(track_l, cy - 2.0), Pos2::new(track_r, cy + 2.0)),
         CornerRadius::same(2),
@@ -620,11 +676,35 @@ pub fn fluent_slider_f32(
     );
     ui.painter()
         .circle_filled(Pos2::new(kx, cy), inner_r, p.accent);
+    if resp.has_focus() {
+        paint_focus_ring(ui, rect, RADIUS_SM, p, false);
+        if ui.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
+            *value = (*value + key_step).clamp(min, max);
+            changed = true;
+        } else if ui.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
+            *value = (*value - key_step).clamp(min, max);
+            changed = true;
+        }
+    }
+    resp.widget_info(|| WidgetInfo::slider(ui.is_enabled(), *value as f64, ""));
     let _ = id_salt;
     changed
 }
 
-/// Integer wrapper for `fluent_slider_f32`.
+/// Clean custom Fluent slider (`f32`) with 5% keyboard step.
+pub fn fluent_slider_f32(
+    ui: &mut Ui,
+    p: &Palette,
+    id_salt: impl std::hash::Hash,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    width: f32,
+) -> bool {
+    let step = ((*range.end() - *range.start()) * 0.05).max(0.01);
+    fluent_slider_f32_with_step(ui, p, id_salt, value, range, width, step)
+}
+
+/// Integer wrapper for `fluent_slider_f32` with guaranteed >= 1 integer keyboard step (P1-03).
 pub fn fluent_slider_u32(
     ui: &mut Ui,
     p: &Palette,
@@ -633,14 +713,17 @@ pub fn fluent_slider_u32(
     range: std::ops::RangeInclusive<u32>,
     width: f32,
 ) -> bool {
+    let span = range.end().saturating_sub(*range.start());
+    let key_step = (span / 20).max(1) as f32;
     let mut f = *value as f32;
-    let changed = fluent_slider_f32(
+    let changed = fluent_slider_f32_with_step(
         ui,
         p,
         id_salt,
         &mut f,
         (*range.start() as f32)..=(*range.end() as f32),
         width,
+        key_step,
     );
     let rounded = f.round() as u32;
     if rounded != *value {
@@ -705,7 +788,13 @@ pub fn numeric_stepper(
         Icon::Minus,
         if can_dec { p.text } else { p.disabled },
     );
-    if can_dec && r_dec.clicked() {
+    if can_dec && r_dec.has_focus() {
+        paint_focus_ring(ui, minus_rect.shrink(1.0), 4, p, false);
+    }
+    r_dec.widget_info(|| {
+        WidgetInfo::labeled(WidgetType::Button, can_dec, format!("Decrease {suffix}"))
+    });
+    if can_dec && (r_dec.clicked() || keyboard_activated(ui, &r_dec)) {
         *value -= 1;
         changed = true;
     }
@@ -728,7 +817,13 @@ pub fn numeric_stepper(
         Icon::Plus,
         if can_inc { p.text } else { p.disabled },
     );
-    if can_inc && r_inc.clicked() {
+    if can_inc && r_inc.has_focus() {
+        paint_focus_ring(ui, plus_rect.shrink(1.0), 4, p, false);
+    }
+    r_inc.widget_info(|| {
+        WidgetInfo::labeled(WidgetType::Button, can_inc, format!("Increase {suffix}"))
+    });
+    if can_inc && (r_inc.clicked() || keyboard_activated(ui, &r_inc)) {
         *value += 1;
         changed = true;
     }
@@ -781,7 +876,7 @@ pub fn fluent_text_field(
     out_resp.unwrap()
 }
 
-/// Compact Fluent search bar with magnifying-glass icon and inline clear button.
+/// Compact Fluent search bar with magnifying-glass icon on the LEFT and inline clear button.
 pub fn fluent_search_field(
     ui: &mut Ui,
     p: &Palette,
@@ -796,7 +891,7 @@ pub fn fluent_search_field(
         .inner_margin(Margin::symmetric(8, 5))
         .show(ui, |ui| {
             ui.set_width((width - 16.0).max(110.0));
-            ui.horizontal(|ui| {
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 let (ir, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
                 paint_icon(ui.painter(), ir, Icon::Search, p.muted);
                 let clear_pad = if query.is_empty() { 2.0 } else { 20.0 };
@@ -813,9 +908,19 @@ pub fn fluent_search_field(
                         ui.painter(),
                         cr.shrink(2.0),
                         Icon::Close,
-                        if cresp.hovered() { p.text } else { p.muted },
+                        if cresp.hovered() || cresp.has_focus() {
+                            p.text
+                        } else {
+                            p.muted
+                        },
                     );
-                    if cresp.clicked() {
+                    if cresp.has_focus() {
+                        paint_focus_ring(ui, cr, RADIUS_SM, p, false);
+                    }
+                    cresp.widget_info(|| {
+                        WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), "Clear search")
+                    });
+                    if cresp.clicked() || keyboard_activated(ui, &cresp) {
                         query.clear();
                     }
                 }
@@ -882,7 +987,18 @@ pub fn fluent_dropdown<T: Clone + PartialEq>(
         Icon::ChevronDown,
         p.muted,
     );
-    if resp.clicked() {
+    if resp.has_focus() {
+        paint_focus_ring(ui, rect, RADIUS_MD, p, false);
+    }
+    resp.widget_info(|| {
+        WidgetInfo::selected(
+            WidgetType::ComboBox,
+            ui.is_enabled(),
+            is_open,
+            current_label,
+        )
+    });
+    if resp.clicked() || keyboard_activated(ui, &resp) {
         ui.memory_mut(|m| m.toggle_popup(popup_id));
     }
 
@@ -899,7 +1015,7 @@ pub fn fluent_dropdown<T: Clone + PartialEq>(
                     Vec2::new(ui.available_width().max(width), 28.0),
                     Sense::click(),
                 );
-                if is_sel || iresp.hovered() {
+                if is_sel || iresp.hovered() || iresp.has_focus() {
                     ui.painter().rect_filled(
                         ir,
                         CornerRadius::same(RADIUS_SM),
@@ -932,7 +1048,13 @@ pub fn fluent_dropdown<T: Clone + PartialEq>(
                     },
                     if is_sel { p.text } else { p.text_sec },
                 );
-                if iresp.clicked() {
+                if iresp.has_focus() {
+                    paint_focus_ring(ui, ir, RADIUS_SM, p, false);
+                }
+                iresp.widget_info(|| {
+                    WidgetInfo::selected(WidgetType::Button, ui.is_enabled(), is_sel, *lbl)
+                });
+                if iresp.clicked() || keyboard_activated(ui, &iresp) {
                     if !is_sel {
                         *selected = val.clone();
                         changed = true;
@@ -984,6 +1106,10 @@ pub fn context_menu_item(
         FontId::proportional(13.0),
         fg,
     );
+    if resp.has_focus() {
+        paint_focus_ring(ui, rect, RADIUS_SM, p, false);
+    }
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
     resp
 }
 
@@ -1002,6 +1128,7 @@ pub fn settings_group(ui: &mut Ui, p: &Palette, content: impl FnOnce(&mut Ui)) {
 }
 
 /// Single clean row inside `settings_group` with optional subtitle and right-aligned control.
+/// Reserves explicit horizontal space so long subtitles never collide with right-aligned controls.
 pub fn settings_group_row(
     ui: &mut Ui,
     p: &Palette,
@@ -1011,11 +1138,14 @@ pub fn settings_group_row(
     right: impl FnOnce(&mut Ui),
 ) {
     egui::Frame::new()
-        .inner_margin(Margin::symmetric(14, 10))
+        .inner_margin(Margin::symmetric(14, 9))
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
+            let total_w = ui.available_width();
+            ui.set_width(total_w);
             ui.horizontal(|ui| {
+                let left_max = (total_w * 0.56).max(160.0);
                 ui.vertical(|ui| {
+                    ui.set_max_width(left_max);
                     ui.label(RichText::new(title).size(13.0).color(p.text));
                     if let Some(sub) = subtitle {
                         ui.label(RichText::new(sub).size(11.5).color(p.muted));
@@ -1075,7 +1205,13 @@ pub fn tab_strip<T: Copy + PartialEq>(
                     p.accent,
                 );
             }
-            if resp.clicked() {
+            if resp.has_focus() {
+                paint_focus_ring(ui, rect, RADIUS_SM, p, false);
+            }
+            resp.widget_info(|| {
+                WidgetInfo::selected(WidgetType::SelectableLabel, ui.is_enabled(), is_act, *lbl)
+            });
+            if resp.clicked() || keyboard_activated(ui, &resp) {
                 *active = *val;
             }
         }
@@ -1136,6 +1272,12 @@ pub fn rail_nav_item(
         },
         if active { p.text } else { p.muted },
     );
+    if resp.has_focus() {
+        paint_focus_ring(ui, rect, RADIUS_MD, p, false);
+    }
+    resp.widget_info(|| {
+        WidgetInfo::selected(WidgetType::SelectableLabel, ui.is_enabled(), active, label)
+    });
     resp
 }
 
@@ -1226,7 +1368,7 @@ pub fn empty_state(
     clicked
 }
 
-/// Quiet inline error / info banner.
+/// Quiet inline error / warning / info banner.
 pub fn error_banner(ui: &mut Ui, p: &Palette, is_error: bool, message: &str) {
     let (bg, fg, ic) = if is_error {
         (p.danger_soft, p.danger, Icon::AlertTriangle)
@@ -1245,6 +1387,84 @@ pub fn error_banner(ui: &mut Ui, p: &Palette, is_error: bool, message: &str) {
                 ui.label(RichText::new(message).size(12.5).color(p.text));
             });
         });
+}
+
+/// Refined Windows 11 InfoBar-style amber banner for restart-required hardware changes.
+pub fn warn_banner(ui: &mut Ui, p: &Palette, message: &str) {
+    let fill = if p.is_light {
+        Color32::from_rgb(254, 248, 232)
+    } else {
+        Color32::from_rgb(44, 37, 25)
+    };
+    let stroke = if p.is_light {
+        Color32::from_rgb(235, 206, 138)
+    } else {
+        Color32::from_rgb(98, 78, 38)
+    };
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0, stroke))
+        .corner_radius(CornerRadius::same(RADIUS_MD))
+        .inner_margin(Margin::symmetric(12, 7))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (ir, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                paint_icon(ui.painter(), ir, Icon::Restart, p.warn);
+                ui.label(RichText::new(message).size(12.0).color(p.text));
+            });
+        });
+}
+
+/// Quiet selectable filter pill (used for device groups & image source filters).
+pub fn filter_pill(ui: &mut Ui, p: &Palette, label: &str, active: bool) -> Response {
+    let font = if active {
+        semibold_font(12.0)
+    } else {
+        FontId::proportional(12.0)
+    };
+    let tw = measure_text(ui, label, font.clone());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(tw + 18.0, 26.0), Sense::click());
+    let bg = if active {
+        p.accent_soft
+    } else if resp.hovered() {
+        p.surface_hover
+    } else {
+        Color32::TRANSPARENT
+    };
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(RADIUS_MD), bg);
+    if active {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(RADIUS_MD),
+            Stroke::new(
+                1.0,
+                Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 90),
+            ),
+            StrokeKind::Inside,
+        );
+    }
+    let fg = if active {
+        if p.is_light {
+            p.accent
+        } else {
+            Color32::from_rgb(138, 208, 255)
+        }
+    } else if resp.hovered() {
+        p.text
+    } else {
+        p.muted
+    };
+    ui.painter()
+        .text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
+    if resp.has_focus() {
+        paint_focus_ring(ui, rect, RADIUS_MD, p, false);
+    }
+    resp.widget_info(|| {
+        WidgetInfo::selected(WidgetType::SelectableLabel, ui.is_enabled(), active, label)
+    });
+    resp
 }
 
 /// Consistent modal dialog header with Semibold title + vector close icon + hairline.
@@ -1467,11 +1687,89 @@ pub fn render_component_showcase(ui: &mut Ui, p: &Palette, st: &mut ShowcaseStat
             }
         }
         ui.add_space(8.0);
+        section_label(ui, p, "Complete 8-State Verification Matrix");
+        settings_group(ui, p, |ui| {
+            settings_group_row(
+                ui,
+                p,
+                "Normal · Selected · Disabled · Loading",
+                Some("Interactive states verified for keyboard focus, contrast, and feedback"),
+                false,
+                |ui| {
+                    loading_spinner(ui, p, 16.0);
+                    ui.label(RichText::new("Loading…").size(12.0).color(p.accent));
+                    ui.add_space(6.0);
+                    primary_button(ui, p, None, "Disabled", false);
+                    filter_pill(ui, p, "Selected", true);
+                    filter_pill(ui, p, "Normal", false);
+                },
+            );
+            settings_group_row(
+                ui,
+                p,
+                "Focus Ring & Status Feedback",
+                Some("2px high-contrast keyboard focus outline + amber/danger semantic banners"),
+                true,
+                |ui| {
+                    let (fr, _) = ui.allocate_exact_size(Vec2::new(92.0, 28.0), Sense::hover());
+                    ui.painter()
+                        .rect_filled(fr, CornerRadius::same(RADIUS_MD), p.accent);
+                    ui.painter().rect_stroke(
+                        fr.expand(2.0),
+                        CornerRadius::same(RADIUS_LG),
+                        Stroke::new(2.0, p.text),
+                        StrokeKind::Outside,
+                    );
+                    ui.painter().text(
+                        fr.center(),
+                        Align2::CENTER_CENTER,
+                        "Focused",
+                        semibold_font(12.5),
+                        p.accent_fg,
+                    );
+                    ui.add_space(8.0);
+                    let (pr, _) = ui.allocate_exact_size(Vec2::new(82.0, 28.0), Sense::hover());
+                    ui.painter()
+                        .rect_filled(pr, CornerRadius::same(RADIUS_MD), p.accent_pressed);
+                    ui.painter().text(
+                        pr.center(),
+                        Align2::CENTER_CENTER,
+                        "Pressed",
+                        semibold_font(12.5),
+                        p.accent_fg,
+                    );
+                    ui.add_space(8.0);
+                    let (hr, _) = ui.allocate_exact_size(Vec2::new(76.0, 28.0), Sense::hover());
+                    ui.painter()
+                        .rect_filled(hr, CornerRadius::same(RADIUS_MD), p.accent_hover);
+                    ui.painter().text(
+                        hr.center(),
+                        Align2::CENTER_CENTER,
+                        "Hover",
+                        semibold_font(12.5),
+                        p.accent_fg,
+                    );
+                },
+            );
+        });
+        warn_banner(
+            ui,
+            p,
+            "Restart device to apply CPU, memory, or graphics renderer changes.",
+        );
+        ui.add_space(6.0);
+        error_banner(
+            ui,
+            p,
+            true,
+            "Error state: Unable to reach daemon on 127.0.0.1:47290. Click Retry or check logs.",
+        );
+        ui.add_space(6.0);
         error_banner(
             ui,
             p,
             false,
-            "Info banner: Google Play Gaming Edition image is ready.",
+            "Info state: AetherOS 16 image with Digitalis ARM64 is installed and ready.",
         );
     });
 }

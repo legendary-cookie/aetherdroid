@@ -4,9 +4,16 @@ param(
     [string]$ApkDir = "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\test-apks",
     [string]$OutJson = "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\benchmarks\v09x_compat_results.json",
     [string]$ShotsDir = "C:\Users\Zhen Li\.gemini\antigravity\brain\fc340eb5-fbe9-4227-af91-eff391db5b2c\screenshots\v09x_compat",
-    [int]$MaxApps = 100
+    [int]$MaxApps = 100,
+    [ValidateSet("safe_software_qa", "single_instance_hardware_test")]
+    [string]$PolicyMode = "safe_software_qa"
 )
 
+$ErrorActionPreference = "Stop"
+Import-Module (Join-Path $PSScriptRoot "AetherLabCoordinator.psm1") -Force
+# Handshake + live safety check first so adopting an existing VM isn't blocked by an extra preflight lease (R4-P1-08).
+$null = Invoke-AetherLabDaemonHandshake -PolicyMode $PolicyMode
+$null = Assert-AetherLabStillSafe
 $ErrorActionPreference = "Continue"
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
@@ -127,19 +134,17 @@ function Invoke-AdbBounded {
 }
 
 function Stop-TargetInstanceOnly {
-    # Stop ONLY the daemon-owned target instance via daemon HTTP API; as a last resort only match a
-    # VM process whose command line explicitly binds BOTH `$InstanceId` AND `-port $TargetAdbPort`
-    # (no global process kill, no unscoped `emu kill`, no PID-reuse kill, R3-P1-02).
-    try { Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/stop" -Method Post -Headers $hdr -TimeoutSec 15 | Out-Null } catch {}
-    Start-Sleep -Seconds 1
+    # Stop ONLY the daemon-owned target instance via daemon HTTP API (never raw Stop-Process, P2-23).
+    try { Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/stop" -Method Post -Headers $hdr -TimeoutSec 20 | Out-Null } catch {}
+    Start-Sleep -Seconds 2
     $portToken = "-port $TargetAdbPort"
-    $ownedProcs = Get-CimInstance Win32_Process -Filter "Name='aether-vm-x86_64.exe'" -ErrorAction SilentlyContinue | Where-Object {
+    $stillRunning = @(Get-CimInstance Win32_Process -Filter "Name='aether-vm-x86_64.exe'" -ErrorAction SilentlyContinue | Where-Object {
         $_.CommandLine -and
         $_.CommandLine.IndexOf($InstanceId, [StringComparison]::OrdinalIgnoreCase) -ge 0 -and
         ($_.CommandLine -match "(?:^|\s)$([regex]::Escape($portToken))(?:\s|$)")
-    }
-    foreach ($op in $ownedProcs) {
-        Stop-Process -Id ([int]$op.ProcessId) -Force -ErrorAction SilentlyContinue
+    })
+    if ($stillRunning.Count -gt 0) {
+        throw "[AetherLab FAIL-CLOSED] Target VM for $InstanceId did not exit cleanly after daemon /stop; refusing raw Stop-Process."
     }
 }
 
@@ -160,13 +165,19 @@ function Get-PackagePresence([string]$PkgName) {
 }
 
 function Ensure-VmRunning {
-    $chk = Invoke-AdbBounded -ArgList @("-s",$Serial,"shell","getprop","sys.boot_completed") -TimeoutSec 6
-    if (-not $chk.TimedOut -and $chk.ExitCode -eq 0 -and $chk.Stdout.Trim() -eq "1") { return $true }
-    Write-Host "[Harness] (Re)starting target test instance $InstanceId ($Serial)..."
+    $adopted = Assert-AetherLabExistingVmPolicy -InstanceId $InstanceId -PolicyMode $PolicyMode -Headers $hdr -ExpectedSerial $Serial -ErrorAction Stop
+    if ($null -ne $adopted -and $adopted.adopted) {
+        $chk = Invoke-AdbBounded -ArgList @("-s",$Serial,"shell","getprop","sys.boot_completed") -TimeoutSec 6
+        if (-not $chk.TimedOut -and $chk.ExitCode -eq 0 -and $chk.Stdout.Trim() -eq "1") { return $true }
+    }
+    $null = Assert-AetherLabStillSafe -ErrorAction Stop
+    Write-Host "[Harness] (Re)starting target test instance $InstanceId ($Serial, policy=$PolicyMode)..."
     Stop-TargetInstanceOnly
     Start-Sleep -Seconds 1
-    $null = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/config" -Method Post -Headers $hdr -ContentType "application/json" -Body '{"graphics":"auto","ram_mb":3072,"vcpus":4,"quickboot_enabled":false}'
-    $null = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/start" -Method Post -Headers $hdr
+    $null = Assert-AetherLabQaPreflight -AgentId "agent-1" -PolicyMode $PolicyMode -MaxVms 1 -RamMbPerVm 3072 -ErrorAction Stop
+    $null = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/config" -Method Post -Headers $hdr -ContentType "application/json" -Body '{"graphics":"auto","ram_mb":3072,"vcpus":4,"quickboot_enabled":false}' -ErrorAction Stop
+    $stC = Invoke-AetherLabStartInstance -InstanceId $InstanceId -Headers $hdr -PolicyMode $PolicyMode -ExpectedSerial $Serial -ErrorAction Stop
+    $script:Serial = [string]$stC.adb_serial
     for ($i = 0; $i -lt 55; $i++) {
         $chk = Invoke-AdbBounded -ArgList @("-s",$Serial,"shell","getprop","sys.boot_completed") -TimeoutSec 5
         if (-not $chk.TimedOut -and $chk.ExitCode -eq 0 -and $chk.Stdout.Trim() -eq "1") {
@@ -395,7 +406,8 @@ $summary = [ordered]@{
     kernel = $uname
     ro_berberis_flags = $berb
     selinux = $selinux
-    gpu_mode = "host (-GuestAngle, hardware RX 9070 XT OpenGL ES 3.0 + Vulkan 1.4)"
+    graphics_policy_mode = $PolicyMode
+    gpu_mode = if ($PolicyMode -eq "safe_software_qa") { "lavapipe software QA (pinned lvp_icd.json, zero host Vulkan)" } else { "host (-GuestAngle, VK_LOADER_LAYERS_DISABLE=~implicit~)" }
     total_tested = $results.Count
     passed = @($results | Where-Object { $_.status -eq "PASS" }).Count
     installed_no_launcher_activity = @($results | Where-Object { $_.status -eq "INSTALLED_NO_LAUNCHER_ACTIVITY" }).Count

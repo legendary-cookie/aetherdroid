@@ -1,9 +1,15 @@
 param(
     [string]$OutJson = "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\benchmarks\v09x_afk_scaling.json",
     [int]$GuestRamMb = 1024,
-    [int]$GuestVcpus = 2
+    [int]$GuestVcpus = 2,
+    [ValidateSet("approved_multi_instance_hardware_test")]
+    [string]$PolicyMode = "approved_multi_instance_hardware_test"
 )
 
+$ErrorActionPreference = "Stop"
+Import-Module (Join-Path $PSScriptRoot "AetherLabCoordinator.psm1") -Force
+# Multi-instance scaling benchmarks strictly require an explicit user-approved multi-instance window + zero active gaming + full batch RAM headroom.
+$null = Assert-AetherLabQaPreflight -AgentId "agent-1" -PolicyMode $PolicyMode -MaxVms 8 -RamMbPerVm $GuestRamMb
 $ErrorActionPreference = "Continue"
 $adb = "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\runtime\platform-tools\adb.exe"
 $tok = (Get-Content "$env:LOCALAPPDATA\aetherdroid\AetherDroid\data\api.token" -Raw).Trim()
@@ -92,10 +98,11 @@ try {
             [void]$createdIds.Add($id)
             $port = $inst.network.adb_host_port
             $createdPorts[$id] = $port
+            $null = Assert-AetherLabStillSafe -ErrorAction Stop
             # Enforce exact AFK config via /config too
             $cfgBody = @{ ram_mb = $GuestRamMb; vcpus = $GuestVcpus; width = 960; height = 540; dpi = 160; fps_limit = 15; audio_enabled = $false; quickboot_enabled = $false } | ConvertTo-Json
-            $null = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$id/config" -Method Post -Headers $hdr -ContentType "application/json" -Body $cfgBody
-            $st = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$id/start" -Method Post -Headers $hdr
+            $null = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$id/config" -Method Post -Headers $hdr -ContentType "application/json" -Body $cfgBody -ErrorAction Stop
+            $st = Invoke-AetherLabStartInstance -InstanceId $id -Headers $hdr -PolicyMode $PolicyMode -ErrorAction Stop
             if ($st.pid) { [void]$createdPids.Add([int]$st.pid) }
             Write-Host "  Launched instance #$n ($id, emulator-$port, pid=$($st.pid))"
             Start-Sleep -Seconds 2
@@ -145,13 +152,10 @@ try {
         }
     }
 } finally {
-    Write-Host "`nCleaning up temporary scaling instances..."
+    Write-Host "`nCleaning up temporary scaling instances via daemon API..."
     foreach ($id in $createdIds) {
-        try { Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$id/stop" -Method Post -Headers $hdr -TimeoutSec 10 | Out-Null } catch {}
-        try { Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$id" -Method Delete -Headers $hdr -TimeoutSec 10 | Out-Null } catch {}
-    }
-    foreach ($pidKill in $createdPids) {
-        Stop-Process -Id $pidKill -Force -ErrorAction SilentlyContinue
+        try { Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$id/stop" -Method Post -Headers $hdr -TimeoutSec 20 | Out-Null } catch {}
+        try { Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$id" -Method Delete -Headers $hdr -TimeoutSec 15 | Out-Null } catch {}
     }
 }
 

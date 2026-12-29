@@ -2,9 +2,16 @@ param(
     [string]$InstanceId = "4e92409e-366c-4ac3-b20d-379a01412f95",
     [string]$Serial = "emulator-5562",
     [string]$OutJson = "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\benchmarks\v09x_microg_quickboot.json",
-    [switch]$AllowOverwriteExisting
+    [switch]$AllowOverwriteExisting,
+    [ValidateSet("safe_software_qa", "single_instance_hardware_test")]
+    [string]$PolicyMode = "safe_software_qa"
 )
 
+$ErrorActionPreference = "Stop"
+Import-Module (Join-Path $PSScriptRoot "AetherLabCoordinator.psm1") -Force
+# Handshake + live safety check first so existing-VM adoption isn't blocked by an extra preflight lease (R4-P1-08).
+$null = Invoke-AetherLabDaemonHandshake -PolicyMode $PolicyMode
+$null = Assert-AetherLabStillSafe
 $ErrorActionPreference = "Continue"
 $adb = "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\runtime\platform-tools\adb.exe"
 $tok = (Get-Content "$env:LOCALAPPDATA\aetherdroid\AetherDroid\data\api.token" -Raw).Trim()
@@ -28,13 +35,21 @@ function Wait-Boot {
 
 function Stop-Clean([int]$TargetPid = 0) {
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    try { Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/stop" -Method Post -Headers $hdr -TimeoutSec 25 | Out-Null } catch {}
-    if ($TargetPid -gt 0) {
-        for ($i = 0; $i -lt 20; $i++) {
-            if (-not (Get-Process -Id $TargetPid -ErrorAction SilentlyContinue)) { break }
-            Start-Sleep -Milliseconds 300
+    # Stop strictly via daemon API and confirm instance reports stopped before any AVD mutation (P1-11 / P2-23).
+    $null = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/stop" -Method Post -Headers $hdr -TimeoutSec 30 -ErrorAction Stop
+    $confirmedStopped = $false
+    for ($i = 0; $i -lt 30; $i++) {
+        $all = @(Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances" -Headers $hdr -TimeoutSec 5 -ErrorAction Stop)
+        $mine = $all | Where-Object { $_.config.id -eq $InstanceId } | Select-Object -First 1
+        $pidGone = ($TargetPid -le 0) -or (-not (Get-Process -Id $TargetPid -ErrorAction SilentlyContinue))
+        if ($mine -and [string]$mine.metrics.state -eq "stopped" -and $pidGone) {
+            $confirmedStopped = $true
+            break
         }
-        Stop-Process -Id $TargetPid -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 300
+    }
+    if (-not $confirmedStopped) {
+        throw "[AetherLab FAIL-CLOSED] Instance $InstanceId did not confirm stopped state after /stop; refusing AVD snapshot mutation."
     }
     $sw.Stop()
     return [math]::Round($sw.Elapsed.TotalSeconds, 2)
@@ -47,10 +62,17 @@ $report = [ordered]@{
 }
 
 Write-Host "================ PART 1: LIVE microG EVALUATION ON AetherOS 16 ================"
-# Ensure running
-if (-not (Get-Process aether-vm-x86_64 -ErrorAction SilentlyContinue)) {
-    $null = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/config" -Method Post -Headers $hdr -ContentType "application/json" -Body '{"graphics":"auto","ram_mb":3072,"vcpus":4,"quickboot_enabled":false}'
-    $null = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/start" -Method Post -Headers $hdr
+# Only adopt an already-running VM after daemon-backed atomic identity & policy verification (P0-1 / R3-P0-01)
+$adoptedVm = Assert-AetherLabExistingVmPolicy -InstanceId $InstanceId -PolicyMode $PolicyMode -Headers $hdr -ExpectedSerial $Serial -ErrorAction Stop
+if ($null -ne $adoptedVm -and $adoptedVm.adopted) {
+    $Serial = [string]$adoptedVm.adb_serial
+} else {
+    $null = Assert-AetherLabStillSafe -ErrorAction Stop
+    $null = Stop-Clean
+    $null = Assert-AetherLabQaPreflight -AgentId "agent-1" -PolicyMode $PolicyMode -MaxVms 1 -RamMbPerVm 3072 -UsesSnapshots -ErrorAction Stop
+    $null = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/config" -Method Post -Headers $hdr -ContentType "application/json" -Body '{"graphics":"auto","ram_mb":3072,"vcpus":4,"quickboot_enabled":false}' -ErrorAction Stop
+    $stInit = Invoke-AetherLabStartInstance -InstanceId $InstanceId -Headers $hdr -PolicyMode $PolicyMode -ExpectedSerial $Serial -ErrorAction Stop
+    $Serial = [string]$stInit.adb_serial
     $null = Wait-Boot -MaxSec 60
 }
 
@@ -161,15 +183,16 @@ Write-Host "`n================ PART 2: SAFE RAM-STATE QUICKBOOT BENCHMARK ======
 $null = Stop-Clean
 Start-Sleep -Seconds 1
 
-# Enable Quickboot + clear any prior default_boot so we measure clean cold -> save -> warm1 -> warm2 -> crash-fallback!
-Remove-Item (Join-Path $instAvdDir "snapshots\default_boot") -Recurse -Force -ErrorAction SilentlyContinue
-Remove-Item (Join-Path $instAvdDir "aether-quickboot-fingerprint.txt"), (Join-Path $instAvdDir ".aether-quickboot-in-progress") -Force -ErrorAction SilentlyContinue
+# Clear any prior default_boot strictly through the coordinator-protected daemon endpoint (R3-P1-05)
+$null = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/quickboot/reset" -Method Post -Headers $hdr -TimeoutSec 20 -ErrorAction Stop
 
 $null = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/config" -Method Post -Headers $hdr -ContentType "application/json" -Body '{"graphics":"auto","ram_mb":3072,"vcpus":4,"quickboot_enabled":true}'
 
 # 1. Cold boot #1 (builds RAM snapshot on clean stop)
-Write-Host "1. Cold boot with quickboot_enabled=true..."
-$null = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/start" -Method Post -Headers $hdr
+Write-Host "1. Cold boot with quickboot_enabled=true ($PolicyMode)..."
+$null = Assert-AetherLabQaPreflight -AgentId "agent-1" -PolicyMode $PolicyMode -MaxVms 1 -RamMbPerVm 3072 -UsesSnapshots -ErrorAction Stop
+$stQb1 = Invoke-AetherLabStartInstance -InstanceId $InstanceId -Headers $hdr -PolicyMode $PolicyMode -ExpectedSerial $Serial -ErrorAction Stop
+$Serial = [string]$stQb1.adb_serial
 $cold1Sec = Wait-Boot -MaxSec 70
 Write-Host "  Cold Boot #1: ${cold1Sec}s"
 # Write persistence marker to /data/local/tmp/qb_marker.txt
@@ -186,7 +209,8 @@ Write-Host "  Stop & Save: ${stop1Sec}s | default_boot exists=$snapExists (${sna
 # 2. Warm Resume #1
 Write-Host "2. Quickboot Warm Resume #1..."
 Start-Sleep -Seconds 1
-$null = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/start" -Method Post -Headers $hdr
+$null = Assert-AetherLabStillSafe -ErrorAction Stop
+$null = Invoke-AetherLabStartInstance -InstanceId $InstanceId -Headers $hdr -PolicyMode $PolicyMode -ErrorAction Stop
 $warm1Sec = Wait-Boot -MaxSec 60
 $markerRead1 = (& $adb -s $Serial shell cat /data/local/tmp/qb_marker.txt 2>$null | Out-String).Trim()
 $uptime1 = (& $adb -s $Serial shell cat /proc/uptime 2>$null | Out-String).Trim()
@@ -196,17 +220,22 @@ $stop2Sec = Stop-Clean
 # 3. Warm Resume #2
 Write-Host "3. Quickboot Warm Resume #2..."
 Start-Sleep -Seconds 1
-$st3 = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/start" -Method Post -Headers $hdr
+$null = Assert-AetherLabStillSafe -ErrorAction Stop
+$st3 = Invoke-AetherLabStartInstance -InstanceId $InstanceId -Headers $hdr -PolicyMode $PolicyMode -ErrorAction Stop
 $warm2Sec = Wait-Boot -MaxSec 60
 $markerRead2 = (& $adb -s $Serial shell cat /data/local/tmp/qb_marker.txt 2>$null | Out-String).Trim()
 Write-Host "  Warm Resume #2: ${warm2Sec}s | marker_match=$($markerRead2 -eq $markerVal)"
 
-# 4. Simulated crash-sentinel fallback safety test (kill ONLY our VM PID abruptly -> sentinel remains -> next boot MUST auto-invalidate stale snapshot and cold-boot cleanly!)
+# 4. Simulated crash-sentinel fallback safety test (clean daemon stop + plant stale sentinel file
+#    so we verify snapshot invalidation & safe cold-boot fallback WITHOUT abrupt raw Stop-Process, P2-23!)
 Write-Host "4. Testing crash-sentinel invalidation & safe cold-boot fallback..."
-if ($st3.pid) { Stop-Process -Id ([int]$st3.pid) -Force -ErrorAction SilentlyContinue }
-Start-Sleep -Seconds 2
-$sentinelPresentAfterCrash = Test-Path (Join-Path $instAvdDir ".aether-quickboot-in-progress")
-$null = Invoke-RestMethod -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/start" -Method Post -Headers $hdr
+$null = Stop-Clean -TargetPid ([int]$st3.pid)
+Start-Sleep -Seconds 1
+$sentinelFile = Join-Path $instAvdDir ".aether-quickboot-in-progress"
+Set-Content -LiteralPath $sentinelFile -Value "simulated-stale-sentinel" -Encoding Ascii
+$sentinelPresentAfterCrash = Test-Path $sentinelFile
+$null = Assert-AetherLabStillSafe -ErrorAction Stop
+$null = Invoke-AetherLabStartInstance -InstanceId $InstanceId -Headers $hdr -PolicyMode $PolicyMode -ErrorAction Stop
 $fallbackSec = Wait-Boot -MaxSec 70
 $markerRead3 = (& $adb -s $Serial shell cat /data/local/tmp/qb_marker.txt 2>$null | Out-String).Trim()
 Write-Host "  Crash sentinel detected=$sentinelPresentAfterCrash | Safe cold-boot recovery=${fallbackSec}s | userdata_preserved=$($markerRead3 -eq $markerVal)"

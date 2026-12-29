@@ -11,8 +11,16 @@ param(
     [string]$InstanceId = "4e92409e-366c-4ac3-b20d-379a01412f95",
     [string]$ApkDir     = "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\test-apks",
     [string]$OutJson    = "C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\benchmarks\v090_independent_compat.json",
-    [string]$ShotDir    = "C:\Users\Zhen Li\.gemini\antigravity\brain\fc340eb5-fbe9-4227-af91-eff391db5b2c\screenshots"
+    [string]$ShotDir    = "C:\Users\Zhen Li\.gemini\antigravity\brain\fc340eb5-fbe9-4227-af91-eff391db5b2c\screenshots",
+    [ValidateSet("safe_software_qa", "single_instance_hardware_test")]
+    [string]$PolicyMode = "safe_software_qa"
 )
+$ErrorActionPreference = 'Stop'
+Import-Module (Join-Path $PSScriptRoot "AetherLabCoordinator.psm1") -Force
+# Perform daemon identity handshake & live host safety check first (do NOT acquire an extra preflight VM lease
+# before attempting authenticated adoption of an existing VM, R4-P1-08).
+$null = Invoke-AetherLabDaemonHandshake -PolicyMode $PolicyMode
+$null = Assert-AetherLabStillSafe
 $ErrorActionPreference = 'Continue'
 New-Item -ItemType Directory -Force -Path (Split-Path $OutJson -Parent), $ShotDir | Out-Null
 
@@ -39,17 +47,21 @@ function Run-Adb([string[]]$a, [int]$TimeoutMs = 15000) {
 }
 
 function Ensure-VmReady {
-    $alive = (Get-Process -Name "aether-vm-x86_64" -ErrorAction SilentlyContinue).Count -gt 0
+    $adopted = Assert-AetherLabExistingVmPolicy -InstanceId $InstanceId -PolicyMode $PolicyMode -Headers $hdr -ExpectedSerial $Serial -ErrorAction Stop
     $online = $false
-    if ($alive) {
+    if ($null -ne $adopted -and $adopted.adopted) {
+        $script:Serial = [string]$adopted.adb_serial
         $bc = Run-Adb @("shell","getprop","sys.boot_completed") 5000
         if ($bc -eq "1") { $online = $true }
     }
     if (-not $online) {
-        Write-Host "[recovery] Restarting AetherOS-16-Live via hardened daemon API..."
-        $null = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/stop" -Headers $hdr -ErrorAction SilentlyContinue
+        $null = Assert-AetherLabStillSafe -ErrorAction Stop
+        Write-Host "[recovery] Restarting AetherOS-16-Live via hardened daemon API ($PolicyMode)..."
+        $null = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/stop" -Headers $hdr -ErrorAction Stop
         Start-Sleep -Seconds 2
-        $st = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:47290/api/v1/instances/$InstanceId/start" -Headers $hdr
+        $null = Assert-AetherLabQaPreflight -AgentId "agent-1" -PolicyMode $PolicyMode -MaxVms 1 -ErrorAction Stop
+        $st = Invoke-AetherLabStartInstance -InstanceId $InstanceId -Headers $hdr -PolicyMode $PolicyMode -ExpectedSerial $Serial -ErrorAction Stop
+        $script:Serial = [string]$st.adb_serial
         for ($i = 0; $i -lt 90; $i++) {
             $bc = Run-Adb @("shell","getprop","sys.boot_completed") 4000
             if ($bc -eq "1") { Start-Sleep -Seconds 2; return $true }

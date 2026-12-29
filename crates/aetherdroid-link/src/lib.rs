@@ -10,6 +10,7 @@
 //! - Adaptive streaming quality controller (1080p60 / 720p30 / 540p15).
 
 pub mod annexb;
+pub mod streaming;
 
 use chrono::{DateTime, Duration, Utc};
 use parking_lot::RwLock;
@@ -17,6 +18,8 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::time::{Duration as StdDuration, Instant};
+use streaming::{AdaptiveBitrateController, CongestionDecision, RelayAllowlist};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -156,6 +159,12 @@ pub struct PendingPairing {
     pub allowed_instances: Vec<Uuid>,
     pub desktop_authorized: bool,
     pub expires_at: DateTime<Utc>,
+    #[serde(default = "default_pairing_attempts")]
+    pub attempts_remaining: u8,
+}
+
+fn default_pairing_attempts() -> u8 {
+    5
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -167,14 +176,62 @@ pub struct LinkAccessLog {
     pub detail: String,
 }
 
+const NONCE_TTL_SECS: i64 = 300;
+const MAX_TRACKED_NONCES_PER_DEVICE: usize = 40_960;
+const ESSENTIAL_RELEASE_NONCE_RESERVE: usize = 1_024;
+const MAX_TRACKED_NONCE_DEVICES: usize = 128;
+const MAX_PAIR_ATTEMPTS_PER_MIN: usize = 12;
+
+struct DeviceNonceCache {
+    seen: HashSet<String>,
+    order: VecDeque<(DateTime<Utc>, String)>,
+}
+
+impl DeviceNonceCache {
+    fn new() -> Self {
+        Self {
+            seen: HashSet::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn prune_expired(&mut self, cutoff: DateTime<Utc>) {
+        while self.order.front().is_some_and(|(ts, _)| *ts < cutoff) {
+            if let Some((_, old)) = self.order.pop_front() {
+                self.seen.remove(&old);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum RateBucket {
+    Standard,
+    Interactive,
+}
+
+type RateWindowMap = HashMap<(Uuid, RateBucket), VecDeque<DateTime<Utc>>>;
+
+/// Single-use, non-forgeable reservation proof returned by
+/// [`AetherLinkService::reserve_pairing_attempt_slot`] and consumed by
+/// [`AetherLinkService::complete_pairing_with_reserved_slot`] so no caller can ever bypass the
+/// atomic pairing rate limiter (P1-01).
+#[derive(Debug)]
+pub struct PairingAttemptPermit {
+    _private: (),
+}
+
 /// Core AetherLink host state machine (thread-safe).
 pub struct AetherLinkService {
     config: RwLock<LinkConfig>,
     pending: RwLock<Option<PendingPairing>>,
+    pair_rate_window: RwLock<VecDeque<DateTime<Utc>>>,
     devices: RwLock<BTreeMap<Uuid, PairedDevice>>,
-    seen_nonces: RwLock<HashSet<String>>,
-    rate_windows: RwLock<HashMap<Uuid, VecDeque<DateTime<Utc>>>>,
+    nonce_caches: RwLock<HashMap<Uuid, DeviceNonceCache>>,
+    rate_windows: RwLock<RateWindowMap>,
     logs: RwLock<Vec<LinkAccessLog>>,
+    relay_allowlist: RwLock<RelayAllowlist>,
+    congestion_controllers: RwLock<HashMap<Uuid, AdaptiveBitrateController>>,
 }
 
 impl AetherLinkService {
@@ -182,11 +239,66 @@ impl AetherLinkService {
         Self {
             config: RwLock::new(config),
             pending: RwLock::new(None),
+            pair_rate_window: RwLock::new(VecDeque::new()),
             devices: RwLock::new(BTreeMap::new()),
-            seen_nonces: RwLock::new(HashSet::new()),
+            nonce_caches: RwLock::new(HashMap::new()),
             rate_windows: RwLock::new(HashMap::new()),
             logs: RwLock::new(Vec::new()),
+            relay_allowlist: RwLock::new(RelayAllowlist::new(32, StdDuration::from_secs(600))),
+            congestion_controllers: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Register a host-advertised public literal IP relay (`ip:port` or `[ipv6]:port`).
+    /// Rejects non-public IPs and unresolved hostnames to prevent SSRF / DNS rebinding.
+    pub fn register_relay(&self, host_port: &str) -> bool {
+        let ok = self
+            .relay_allowlist
+            .write()
+            .register_advertised_relay(host_port, Instant::now());
+        if ok {
+            self.config.write().relay_url = Some(host_port.trim().to_string());
+        }
+        self.log(
+            None,
+            "register_relay",
+            ok,
+            if ok {
+                host_port
+            } else {
+                "rejected by anti-SSRF relay guard"
+            },
+        );
+        ok
+    }
+
+    pub fn is_authorized_relay(&self, host_port: &str) -> bool {
+        self.relay_allowlist
+            .write()
+            .is_authorized_relay(host_port, Instant::now())
+    }
+
+    pub fn active_relays(&self) -> Vec<String> {
+        self.relay_allowlist.write().list_active(Instant::now())
+    }
+
+    /// Update per-instance AIMD congestion controller with client RTT/loss telemetry (bounded to 64 active entries).
+    pub fn record_stream_telemetry(
+        &self,
+        instance_id: Uuid,
+        rtt_ms: u32,
+        packet_loss: f32,
+    ) -> CongestionDecision {
+        let mut map = self.congestion_controllers.write();
+        if !map.contains_key(&instance_id) && map.len() >= 64 {
+            if let Some(evict_key) = map.keys().next().copied() {
+                map.remove(&evict_key);
+            }
+        }
+        let ctrl = map
+            .entry(instance_id)
+            .or_insert_with(|| AdaptiveBitrateController::new(8_000, 1_000, 16_000));
+        ctrl.on_loss_stats(rtt_ms, packet_loss, Instant::now())
     }
 
     pub fn config(&self) -> LinkConfig {
@@ -238,14 +350,46 @@ impl AetherLinkService {
             allowed_instances,
             desktop_authorized,
             expires_at: Utc::now() + Duration::minutes(5),
+            attempts_remaining: default_pairing_attempts(),
         };
         *self.pending.write() = Some(p.clone());
         Ok(p)
     }
 
-    /// Complete pairing from a mobile/remote client and issue a 256-bit cryptographic session token.
-    pub fn complete_pairing(
+    /// Atomically verify pairing is enabled, check the 60s sliding window, AND reserve a single-use
+    /// [`PairingAttemptPermit`] while holding both locks in one critical section BEFORE untrusted
+    /// JSON deserialization (P1-01).
+    pub fn reserve_pairing_attempt_slot(&self) -> Result<PairingAttemptPermit> {
+        let cfg = self.config.read();
+        let mut win = self.pair_rate_window.write();
+        if !cfg.enabled {
+            return Err(LinkError::Disabled);
+        }
+        let now = Utc::now();
+        let cutoff = now - Duration::seconds(60);
+        while win.front().is_some_and(|t| *t < cutoff) {
+            win.pop_front();
+        }
+        if win.len() >= MAX_PAIR_ATTEMPTS_PER_MIN {
+            drop(win);
+            drop(cfg);
+            self.log(None, "pair_complete", false, "pairing rate limit exceeded");
+            return Err(LinkError::RateLimited);
+        }
+        win.push_back(now);
+        Ok(PairingAttemptPermit { _private: () })
+    }
+
+    /// Log a malformed pairing payload whose rate-limit slot was already atomically reserved.
+    pub fn log_malformed_pairing_payload(&self, _permit: PairingAttemptPermit) {
+        self.log(None, "pair_complete", false, "malformed pairing payload");
+    }
+
+    /// Complete pairing by consuming a single-use [`PairingAttemptPermit`] previously acquired via
+    /// [`reserve_pairing_attempt_slot`] (P1-01).
+    pub fn complete_pairing_with_reserved_slot(
         &self,
+        _permit: PairingAttemptPermit,
         code: &str,
         device_name: impl Into<String>,
         platform: impl Into<String>,
@@ -254,14 +398,26 @@ impl AetherLinkService {
         if !cfg.enabled {
             return Err(LinkError::Disabled);
         }
-        let pending = self
-            .pending
-            .write()
-            .take()
-            .ok_or(LinkError::InvalidPairingCode)?;
-        if pending.code != code || Utc::now() > pending.expires_at {
-            return Err(LinkError::InvalidPairingCode);
-        }
+
+        let pending = {
+            let mut guard = self.pending.write();
+            let Some(ref mut p) = *guard else {
+                return Err(LinkError::InvalidPairingCode);
+            };
+            if Utc::now() > p.expires_at {
+                *guard = None;
+                return Err(LinkError::InvalidPairingCode);
+            }
+            if !constant_time_eq(p.code.as_bytes(), code.trim().as_bytes()) {
+                p.attempts_remaining = p.attempts_remaining.saturating_sub(1);
+                if p.attempts_remaining == 0 {
+                    *guard = None;
+                }
+                self.log(None, "pair_complete", false, "invalid pairing code attempt");
+                return Err(LinkError::InvalidPairingCode);
+            }
+            guard.take().unwrap()
+        };
 
         let raw_bytes: [u8; 32] = rand::random();
         let session_token = hex::encode(raw_bytes);
@@ -284,7 +440,120 @@ impl AetherLinkService {
         Ok((dev, session_token))
     }
 
-    /// Authenticate a remote request with replay protection, expiry check, and RBAC.
+    /// Complete pairing from a mobile/remote client and issue a 256-bit cryptographic session token.
+    /// Rate-limited and preserves pending code for up to 5 attempts so a single wrong guess cannot
+    /// DoS legitimate pairing (DEF-SEC-003).
+    pub fn complete_pairing(
+        &self,
+        code: &str,
+        device_name: impl Into<String>,
+        platform: impl Into<String>,
+    ) -> Result<(PairedDevice, String)> {
+        let permit = self.reserve_pairing_attempt_slot()?;
+        self.complete_pairing_with_reserved_slot(permit, code, device_name, platform)
+    }
+
+    /// Enforce post-authentication per-device sliding-window rate limiting and bounded TTL
+    /// replay-nonce tracking (used by both `authorize()` and daemon HTTP `auth_middleware`, DEF-SEC-003).
+    /// High-frequency interactive input routes receive a higher burst budget (`6000 rpm`), while
+    /// `/release-inputs` is never rate-limited so key/touch releases cannot be dropped into stuck states.
+    pub fn check_http_rate_and_nonce(
+        &self,
+        device_id: Uuid,
+        nonce: Option<&str>,
+        action: &str,
+    ) -> Result<()> {
+        let cfg = self.config.read().clone();
+        if !cfg.enabled {
+            return Err(LinkError::Disabled);
+        }
+        let now = Utc::now();
+        // 1. Sliding-window per-device rate limit (60s window), exempting essential input releases.
+        let is_essential_release =
+            action.ends_with("/release-inputs") || action.ends_with("/sync/release-all");
+        let is_interactive_input = action.ends_with("/touch")
+            || action.ends_with("/swipe")
+            || action.ends_with("/key")
+            || action.ends_with("/mouse")
+            || action.ends_with("/gamepad")
+            || action.ends_with("/desktop/click")
+            || action.ends_with("/desktop/input");
+        if !is_essential_release {
+            let (bucket, limit) = if is_interactive_input {
+                (
+                    RateBucket::Interactive,
+                    (cfg.max_requests_per_min as usize).max(6_000),
+                )
+            } else {
+                (RateBucket::Standard, cfg.max_requests_per_min as usize)
+            };
+            let cutoff = now - Duration::seconds(60);
+            let mut windows = self.rate_windows.write();
+            let q = windows.entry((device_id, bucket)).or_default();
+            while q.front().is_some_and(|t| *t < cutoff) {
+                q.pop_front();
+            }
+            if q.len() >= limit {
+                self.log(Some(device_id), action, false, "rate limit exceeded");
+                return Err(LinkError::RateLimited);
+            }
+            q.push_back(now);
+        }
+        // 2. Per-device bounded TTL nonce replay cache (ONLY recorded post-authentication!).
+        // Sized to 40,960 unexpired nonces per device (> combined 5-min budget: 30,000 interactive
+        // + 3,000 standard = 33,000) plus an extra 1,024-entry reserve for essential input releases
+        // so `/release-inputs` and `/sync/release-all` can NEVER be rejected with 429 due to
+        // nonce-cache saturation (P2-01).
+        if let Some(raw_nonce) = nonce {
+            let cutoff = now - Duration::seconds(NONCE_TTL_SECS);
+            let mut caches = self.nonce_caches.write();
+            if !caches.contains_key(&device_id) && caches.len() >= MAX_TRACKED_NONCE_DEVICES {
+                for cache in caches.values_mut() {
+                    cache.prune_expired(cutoff);
+                }
+                caches.retain(|_, c| !c.order.is_empty());
+                if caches.len() >= MAX_TRACKED_NONCE_DEVICES && !is_essential_release {
+                    self.log(Some(device_id), action, false, "nonce device table full");
+                    return Err(LinkError::RateLimited);
+                }
+            }
+            let cache = caches
+                .entry(device_id)
+                .or_insert_with(DeviceNonceCache::new);
+            cache.prune_expired(cutoff);
+            if cache.seen.contains(raw_nonce) {
+                self.log(Some(device_id), action, false, "replay nonce rejected");
+                return Err(LinkError::ReplayDetected(raw_nonce.to_string()));
+            }
+            let cap = if is_essential_release {
+                MAX_TRACKED_NONCES_PER_DEVICE + ESSENTIAL_RELEASE_NONCE_RESERVE
+            } else {
+                MAX_TRACKED_NONCES_PER_DEVICE
+            };
+            if cache.order.len() >= cap {
+                if is_essential_release {
+                    // Never 429 an essential release: recycle oldest nonce slot within hard reserve.
+                    if let Some((_, oldest)) = cache.order.pop_front() {
+                        cache.seen.remove(&oldest);
+                    }
+                } else {
+                    self.log(
+                        Some(device_id),
+                        action,
+                        false,
+                        "per-device replay nonce cache saturated",
+                    );
+                    return Err(LinkError::RateLimited);
+                }
+            }
+            let owned = raw_nonce.to_string();
+            cache.seen.insert(owned.clone());
+            cache.order.push_back((now, owned));
+        }
+        Ok(())
+    }
+
+    /// Authenticate a remote request with post-auth replay protection, expiry check, and RBAC.
     pub fn authorize(
         &self,
         session_token: &str,
@@ -298,11 +567,8 @@ impl AetherLinkService {
         if !cfg.enabled {
             return Err(LinkError::Disabled);
         }
-        if !self.seen_nonces.write().insert(nonce.to_string()) {
-            self.log(None, action, false, "replay nonce rejected");
-            return Err(LinkError::ReplayDetected(nonce.to_string()));
-        }
 
+        // Authenticate token FIRST before mutating nonce/rate-limit state (prevents pre-auth memory DoS, DEF-SEC-003).
         let candidate_hash = sha256_hex(session_token.as_bytes());
         let dev = self
             .devices
@@ -317,21 +583,7 @@ impl AetherLinkService {
             return Err(LinkError::Unauthorized);
         }
 
-        // Enforce sliding-window per-device rate limit (60s window)
-        {
-            let now = Utc::now();
-            let cutoff = now - Duration::seconds(60);
-            let mut windows = self.rate_windows.write();
-            let q = windows.entry(dev.device_id).or_default();
-            while q.front().is_some_and(|t| *t < cutoff) {
-                q.pop_front();
-            }
-            if q.len() >= cfg.max_requests_per_min as usize {
-                self.log(Some(dev.device_id), action, false, "rate limit exceeded");
-                return Err(LinkError::RateLimited);
-            }
-            q.push_back(now);
-        }
+        self.check_http_rate_and_nonce(dev.device_id, Some(nonce), action)?;
 
         if mode == AccessMode::FullDesktopMode
             && (!cfg.full_desktop_mode_authorized || !dev.desktop_authorized)
@@ -349,10 +601,9 @@ impl AetherLinkService {
         }
 
         if let Some(inst_id) = target_instance {
-            if dev.role != LinkRole::Admin
-                && !dev.allowed_instances.is_empty()
-                && !dev.allowed_instances.contains(&inst_id)
-            {
+            // Empty `allowed_instances` grants unscoped access ONLY to Admin — non-Admin MUST be explicitly scoped (DEF-SEC-003)!
+            let unscoped_admin = dev.role == LinkRole::Admin && dev.allowed_instances.is_empty();
+            if !unscoped_admin && !dev.allowed_instances.contains(&inst_id) {
                 self.log(Some(dev.device_id), action, false, "instance out of scope");
                 return Err(LinkError::PermissionDenied {
                     role: dev.role,
@@ -639,6 +890,152 @@ mod tests {
                 AccessMode::EmulatorMode
             ),
             Err(LinkError::Disabled)
+        ));
+    }
+
+    #[test]
+    fn single_wrong_pairing_guess_does_not_dos_legit_code_and_non_admin_requires_scope() {
+        let svc = AetherLinkService::new(LinkConfig::default());
+        svc.set_enabled(true, false);
+        let inst_id = Uuid::new_v4();
+        let p = svc
+            .start_pairing(LinkRole::Controller, vec![inst_id], false)
+            .unwrap();
+        // 1 wrong guess -> rejected, but pending code survives (DEF-SEC-003)
+        assert!(matches!(
+            svc.complete_pairing("000000", "Attacker", "android"),
+            Err(LinkError::InvalidPairingCode)
+        ));
+        let (_dev, tok) = svc
+            .complete_pairing(&p.code, "LegitPhone", "android")
+            .expect("legit code must still work after single wrong guess");
+
+        // Unauthenticated request with a nonce MUST NOT poison that nonce for the real token
+        assert!(matches!(
+            svc.authorize(
+                "wrong-token",
+                "nonce-preauth",
+                "touch",
+                LinkRole::Controller,
+                Some(inst_id),
+                AccessMode::EmulatorMode
+            ),
+            Err(LinkError::Unauthorized)
+        ));
+        assert!(svc
+            .authorize(
+                &tok,
+                "nonce-preauth",
+                "touch",
+                LinkRole::Controller,
+                Some(inst_id),
+                AccessMode::EmulatorMode
+            )
+            .is_ok());
+
+        // Non-admin with empty allowed_instances cannot access arbitrary instances
+        let p_empty = svc
+            .start_pairing(LinkRole::Controller, vec![], false)
+            .unwrap();
+        let (_dev2, tok2) = svc
+            .complete_pairing(&p_empty.code, "UnscopedCtrl", "android")
+            .unwrap();
+        assert!(matches!(
+            svc.authorize(
+                &tok2,
+                "empty-scope-1",
+                "touch",
+                LinkRole::Controller,
+                Some(inst_id),
+                AccessMode::EmulatorMode
+            ),
+            Err(LinkError::PermissionDenied { .. })
+        ));
+    }
+
+    #[test]
+    fn interactive_rate_bucket_is_isolated_from_standard_bucket() {
+        let cfg = LinkConfig {
+            enabled: true,
+            max_requests_per_min: 10,
+            ..Default::default()
+        };
+        let svc = AetherLinkService::new(cfg);
+        let p = svc
+            .start_pairing(LinkRole::Controller, vec![], false)
+            .unwrap();
+        let (dev, _tok) = svc.complete_pairing(&p.code, "Phone", "android").unwrap();
+
+        // Send 25 interactive touch inputs (> standard 10-rpm limit)
+        for _ in 0..25 {
+            svc.check_http_rate_and_nonce(dev.device_id, None, "/api/v1/instances/x/touch")
+                .expect("interactive bucket should have 6000 rpm ceiling");
+        }
+        // Standard API requests MUST still have their full 10-rpm budget untouched (P2-01)
+        for _ in 0..10 {
+            svc.check_http_rate_and_nonce(dev.device_id, None, "/api/v1/instances")
+                .expect("standard bucket must be isolated from interactive traffic");
+        }
+        assert!(matches!(
+            svc.check_http_rate_and_nonce(dev.device_id, None, "/api/v1/instances"),
+            Err(LinkError::RateLimited)
+        ));
+        // Essential release remains exempt even after standard bucket is exhausted
+        svc.check_http_rate_and_nonce(dev.device_id, None, "/api/v1/instances/x/release-inputs")
+            .expect("release-inputs must remain exempt from rate limits");
+    }
+
+    #[test]
+    fn replay_cache_retains_unexpired_nonces_under_sustained_input_and_isolates_devices() {
+        let svc = AetherLinkService::new(LinkConfig::default());
+        svc.set_enabled(true, false);
+        let inst_id = Uuid::new_v4();
+
+        let p1 = svc
+            .start_pairing(LinkRole::Controller, vec![inst_id], false)
+            .unwrap();
+        let (dev_a, _) = svc.complete_pairing(&p1.code, "PhoneA", "android").unwrap();
+
+        let p2 = svc
+            .start_pairing(LinkRole::Controller, vec![inst_id], false)
+            .unwrap();
+        let (dev_b, _) = svc.complete_pairing(&p2.code, "PhoneB", "android").unwrap();
+
+        assert!(svc
+            .check_http_rate_and_nonce(
+                dev_b.device_id,
+                Some("dev-b-initial-nonce"),
+                "/api/v1/instances/x/touch"
+            )
+            .is_ok());
+        assert!(svc
+            .check_http_rate_and_nonce(
+                dev_a.device_id,
+                Some("dev-a-first-nonce"),
+                "/api/v1/instances/x/touch"
+            )
+            .is_ok());
+        for i in 0..5_000usize {
+            let n = format!("dev-a-burst-{i}");
+            assert!(svc
+                .check_http_rate_and_nonce(dev_a.device_id, Some(&n), "/api/v1/instances/x/touch")
+                .is_ok());
+        }
+        assert!(matches!(
+            svc.check_http_rate_and_nonce(
+                dev_a.device_id,
+                Some("dev-a-first-nonce"),
+                "/api/v1/instances/x/touch"
+            ),
+            Err(LinkError::ReplayDetected(_))
+        ));
+        assert!(matches!(
+            svc.check_http_rate_and_nonce(
+                dev_b.device_id,
+                Some("dev-b-initial-nonce"),
+                "/api/v1/instances/x/touch"
+            ),
+            Err(LinkError::ReplayDetected(_))
         ));
     }
 }

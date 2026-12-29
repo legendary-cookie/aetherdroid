@@ -1,6 +1,6 @@
-//! Unified AetherDroid v0.8.0 Fluent-Inspired Native Design Tokens.
-//! Restrained neutral charcoal surfaces, subtle separation without boxes-in-boxes,
-//! native Segoe UI Variable / Semibold typography, and WCAG AA/AAA contrast.
+//! Unified AetherDroid v1.0 Product Design System Tokens.
+//! Restrained cool-graphite surfaces, calm surface hierarchy without boxes-in-boxes,
+//! native Windows 11 Segoe UI Variable + Semibold typography, and WCAG AA/AAA verified contrast.
 
 use egui::{
     Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke, Style, Visuals,
@@ -47,16 +47,16 @@ impl AccentChoice {
 
     pub fn color(self, light: bool) -> Color32 {
         match (self, light) {
-            (AccentChoice::AetherBlue, false) => Color32::from_rgb(54, 169, 244), // #36A9F4
-            (AccentChoice::AetherBlue, true) => Color32::from_rgb(0, 103, 192), // #0067C0 (Win11 Fluent Blue)
-            (AccentChoice::Indigo, false) => Color32::from_rgb(129, 140, 248),
-            (AccentChoice::Indigo, true) => Color32::from_rgb(79, 70, 229),
-            (AccentChoice::Emerald, false) => Color32::from_rgb(52, 211, 153),
-            (AccentChoice::Emerald, true) => Color32::from_rgb(5, 150, 105),
-            (AccentChoice::Amber, false) => Color32::from_rgb(251, 191, 36),
-            (AccentChoice::Amber, true) => Color32::from_rgb(180, 83, 9),
-            (AccentChoice::Rose, false) => Color32::from_rgb(251, 113, 133),
-            (AccentChoice::Rose, true) => Color32::from_rgb(225, 29, 72),
+            (AccentChoice::AetherBlue, false) => Color32::from_rgb(46, 155, 255), // #2E9BFF (7.18:1 w/ #081018)
+            (AccentChoice::AetherBlue, true) => Color32::from_rgb(0, 102, 204), // #0066CC (5.83:1 w/ #FFFFFF)
+            (AccentChoice::Indigo, false) => Color32::from_rgb(123, 139, 255),  // #7B8BFF
+            (AccentChoice::Indigo, true) => Color32::from_rgb(67, 56, 202),     // #4338CA
+            (AccentChoice::Emerald, false) => Color32::from_rgb(52, 211, 153),  // #34D399
+            (AccentChoice::Emerald, true) => Color32::from_rgb(4, 120, 87),     // #047857
+            (AccentChoice::Amber, false) => Color32::from_rgb(245, 185, 66),    // #F5B942
+            (AccentChoice::Amber, true) => Color32::from_rgb(180, 83, 9),       // #B45309
+            (AccentChoice::Rose, false) => Color32::from_rgb(251, 113, 133),    // #FB7185
+            (AccentChoice::Rose, true) => Color32::from_rgb(190, 18, 60),       // #BE123C
         }
     }
 }
@@ -70,15 +70,15 @@ pub enum Density {
 impl Density {
     pub fn row_pad(self) -> i8 {
         match self {
-            Density::Compact => 10,
-            Density::Comfortable => 14,
+            Density::Compact => 8,
+            Density::Comfortable => 12,
         }
     }
 
     pub fn item_gap(self) -> f32 {
         match self {
             Density::Compact => 6.0,
-            Density::Comfortable => 10.0,
+            Density::Comfortable => 9.0,
         }
     }
 }
@@ -108,13 +108,14 @@ pub struct Palette {
     pub online: Color32,
     pub online_soft: Color32,
     pub warn: Color32,
+    pub warn_soft: Color32,
     pub danger: Color32,
     pub danger_hover: Color32,
     pub danger_soft: Color32,
     pub is_light: bool,
 }
 
-/// Helper for true Segoe UI Semibold font family.
+/// True Segoe UI Semibold font family (never faux-bold distortion).
 pub fn semibold_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(Arc::from(FONT_SEMIBOLD)))
 }
@@ -123,6 +124,8 @@ pub fn semibold_font(size: f32) -> FontId {
 pub fn system_prefers_light() -> bool {
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         if let Ok(out) = std::process::Command::new("reg")
             .args([
                 "query",
@@ -130,6 +133,7 @@ pub fn system_prefers_light() -> bool {
                 "/v",
                 "AppsUseLightTheme",
             ])
+            .creation_flags(CREATE_NO_WINDOW)
             .output()
         {
             let txt = String::from_utf8_lossy(&out.stdout);
@@ -156,82 +160,102 @@ pub fn palette(mode: ThemeMode, accent_choice: AccentChoice) -> Palette {
     let is_light = resolved == ThemeMode::Light;
     let accent = accent_choice.color(is_light);
     let accent_hover = if is_light {
-        accent.linear_multiply(0.88)
+        accent.linear_multiply(0.86)
     } else {
         Color32::from_rgb(
-            accent.r().saturating_add(18),
-            accent.g().saturating_add(16),
-            accent.b().saturating_add(12),
+            accent.r().saturating_add(24),
+            accent.g().saturating_add(18),
+            accent.b().saturating_add(10),
         )
     };
-    let accent_pressed = accent.linear_multiply(0.80);
+    let accent_pressed = accent.linear_multiply(0.82);
     let accent_soft = Color32::from_rgba_unmultiplied(
         accent.r(),
         accent.g(),
         accent.b(),
-        if is_light { 24 } else { 32 },
+        if is_light { 22 } else { 30 },
     );
     let online = if is_light {
-        Color32::from_rgb(15, 123, 15) // Windows Fluent Success Green
+        Color32::from_rgb(4, 120, 87) // #047857 (5.48:1 on white)
     } else {
-        Color32::from_rgb(87, 217, 163)
+        Color32::from_rgb(52, 211, 153) // #34D399
     };
-    let online_soft = Color32::from_rgba_unmultiplied(online.r(), online.g(), online.b(), 28);
+    let online_soft = Color32::from_rgba_unmultiplied(
+        online.r(),
+        online.g(),
+        online.b(),
+        if is_light { 24 } else { 30 },
+    );
     let warn = if is_light {
-        Color32::from_rgb(157, 93, 0)
+        Color32::from_rgb(180, 83, 9) // #B45309
     } else {
-        Color32::from_rgb(252, 225, 0)
+        Color32::from_rgb(245, 185, 66) // #F5B942
     };
-    let danger = Color32::from_rgb(196, 43, 28);
-    let danger_hover = Color32::from_rgb(168, 34, 21);
+    let warn_soft = Color32::from_rgba_unmultiplied(
+        warn.r(),
+        warn.g(),
+        warn.b(),
+        if is_light { 18 } else { 20 },
+    );
+    let danger = if is_light {
+        Color32::from_rgb(185, 28, 28) // #B91C1C (6.47:1 w/ white)
+    } else {
+        Color32::from_rgb(220, 53, 69) // #DC3545
+    };
+    let danger_hover = if is_light {
+        Color32::from_rgb(153, 27, 27)
+    } else {
+        Color32::from_rgb(194, 41, 56)
+    };
     let danger_soft = Color32::from_rgba_unmultiplied(danger.r(), danger.g(), danger.b(), 28);
 
     match resolved {
         ThemeMode::Dark | ThemeMode::System => Palette {
-            bg: Color32::from_rgb(20, 22, 27), // #14161B calm Linear/Fluent dark canvas
-            rail: Color32::from_rgb(16, 18, 22), // #101216 quiet navigation rail
-            surface: Color32::from_rgb(29, 32, 39), // #1D2027 elevated settings/list surface
-            surface_elevated: Color32::from_rgb(35, 39, 48), // #232730 modals & popovers
-            surface_hover: Color32::from_rgb(41, 45, 55), // #292D37 soft hover fill
-            surface_active: Color32::from_rgb(48, 53, 65), // #303541 pressed/selected fill
-            input_bg: Color32::from_rgb(24, 27, 33), // #181B21 recessed control well
-            tag_bg: Color32::from_rgb(38, 42, 52), // #262A34 flat MuMu metadata chip
-            divider: Color32::from_rgb(38, 42, 52), // #262A34 whisper hairline
-            border: Color32::from_rgb(47, 53, 66), // #2F3542 subtle outer stroke
-            border_strong: Color32::from_rgb(66, 74, 92),
-            text: Color32::from_rgb(243, 245, 248), // #F3F5F8
-            text_sec: Color32::from_rgb(196, 203, 214), // #C4CBD6
-            muted: Color32::from_rgb(144, 153, 168), // #9099A8
-            disabled: Color32::from_rgb(92, 100, 114),
+            bg: Color32::from_rgb(18, 21, 27),   // #12151B calm graphite canvas
+            rail: Color32::from_rgb(14, 17, 22), // #0E1116 quiet chrome rail
+            surface: Color32::from_rgb(25, 29, 37), // #191D25 elevated group surface
+            surface_elevated: Color32::from_rgb(32, 37, 48), // #202530 modals & popovers
+            surface_hover: Color32::from_rgb(37, 43, 55), // #252B37 soft hover fill
+            surface_active: Color32::from_rgb(44, 51, 66), // #2C3342 pressed/selected fill
+            input_bg: Color32::from_rgb(20, 24, 32), // #141820 recessed input well
+            tag_bg: Color32::from_rgb(34, 39, 51), // #222733 borderless pill fill
+            divider: Color32::from_rgb(35, 40, 52), // #232834 whisper 1px hairline
+            border: Color32::from_rgb(107, 119, 140), // #6B778C (3.86:1 on input_bg, WCAG 1.4.11 >= 3:1)
+            border_strong: Color32::from_rgb(138, 152, 176), // #8A98B0 hover/focus stroke
+            text: Color32::from_rgb(242, 245, 249),   // #F2F5F9 (15.1:1 on surface)
+            text_sec: Color32::from_rgb(184, 194, 209), // #B8C2D1 (8.7:1 on surface)
+            muted: Color32::from_rgb(135, 146, 164),  // #8792A4 (5.1:1 on surface)
+            disabled: Color32::from_rgb(88, 98, 116), // #586274
             accent,
             accent_hover,
             accent_pressed,
             accent_soft,
-            accent_fg: Color32::from_rgb(10, 16, 22),
+            accent_fg: Color32::from_rgb(8, 16, 24), // #081018
             online,
             online_soft,
             warn,
+            warn_soft,
             danger,
             danger_hover,
             danger_soft,
             is_light: false,
         },
         ThemeMode::Light => Palette {
-            bg: Color32::from_rgb(243, 245, 248), // #F3F5F8 Fluent Mica light
-            rail: Color32::from_rgb(235, 239, 245), // #EBEFF5
-            surface: Color32::WHITE,
+            bg: Color32::from_rgb(244, 246, 249), // #F4F6F9 Fluent light canvas
+            rail: Color32::from_rgb(236, 239, 244), // #ECEFF4 quiet light chrome
+            surface: Color32::WHITE,              // #FFFFFF
             surface_elevated: Color32::WHITE,
-            surface_hover: Color32::from_rgb(240, 243, 248),
-            surface_active: Color32::from_rgb(229, 235, 244),
-            input_bg: Color32::from_rgb(250, 251, 253),
-            tag_bg: Color32::from_rgb(238, 241, 246),
-            divider: Color32::from_rgb(228, 232, 240),
-            border: Color32::from_rgb(212, 219, 230),
-            border_strong: Color32::from_rgb(168, 178, 194),
-            text: Color32::from_rgb(24, 28, 36),
-            text_sec: Color32::from_rgb(62, 70, 84),
-            muted: Color32::from_rgb(100, 110, 126),
-            disabled: Color32::from_rgb(156, 164, 178),
+            surface_hover: Color32::from_rgb(238, 242, 247), // #EEF2F7
+            surface_active: Color32::from_rgb(227, 233, 242), // #E3E9F2
+            input_bg: Color32::from_rgb(248, 250, 252),      // #F8FAFC
+            tag_bg: Color32::from_rgb(233, 238, 245),        // #E9EEF5
+            divider: Color32::from_rgb(228, 233, 240),       // #E4E9F0
+            border: Color32::from_rgb(115, 126, 144), // #737E90 (3.89:1 on input_bg, WCAG 1.4.11 >= 3:1)
+            border_strong: Color32::from_rgb(86, 98, 118), // #566276 hover/focus stroke
+            text: Color32::from_rgb(20, 25, 35),      // #141923 (17.2:1 on white)
+            text_sec: Color32::from_rgb(67, 78, 97),  // #434E61 (8.3:1 on white)
+            muted: Color32::from_rgb(93, 105, 126),   // #5D697E (5.4:1 on white)
+            disabled: Color32::from_rgb(154, 164, 181),
             accent,
             accent_hover,
             accent_pressed,
@@ -240,6 +264,7 @@ pub fn palette(mode: ThemeMode, accent_choice: AccentChoice) -> Palette {
             online,
             online_soft,
             warn,
+            warn_soft,
             danger,
             danger_hover,
             danger_soft,
@@ -247,31 +272,32 @@ pub fn palette(mode: ThemeMode, accent_choice: AccentChoice) -> Palette {
         },
         ThemeMode::HighContrast => Palette {
             bg: Color32::BLACK,
-            rail: Color32::from_rgb(8, 10, 14),
-            surface: Color32::from_rgb(18, 20, 26),
-            surface_elevated: Color32::from_rgb(24, 27, 34),
-            surface_hover: Color32::from_rgb(36, 40, 50),
-            surface_active: Color32::from_rgb(46, 52, 64),
+            rail: Color32::from_rgb(5, 6, 8),
+            surface: Color32::from_rgb(15, 18, 24),
+            surface_elevated: Color32::from_rgb(22, 27, 36),
+            surface_hover: Color32::from_rgb(32, 39, 53),
+            surface_active: Color32::from_rgb(42, 51, 69),
             input_bg: Color32::BLACK,
-            tag_bg: Color32::from_rgb(32, 36, 46),
-            divider: Color32::from_rgb(120, 132, 152),
-            border: Color32::from_rgb(176, 188, 208),
+            tag_bg: Color32::from_rgb(29, 35, 48),
+            divider: Color32::from_rgb(136, 150, 174),
+            border: Color32::from_rgb(196, 208, 227),
             border_strong: Color32::WHITE,
             text: Color32::WHITE,
-            text_sec: Color32::from_rgb(232, 238, 246),
-            muted: Color32::from_rgb(206, 216, 230),
-            disabled: Color32::from_rgb(138, 148, 164),
-            accent: Color32::from_rgb(96, 197, 255),
-            accent_hover: Color32::from_rgb(130, 212, 255),
-            accent_pressed: Color32::from_rgb(66, 174, 240),
-            accent_soft: Color32::from_rgba_unmultiplied(96, 197, 255, 48),
+            text_sec: Color32::from_rgb(229, 236, 246),
+            muted: Color32::from_rgb(204, 215, 232),
+            disabled: Color32::from_rgb(154, 168, 191),
+            accent: Color32::from_rgb(102, 199, 255),
+            accent_hover: Color32::from_rgb(140, 214, 255),
+            accent_pressed: Color32::from_rgb(72, 178, 240),
+            accent_soft: Color32::from_rgba_unmultiplied(102, 199, 255, 50),
             accent_fg: Color32::BLACK,
             online: Color32::from_rgb(74, 222, 128),
-            online_soft: Color32::from_rgba_unmultiplied(74, 222, 128, 44),
+            online_soft: Color32::from_rgba_unmultiplied(74, 222, 128, 46),
             warn: Color32::from_rgb(253, 224, 71),
-            danger: Color32::from_rgb(220, 53, 69),
-            danger_hover: Color32::from_rgb(190, 38, 52),
-            danger_soft: Color32::from_rgba_unmultiplied(220, 53, 69, 44),
+            warn_soft: Color32::from_rgba_unmultiplied(253, 224, 71, 46),
+            danger: Color32::from_rgb(248, 113, 113),
+            danger_hover: Color32::from_rgb(239, 68, 68),
+            danger_soft: Color32::from_rgba_unmultiplied(248, 113, 113, 46),
             is_light: false,
         },
     }
@@ -300,7 +326,7 @@ pub fn install_native_fonts(ctx: &egui::Context) {
         }
     }
 
-    // Semibold UI typeface for crisp titles, buttons & section headers (never faux bold!)
+    // Semibold UI typeface for crisp titles, buttons & section headers
     let sb_candidates = [
         r"C:\Windows\Fonts\seguisb.ttf",
         r"C:\Windows\Fonts\segoeuib.ttf",
@@ -361,22 +387,21 @@ pub fn apply_theme(
     v.window_corner_radius = CornerRadius::same(10);
     v.window_stroke = Stroke::new(1.0, p.border);
     v.window_shadow = egui::epaint::Shadow {
-        offset: [0, 8],
-        blur: 24,
+        offset: [0, 10],
+        blur: 28,
         spread: 0,
-        color: Color32::from_black_alpha(if p.is_light { 36 } else { 110 }),
+        color: Color32::from_black_alpha(if p.is_light { 34 } else { 128 }),
     };
     v.popup_shadow = egui::epaint::Shadow {
         offset: [0, 4],
-        blur: 14,
+        blur: 16,
         spread: 0,
-        color: Color32::from_black_alpha(if p.is_light { 28 } else { 96 }),
+        color: Color32::from_black_alpha(if p.is_light { 26 } else { 104 }),
     };
     v.menu_corner_radius = CornerRadius::same(8);
     v.selection.bg_fill = p.accent_soft;
     v.selection.stroke = Stroke::new(1.0, p.accent);
 
-    // Subtle non-boxy defaults for any egui internals (scrollbars, context menus, text cursors)
     v.widgets.noninteractive.bg_fill = p.surface;
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.divider);
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.text);
@@ -410,7 +435,7 @@ pub fn apply_theme(
     style.animation_time = if reduced_motion { 0.0 } else { 0.12 };
     let gap = density.item_gap();
     style.spacing.item_spacing = egui::vec2(gap, gap);
-    style.spacing.button_padding = egui::vec2(10.0, 6.0);
+    style.spacing.button_padding = egui::vec2(10.0, 5.0);
     style.spacing.interact_size = egui::vec2(28.0, 28.0);
     style.spacing.menu_margin = egui::Margin::same(6);
     style.spacing.scroll = egui::style::ScrollStyle::floating();

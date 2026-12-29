@@ -6,18 +6,23 @@
 pub mod aether_runtime;
 pub mod grpc;
 pub use aether_runtime::{
-    aether_os_image_catalog, begin_quickboot_mode_transition, clone_avd_userdata,
-    compute_quickboot_fingerprint, create_avd_userdata_snapshot, find_aether_runtime,
+    aether_os_image_catalog, begin_quickboot_mode_transition,
+    begin_quickboot_mode_transition_with_policy, clone_avd_userdata, compute_quickboot_fingerprint,
+    create_avd_userdata_snapshot, create_avd_userdata_snapshot_with_policy, find_aether_runtime,
     invalidate_quickboot_snapshots, list_avd_snapshots, parse_validated_extra_features,
-    recover_interrupted_userdata_restore, resolve_aether_os_image, restore_avd_userdata_snapshot,
-    transition_quickboot_mode, validate_ini_value, AetherOsImageSpec, AetherRuntimePaths,
-    QuickbootStopOutcome, QuickbootTransitionTxn, RunningAetherInstance, SnapshotRecord,
-    CONSOLE_PORT_MAX, CONSOLE_PORT_MIN,
+    recover_interrupted_userdata_restore, reset_quickboot_snapshots_with_policy,
+    resolve_aether_os_image, restore_avd_userdata_snapshot,
+    restore_avd_userdata_snapshot_with_policy, transition_quickboot_mode, validate_ini_value,
+    AetherOsImageSpec, AetherRuntimePaths, QuickbootStopOutcome, QuickbootTransitionTxn,
+    RunningAetherInstance, SnapshotRecord, CONSOLE_PORT_MAX, CONSOLE_PORT_MIN,
 };
 pub use aetherdroid_core::shm_fb::{
     self, shm_event_name, shm_mapping_name, AetherShmReader, ShmFrameMeta, ShmReadOutcome,
 };
-pub use grpc::{EmulatorGrpcClient, RawFrame, Touch as GrpcTouch};
+pub use grpc::{
+    cleanup_emulator_discovery_file, discover_emulator_grpc_token, parse_discovery_ini_token,
+    EmulatorGrpcClient, RawFrame, Touch as GrpcTouch,
+};
 
 use aetherdroid_core::{BackendKind, GraphicsBackend, InstanceConfig, SystemImage};
 use aetherdroid_input::TouchEvent;
@@ -35,6 +40,8 @@ pub enum BackendError {
     Io(#[from] std::io::Error),
     #[error("security policy rejected launch: {0}")]
     Security(#[from] aetherdroid_security::SecurityError),
+    #[error("aether lab coordinator blocked launch (fail-closed): {0}")]
+    Lab(#[from] aetherdroid_lab::LabError),
     #[error("whpx error: {0}")]
     Whpx(#[from] aetherdroid_whpx::WhpxError),
     #[error("backend unavailable: {0}")]
@@ -96,12 +103,38 @@ impl BackendProbe {
                     .filter(|p| p.exists())
             })
             .or_else(|| {
-                find_binary(&[
-                    "adb.exe",
-                    "adb",
-                    r"C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\runtime\platform-tools\adb.exe",
-                    r"C:\Users\Zhen Li\AppData\Local\Android\Sdk\platform-tools\adb.exe",
-                ])
+                let mut candidates: Vec<PathBuf> =
+                    vec![PathBuf::from("adb.exe"), PathBuf::from("adb")];
+                if let Ok(local) = std::env::var("LOCALAPPDATA") {
+                    candidates.push(
+                        PathBuf::from(local)
+                            .join("Android")
+                            .join("Sdk")
+                            .join("platform-tools")
+                            .join("adb.exe"),
+                    );
+                }
+                if let Ok(exe) = std::env::current_exe() {
+                    let mut cur = exe.parent();
+                    for _ in 0..4 {
+                        if let Some(d) = cur {
+                            candidates
+                                .push(d.join("runtime").join("platform-tools").join("adb.exe"));
+                            cur = d.parent();
+                        }
+                    }
+                }
+                for cand in candidates {
+                    if cand.is_absolute() && cand.is_file() {
+                        return Some(cand);
+                    }
+                    if let Some(s) = cand.to_str() {
+                        if let Some(found) = find_binary(&[s]) {
+                            return Some(found);
+                        }
+                    }
+                }
+                None
             });
 
         // Prefer our independent source-built AetherRuntime whenever built & an AetherOS image is present.
@@ -145,11 +178,14 @@ fn find_sdk_root() -> Option<PathBuf> {
             }
         }
     }
-    candidates.push(PathBuf::from(
-        r"C:\Users\Zhen Li\.gemini\antigravity\scratch\aetherdroid\runtime\android-sdk",
-    ));
+    if let Ok(ah) = std::env::var("ANDROID_SDK_ROOT") {
+        candidates.push(PathBuf::from(ah));
+    }
     if let Ok(ah) = std::env::var("ANDROID_HOME") {
         candidates.push(PathBuf::from(ah));
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        candidates.push(PathBuf::from(local).join("Android").join("Sdk"));
     }
     candidates
         .into_iter()
@@ -412,7 +448,7 @@ pub fn official_sdk_image_catalog(sdk_root: Option<&Path>) -> Vec<SdkImageSpec> 
             )| {
                 let installed = sdk_root.is_some_and(|r| {
                     let p = r.join(rel.trim_end_matches('/'));
-                    p.join("system.img").exists() || p.join("source.properties").exists()
+                    p.join("system.img").is_file()
                 });
                 SdkImageSpec {
                     id: id.into(),
@@ -587,6 +623,12 @@ pub fn provision_aether_home(adb_bin: &Path, serial: &str, apk_path: &Path) -> R
 /// Live handle to a running AOSP WHPX + gfxstream Android instance with native gRPC control port.
 pub struct RunningAospInstance {
     pub child: Child,
+    #[cfg(windows)]
+    job: aether_runtime::win_job::ProcessJobObject,
+    pub lease_guard: Option<aetherdroid_lab::VmLeaseGuard>,
+    stopped: std::sync::atomic::AtomicBool,
+    pub effective_graphics_policy: aetherdroid_lab::GraphicsPolicyMode,
+    pub effective_gpu_arg: String,
     pub console_port: u16,
     pub grpc_port: u16,
     pub adb_serial: String,
@@ -596,8 +638,17 @@ pub struct RunningAospInstance {
 
 impl RunningAospInstance {
     /// Prepare an isolated per-instance AVD referencing the shared read-only Android system image
-    /// and launch the AOSP WHPX + gfxstream hardware-accelerated emulator.
+    /// and launch via the centralized Aether Lab Coordinator and Graphics Policy.
     pub fn spawn(sdk_root: &Path, instance_dir: &Path, cfg: &InstanceConfig) -> Result<Self> {
+        Self::spawn_with_policy(sdk_root, instance_dir, cfg, None)
+    }
+
+    pub fn spawn_with_policy(
+        sdk_root: &Path,
+        instance_dir: &Path,
+        cfg: &InstanceConfig,
+        policy_override: Option<aetherdroid_lab::GraphicsPolicyMode>,
+    ) -> Result<Self> {
         validate_adb_policy(&cfg.network, false)?;
 
         let emulator_bin = sdk_root.join("emulator").join("emulator.exe");
@@ -608,6 +659,34 @@ impl RunningAospInstance {
                 emulator_bin.display()
             )));
         }
+
+        let policy_mode = aetherdroid_lab::GraphicsPolicyMode::resolve_from_env(policy_override)?;
+        let coordinator = aetherdroid_lab::LabCoordinator::open_default()?;
+        let mut lease_guard =
+            coordinator.preflight_and_acquire_vm(&aetherdroid_lab::VmLeaseRequest {
+                backend: aetherdroid_lab::BackendRuntimeKind::AospSdkCompatibility,
+                agent_id: std::env::var("AETHER_AGENT_ID")
+                    .unwrap_or_else(|_| "aetherdroidd".into()),
+                workspace_path: std::env::current_dir()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default(),
+                instance_id: cfg.id.to_string(),
+                mode: policy_mode,
+                requested_backend: cfg.graphics,
+                vcpus: cfg.vcpus.clamp(1, 16),
+                ram_mb: cfg.ram_mb.clamp(1024, 16384),
+                quickboot_enabled: false,
+                encrypt_userdata: false,
+                uses_snapshots: false,
+                extra_features: Vec::new(),
+                runtime_root: sdk_root.join("emulator"),
+                executable_override: Some(emulator_bin.clone()),
+                daemon_exe: std::env::current_exe().ok(),
+                owner_pid_override: None,
+                owner_identity_override: None,
+                hw_reservation_token: None,
+            })?;
+        let graphics_plan = lease_guard.graphics_plan.clone();
 
         // Console port must be even in 5554..=5682; ADB port is console_port + 1 (loopback-only).
         let raw_port = cfg.network.adb_host_port.clamp(5554, 5682);
@@ -711,15 +790,6 @@ impl RunningAospInstance {
         );
         fs::write(avd_dir.join("config.ini"), config_ini)?;
 
-        let gpu_mode = match cfg.graphics {
-            GraphicsBackend::SwiftShader => "swiftshader_indirect",
-            GraphicsBackend::Angle => "angle_indirect",
-            GraphicsBackend::Vulkan
-            | GraphicsBackend::Direct3d11
-            | GraphicsBackend::Auto
-            | GraphicsBackend::OpenGlEs => "host",
-        };
-
         let mut args: Vec<String> = vec![
             "-avd".into(),
             avd_name.clone(),
@@ -727,15 +797,18 @@ impl RunningAospInstance {
             console_port.to_string(),
             "-grpc".into(),
             grpc_port.to_string(),
+            "-grpc-use-token".into(),
             "-gpu".into(),
-            gpu_mode.into(),
+            graphics_plan.gpu_arg.clone(),
+            "-feature".into(),
+            graphics_plan.feature_flag_csv(),
             "-cores".into(),
             cfg.vcpus.clamp(1, 16).to_string(),
             "-memory".into(),
             cfg.ram_mb.clamp(1024, 16384).to_string(),
             "-no-metrics".into(),
             "-no-boot-anim".into(),
-            "-no-snapshot-save".into(),
+            "-no-snapshot".into(),
         ];
 
         // Always suppress Google's stock Qt emulator window/toolbar/taskbar icon when running
@@ -745,21 +818,72 @@ impl RunningAospInstance {
             args.push("-no-audio".into());
         }
 
-        let child = Command::new(&emulator_bin)
-            .args(&args)
+        let mut cmd = Command::new(&emulator_bin);
+        cmd.args(&args)
             .env("ANDROID_SDK_ROOT", sdk_root)
             .env("ANDROID_HOME", sdk_root)
             .env("ANDROID_AVD_HOME", &avd_home)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
+            .stderr(Stdio::null());
+        for rm_key in &graphics_plan.env_remove {
+            cmd.env_remove(rm_key);
+        }
+        for (k, v) in &graphics_plan.env_set {
+            cmd.env(k, v);
+        }
 
+        #[cfg(windows)]
+        let job = aether_runtime::win_job::ProcessJobObject::new().map_err(|e| {
+            BackendError::Unavailable(format!("failed to create Windows Job Object: {e}"))
+        })?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000 | 0x0000_0004);
+        }
+
+        let mut child = cmd.spawn()?;
         let pid = child.id();
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            if let Err(e) = job.assign(child.as_raw_handle()) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(BackendError::Unavailable(format!(
+                    "failed to assign AOSP VM process {pid} to Job Object: {e}"
+                )));
+            }
+        }
+        // Atomic commit + pre-resume revalidation + thread resume inside ONE coordinator lock (P1-4).
+        if let Err(e) = lease_guard.commit_attach_and_resume_vm(pid) {
+            #[cfg(windows)]
+            let _ = job.terminate();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(BackendError::Lab(e));
+        }
+        if graphics_plan.requires_post_spawn_dll_audit {
+            std::thread::sleep(Duration::from_millis(350));
+            if let Err(e) = lease_guard.verify_post_spawn_software_isolation(pid, false) {
+                #[cfg(windows)]
+                let _ = job.terminate();
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(BackendError::Lab(e));
+            }
+        }
         let _ = aetherdroid_governor::apply_to_process(pid, cfg.mode, cfg.cpu_affinity, false);
 
         Ok(Self {
             child,
+            #[cfg(windows)]
+            job,
+            lease_guard: Some(lease_guard),
+            stopped: std::sync::atomic::AtomicBool::new(false),
+            effective_graphics_policy: graphics_plan.policy_mode,
+            effective_gpu_arg: graphics_plan.gpu_arg,
             console_port,
             grpc_port,
             adb_serial: format!("emulator-{console_port}"),
@@ -772,15 +896,83 @@ impl RunningAospInstance {
         self.child.id()
     }
 
+    pub fn lease_id(&self) -> Option<uuid::Uuid> {
+        self.lease_guard.as_ref().map(|g| g.lease.lease_id)
+    }
+
+    /// Idempotent owned-process shutdown (NEW-P0-01 / P1-14):
+    /// Only sends serial-addressed `adb emu kill` while OUR exact child handle is confirmed still alive,
+    /// confirms process exit, and propagates termination/wait/release errors.
     pub fn stop(&mut self) -> Result<()> {
-        // Attempt graceful emulator shutdown via ADB first
-        let _ = Command::new(&self.adb_bin)
-            .args(["-s", &self.adb_serial, "emu", "kill"])
-            .output();
-        std::thread::sleep(Duration::from_millis(400));
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if self.stopped.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(());
+        }
+        let already_exited = self.child.try_wait()?.is_some();
+        if !already_exited {
+            let _ = Command::new(&self.adb_bin)
+                .args(["-s", &self.adb_serial, "emu", "kill"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .output();
+            std::thread::sleep(Duration::from_millis(400));
+            if self.child.try_wait()?.is_none() {
+                #[cfg(windows)]
+                let job_err = self.job.terminate().err();
+                let kill_err = self.child.kill().err();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut exited = false;
+                while Instant::now() < deadline {
+                    if self.child.try_wait()?.is_some() {
+                        exited = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                if !exited {
+                    #[cfg(windows)]
+                    let detail = format!(
+                        "AOSP VM PID {} failed to exit within 5s (job_err={:?}, kill_err={:?})",
+                        self.pid(),
+                        job_err,
+                        kill_err
+                    );
+                    #[cfg(not(windows))]
+                    let detail = format!(
+                        "AOSP VM PID {} failed to exit within 5s (kill_err={:?})",
+                        self.pid(),
+                        kill_err
+                    );
+                    return Err(BackendError::Unavailable(detail));
+                }
+            }
+        }
+        if let Some(g) = self.lease_guard.take() {
+            g.release()?;
+        }
+        grpc::cleanup_emulator_discovery_file(self.pid());
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         Ok(())
+    }
+}
+
+impl Drop for RunningAospInstance {
+    fn drop(&mut self) {
+        // NEVER send serial-addressed `adb emu kill` from Drop (NEW-P0-01): only terminate
+        // retained owned child/Job Object handles, then release lease if confirmed dead.
+        if !self.stopped.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            if matches!(self.child.try_wait(), Ok(None)) {
+                #[cfg(windows)]
+                let _ = self.job.terminate();
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+            grpc::cleanup_emulator_discovery_file(self.pid());
+            if let Some(g) = self.lease_guard.take() {
+                let _ = g.release();
+            }
+        }
     }
 }
 
@@ -1236,6 +1428,10 @@ pub fn build_qemu_whpx_args(
 /// Live handle to a running QEMU-WHPX instance.
 pub struct RunningQemuInstance {
     pub child: Child,
+    #[cfg(windows)]
+    job: aether_runtime::win_job::ProcessJobObject,
+    pub lease_guard: Option<aetherdroid_lab::VmLeaseGuard>,
+    stopped: std::sync::atomic::AtomicBool,
     pub qmp_port: u16,
     pub adb_target: String,
 }
@@ -1248,17 +1444,105 @@ impl RunningQemuInstance {
         overlay_path: &Path,
         qmp_port: u16,
     ) -> Result<Self> {
-        let args = build_qemu_whpx_args(cfg, image, overlay_path, qmp_port)?;
-        let child = Command::new(qemu_bin)
-            .args(&args)
+        Self::spawn_with_policy(qemu_bin, cfg, image, overlay_path, qmp_port, None)
+    }
+
+    pub fn spawn_with_policy(
+        qemu_bin: &Path,
+        cfg: &InstanceConfig,
+        image: &SystemImage,
+        overlay_path: &Path,
+        qmp_port: u16,
+        policy_override: Option<aetherdroid_lab::GraphicsPolicyMode>,
+    ) -> Result<Self> {
+        let policy_mode = aetherdroid_lab::GraphicsPolicyMode::resolve_from_env(policy_override)?;
+        let coordinator = aetherdroid_lab::LabCoordinator::open_default()?;
+        let mut effective_cfg = cfg.clone();
+        if policy_mode == aetherdroid_lab::GraphicsPolicyMode::SafeSoftwareQa {
+            effective_cfg.display.headless = true;
+            effective_cfg.graphics = GraphicsBackend::SwiftShader;
+        }
+        // Derive runtime_root strictly from the QEMU executable's own directory (never from another installation, P1-5).
+        let runtime_root = qemu_bin.parent().map(Path::to_path_buf).ok_or_else(|| {
+            BackendError::Unavailable(format!(
+                "cannot determine parent directory for QEMU binary {}",
+                qemu_bin.display()
+            ))
+        })?;
+        let mut lease_guard =
+            coordinator.preflight_and_acquire_vm(&aetherdroid_lab::VmLeaseRequest {
+                backend: aetherdroid_lab::BackendRuntimeKind::QemuWhpx,
+                agent_id: std::env::var("AETHER_AGENT_ID")
+                    .unwrap_or_else(|_| "aetherdroidd".into()),
+                workspace_path: std::env::current_dir()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default(),
+                instance_id: cfg.id.to_string(),
+                mode: policy_mode,
+                requested_backend: effective_cfg.graphics,
+                vcpus: cfg.vcpus.clamp(1, 16),
+                ram_mb: cfg.ram_mb.clamp(1024, 16384),
+                quickboot_enabled: false,
+                encrypt_userdata: false,
+                uses_snapshots: false,
+                extra_features: Vec::new(),
+                runtime_root,
+                executable_override: Some(qemu_bin.to_path_buf()),
+                daemon_exe: std::env::current_exe().ok(),
+                owner_pid_override: None,
+                owner_identity_override: None,
+                hw_reservation_token: None,
+            })?;
+        let graphics_plan = lease_guard.graphics_plan.clone();
+        let args = build_qemu_whpx_args(&effective_cfg, image, overlay_path, qmp_port)?;
+        let mut cmd = Command::new(qemu_bin);
+        cmd.args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()?;
+            .stderr(Stdio::piped());
+        for rm_key in &graphics_plan.env_remove {
+            cmd.env_remove(rm_key);
+        }
+        for (k, v) in &graphics_plan.env_set {
+            cmd.env(k, v);
+        }
+        #[cfg(windows)]
+        let job = aether_runtime::win_job::ProcessJobObject::new().map_err(|e| {
+            BackendError::Unavailable(format!("failed to create Windows Job Object: {e}"))
+        })?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000 | 0x0000_0004);
+        }
+        let mut child = cmd.spawn()?;
         let pid = child.id();
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            if let Err(e) = job.assign(child.as_raw_handle()) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(BackendError::Unavailable(format!(
+                    "failed to assign QEMU process {pid} to Job Object: {e}"
+                )));
+            }
+        }
+        // Atomic commit + pre-resume revalidation + thread resume inside ONE coordinator lock (P1-4).
+        if let Err(e) = lease_guard.commit_attach_and_resume_vm(pid) {
+            #[cfg(windows)]
+            let _ = job.terminate();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(BackendError::Lab(e));
+        }
         let _ = aetherdroid_governor::apply_to_process(pid, cfg.mode, cfg.cpu_affinity, false);
         Ok(Self {
             child,
+            #[cfg(windows)]
+            job,
+            lease_guard: Some(lease_guard),
+            stopped: std::sync::atomic::AtomicBool::new(false),
             qmp_port,
             adb_target: format!(
                 "{}:{}",
@@ -1271,10 +1555,66 @@ impl RunningQemuInstance {
         self.child.id()
     }
 
+    pub fn lease_id(&self) -> Option<uuid::Uuid> {
+        self.lease_guard.as_ref().map(|g| g.lease.lease_id)
+    }
+
     pub fn stop(&mut self) -> Result<()> {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if self.stopped.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(());
+        }
+        if self.child.try_wait()?.is_none() {
+            #[cfg(windows)]
+            let job_err = self.job.terminate().err();
+            let kill_err = self.child.kill().err();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut exited = false;
+            while Instant::now() < deadline {
+                if self.child.try_wait()?.is_some() {
+                    exited = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if !exited {
+                #[cfg(windows)]
+                let detail = format!(
+                    "QEMU VM PID {} failed to exit within 5s (job_err={:?}, kill_err={:?})",
+                    self.pid(),
+                    job_err,
+                    kill_err
+                );
+                #[cfg(not(windows))]
+                let detail = format!(
+                    "QEMU VM PID {} failed to exit within 5s (kill_err={:?})",
+                    self.pid(),
+                    kill_err
+                );
+                return Err(BackendError::Unavailable(detail));
+            }
+        }
+        if let Some(g) = self.lease_guard.take() {
+            g.release()?;
+        }
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         Ok(())
+    }
+}
+
+impl Drop for RunningQemuInstance {
+    fn drop(&mut self) {
+        if !self.stopped.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            if matches!(self.child.try_wait(), Ok(None)) {
+                #[cfg(windows)]
+                let _ = self.job.terminate();
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+            if let Some(g) = self.lease_guard.take() {
+                let _ = g.release();
+            }
+        }
     }
 }
 
