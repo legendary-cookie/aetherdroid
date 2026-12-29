@@ -116,9 +116,15 @@ impl CrosvmLaunchSpec {
             "--mem".to_string(),
             self.mem_mb.to_string(),
             "--block".to_string(),
-            format!("path={},ro=true", self.rootfs_img.display()),
+            format!(
+                "path=\"{}\",ro=true",
+                self.rootfs_img.display().to_string().replace('"', "\\\"")
+            ),
             "--block".to_string(),
-            format!("path={},ro=false", self.userdata_img.display()),
+            format!(
+                "path=\"{}\",ro=false",
+                self.userdata_img.display().to_string().replace('"', "\\\"")
+            ),
             "--vsock".to_string(),
             format!("cid={}", 3 + (self.adb_port % 1000)),
             "--host-guid".to_string(),

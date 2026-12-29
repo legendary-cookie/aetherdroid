@@ -14,13 +14,13 @@ from pathlib import Path
 def main() -> int:
     parser = argparse.ArgumentParser(description="AetherDroid Competitive Benchmark Harness")
     parser.add_argument("--dry-run", action="store_true", help="Validate harness config without launching VMs")
-    parser.add_argument("--instances", type=int, default=1, help="Instance count (1, 2, 4, 8)")
+    parser.add_argument("--instances", type=int, default=1, choices=[1, 2, 4, 8], help="Instance count (1, 2, 4, 8)")
     args = parser.parse_args()
 
     plan = {
         "schema_version": "1.0",
         "dry_run": args.dry_run,
-        "instance_counts": [1, 2, 4],
+        "instance_counts": [args.instances],
         "metrics": [
             "private_commit_mb",
             "working_set_mb",
