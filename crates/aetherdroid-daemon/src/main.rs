@@ -3363,6 +3363,15 @@ async fn link_set_config(
     Json(state.link.config())
 }
 
+fn detect_local_lan_ipv4() -> Option<String> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("8.8.8.8:80").ok()?;
+    match sock.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(ip) if !ip.is_loopback() => Some(ip.to_string()),
+        _ => None,
+    }
+}
+
 async fn link_start_pair(
     State(state): State<Arc<DaemonState>>,
     Json(req): Json<LinkPairReq>,
@@ -3380,13 +3389,27 @@ async fn link_start_pair(
                 Json(serde_json::json!({ "error": e.to_string() })),
             )
         })?;
-    let mut val = serde_json::to_value(pending).unwrap();
+    let mut val = serde_json::to_value(&pending).unwrap();
     if let Some(obj) = val.as_object_mut() {
         obj.insert("tls_port".into(), serde_json::json!(state.tls_port));
         obj.insert(
             "tls_fingerprint_sha256".into(),
             serde_json::json!(state.tls_fingerprint_sha256),
         );
+        if let (Some(tls_port), Some(fp)) = (state.tls_port, state.tls_fingerprint_sha256.as_ref())
+        {
+            let host_name = std::env::var("COMPUTERNAME")
+                .or_else(|_| std::env::var("HOSTNAME"))
+                .unwrap_or_else(|_| "AetherDroid-PC".to_string());
+            let payload = aetherdroid_link::discovery::PairingQrPayload {
+                host: detect_local_lan_ipv4().unwrap_or_else(|| "127.0.0.1".to_string()),
+                tls_port,
+                code: pending.code.clone(),
+                cert_sha256: fp.clone(),
+                host_name,
+            };
+            obj.insert("pairing_uri".into(), serde_json::json!(payload.to_uri()));
+        }
     }
     Ok(Json(val))
 }
@@ -5980,6 +6003,43 @@ async fn main() -> anyhow::Result<()> {
         tls_loopback_only: bindings.tls_loopback_only,
         remote_tls_required: bindings.remote_tls_required,
     });
+
+    let _lan_discovery_stop = if let (Some(tls_port), Some(fp)) =
+        (state.tls_port, state.tls_fingerprint_sha256.clone())
+    {
+        if !state.tls_loopback_only {
+            let state_disc = state.clone();
+            let bind_addr = format!(
+                "0.0.0.0:{}",
+                aetherdroid_link::discovery::LAN_DISCOVERY_PORT
+            );
+            match aetherdroid_link::discovery::spawn_lan_discovery_responder(
+                &bind_addr,
+                move || {
+                    let host_name = std::env::var("COMPUTERNAME")
+                        .or_else(|_| std::env::var("HOSTNAME"))
+                        .unwrap_or_else(|_| "AetherDroid-PC".to_string());
+                    aetherdroid_link::discovery::LanDiscoveryBeacon {
+                        host_name,
+                        tls_port,
+                        cert_sha256: fp.clone(),
+                        version: env!("CARGO_PKG_VERSION").to_string(),
+                        instance_count: state_disc.instances.read().len(),
+                    }
+                },
+            ) {
+                Ok(stop) => Some(stop),
+                Err(e) => {
+                    tracing::warn!("LAN discovery responder disabled ({bind_addr}): {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     // Initialize opt-in Aether Agent coordinator (strictly disabled by default unless `--enable-agent`).
     let agent_adapter = Arc::new(runtime_adapter::DaemonRuntimeAdapter::new(

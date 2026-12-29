@@ -287,6 +287,7 @@ struct SharedState {
     monitors: Vec<String>,
     hw_encoder: String,
     pairing_code: Option<String>,
+    pairing_uri: Option<String>,
     thumbs: BTreeMap<String, ColorImage>,
     thumbs_dirty: BTreeSet<String>,
     desktop_frame: Option<ColorImage>,
@@ -312,6 +313,7 @@ impl Default for SharedState {
             monitors: vec!["Primary monitor".into()],
             hw_encoder: "auto".into(),
             pairing_code: None,
+            pairing_uri: None,
             thumbs: BTreeMap::new(),
             thumbs_dirty: BTreeSet::new(),
             desktop_frame: None,
@@ -1229,6 +1231,7 @@ impl eframe::App for AetherApp {
             monitors,
             hw_encoder,
             pairing_code,
+            pairing_uri,
             notifications,
             toast_txt,
         ) = {
@@ -1277,6 +1280,7 @@ impl eframe::App for AetherApp {
                 g.monitors.clone(),
                 g.hw_encoder.clone(),
                 g.pairing_code.clone(),
+                g.pairing_uri.clone(),
                 g.notifications.clone(),
                 toast,
             )
@@ -1672,6 +1676,7 @@ impl eframe::App for AetherApp {
                         &link_cfg,
                         &link_devices,
                         &pairing_code,
+                        &pairing_uri,
                     ),
                     RailTab::Tools => {
                         self.render_tools(ui, ctx, &p, &instances, &host, &audit_logs)
@@ -2872,6 +2877,7 @@ impl AetherApp {
     }
 
     /// C. Clean Fluent AetherLink Remote Control Tab (DEF-UI-010: explicit instance-scope checkboxes!)
+    #[allow(clippy::too_many_arguments)]
     fn render_remote(
         &mut self,
         ui: &mut egui::Ui,
@@ -2880,6 +2886,7 @@ impl AetherApp {
         link_cfg: &Option<Value>,
         devices: &[Value],
         pairing_code: &Option<String>,
+        pairing_uri: &Option<String>,
     ) {
         let enabled = link_cfg
             .as_ref()
@@ -3003,8 +3010,13 @@ impl AetherApp {
                     match c.post_json("/api/v1/link/pair", Some(pair_body)) {
                         Ok(v) => {
                             let code = v.get("code").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                            let uri = v
+                                .get("pairing_uri")
+                                .and_then(|x| x.as_str())
+                                .map(|x| x.to_string());
                             let mut g = s.lock();
                             g.pairing_code = Some(code.clone());
+                            g.pairing_uri = uri;
                             g.toast = Some((format!("Pairing code: {code}"), Instant::now()));
                         }
                         Err(e) => s.lock().toast = Some((format!("Pair error: {e}"), Instant::now())),
@@ -3035,7 +3047,7 @@ impl AetherApp {
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty());
 
-        if pairing_code.is_some() || tls_fingerprint.is_some() {
+        if pairing_code.is_some() || tls_fingerprint.is_some() || pairing_uri.is_some() {
             ui.add_space(12.0);
             settings_group(ui, p, |ui| {
                 if let Some(code) = pairing_code {
@@ -3044,7 +3056,7 @@ impl AetherApp {
                         p,
                         "One-time pairing code",
                         Some("Enter this 6-digit code in AetherLink on Android"),
-                        tls_fingerprint.is_none(),
+                        tls_fingerprint.is_none() && pairing_uri.is_none(),
                         |ui| {
                             ui.label(
                                 RichText::new(code)
@@ -3053,6 +3065,24 @@ impl AetherApp {
                                     .size(20.0)
                                     .color(p.accent),
                             );
+                        },
+                    );
+                }
+                if let Some(uri) = pairing_uri {
+                    settings_group_row(
+                        ui,
+                        p,
+                        "Quick-pair URI",
+                        Some("Paste into AetherLink Settings -> Quick pair URI for 1-step setup"),
+                        tls_fingerprint.is_none(),
+                        |ui| {
+                            if secondary_btn(ui, p, None, "Copy URI").clicked() {
+                                ui.ctx().copy_text(uri.clone());
+                                self.shared.lock().toast = Some((
+                                    "Copied AetherLink quick-pair URI".into(),
+                                    Instant::now(),
+                                ));
+                            }
                         },
                     );
                 }
