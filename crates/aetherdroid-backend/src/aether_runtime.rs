@@ -2164,8 +2164,10 @@ impl RunningAetherInstance {
         // an independent non-blocking deadline-enforcer thread BEFORE any sleep or module audit (R4-P1-03).
         let watchdog_deadline = Instant::now() + Duration::from_secs(45);
         let watchdog_stop = Arc::new(AtomicBool::new(false));
+        let initial_verified = Arc::new(AtomicBool::new(false));
         if graphics_plan.requires_post_spawn_dll_audit {
             let timer_stop = watchdog_stop.clone();
+            let timer_verified = initial_verified.clone();
             let timer_coord = coordinator.clone();
             let timer_lease_id = lease_guard.lease.lease_id;
             let timer_ft = lease_guard.lease.vm_creation_filetime.unwrap_or(0);
@@ -2176,12 +2178,12 @@ impl RunningAetherInstance {
                 // Pure deadline timer: performs ZERO blocking manifest/DLL I/O so stalled
                 // module inspection can NEVER delay hard 45-second Job Object termination (R4-P1-03).
                 while Instant::now() < watchdog_deadline {
-                    if timer_stop.load(Ordering::SeqCst) {
+                    if timer_stop.load(Ordering::SeqCst) || timer_verified.load(Ordering::SeqCst) {
                         return;
                     }
                     std::thread::sleep(Duration::from_millis(200));
                 }
-                if !timer_stop.load(Ordering::SeqCst) {
+                if !timer_stop.load(Ordering::SeqCst) && !timer_verified.load(Ordering::SeqCst) {
                     #[cfg(windows)]
                     let _ = timer_job.terminate();
                     let _ = aetherdroid_lab::terminate_verified_process_handle(
@@ -2215,9 +2217,11 @@ impl RunningAetherInstance {
         }
 
         // Separate polling thread checks for positive SW ICD confirmation & blocked HW ICDs;
-        // disarms the independent deadline timer ONLY if `Instant::now() < watchdog_deadline && audit.passed` (R4-P1-03).
+        // disarms ONLY the 45s deadline timer when `Instant::now() < watchdog_deadline && audit.passed`,
+        // then continues monitoring the owned process tree for the entire VM lifetime (R4-P1-03).
         if graphics_plan.requires_post_spawn_dll_audit {
             let stop_flag = watchdog_stop.clone();
+            let verified_flag = initial_verified.clone();
             let coord_bg = coordinator.clone();
             let lease_id = lease_guard.lease.lease_id;
             let expected_ft = lease_guard.lease.vm_creation_filetime.unwrap_or(0);
@@ -2243,6 +2247,7 @@ impl RunningAetherInstance {
                         "aether-backend-sw-watchdog",
                     );
                 };
+                let mut verified = false;
                 loop {
                     if stop_flag.load(Ordering::SeqCst) {
                         return;
@@ -2254,46 +2259,47 @@ impl RunningAetherInstance {
                         stop_flag.store(true, Ordering::SeqCst);
                         return;
                     }
-                    if Instant::now() >= watchdog_deadline {
-                        return;
-                    }
-                    let manifest = match coord_bg.load_manifest() {
-                        Ok(m) => m,
-                        Err(e) => {
+                    let manifest_res = coord_bg.load_manifest().map_err(|e| e.to_string());
+                    let audit_res = manifest_res.map(|m| {
+                        aetherdroid_lab::verify_process_tree_no_hw_vulkan(
+                            pid,
+                            &m.blocked_hw_vulkan_dlls_in_software_mode,
+                            !verified,
+                        )
+                    });
+                    let step = evaluate_backend_sw_watchdog_step(
+                        verified,
+                        Instant::now(),
+                        watchdog_deadline,
+                        audit_res,
+                    );
+                    match step {
+                        BackendSwWatchdogDecision::InitialVerified => {
+                            verified = true;
+                            verified_flag.store(true, Ordering::SeqCst);
+                        }
+                        BackendSwWatchdogDecision::Continue => {}
+                        BackendSwWatchdogDecision::DeadlineExpired => {
+                            return;
+                        }
+                        BackendSwWatchdogDecision::Violation { reason } => {
                             if !stop_flag.load(Ordering::SeqCst) {
                                 terminate_owned();
-                                arm_estop_atomically(&format!(
-                                    "SafeSoftwareQa watchdog manifest failure for PID {pid}: {e}"
-                                ));
+                                arm_estop_atomically(&format!("PID {pid}: {reason}"));
                                 stop_flag.store(true, Ordering::SeqCst);
                             }
                             return;
                         }
-                    };
-                    let audit = aetherdroid_lab::verify_process_tree_no_hw_vulkan(
-                        pid,
-                        &manifest.blocked_hw_vulkan_dlls_in_software_mode,
-                        true,
-                    );
-                    if !audit.blocked_hw_vulkan_dlls_loaded.is_empty() {
-                        if !stop_flag.load(Ordering::SeqCst) {
-                            terminate_owned();
-                            arm_estop_atomically(&format!(
-                                "SafeSoftwareQa VM PID {pid} loaded blocked HW GPU DLLs: {:?}",
-                                audit.blocked_hw_vulkan_dlls_loaded
-                            ));
-                            stop_flag.store(true, Ordering::SeqCst);
+                    }
+                    let sleep_ms = if verified { 5000 } else { 500 };
+                    let mut slept = 0u64;
+                    while slept < sleep_ms {
+                        if stop_flag.load(Ordering::SeqCst) {
+                            return;
                         }
-                        return;
+                        std::thread::sleep(Duration::from_millis(200));
+                        slept += 200;
                     }
-                    if Instant::now() >= watchdog_deadline {
-                        return;
-                    }
-                    if audit.passed {
-                        stop_flag.store(true, Ordering::SeqCst);
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(500));
                 }
             });
         }
@@ -3360,9 +3366,127 @@ fn find_avd_userdata_disk(avd_root: &Path) -> Option<PathBuf> {
     None
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BackendSwWatchdogDecision {
+    Continue,
+    InitialVerified,
+    DeadlineExpired,
+    Violation { reason: String },
+}
+
+pub(crate) fn evaluate_backend_sw_watchdog_step(
+    verified: bool,
+    now: Instant,
+    watchdog_deadline: Instant,
+    audit_res: std::result::Result<aetherdroid_lab::ProcessDllAudit, String>,
+) -> BackendSwWatchdogDecision {
+    let audit = match audit_res {
+        Ok(a) => a,
+        Err(e) => {
+            return BackendSwWatchdogDecision::Violation {
+                reason: format!("SafeSoftwareQa watchdog manifest failure: {e}"),
+            };
+        }
+    };
+    if !audit.blocked_hw_vulkan_dlls_loaded.is_empty() {
+        return BackendSwWatchdogDecision::Violation {
+            reason: format!(
+                "SafeSoftwareQa VM loaded blocked HW GPU DLLs: {:?}",
+                audit.blocked_hw_vulkan_dlls_loaded
+            ),
+        };
+    }
+    if !verified {
+        if now >= watchdog_deadline {
+            return BackendSwWatchdogDecision::DeadlineExpired;
+        }
+        if audit.passed {
+            return BackendSwWatchdogDecision::InitialVerified;
+        }
+    } else if audit.alive && (audit.total_modules_inspected == 0 || !audit.errors.is_empty()) {
+        return BackendSwWatchdogDecision::Violation {
+            reason: format!(
+                "SafeSoftwareQa post-verify DLL enumeration failed (modules={}, errors={:?})",
+                audit.total_modules_inspected, audit.errors
+            ),
+        };
+    }
+    BackendSwWatchdogDecision::Continue
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_audit(passed: bool, blocked: Vec<&str>) -> aetherdroid_lab::ProcessDllAudit {
+        aetherdroid_lab::ProcessDllAudit {
+            root_pid: 1234,
+            alive: true,
+            inspected_pids: vec![1234],
+            total_modules_inspected: 10,
+            require_sw_icd_loaded: true,
+            software_vulkan_dlls_loaded: if passed {
+                vec!["libvulkan_lvp.dll".into()]
+            } else {
+                vec![]
+            },
+            blocked_hw_vulkan_dlls_loaded: blocked.into_iter().map(str::to_string).collect(),
+            passed,
+            errors: vec![],
+        }
+    }
+
+    #[test]
+    fn backend_sw_watchdog_continues_after_45s_and_catches_late_hw_dll_and_manifest_err() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(45);
+        let after_45s = deadline + Duration::from_secs(10);
+
+        assert_eq!(
+            evaluate_backend_sw_watchdog_step(
+                false,
+                start,
+                deadline,
+                Ok(sample_audit(true, vec![]))
+            ),
+            BackendSwWatchdogDecision::InitialVerified
+        );
+        // After initial verification, >45s audits MUST continue cleanly
+        assert_eq!(
+            evaluate_backend_sw_watchdog_step(
+                true,
+                after_45s,
+                deadline,
+                Ok(sample_audit(true, vec![]))
+            ),
+            BackendSwWatchdogDecision::Continue
+        );
+        // Delayed prohibited HW DLL after 45s MUST trigger Violation
+        assert!(matches!(
+            evaluate_backend_sw_watchdog_step(
+                true,
+                after_45s,
+                deadline,
+                Ok(sample_audit(true, vec!["amdvlk64.dll"]))
+            ),
+            BackendSwWatchdogDecision::Violation { .. }
+        ));
+        // Manifest failure after 45s MUST fail closed
+        assert!(matches!(
+            evaluate_backend_sw_watchdog_step(true, after_45s, deadline, Err("io error".into())),
+            BackendSwWatchdogDecision::Violation { .. }
+        ));
+        // Unverified past 45s MUST return DeadlineExpired
+        assert_eq!(
+            evaluate_backend_sw_watchdog_step(
+                false,
+                after_45s,
+                deadline,
+                Ok(sample_audit(false, vec![]))
+            ),
+            BackendSwWatchdogDecision::DeadlineExpired
+        );
+    }
 
     #[test]
     fn ini_validation_rejects_control_chars_and_delimiters() {

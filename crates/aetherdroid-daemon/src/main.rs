@@ -1933,6 +1933,7 @@ async fn start_instance_holding_guard(
                 let mut sw_icd_verified = eff_policy != GraphicsPolicyMode::SafeSoftwareQa;
                 let mut last_post_verify_audit = Instant::now();
                 let is_sw_qa = eff_policy == GraphicsPolicyMode::SafeSoftwareQa;
+                let mut launcher_provisioned = false;
                 loop {
                     let same_lease = st_bg
                         .runtimes
@@ -1954,51 +1955,35 @@ async fn start_instance_holding_guard(
                         let coord = st_bg.coordinator.clone();
                         let require_sw_icd = !sw_icd_verified;
                         let audit_res = tokio::task::spawn_blocking(move || {
-                            let manifest = coord.load_manifest()?;
-                            Ok::<_, aetherdroid_lab::LabError>(verify_process_tree_no_hw_vulkan(
+                            let manifest = coord.load_manifest().map_err(|e| e.to_string())?;
+                            Ok::<_, String>(verify_process_tree_no_hw_vulkan(
                                 pid,
                                 &manifest.blocked_hw_vulkan_dlls_in_software_mode,
                                 require_sw_icd,
                             ))
                         })
                         .await;
-                        let violation: Option<(String, bool)> = match audit_res {
-                            Ok(Ok(audit)) => {
-                                if !audit.blocked_hw_vulkan_dlls_loaded.is_empty() {
-                                    Some((
-                                        format!(
-                                            "SafeSoftwareQa VM PID {pid} loaded blocked HW GPU DLLs: {:?}",
-                                            audit.blocked_hw_vulkan_dlls_loaded
-                                        ),
-                                        true,
-                                    ))
-                                } else if Instant::now() >= audit_deadline {
-                                    // Check deadline BEFORE accepting audit.passed (P1-8)!
-                                    Some((
-                                        format!(
-                                            "SafeSoftwareQa VM PID {pid} failed positive SW Vulkan ICD audit within 45s deadline: errors={:?}",
-                                            audit.errors
-                                        ),
-                                        false,
-                                    ))
-                                } else if audit.passed {
-                                    sw_icd_verified = true;
-                                    None
-                                } else {
-                                    None
-                                }
+                        let flattened = match audit_res {
+                            Ok(inner) => inner,
+                            Err(e) => Err(format!("task join failure: {e}")),
+                        };
+                        let violation: Option<(String, bool)> = match evaluate_daemon_sw_audit(
+                            sw_icd_verified,
+                            Instant::now(),
+                            audit_deadline,
+                            flattened,
+                        ) {
+                            DaemonSwAuditDecision::InitialVerified => {
+                                sw_icd_verified = true;
+                                None
                             }
-                            Ok(Err(e)) => Some((
-                                format!(
-                                    "SafeSoftwareQa audit manifest/coordinator failure for PID {pid}: {e}"
-                                ),
-                                true,
-                            )),
-                            Err(e) => Some((
-                                format!(
-                                    "SafeSoftwareQa audit task join failure for PID {pid}: {e}"
-                                ),
-                                true,
+                            DaemonSwAuditDecision::Continue => None,
+                            DaemonSwAuditDecision::Violation {
+                                reason,
+                                arm_global_estop,
+                            } => Some((
+                                format!("SafeSoftwareQa VM PID {pid}: {reason}"),
+                                arm_global_estop,
                             )),
                         };
                         if let Some((reason, arm_global_estop)) = violation {
@@ -2041,29 +2026,52 @@ async fn start_instance_holding_guard(
                         }
                     }
 
-                    let _ = st_bg.get_or_connect_grpc(id).await;
-                    let adb_c = adb_bin_bg.clone();
-                    let ser_c = serial_bg.clone();
-                    let booted = tokio::task::spawn_blocking(move || {
-                        std::process::Command::new(&adb_c)
-                            .args(["-s", &ser_c, "shell", "getprop", "sys.boot_completed"])
-                            .output()
-                            .ok()
-                            .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "1")
-                    })
-                    .await
-                    .unwrap_or(false);
-                    if booted && sw_icd_verified {
-                        let _ = st_bg.get_or_connect_grpc(id).await;
-                        if let Some(apk) = find_aether_home_apk() {
-                            let adb_p = adb_bin_bg.clone();
-                            let ser_p = serial_bg.clone();
-                            let _ = tokio::task::spawn_blocking(move || {
-                                provision_aether_home(&adb_p, &ser_p, &apk)
-                            })
+                    if !launcher_provisioned {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(3),
+                            st_bg.get_or_connect_grpc(id),
+                        )
+                        .await;
+                        let adb_c = adb_bin_bg.clone();
+                        let ser_c = serial_bg.clone();
+                        let booted = tokio::time::timeout(
+                            std::time::Duration::from_secs(5),
+                            tokio::task::spawn_blocking(move || {
+                                std::process::Command::new(&adb_c)
+                                    .args(["-s", &ser_c, "shell", "getprop", "sys.boot_completed"])
+                                    .output()
+                                    .ok()
+                                    .is_some_and(|o| {
+                                        String::from_utf8_lossy(&o.stdout).trim() == "1"
+                                    })
+                            }),
+                        )
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok())
+                        .unwrap_or(false);
+                        if booted && sw_icd_verified {
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_secs(3),
+                                st_bg.get_or_connect_grpc(id),
+                            )
                             .await;
+                            if let Some(apk) = find_aether_home_apk() {
+                                let adb_p = adb_bin_bg.clone();
+                                let ser_p = serial_bg.clone();
+                                let _ = tokio::time::timeout(
+                                    std::time::Duration::from_secs(15),
+                                    tokio::task::spawn_blocking(move || {
+                                        provision_aether_home(&adb_p, &ser_p, &apk)
+                                    }),
+                                )
+                                .await;
+                            }
+                            launcher_provisioned = true;
+                            if !is_sw_qa {
+                                return;
+                            }
                         }
-                        return;
                     }
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 }
@@ -6518,10 +6526,123 @@ fn load_instances_fail_closed(inst_file: &Path) -> anyhow::Result<BTreeMap<Uuid,
     load_instances_fail_closed_with_presence(inst_file).map(|(map, _)| map)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DaemonSwAuditDecision {
+    Continue,
+    InitialVerified,
+    Violation {
+        reason: String,
+        arm_global_estop: bool,
+    },
+}
+
+fn evaluate_daemon_sw_audit(
+    sw_icd_verified: bool,
+    now: Instant,
+    audit_deadline: Instant,
+    audit_res: std::result::Result<aetherdroid_lab::ProcessDllAudit, String>,
+) -> DaemonSwAuditDecision {
+    let audit = match audit_res {
+        Ok(a) => a,
+        Err(e) => {
+            return DaemonSwAuditDecision::Violation {
+                reason: format!("audit manifest/coordinator failure: {e}"),
+                arm_global_estop: true,
+            };
+        }
+    };
+    if !audit.blocked_hw_vulkan_dlls_loaded.is_empty() {
+        return DaemonSwAuditDecision::Violation {
+            reason: format!(
+                "loaded blocked HW GPU DLLs: {:?}",
+                audit.blocked_hw_vulkan_dlls_loaded
+            ),
+            arm_global_estop: true,
+        };
+    }
+    if !sw_icd_verified {
+        if now >= audit_deadline {
+            return DaemonSwAuditDecision::Violation {
+                reason: format!(
+                    "failed positive SW Vulkan ICD audit within 45s deadline: errors={:?}",
+                    audit.errors
+                ),
+                arm_global_estop: false,
+            };
+        }
+        if audit.passed {
+            return DaemonSwAuditDecision::InitialVerified;
+        }
+    } else if audit.alive && (audit.total_modules_inspected == 0 || !audit.errors.is_empty()) {
+        return DaemonSwAuditDecision::Violation {
+            reason: format!(
+                "post-verify DLL enumeration failed (modules={}, errors={:?})",
+                audit.total_modules_inspected, audit.errors
+            ),
+            arm_global_estop: true,
+        };
+    }
+    DaemonSwAuditDecision::Continue
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::http::Method;
+
+    #[test]
+    fn daemon_sw_audit_survives_past_45s_and_catches_late_hw_dll_and_manifest_err() {
+        let start = Instant::now();
+        let deadline = start + std::time::Duration::from_secs(45);
+        let after_45s = deadline + std::time::Duration::from_secs(20);
+        let ok_audit = aetherdroid_lab::ProcessDllAudit {
+            root_pid: 100,
+            alive: true,
+            inspected_pids: vec![100],
+            total_modules_inspected: 8,
+            require_sw_icd_loaded: true,
+            software_vulkan_dlls_loaded: vec!["libvulkan_lvp.dll".into()],
+            blocked_hw_vulkan_dlls_loaded: vec![],
+            passed: true,
+            errors: vec![],
+        };
+        assert_eq!(
+            evaluate_daemon_sw_audit(false, start, deadline, Ok(ok_audit.clone())),
+            DaemonSwAuditDecision::InitialVerified
+        );
+        // Post-45s audit when already verified MUST Continue
+        assert_eq!(
+            evaluate_daemon_sw_audit(true, after_45s, deadline, Ok(ok_audit)),
+            DaemonSwAuditDecision::Continue
+        );
+        // Delayed prohibited HW DLL after 45s MUST trigger Violation + EStop
+        let late_hw = aetherdroid_lab::ProcessDllAudit {
+            root_pid: 100,
+            alive: true,
+            inspected_pids: vec![100],
+            total_modules_inspected: 8,
+            require_sw_icd_loaded: false,
+            software_vulkan_dlls_loaded: vec!["libvulkan_lvp.dll".into()],
+            blocked_hw_vulkan_dlls_loaded: vec!["amdvlk64.dll".into()],
+            passed: false,
+            errors: vec![],
+        };
+        assert!(matches!(
+            evaluate_daemon_sw_audit(true, after_45s, deadline, Ok(late_hw)),
+            DaemonSwAuditDecision::Violation {
+                arm_global_estop: true,
+                ..
+            }
+        ));
+        // Manifest failure after 45s MUST trigger Violation + EStop
+        assert!(matches!(
+            evaluate_daemon_sw_audit(true, after_45s, deadline, Err("manifest missing".into())),
+            DaemonSwAuditDecision::Violation {
+                arm_global_estop: true,
+                ..
+            }
+        ));
+    }
 
     fn sample_dev(role: LinkRole, allowed: Vec<Uuid>, desktop: bool) -> PairedDevice {
         PairedDevice {
