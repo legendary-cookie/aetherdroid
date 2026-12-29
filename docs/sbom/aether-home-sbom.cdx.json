@@ -3,12 +3,18 @@
   "specVersion": "1.5",
   "version": 1,
   "metadata": {
-    "timestamp": "2026-12-28T15:50:52.318859+00:00",
+    "timestamp": "2026-12-29T06:30:17.203519+00:00",
     "component": {
       "type": "application",
       "name": "aether-home",
-      "version": "1.0.0-rc"
-    }
+      "version": "0.6.0"
+    },
+    "properties": [
+      {
+        "name": "aetherdroid:sbom_scope",
+        "value": "direct-declared runtime implementation dependencies from app/build.gradle.kts (test/debug excluded)"
+      }
+    ]
   },
   "components": [
     {
@@ -34,24 +40,31 @@
     },
     {
       "type": "library",
+      "group": "androidx.compose.ui",
+      "name": "ui",
+      "version": "bom-managed",
+      "purl": "pkg:maven/androidx.compose.ui/ui"
+    },
+    {
+      "type": "library",
+      "group": "androidx.compose.material3",
+      "name": "material3",
+      "version": "bom-managed",
+      "purl": "pkg:maven/androidx.compose.material3/material3"
+    },
+    {
+      "type": "library",
+      "group": "androidx.compose.material",
+      "name": "material-icons-extended",
+      "version": "bom-managed",
+      "purl": "pkg:maven/androidx.compose.material/material-icons-extended"
+    },
+    {
+      "type": "library",
       "group": "org.jetbrains.kotlinx",
       "name": "kotlinx-coroutines-android",
       "version": "1.9.0",
       "purl": "pkg:maven/org.jetbrains.kotlinx/kotlinx-coroutines-android@1.9.0"
-    },
-    {
-      "type": "library",
-      "group": "junit",
-      "name": "junit",
-      "version": "4.13.2",
-      "purl": "pkg:maven/junit/junit@4.13.2"
-    },
-    {
-      "type": "library",
-      "group": "org.robolectric",
-      "name": "robolectric",
-      "version": "4.14.1",
-      "purl": "pkg:maven/org.robolectric/robolectric@4.14.1"
     }
   ]
 }
