@@ -170,6 +170,7 @@ impl LiveRuntime {
             .and_then(|a| a.lease_id())
             .or_else(|| self.aosp.as_ref().and_then(|a| a.lease_id()))
             .or_else(|| self.qemu.as_ref().and_then(|q| q.lease_id()))
+            .or_else(|| self.crosvm.as_ref().and_then(|c| c.lease_id()))
     }
 
     /// Non-blocking liveness poll: treats uncertain `try_wait()` errors conservatively as ALIVE so
@@ -204,6 +205,14 @@ impl LiveRuntime {
                     error = %e,
                     "CRITICAL: failed persisting GPU device-loss interlock on unexpected VM exit"
                 ),
+            }
+        } else if let Some(ref c) = self.crosvm {
+            if c.gpu_mode == aetherdroid_backend::CrosvmGpuMode::GfxstreamVulkan {
+                warn!(
+                    instance_id = %id,
+                    pid = c.pid(),
+                    "unexpected crosvm hardware-GPU VM exit detected during reconciliation"
+                );
             }
         }
     }
@@ -2282,7 +2291,7 @@ async fn start_instance_holding_guard(
                         })),
                     )
                 })?;
-            let spec = aetherdroid_backend::CrosvmLaunchSpec::from_instance(
+            let mut spec = aetherdroid_backend::CrosvmLaunchSpec::from_instance(
                 crosvm_bin,
                 kernel_path,
                 None,
@@ -2291,20 +2300,31 @@ async fn start_instance_holding_guard(
                 &cfg,
                 cfg.network.adb_host_port,
             );
+            if effective_policy == GraphicsPolicyMode::SafeSoftwareQa
+                || cfg.graphics == GraphicsBackend::SwiftShader
+            {
+                spec.gpu_mode = aetherdroid_backend::CrosvmGpuMode::SoftwareVirgl;
+            }
             let control_pipe = format!(r"\\.\pipe\aether_crosvm_{}", id);
-            let handle =
-                aetherdroid_backend::spawn_crosvm_instance(&spec, &id.to_string(), control_pipe)
-                    .map_err(|e| {
-                        let code = match e {
-                            aetherdroid_backend::BackendError::Lab(_) => StatusCode::LOCKED,
-                            aetherdroid_backend::BackendError::Unavailable(_) => {
-                                StatusCode::SERVICE_UNAVAILABLE
-                            }
-                            _ => StatusCode::INTERNAL_SERVER_ERROR,
-                        };
-                        (code, Json(serde_json::json!({ "error": e.to_string() })))
-                    })?;
+            let handle = aetherdroid_backend::spawn_crosvm_instance(
+                &spec,
+                &id.to_string(),
+                control_pipe,
+                effective_policy,
+                cfg.graphics,
+            )
+            .map_err(|e| {
+                let code = match e {
+                    aetherdroid_backend::BackendError::Lab(_) => StatusCode::LOCKED,
+                    aetherdroid_backend::BackendError::Unavailable(_) => {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    }
+                    _ => StatusCode::INTERNAL_SERVER_ERROR,
+                };
+                (code, Json(serde_json::json!({ "error": e.to_string() })))
+            })?;
             let pid = handle.pid();
+            let crosvm_lease_id = handle.lease_id();
             let boot_ms = start.elapsed().as_millis() as u64;
             let live_state = if cfg.display.headless {
                 InstanceState::AfkHeadless
@@ -2332,6 +2352,7 @@ async fn start_instance_holding_guard(
                 "backend": "crosvm_whpx",
                 "instance_id": id,
                 "graphics_policy": effective_policy.as_str(),
+                "lease_id": crosvm_lease_id,
                 "daemon_pid": std::process::id(),
                 "daemon_sha256": state.daemon_sha256,
                 "pid": pid,

@@ -201,7 +201,25 @@ where
             spec.kernel_path.display()
         )));
     }
+    if !spec.rootfs_img.is_file() {
+        return Err(BackendError::Unavailable(format!(
+            "crosvm guest rootfs/system image not found at {}",
+            spec.rootfs_img.display()
+        )));
+    }
+    if !spec.userdata_img.is_file() {
+        return Err(BackendError::Unavailable(format!(
+            "crosvm guest userdata image not found at {}",
+            spec.userdata_img.display()
+        )));
+    }
 
+    if allow_experimental && spec.gpu_mode == CrosvmGpuMode::GfxstreamVulkan {
+        return Err(BackendError::Unavailable(
+            "AETHERDROID_CROSVM_ALLOW_EXPERIMENTAL=1 is restricted to software/headless bring-up (cannot force GfxstreamVulkan)"
+                .to_string(),
+        ));
+    }
     if !allow_experimental && !has_colocated_gfxstream_dll(&spec.crosvm_bin) {
         return Err(BackendError::Unavailable(
             "crosvm.exe lacks colocated gfxstream DLL; set AETHERDROID_CROSVM_ALLOW_EXPERIMENTAL=1 only for headless bring-up"
@@ -233,11 +251,16 @@ pub struct CrosvmInstanceHandle {
     pub gpu_mode: CrosvmGpuMode,
     pub mem_mb: u32,
     pub shm_fb_name: Option<String>,
+    lease_guard: Option<aetherdroid_lab::VmLeaseGuard>,
 }
 
 impl CrosvmInstanceHandle {
     pub fn pid(&self) -> u32 {
         self.pid
+    }
+
+    pub fn lease_id(&self) -> Option<uuid::Uuid> {
+        self.lease_guard.as_ref().map(|g| g.lease.lease_id)
     }
 
     /// Returns `Ok(true)` if the `crosvm.exe` process is still running, `Ok(false)` if exited.
@@ -297,24 +320,26 @@ impl CrosvmInstanceHandle {
             })?;
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        loop {
+        let res = loop {
             match self.child.try_wait() {
-                Ok(Some(_)) => return Ok(()),
+                Ok(Some(_)) => break Ok(()),
                 Ok(None) if std::time::Instant::now() < deadline => {
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
                 Ok(None) => {
-                    return Err(BackendError::Unavailable(
+                    break Err(BackendError::Unavailable(
                         "timed out waiting for crosvm.exe to exit".to_string(),
                     ));
                 }
                 Err(e) => {
-                    return Err(BackendError::Unavailable(format!(
+                    break Err(BackendError::Unavailable(format!(
                         "failed to reap crosvm.exe: {e}"
                     )));
                 }
             }
-        }
+        };
+        drop(self.lease_guard.take());
+        res
     }
 }
 
@@ -324,26 +349,61 @@ impl Drop for CrosvmInstanceHandle {
     }
 }
 
-/// Spawn a `crosvm.exe` instance after enforcing the fail-closed `preflight_crosvm_launch` gate.
+/// Spawn a `crosvm.exe` instance after enforcing the fail-closed `preflight_crosvm_launch` gate
+/// and acquiring a `LabCoordinator` VM lease + graphics-policy environment isolation.
 pub fn spawn_crosvm_instance(
     spec: &CrosvmLaunchSpec,
     instance_id: &str,
     control_pipe: String,
+    policy_mode: aetherdroid_lab::GraphicsPolicyMode,
+    requested_backend: aetherdroid_core::GraphicsBackend,
 ) -> Result<CrosvmInstanceHandle> {
     preflight_crosvm_launch(spec, instance_id)?;
+    let coordinator = LabCoordinator::open_default()?;
+    let lease_guard = coordinator.preflight_and_acquire_vm(&aetherdroid_lab::VmLeaseRequest {
+        backend: aetherdroid_lab::BackendRuntimeKind::QemuWhpx,
+        agent_id: std::env::var("AETHER_AGENT_ID").unwrap_or_else(|_| "aetherdroidd".into()),
+        workspace_path: std::env::current_dir()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
+        instance_id: instance_id.to_string(),
+        mode: policy_mode,
+        requested_backend,
+        vcpus: spec.cpus.clamp(1, 16),
+        ram_mb: spec.mem_mb.clamp(1024, 16384),
+        quickboot_enabled: false,
+        encrypt_userdata: false,
+        uses_snapshots: false,
+        extra_features: Vec::new(),
+        runtime_root: spec
+            .crosvm_bin
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default(),
+        executable_override: Some(spec.crosvm_bin.clone()),
+        daemon_exe: std::env::current_exe().ok(),
+        owner_pid_override: None,
+        owner_identity_override: None,
+        hw_reservation_token: None,
+    })?;
     let effective_socket = spec.control_socket.clone().unwrap_or(control_pipe);
     let mut launch_spec = spec.clone();
     launch_spec.control_socket = Some(effective_socket.clone());
     let args = launch_spec.build_args();
-    let child = std::process::Command::new(&spec.crosvm_bin)
-        .args(&args)
-        .spawn()
-        .map_err(|e| {
-            BackendError::Unavailable(format!(
-                "failed to spawn crosvm.exe at {}: {e}",
-                spec.crosvm_bin.display()
-            ))
-        })?;
+    let mut cmd = std::process::Command::new(&spec.crosvm_bin);
+    cmd.args(&args);
+    for rm_key in &lease_guard.graphics_plan.env_remove {
+        cmd.env_remove(rm_key);
+    }
+    for (k, v) in &lease_guard.graphics_plan.env_set {
+        cmd.env(k, v);
+    }
+    let child = cmd.spawn().map_err(|e| {
+        BackendError::Unavailable(format!(
+            "failed to spawn crosvm.exe at {}: {e}",
+            spec.crosvm_bin.display()
+        ))
+    })?;
     let pid = child.id();
     Ok(CrosvmInstanceHandle {
         child,
@@ -353,6 +413,7 @@ pub fn spawn_crosvm_instance(
         gpu_mode: spec.gpu_mode,
         mem_mb: spec.mem_mb,
         shm_fb_name: spec.shm_fb_name.clone(),
+        lease_guard: Some(lease_guard),
     })
 }
 
@@ -485,7 +546,9 @@ mod tests {
         let mut spec = sample_spec(CrosvmGpuMode::SoftwareVirgl);
         let exe = std::env::current_exe().unwrap();
         spec.crosvm_bin = exe.clone();
-        spec.kernel_path = exe;
+        spec.kernel_path = exe.clone();
+        spec.rootfs_img = exe.clone();
+        spec.userdata_img = exe;
         let err = preflight_crosvm_launch_with_probe(&spec, "test-inst", true, || {
             Err("CreateToolhelp32Snapshot failed".to_string())
         })
@@ -507,10 +570,15 @@ mod tests {
         );
 
         let spec = sample_spec(CrosvmGpuMode::SoftwareVirgl);
-        let err =
-            spawn_crosvm_instance(&spec, "test-inst", r"\\.\pipe\aether_crosvm_1".to_string())
-                .err()
-                .expect("spawn_crosvm_instance must fail closed when binary is missing");
+        let err = spawn_crosvm_instance(
+            &spec,
+            "test-inst",
+            r"\\.\pipe\aether_crosvm_1".to_string(),
+            aetherdroid_lab::GraphicsPolicyMode::SafeSoftwareQa,
+            aetherdroid_core::GraphicsBackend::SwiftShader,
+        )
+        .err()
+        .expect("spawn_crosvm_instance must fail closed when binary is missing");
         assert!(err
             .to_string()
             .contains("experimental crosvm binary not found"));
@@ -523,13 +591,27 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let fake_crosvm = dir.join("crosvm.exe");
         let fake_kernel = dir.join("kernel-ranchu");
+        let fake_rootfs = dir.join("system.img");
+        let fake_userdata = dir.join("userdata.img");
         std::fs::write(&fake_crosvm, b"stub").unwrap();
         std::fs::write(&fake_kernel, b"stub").unwrap();
+        std::fs::write(&fake_rootfs, b"stub").unwrap();
+        std::fs::write(&fake_userdata, b"stub").unwrap();
 
         assert!(!has_colocated_gfxstream_dll(&fake_crosvm));
         let mut spec = sample_spec(CrosvmGpuMode::GfxstreamVulkan);
         spec.crosvm_bin = fake_crosvm.clone();
         spec.kernel_path = fake_kernel;
+        spec.rootfs_img = fake_rootfs;
+        spec.userdata_img = fake_userdata;
+
+        // Experimental override must not allow GfxstreamVulkan.
+        let err_exp =
+            preflight_crosvm_launch_with_probe(&spec, "test-inst", true, || Ok(Vec::new()))
+                .unwrap_err();
+        assert!(err_exp
+            .to_string()
+            .contains("restricted to software/headless bring-up"));
 
         // Without colocated DLL and allow_experimental=false, preflight must fail closed.
         let err = preflight_crosvm_launch_with_probe(&spec, "test-inst", false, || Ok(Vec::new()))
