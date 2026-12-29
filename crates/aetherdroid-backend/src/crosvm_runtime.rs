@@ -53,6 +53,7 @@ pub struct CrosvmLaunchSpec {
     pub kernel_path: PathBuf,
     pub initrd_path: Option<PathBuf>,
     pub rootfs_img: PathBuf,
+    pub encryptionkey_img: Option<PathBuf>,
     pub userdata_img: PathBuf,
     pub cpus: u32,
     pub mem_mb: u32,
@@ -77,11 +78,16 @@ impl CrosvmLaunchSpec {
         config: &InstanceConfig,
         adb_port: u16,
     ) -> Self {
+        let encryptionkey_img = rootfs_img
+            .parent()
+            .map(|p| p.join("encryptionkey.img"))
+            .filter(|p| p.exists());
         Self {
             crosvm_bin,
             kernel_path,
             initrd_path,
             rootfs_img,
+            encryptionkey_img,
             userdata_img,
             cpus: config.vcpus.max(1),
             mem_mb: config.ram_mb.max(512),
@@ -164,7 +170,22 @@ impl CrosvmLaunchSpec {
             args.push(sock.clone());
         }
 
+        if let Some(enc) = &self.encryptionkey_img {
+            args.push("--block".to_string());
+            args.push(format!(
+                "path=\"{}\",ro=false,sparse=false",
+                enc.display()
+                    .to_string()
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"")
+            ));
+        }
+
         args.push("--params".to_string());
+        args.push(format!(
+            "console=ttyS0 earlycon=uart8250,io,0x3f8,115200n8 androidboot.hardware=ranchu androidboot.selinux=permissive androidboot.boot_devices=pci0000:00/0000:00:01.0,pci0000:00/0000:00:02.0,pci0000:00/0000:00:03.0,pci0000:00/0000:00:04.0,pci0000:00/0000:00:05.0,pci0000:00/0000:00:06.0 androidboot.lcd_density=240 androidboot.qemu=1 aetherdroid.width={} aetherdroid.height={}",
+            self.width, self.height
+        ));
         args.push("androidboot.hardware=ranchu androidboot.selinux=enforcing".to_string());
         args.push(self.kernel_path.display().to_string());
         args
@@ -559,6 +580,7 @@ mod tests {
             kernel_path: PathBuf::from(r"C:\nonexistent\kernel-ranchu"),
             initrd_path: Some(PathBuf::from(r"C:\nonexistent\ramdisk.img")),
             rootfs_img: PathBuf::from(r"C:\nonexistent\system.img"),
+            encryptionkey_img: None,
             userdata_img: PathBuf::from(r"C:\nonexistent\userdata.img"),
             cpus: 4,
             mem_mb: 2048,

@@ -26,3 +26,6 @@
   - `vhost-user net device ready, starting run loop...`
   - `disk size 1898971136` (`system.img`) + `vhost-user disk device ready, starting run loop...`
   - `SELinux: Initializing.`, `smpboot: Total of 2 processors activated (15166.52 BogoMIPS)`, `Trying to unpack rootfs image as initramfs...`, `fuse: init (API version 7.41)`.
+
+## Update: `androidboot.boot_devices` + `encryptionkey.img` (`metadata`)
+- Adding `encryptionkey.img` (`vdb1: metadata`) + `androidboot.boot_devices=pci0000:00/0000:00:01.0,...,0000:00:06.0` eliminated the first-stage `InitFatalReboot: signal 6` (`partition(s) not found: metadata`), keeping `init` alive past `clocksource: Switched to clocksource tsc`.
