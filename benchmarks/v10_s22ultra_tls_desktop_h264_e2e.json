@@ -11,5 +11,6 @@
   "desktop_h264_sps": 1,
   "desktop_h264_idr": 1,
   "desktop_audio_http": 200,
-  "desktop_audio_bytes": 568008
+  "desktop_audio_bytes": 568008,
+  "desktop_audio_note": "HTTP 200 PCM bytes received; WASAPI silence-fallback vs non-silent stimulus not yet distinguished"
 }

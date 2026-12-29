@@ -2,7 +2,7 @@
   "timestamp_utc": "2026-12-29T06:57:08.7334349Z",
   "mode": "zero_vm_live_s22_ultra",
   "phone": {
-    "serial": "R5CT43RHBYV",
+    "serial": "R5CT43*****",
     "model": "SM-S908E",
     "android_version": "14",
     "security_patch": "2024-07-01",
@@ -14,7 +14,7 @@
     "package": "dev.aetherdroid.link",
     "pid": "31923",
     "fatal_exceptions": false,
-    "screenshot_path": "C:\\Users\\Zhen Li\\.gemini\\antigravity\\brain\\fc340eb5-fbe9-4227-af91-eff391db5b2c\\screenshots\\v10_s22ultra_aetherlink_live.png",
+    "screenshot_path": "screenshots/v10_s22ultra_aetherlink_live.png",
     "screenshot_bytes": 134899
   },
   "loopback_reverse_checks": {

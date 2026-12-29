@@ -64,6 +64,7 @@ pub struct CrosvmLaunchSpec {
     pub adb_port: u16,
     pub host_guid: String,
     pub shm_fb_name: Option<String>,
+    pub control_socket: Option<String>,
 }
 
 impl CrosvmLaunchSpec {
@@ -92,6 +93,7 @@ impl CrosvmLaunchSpec {
             adb_port,
             host_guid: config.id.to_string(),
             shm_fb_name: Some(format!("aether_crosvm_fb_{}", config.id)),
+            control_socket: None,
         }
     }
 
@@ -153,6 +155,11 @@ impl CrosvmLaunchSpec {
         if let Some(initrd) = &self.initrd_path {
             args.push("--initrd".to_string());
             args.push(initrd.display().to_string());
+        }
+
+        if let Some(sock) = &self.control_socket {
+            args.push("--socket".to_string());
+            args.push(sock.clone());
         }
 
         args.push("--params".to_string());
@@ -228,9 +235,15 @@ pub struct CrosvmInstanceHandle {
 }
 
 impl CrosvmInstanceHandle {
-    /// Returns `true` if the `crosvm.exe` process is still running.
-    pub fn is_running(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+    /// Returns `Ok(true)` if the `crosvm.exe` process is still running, `Ok(false)` if exited.
+    pub fn is_running(&mut self) -> Result<bool> {
+        match self.child.try_wait() {
+            Ok(None) => Ok(true),
+            Ok(Some(_)) => Ok(false),
+            Err(e) => Err(BackendError::Unavailable(format!(
+                "failed to query crosvm.exe status: {e}"
+            ))),
+        }
     }
 
     /// Build `crosvm balloon <target_bytes> <control_pipe>` arguments for VirtIO ballooning.
@@ -242,13 +255,32 @@ impl CrosvmInstanceHandle {
         ]
     }
 
-    /// Terminate the `crosvm.exe` process and reap its exit status.
+    /// Terminate the `crosvm.exe` process with a bounded 2-second reap timeout.
     pub fn stop(&mut self) -> Result<()> {
-        if self.is_running() {
-            let _ = self.child.kill();
+        if self.is_running()? {
+            self.child.kill().map_err(|e| {
+                BackendError::Unavailable(format!("failed to kill crosvm.exe: {e}"))
+            })?;
         }
-        let _ = self.child.wait();
-        Ok(())
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return Ok(()),
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Ok(None) => {
+                    return Err(BackendError::Unavailable(
+                        "timed out waiting for crosvm.exe to exit".to_string(),
+                    ));
+                }
+                Err(e) => {
+                    return Err(BackendError::Unavailable(format!(
+                        "failed to reap crosvm.exe: {e}"
+                    )));
+                }
+            }
+        }
     }
 }
 
@@ -265,7 +297,11 @@ pub fn spawn_crosvm_instance(
     control_pipe: String,
 ) -> Result<CrosvmInstanceHandle> {
     preflight_crosvm_launch(spec, instance_id)?;
-    let args = spec.build_args();
+    let mut launch_spec = spec.clone();
+    if launch_spec.control_socket.is_none() {
+        launch_spec.control_socket = Some(control_pipe.clone());
+    }
+    let args = launch_spec.build_args();
     let child = std::process::Command::new(&spec.crosvm_bin)
         .args(&args)
         .spawn()
@@ -320,6 +356,7 @@ mod tests {
             adb_port: 5555,
             host_guid: "00000000-0000-0000-0000-000000000001".to_string(),
             shm_fb_name: Some("aether_crosvm_fb_test".to_string()),
+            control_socket: None,
         }
     }
 
