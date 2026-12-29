@@ -6522,25 +6522,38 @@ fn run_command_bounded_stdout(
     args: &[&str],
     timeout: std::time::Duration,
 ) -> Option<String> {
+    const MAX_STDOUT_BYTES: usize = 64 * 1024;
     let mut child = std::process::Command::new(bin)
         .args(args)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
         .ok()?;
+    let stdout_handle = child.stdout.take().map(|mut out| {
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut collected = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while collected.len() < MAX_STDOUT_BYTES {
+                match out.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let remaining = MAX_STDOUT_BYTES - collected.len();
+                        collected.extend_from_slice(&chunk[..n.min(remaining)]);
+                    }
+                }
+            }
+            String::from_utf8_lossy(&collected).into_owned()
+        })
+    });
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                if !status.success() {
-                    return None;
-                }
-                let mut buf = String::new();
-                if let Some(mut out) = child.stdout.take() {
-                    use std::io::Read;
-                    let _ = out.read_to_string(&mut buf);
-                }
-                return Some(buf);
+                let text = stdout_handle
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
+                return status.success().then_some(text);
             }
             Ok(None) if Instant::now() < deadline => {
                 std::thread::sleep(std::time::Duration::from_millis(25));
@@ -6548,6 +6561,9 @@ fn run_command_bounded_stdout(
             Ok(None) | Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
                 return None;
             }
         }
