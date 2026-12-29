@@ -192,7 +192,7 @@ impl CrosvmLaunchSpec {
             // 0000:00:01.0 (vda): system.img
             "--block".to_string(),
             format_block(&self.rootfs_img, true),
-        ];
+        ]);
         if let Some(stub) = &self.stub_disk_img {
             // 0000:00:02.0 (vdb): stub
             args.push("--block".to_string());
@@ -694,7 +694,9 @@ mod tests {
             Some("--params")
         );
         assert!(!args.contains(&"--disable-sandbox".to_string()));
-        assert!(args.iter().any(|a| a.contains("androidboot.selinux=enforcing")));
+        assert!(args
+            .iter()
+            .any(|a| a.contains("androidboot.selinux=enforcing")));
     }
 
     #[test]

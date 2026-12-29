@@ -453,7 +453,7 @@ mod tests {
         );
 
         // Simulate Wi-Fi -> 5G network switch (new client port, same session key)
-        let mut client_5g = PersistentP2pEndpoint::bind("127.0.0.1:0", key).unwrap();
+        let client_5g = PersistentP2pEndpoint::bind("127.0.0.1:0", key).unwrap();
         client_5g
             .send_connectivity_ping(host_addr, [8u8; 12])
             .unwrap();
