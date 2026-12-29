@@ -138,5 +138,53 @@ class WorkspaceRepository(
             }.sortedWith(compareBy<Pair<Int, AppEntry>> { it.first }.thenBy { it.second.displayLabel.lowercase() })
                 .map { it.second }
         }
+
+        /**
+         * Compute how many icon rows fit cleanly inside [availableHeightDp] without clipping.
+         */
+        fun computeFittingRows(
+            availableHeightDp: Float,
+            iconSizeDp: Float,
+            maxRows: Int,
+            labelAndPadDp: Float = 28f,
+            rowSpacingDp: Float = 10f,
+        ): Int {
+            val cellHeight = (iconSizeDp + labelAndPadDp).coerceAtLeast(48f)
+            val rows = ((availableHeightDp + rowSpacingDp) / (cellHeight + rowSpacingDp)).toInt()
+            return rows.coerceIn(2, maxRows.coerceAtLeast(2))
+        }
+
+        /**
+         * Deduplicate default dock apps by category bucket and normalized label so duplicate
+         * Files/Folder icons never appear together in the dock.
+         */
+        fun computeDefaultDockPackages(
+            candidates: List<Pair<String, String>>,
+            legacyHiddenPackages: Set<String> = emptySet(),
+            maxItems: Int = 4,
+        ): List<String> {
+            val buckets: List<List<String>> = listOf(
+                listOf("com.android.vending"),
+                listOf("chrome", "browser"),
+                listOf("documentsui", "files"),
+                listOf("settings"),
+            )
+            val selected = mutableListOf<String>()
+            val seenLabels = mutableSetOf<String>()
+            for (keywords in buckets) {
+                val match = candidates.firstOrNull { (pkg, label) ->
+                    pkg !in legacyHiddenPackages &&
+                        pkg !in selected &&
+                        label.trim().lowercase() !in seenLabels &&
+                        keywords.any { kw -> pkg == kw || pkg.contains(kw, ignoreCase = true) }
+                }
+                if (match != null) {
+                    selected.add(match.first)
+                    seenLabels.add(match.second.trim().lowercase())
+                }
+                if (selected.size >= maxItems) break
+            }
+            return selected
+        }
     }
 }

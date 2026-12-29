@@ -95,4 +95,32 @@ class LauncherCoreTest {
         assertEquals("folder_5", created.id)
         assertEquals(2, repo.items.filterIsInstance<WorkspaceItem.FolderTile>().map { it.id }.distinct().size)
     }
+
+    @Test
+    fun computeFittingRowsPreventsClippedThirdRowOn720pLandscape() {
+        assertEquals(2, WorkspaceRepository.computeFittingRows(220f, 50f, maxRows = 4))
+        assertEquals(4, WorkspaceRepository.computeFittingRows(360f, 50f, maxRows = 4))
+    }
+
+    @Test
+    fun computeDefaultDockPackagesDeduplicatesFilesAndBrowserBuckets() {
+        val candidates = listOf(
+            "com.android.vending" to "Play Store",
+            "com.android.chrome" to "Chrome",
+            "org.mozilla.browser" to "Browser",
+            "com.android.documentsui" to "Files",
+            "com.google.android.apps.nbu.files" to "Files",
+            "com.android.settings" to "Settings",
+        )
+        val dock = WorkspaceRepository.computeDefaultDockPackages(candidates)
+        assertEquals(
+            listOf(
+                "com.android.vending",
+                "com.android.chrome",
+                "com.android.documentsui",
+                "com.android.settings",
+            ),
+            dock,
+        )
+    }
 }

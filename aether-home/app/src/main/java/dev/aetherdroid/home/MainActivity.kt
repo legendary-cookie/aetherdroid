@@ -285,16 +285,11 @@ internal fun AetherTabletHome(
         val initial = if (saved != null) {
             saved.split(",").filter { it.isNotBlank() }
         } else {
-            // Default clean tablet dock: Play Store (Gaming Edition), Chrome/Browser, Files, Settings
-            listOf("com.android.vending", "chrome", "browser", "documentsui", "files", "settings")
-                .mapNotNull { kw ->
-                    apps.firstOrNull {
-                        it.packageName == kw ||
-                            (it.packageName.contains(kw, ignoreCase = true) && it.packageName !in LEGACY_HIDDEN_PACKAGES)
-                    }?.packageName
-                }
-                .distinct()
-                .take(4)
+            dev.aetherdroid.home.state.WorkspaceRepository.computeDefaultDockPackages(
+                candidates = apps.map { it.packageName to it.label },
+                legacyHiddenPackages = LEGACY_HIDDEN_PACKAGES,
+                maxItems = 4,
+            )
         }
         mutableStateOf(initial)
     }
@@ -403,11 +398,7 @@ internal fun AetherTabletHome(
 
     // Responsive Landscape & Portrait Grid Columns (6x4 landscape / 4x5 portrait)
     val effectiveCols = if (isPortrait) 4 else gridPreset.cols
-    val effectiveRows = if (isPortrait) 5 else (gridPreset.rows - 1)
-    val itemsPerPage = (effectiveCols * effectiveRows).coerceAtLeast(8)
-    val totalSlots = homeApps.size + if (systemFolderApps.isNotEmpty()) 1 else 0
-    val pageCount = ((totalSlots + itemsPerPage - 1) / itemsPerPage).coerceAtLeast(1)
-    val pagerState = rememberPagerState(pageCount = { pageCount })
+    val maxGridRows = if (isPortrait) 5 else (gridPreset.rows - 1)
 
     Box(
         modifier = Modifier
@@ -437,7 +428,7 @@ internal fun AetherTabletHome(
                 .fillMaxSize()
                 .statusBarsPadding()
                 .navigationBarsPadding()
-                .padding(horizontal = if (isPortrait) 20.dp else 36.dp, vertical = 18.dp),
+                .padding(horizontal = if (isPortrait) 16.dp else 24.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.SpaceBetween,
         ) {
             // Top Pixel-Tablet / One UI Glance Row (zero harsh outline borders!)
@@ -514,14 +505,26 @@ internal fun AetherTabletHome(
                 }
             }
 
-            // Middle Multi-Page Real Tablet Icon Grid
-            Column(
+            // Middle Multi-Page Real Tablet Icon Grid (BoxWithConstraints prevents clipped rows)
+            BoxWithConstraints(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .padding(top = 18.dp, bottom = 10.dp),
-                verticalArrangement = Arrangement.SpaceBetween,
+                    .padding(top = 10.dp, bottom = 6.dp),
             ) {
+                val fittingRows = dev.aetherdroid.home.state.WorkspaceRepository.computeFittingRows(
+                    availableHeightDp = maxHeight.value,
+                    iconSizeDp = iconScale.sizeDp.value,
+                    maxRows = maxGridRows,
+                )
+                val itemsPerPage = (effectiveCols * fittingRows).coerceAtLeast(effectiveCols * 2)
+                val totalSlots = homeApps.size + if (systemFolderApps.isNotEmpty()) 1 else 0
+                val pageCount = ((totalSlots + itemsPerPage - 1) / itemsPerPage).coerceAtLeast(1)
+                val pagerState = rememberPagerState(pageCount = { pageCount })
+                Column(
+                    modifier = Modifier.fillMaxSize(),
+                    verticalArrangement = Arrangement.SpaceBetween,
+                ) {
                 HorizontalPager(
                     state = pagerState,
                     modifier = Modifier.weight(1f).fillMaxWidth(),
@@ -542,8 +545,8 @@ internal fun AetherTabletHome(
 
                     LazyVerticalGrid(
                         columns = GridCells.Fixed(effectiveCols),
-                        verticalArrangement = Arrangement.spacedBy(18.dp),
-                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                         modifier = Modifier.fillMaxSize(),
                     ) {
                         items(slotsOnPage.size) { idx ->
@@ -590,6 +593,7 @@ internal fun AetherTabletHome(
                         }
                     }
                 }
+                }
             }
 
             // Bottom Floating Translucent Tablet Dock (Unified adaptive shape + frosted pill!)
@@ -600,8 +604,8 @@ internal fun AetherTabletHome(
                     border = BorderStroke(0.5.dp, glassBorder),
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
-                        horizontalArrangement = Arrangement.spacedBy(13.dp),
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         dockApps.take(if (isPortrait) 4 else 5).forEach { app ->
