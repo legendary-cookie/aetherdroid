@@ -117,13 +117,9 @@ def main() -> int:
             fcode, fres = http_json(f"{base_url}/api/v1/instances", token=token)
             if fcode != 200:
                 raise RuntimeError(f"Final list failed: {fcode}")
-            fitems = fres if isinstance(fres, list) else fres.get("instances", [])
-            for inst_id in created_ids:
-                if any(
-                    item.get("id") == inst_id or item.get("config", {}).get("id") == inst_id
-                    for item in fitems
-                ):
-                    raise RuntimeError(f"Deleted id {inst_id} still present in final list")
+            fitems = fres if isinstance(fres, list) else fres.get("instances")
+            if not isinstance(fitems, list) or len(fitems) != 0:
+                raise RuntimeError(f"Expected empty final list, got: {fres}")
 
             print(f"ZERO_VM_RELIABILITY_SOAK: PASS (20 create/list/delete cycles, auth enforced, PID={proc.pid})")
             return 0

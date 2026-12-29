@@ -226,7 +226,9 @@ mod tests {
     fn builds_whpx_balloon_and_software_virgl_args() {
         let args = sample_spec(CrosvmGpuMode::SoftwareVirgl).build_args_with_gpu(true);
         assert!(args.windows(2).any(|w| w == ["--hypervisor", "whpx"]));
-        assert!(args.windows(2).any(|w| w == ["--host-guid", "00000000-0000-0000-0000-000000000001"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--host-guid", "00000000-0000-0000-0000-000000000001"]));
         assert!(!args.contains(&"--no-balloon".to_string()));
         assert!(args.contains(&"--balloon-page-reporting".to_string()));
         assert!(args
