@@ -115,6 +115,7 @@ pub(crate) struct LiveRuntime {
     aether: Option<RunningAetherInstance>,
     aosp: Option<RunningAospInstance>,
     qemu: Option<RunningQemuInstance>,
+    crosvm: Option<aetherdroid_backend::CrosvmInstanceHandle>,
     #[allow(dead_code)]
     whpx_serial: Option<String>,
     boot_ms: Option<u64>,
@@ -129,6 +130,7 @@ impl LiveRuntime {
             .map(|a| a.pid())
             .or_else(|| self.aosp.as_ref().map(|a| a.pid()))
             .or_else(|| self.qemu.as_ref().map(|q| q.pid()))
+            .or_else(|| self.crosvm.as_ref().map(|c| c.pid()))
     }
 
     pub(crate) fn adb_pair(&self) -> Option<(PathBuf, String)> {
@@ -182,6 +184,9 @@ impl LiveRuntime {
         if let Some(ref mut q) = self.qemu {
             return !matches!(q.child.try_wait(), Ok(Some(_)));
         }
+        if let Some(ref mut c) = self.crosvm {
+            return c.is_running().unwrap_or(true);
+        }
         true
     }
 
@@ -210,6 +215,8 @@ impl LiveRuntime {
             "sdk_compatibility"
         } else if self.qemu.is_some() {
             "qemu_whpx"
+        } else if self.crosvm.is_some() {
+            "crosvm_whpx"
         } else {
             "whpx_native"
         }
@@ -224,6 +231,9 @@ impl LiveRuntime {
         }
         if let Some(ref mut q) = self.qemu {
             q.stop()?;
+        }
+        if let Some(ref mut c) = self.crosvm {
+            c.stop()?;
         }
         Ok(())
     }
@@ -1892,6 +1902,7 @@ async fn start_instance_holding_guard(
                     aether: Some(running),
                     aosp: None,
                     qemu: None,
+                    crosvm: None,
                     whpx_serial: None,
                     boot_ms: Some(launch_ms),
                     state: live_state,
@@ -2106,6 +2117,7 @@ async fn start_instance_holding_guard(
                     aether: None,
                     aosp: Some(running),
                     qemu: None,
+                    crosvm: None,
                     whpx_serial: None,
                     boot_ms: Some(launch_ms),
                     state: live_state,
@@ -2223,6 +2235,7 @@ async fn start_instance_holding_guard(
                     aether: None,
                     aosp: None,
                     qemu: Some(running),
+                    crosvm: None,
                     whpx_serial: None,
                     boot_ms: Some(boot_ms),
                     state: live_state,
@@ -2240,6 +2253,89 @@ async fn start_instance_holding_guard(
                 "pid": pid,
                 "boot_ms": boot_ms,
                 "adb": format!("{}:{}", cfg.network.adb_bind_address, cfg.network.adb_host_port),
+            })))
+        }
+        BackendKind::CrosvmWhpx => {
+            let crosvm_bin = probe.crosvm_path.clone().ok_or_else(|| {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({
+                        "error": "crosvm.exe not found (place in runtime/crosvm/crosvm.exe or set AETHERDROID_CROSVM_BIN)"
+                    })),
+                )
+            })?;
+            let inst_dir = state.storage.instance_dir(id);
+            let kernel_path = probe
+                .aether_runtime
+                .as_ref()
+                .map(|r| r.root_dir.join("kernel-ranchu"))
+                .filter(|p| p.is_file())
+                .or_else(|| {
+                    let p = inst_dir.join("kernel-ranchu");
+                    p.is_file().then_some(p)
+                })
+                .ok_or_else(|| {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(serde_json::json!({
+                            "error": "crosvm guest kernel (kernel-ranchu) not found in runtime or instance directory"
+                        })),
+                    )
+                })?;
+            let spec = aetherdroid_backend::CrosvmLaunchSpec::from_instance(
+                crosvm_bin,
+                kernel_path,
+                None,
+                inst_dir.join("system.img"),
+                inst_dir.join("userdata.img"),
+                &cfg,
+                cfg.network.adb_host_port,
+            );
+            let control_pipe = format!(r"\\.\pipe\aether_crosvm_{}", id);
+            let handle =
+                aetherdroid_backend::spawn_crosvm_instance(&spec, &id.to_string(), control_pipe)
+                    .map_err(|e| {
+                        let code = match e {
+                            aetherdroid_backend::BackendError::Lab(_) => StatusCode::LOCKED,
+                            aetherdroid_backend::BackendError::Unavailable(_) => {
+                                StatusCode::SERVICE_UNAVAILABLE
+                            }
+                            _ => StatusCode::INTERNAL_SERVER_ERROR,
+                        };
+                        (code, Json(serde_json::json!({ "error": e.to_string() })))
+                    })?;
+            let pid = handle.pid();
+            let boot_ms = start.elapsed().as_millis() as u64;
+            let live_state = if cfg.display.headless {
+                InstanceState::AfkHeadless
+            } else {
+                InstanceState::Running
+            };
+            state.runtimes.write().insert(
+                id,
+                LiveRuntime {
+                    generation: state.alloc_runtime_gen(),
+                    started_at: Instant::now(),
+                    effective_policy,
+                    aether: None,
+                    aosp: None,
+                    qemu: None,
+                    crosvm: Some(handle),
+                    whpx_serial: None,
+                    boot_ms: Some(boot_ms),
+                    state: live_state,
+                    recovery_count: 0,
+                },
+            );
+            Ok(Json(serde_json::json!({
+                "status": "started",
+                "backend": "crosvm_whpx",
+                "instance_id": id,
+                "graphics_policy": effective_policy.as_str(),
+                "daemon_pid": std::process::id(),
+                "daemon_sha256": state.daemon_sha256,
+                "pid": pid,
+                "boot_ms": boot_ms,
             })))
         }
         BackendKind::WhpxNative | BackendKind::Auto | BackendKind::Kvm => {
@@ -2276,6 +2372,7 @@ async fn start_instance_holding_guard(
                         aether: None,
                         aosp: None,
                         qemu: None,
+                        crosvm: None,
                         whpx_serial: Some(report.serial_output.clone()),
                         boot_ms: Some(boot_ms),
                         state: live_state,

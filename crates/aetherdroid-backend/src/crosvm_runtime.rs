@@ -202,9 +202,9 @@ where
         )));
     }
 
-    if !allow_experimental {
+    if !allow_experimental && !has_colocated_gfxstream_dll(&spec.crosvm_bin) {
         return Err(BackendError::Unavailable(
-            "crosvm.exe lacks virgl_renderer/gfxstream native GPU backends; set AETHERDROID_CROSVM_ALLOW_EXPERIMENTAL=1 only for headless bring-up"
+            "crosvm.exe lacks colocated gfxstream DLL; set AETHERDROID_CROSVM_ALLOW_EXPERIMENTAL=1 only for headless bring-up"
                 .to_string(),
         ));
     }
@@ -227,6 +227,7 @@ where
 /// Managed `crosvm.exe` child-process handle with clean Drop termination.
 pub struct CrosvmInstanceHandle {
     child: std::process::Child,
+    pub crosvm_bin: PathBuf,
     pub pid: u32,
     pub control_pipe: String,
     pub gpu_mode: CrosvmGpuMode,
@@ -235,6 +236,10 @@ pub struct CrosvmInstanceHandle {
 }
 
 impl CrosvmInstanceHandle {
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
     /// Returns `Ok(true)` if the `crosvm.exe` process is still running, `Ok(false)` if exited.
     pub fn is_running(&mut self) -> Result<bool> {
         match self.child.try_wait() {
@@ -253,6 +258,35 @@ impl CrosvmInstanceHandle {
             target_bytes.to_string(),
             control_pipe.to_string(),
         ]
+    }
+
+    pub fn stop_args(&self) -> Vec<String> {
+        vec!["stop".to_string(), self.control_pipe.clone()]
+    }
+
+    pub fn suspend_args(&self) -> Vec<String> {
+        vec!["suspend".to_string(), self.control_pipe.clone()]
+    }
+
+    pub fn resume_args(&self) -> Vec<String> {
+        vec!["resume".to_string(), self.control_pipe.clone()]
+    }
+
+    /// Send a VirtIO balloon target update via `crosvm balloon <target_bytes> <control_pipe>`.
+    pub fn set_balloon_target(&self, target_bytes: u64) -> Result<()> {
+        let args = Self::balloon_target_args(&self.control_pipe, target_bytes);
+        let status = std::process::Command::new(&self.crosvm_bin)
+            .args(&args)
+            .status()
+            .map_err(|e| {
+                BackendError::Unavailable(format!("failed to invoke crosvm balloon: {e}"))
+            })?;
+        if !status.success() {
+            return Err(BackendError::Unavailable(format!(
+                "crosvm balloon exited with status {status}"
+            )));
+        }
+        Ok(())
     }
 
     /// Terminate the `crosvm.exe` process with a bounded 2-second reap timeout.
@@ -313,6 +347,7 @@ pub fn spawn_crosvm_instance(
     let pid = child.id();
     Ok(CrosvmInstanceHandle {
         child,
+        crosvm_bin: spec.crosvm_bin.clone(),
         pid,
         control_pipe: effective_socket,
         gpu_mode: spec.gpu_mode,
@@ -321,17 +356,70 @@ pub fn spawn_crosvm_instance(
     })
 }
 
+/// Check whether `libgfxstream_backend.dll` or `gfxstream_backend.dll` is colocated with `crosvm_bin`
+/// or present in `GFXSTREAM_PATH`.
+pub fn has_colocated_gfxstream_dll(crosvm_bin: &Path) -> bool {
+    if let Some(parent) = crosvm_bin.parent() {
+        if parent.join("libgfxstream_backend.dll").is_file()
+            || parent.join("gfxstream_backend.dll").is_file()
+        {
+            return true;
+        }
+    }
+    if let Some(gfx_dir) = std::env::var_os("GFXSTREAM_PATH") {
+        let p = PathBuf::from(gfx_dir);
+        if p.join("libgfxstream_backend.dll").is_file() || p.join("gfxstream_backend.dll").is_file()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Locate an optional user-provided `crosvm.exe` binary if present.
 pub fn find_crosvm_binary(custom_dir: Option<&Path>) -> Option<PathBuf> {
     if let Some(dir) = custom_dir {
         let candidate = dir.join("crosvm.exe");
-        if candidate.exists() {
+        if candidate.is_file() {
             return Some(candidate);
         }
     }
-    std::env::var_os("AETHERDROID_CROSVM_BIN")
+    if let Some(env_bin) = std::env::var_os("AETHERDROID_CROSVM_BIN")
         .map(PathBuf::from)
-        .filter(|p| p.exists())
+        .filter(|p| p.is_file())
+    {
+        return Some(env_bin);
+    }
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        roots.push(cwd);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur = exe.parent();
+        for _ in 0..4 {
+            if let Some(d) = cur {
+                roots.push(d.to_path_buf());
+                cur = d.parent();
+            }
+        }
+    }
+    for root in roots {
+        let runtime_cand = root.join("runtime").join("crosvm").join("crosvm.exe");
+        if runtime_cand.is_file() {
+            return Some(runtime_cand);
+        }
+        if let Some(parent) = root.parent() {
+            let sibling_cand = parent
+                .join("aether-crosvm-src")
+                .join("target")
+                .join("release")
+                .join("crosvm.exe");
+            if sibling_cand.is_file() {
+                return Some(sibling_cand);
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -426,5 +514,33 @@ mod tests {
         assert!(err
             .to_string()
             .contains("experimental crosvm binary not found"));
+    }
+
+    #[test]
+    fn colocated_gfxstream_dll_and_preflight_gate() {
+        let dir = std::env::temp_dir().join(format!("aether_crosvm_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_crosvm = dir.join("crosvm.exe");
+        let fake_kernel = dir.join("kernel-ranchu");
+        std::fs::write(&fake_crosvm, b"stub").unwrap();
+        std::fs::write(&fake_kernel, b"stub").unwrap();
+
+        assert!(!has_colocated_gfxstream_dll(&fake_crosvm));
+        let mut spec = sample_spec(CrosvmGpuMode::GfxstreamVulkan);
+        spec.crosvm_bin = fake_crosvm.clone();
+        spec.kernel_path = fake_kernel;
+
+        // Without colocated DLL and allow_experimental=false, preflight must fail closed.
+        let err = preflight_crosvm_launch_with_probe(&spec, "test-inst", false, || Ok(Vec::new()))
+            .unwrap_err();
+        assert!(err.to_string().contains("lacks colocated gfxstream DLL"));
+
+        // With colocated libgfxstream_backend.dll, has_colocated_gfxstream_dll returns true
+        // and preflight proceeds past the gfxstream check to the LabCoordinator gate.
+        std::fs::write(dir.join("libgfxstream_backend.dll"), b"stub").unwrap();
+        assert!(has_colocated_gfxstream_dll(&fake_crosvm));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

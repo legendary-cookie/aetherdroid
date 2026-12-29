@@ -20,6 +20,10 @@ pub use aether_runtime::{
 pub use aetherdroid_core::shm_fb::{
     self, shm_event_name, shm_mapping_name, AetherShmReader, ShmFrameMeta, ShmReadOutcome,
 };
+pub use crosvm_runtime::{
+    find_crosvm_binary, has_colocated_gfxstream_dll, preflight_crosvm_launch,
+    spawn_crosvm_instance, CrosvmGpuMode, CrosvmInstanceHandle, CrosvmLaunchSpec,
+};
 pub use grpc::{
     cleanup_emulator_discovery_file, discover_emulator_grpc_token, parse_discovery_ini_token,
     EmulatorGrpcClient, RawFrame, Touch as GrpcTouch,
@@ -66,6 +70,8 @@ pub struct BackendProbe {
     pub aosp_sdk_root: Option<PathBuf>,
     pub aosp_emulator_path: Option<PathBuf>,
     pub qemu_path: Option<PathBuf>,
+    pub crosvm_path: Option<PathBuf>,
+    pub crosvm_gfxstream_ready: bool,
     pub adb_path: Option<PathBuf>,
     pub recommended_backend: BackendKind,
 }
@@ -150,6 +156,12 @@ impl BackendProbe {
                 BackendKind::WhpxNative
             };
 
+        let crosvm_path = find_crosvm_binary(None);
+        let crosvm_gfxstream_ready = crosvm_path
+            .as_deref()
+            .map(has_colocated_gfxstream_dll)
+            .unwrap_or(false);
+
         Self {
             whpx_available,
             aether_runtime,
@@ -157,6 +169,8 @@ impl BackendProbe {
             aosp_sdk_root,
             aosp_emulator_path,
             qemu_path,
+            crosvm_path,
+            crosvm_gfxstream_ready,
             adb_path,
             recommended_backend,
         }

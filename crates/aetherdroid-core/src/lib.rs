@@ -38,6 +38,8 @@ pub enum BackendKind {
     AospWhpx,
     /// Upstream generic QEMU with WHPX hardware acceleration + VirtIO + QMP + ADB.
     QemuWhpx,
+    /// Experimental opt-in BSD-3-Clause `crosvm` with WHPX + VirtIO + `gfxstream` (licensing transition target).
+    CrosvmWhpx,
     /// Linux KVM backend (reserved for future Linux portability).
     Kvm,
 }
