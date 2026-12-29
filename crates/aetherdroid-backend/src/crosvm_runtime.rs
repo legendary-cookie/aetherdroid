@@ -186,7 +186,6 @@ impl CrosvmLaunchSpec {
             "console=ttyS0 earlycon=uart8250,io,0x3f8,115200n8 androidboot.hardware=ranchu androidboot.selinux=permissive androidboot.boot_devices=pci0000:00/0000:00:01.0,pci0000:00/0000:00:02.0,pci0000:00/0000:00:03.0,pci0000:00/0000:00:04.0,pci0000:00/0000:00:05.0,pci0000:00/0000:00:06.0 androidboot.lcd_density=240 androidboot.qemu=1 aetherdroid.width={} aetherdroid.height={}",
             self.width, self.height
         ));
-        args.push("androidboot.hardware=ranchu androidboot.selinux=enforcing".to_string());
         args.push(self.kernel_path.display().to_string());
         args
     }
@@ -256,7 +255,9 @@ where
             "LabCoordinator active-game enumeration failed (failing closed): {e}"
         ))
     })?;
-    if status.emergency_stop_active || status.driver_hold_blocks_hw_qa || !active_games.is_empty() {
+    let hw_gpu_blocked =
+        spec.gpu_mode == CrosvmGpuMode::GfxstreamVulkan && status.driver_hold_blocks_hw_qa;
+    if status.emergency_stop_active || hw_gpu_blocked || !active_games.is_empty() {
         return Err(BackendError::Unavailable(
             "LabCoordinator blocked crosvm launch (Emergency Stop, Driver Hold, or Active Game)"
                 .to_string(),
@@ -608,6 +609,14 @@ mod tests {
         assert!(args
             .iter()
             .any(|a| a.contains("path=\"C:\\\\nonexistent\\\\system.img\",ro=true")));
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some(r"C:\nonexistent\kernel-ranchu")
+        );
+        assert_eq!(
+            args.get(args.len() - 3).map(String::as_str),
+            Some("--params")
+        );
     }
 
     #[test]

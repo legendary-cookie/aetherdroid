@@ -194,6 +194,15 @@ enum Cmd {
         #[arg(long)]
         owner_token: Uuid,
     },
+    /// Operator-only resolution of a CleanupRequired lease whose owner and VM processes are both dead.
+    ResolveDeadLease {
+        #[arg(long)]
+        lease_id: Uuid,
+        #[arg(long, default_value = "operator")]
+        by: String,
+        #[arg(long)]
+        reason: String,
+    },
     /// Arm machine-wide EMERGENCY_STOP immediately across all workspaces.
     EmergencyStop {
         #[arg(long)]
@@ -840,6 +849,20 @@ fn run(cli: Cli) -> aetherdroid_lab::Result<ExitCode> {
                 cli.json,
                 &payload,
                 &format!("Cleanup owned lease {lease_id}: terminated={killed}"),
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::ResolveDeadLease {
+            lease_id,
+            by,
+            reason,
+        } => {
+            let resolved = coord.resolve_dead_cleanup_required_lease(lease_id, &by, &reason)?;
+            let payload = serde_json::json!({ "lease_id": lease_id, "resolved": resolved });
+            print_out(
+                cli.json,
+                &payload,
+                &format!("Resolve dead CleanupRequired lease {lease_id}: resolved={resolved}"),
             );
             Ok(ExitCode::SUCCESS)
         }

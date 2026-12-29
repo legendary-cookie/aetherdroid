@@ -2072,15 +2072,26 @@ impl RunningAetherInstance {
         }
 
         let cur_path = std::env::var("PATH").unwrap_or_default();
-        let rt_path_prefix = format!(
-            "{};{};{};{};{};{}",
-            rt.root_dir.join("lib64").display(),
-            rt.root_dir.join("lib64").join("gles_angle").display(),
-            rt.root_dir.join("lib64").join("gles_swiftshader").display(),
-            rt.root_dir.join("lib64").join("vulkan").display(),
-            rt.root_dir.display(),
-            cur_path
-        );
+        let rt_path_prefix = if graphics_plan.uses_host_gpu {
+            format!(
+                "{};{};{};{};{};{}",
+                rt.root_dir.join("lib64").display(),
+                rt.root_dir.join("lib64").join("gles_angle").display(),
+                rt.root_dir.join("lib64").join("gles_swiftshader").display(),
+                rt.root_dir.join("lib64").join("vulkan").display(),
+                rt.root_dir.display(),
+                cur_path
+            )
+        } else {
+            format!(
+                "{};{};{};{};{}",
+                rt.root_dir.join("lib64").display(),
+                rt.root_dir.join("lib64").join("gles_swiftshader").display(),
+                rt.root_dir.join("lib64").join("vulkan").display(),
+                rt.root_dir.display(),
+                cur_path
+            )
+        };
 
         let log_path = logs_dir.join(format!("aether-vm-{console_port}.log"));
         let log_file = fs::OpenOptions::new()

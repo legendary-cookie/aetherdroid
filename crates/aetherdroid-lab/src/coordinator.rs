@@ -3647,6 +3647,72 @@ impl LabCoordinator {
         );
         Ok(terminated)
     }
+
+    /// Operator-only resolution for a `CleanupRequired` lease whose owner AND attached VM
+    /// processes are both `ConfirmedDead` (so the original `owner_token` is lost).
+    /// Preserves `driver_health_hold` and `runtime_device_loss_active` untouched.
+    pub fn resolve_dead_cleanup_required_lease(
+        &self,
+        lease_id: Uuid,
+        by: &str,
+        reason: &str,
+    ) -> Result<bool> {
+        if by.trim().is_empty() || reason.trim().is_empty() {
+            return Err(LabError::SafetyBlocked(
+                "resolve-dead-lease requires non-empty --by and --reason".into(),
+            ));
+        }
+        fs::create_dir_all(&self.root_dir)?;
+        let _lock = ExclusiveFileLock::acquire(&self.lock_path(), LOCK_TIMEOUT)?;
+        let mut state = self.load_state_locked()?;
+        self.flush_pending_unresolved_device_loss_locked(&mut state)?;
+        let Some(lease) = state.vm_leases.get(&lease_id).cloned() else {
+            return Ok(false);
+        };
+        if lease.phase != VmLeasePhase::CleanupRequired {
+            return Err(LabError::SafetyBlocked(format!(
+                "lease {lease_id} is in phase {:?}, not CleanupRequired",
+                lease.phase
+            )));
+        }
+        let owner_state = query_process_liveness(
+            lease.owner_pid,
+            lease.owner_creation_filetime,
+            &lease.owner_image_path,
+        );
+        let vm_state = match (
+            lease.vm_pid,
+            lease.vm_creation_filetime,
+            lease.vm_image_path.as_deref(),
+        ) {
+            (Some(pid), Some(ft), Some(path)) => query_process_liveness(pid, ft, path),
+            (None, None, None) => ProcessLiveness::ConfirmedDead,
+            _ => ProcessLiveness::UncertainOrMismatched("partial vm identity".into()),
+        };
+        if owner_state != ProcessLiveness::ConfirmedDead
+            || vm_state != ProcessLiveness::ConfirmedDead
+        {
+            return Err(LabError::SafetyBlocked(
+                "refusing to resolve CleanupRequired lease while owner or VM process is still alive or identity uncertain".into(),
+            ));
+        }
+        state.vm_leases.remove(&lease_id);
+        if lease.uses_host_gpu {
+            state.last_gpu_lifecycle_utc = Some(Utc::now().to_rfc3339());
+        }
+        self.save_state_locked(&mut state)?;
+        self.append_session_event(
+            "resolve_dead_cleanup_required_lease",
+            serde_json::json!({
+                "lease_id": lease_id,
+                "owner_pid": lease.owner_pid,
+                "vm_pid": lease.vm_pid,
+                "by": by.trim(),
+                "reason": reason.trim(),
+            }),
+        );
+        Ok(true)
+    }
 }
 
 /// Match live Aether VMs against recorded leases strictly by exact `(pid, creation_filetime, image_path)`
@@ -5334,5 +5400,97 @@ mod tests {
             coord4_dir.join("EMERGENCY_STOP.incident").is_file(),
             "Drop must fall back to durable EMERGENCY_STOP.incident when primary EMERGENCY_STOP fails"
         );
+    }
+
+    #[test]
+    fn resolve_dead_cleanup_required_lease_preserves_driver_hold_and_rejects_live_owner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let coord = LabCoordinator::open_isolated(tmp.path().join("coord-resolve-dead"));
+        let exe = std::env::current_exe().unwrap();
+        let dead_id = Uuid::new_v4();
+        let live_id = Uuid::new_v4();
+        let mut st = CoordinatorState::default();
+        st.driver_health_hold.active = true;
+        st.driver_health_hold.runtime_device_loss_active = true;
+        st.vm_leases.insert(
+            dead_id,
+            VmLease {
+                lease_id: dead_id,
+                owner_token_sha256: "0".repeat(64),
+                phase: VmLeasePhase::CleanupRequired,
+                backend: BackendRuntimeKind::AetherRuntime,
+                agent_id: "test".into(),
+                workspace_path: "test".into(),
+                instance_id: "inst-1".into(),
+                mode: GraphicsPolicyMode::SingleInstanceHardwareTest,
+                uses_host_gpu: true,
+                uses_snapshots: false,
+                quickboot_enabled: false,
+                hw_reservation_token_sha256: None,
+                vcpus: 2,
+                ram_mb: 2048,
+                owner_pid: 999_999,
+                owner_creation_filetime: 1,
+                owner_image_path: exe.display().to_string(),
+                expected_vm_exe_path: Some(exe.display().to_string()),
+                expected_vm_exe_sha256: Some("0".repeat(64)),
+                vm_pid: Some(999_998),
+                vm_creation_filetime: Some(1),
+                vm_image_path: Some(exe.display().to_string()),
+                daemon_sha256: Some("0".repeat(64)),
+                created_utc: Utc::now().to_rfc3339(),
+                heartbeat_utc: Utc::now().to_rfc3339(),
+            },
+        );
+        st.vm_leases.insert(
+            live_id,
+            VmLease {
+                lease_id: live_id,
+                owner_token_sha256: "1".repeat(64),
+                phase: VmLeasePhase::Committed,
+                backend: BackendRuntimeKind::AetherRuntime,
+                agent_id: "test".into(),
+                workspace_path: "test".into(),
+                instance_id: "inst-2".into(),
+                mode: GraphicsPolicyMode::SafeSoftwareQa,
+                uses_host_gpu: false,
+                uses_snapshots: false,
+                quickboot_enabled: false,
+                hw_reservation_token_sha256: None,
+                vcpus: 2,
+                ram_mb: 2048,
+                owner_pid: std::process::id(),
+                owner_creation_filetime: 1,
+                owner_image_path: exe.display().to_string(),
+                expected_vm_exe_path: Some(exe.display().to_string()),
+                expected_vm_exe_sha256: Some("0".repeat(64)),
+                vm_pid: Some(std::process::id()),
+                vm_creation_filetime: Some(1),
+                vm_image_path: Some(exe.display().to_string()),
+                daemon_sha256: Some("0".repeat(64)),
+                created_utc: Utc::now().to_rfc3339(),
+                heartbeat_utc: Utc::now().to_rfc3339(),
+            },
+        );
+        coord.save_state_locked(&mut st).unwrap();
+
+        assert!(coord
+            .resolve_dead_cleanup_required_lease(dead_id, "operator", "confirmed dead")
+            .unwrap());
+        let after = coord.status().unwrap();
+        assert!(after.driver_hold_blocks_hw_qa);
+        assert!(after.state.driver_health_hold.active);
+        assert!(after.state.driver_health_hold.runtime_device_loss_active);
+        assert!(!after.state.vm_leases.contains_key(&dead_id));
+
+        assert!(!coord
+            .resolve_dead_cleanup_required_lease(Uuid::new_v4(), "operator", "missing")
+            .unwrap());
+        assert!(matches!(
+            coord
+                .resolve_dead_cleanup_required_lease(dead_id, "", "empty by")
+                .unwrap_err(),
+            LabError::SafetyBlocked(_)
+        ));
     }
 }

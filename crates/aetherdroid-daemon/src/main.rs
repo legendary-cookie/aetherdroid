@@ -2280,32 +2280,72 @@ async fn start_instance_holding_guard(
                 )
             })?;
             let inst_dir = state.storage.instance_dir(id);
-            let kernel_path = probe
-                .aether_runtime
-                .as_ref()
-                .map(|r| r.root_dir.join("kernel-ranchu"))
-                .filter(|p| p.is_file())
-                .or_else(|| {
-                    let p = inst_dir.join("kernel-ranchu");
-                    p.is_file().then_some(p)
-                })
-                .ok_or_else(|| {
-                    (
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        Json(serde_json::json!({
-                            "error": "crosvm guest kernel (kernel-ranchu) not found in runtime or instance directory"
-                        })),
-                    )
-                })?;
+            let _ = std::fs::create_dir_all(&inst_dir);
+            let os_dir = aetherdroid_backend::resolve_aether_os_image(
+                probe.aether_runtime.as_ref().map(|r| r.root_dir.as_path()),
+                &cfg.image_id,
+            )
+            .ok()
+            .filter(|img| img.installed)
+            .map(|img| img.image_dir);
+            let resolve_ro = |name: &str| -> Option<std::path::PathBuf> {
+                let p_inst = inst_dir.join(name);
+                if p_inst.is_file() {
+                    return Some(p_inst);
+                }
+                os_dir
+                    .as_ref()
+                    .map(|d| d.join(name))
+                    .filter(|p| p.is_file())
+                    .or_else(|| {
+                        probe
+                            .aether_runtime
+                            .as_ref()
+                            .map(|r| r.root_dir.join(name))
+                            .filter(|p| p.is_file())
+                    })
+            };
+            let kernel_path = resolve_ro("kernel-ranchu").ok_or_else(|| {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({
+                        "error": "crosvm guest kernel (kernel-ranchu) not found in runtime, AetherOS image, or instance directory"
+                    })),
+                )
+            })?;
+            let initrd_path = resolve_ro("ramdisk.img");
+            let rootfs_img = resolve_ro("system.img").ok_or_else(|| {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({
+                        "error": "crosvm guest system.img not found in AetherOS image or instance directory"
+                    })),
+                )
+            })?;
+            let userdata_img = inst_dir.join("userdata.img");
+            if !userdata_img.is_file() {
+                if let Some(src_ud) = resolve_ro("userdata.img") {
+                    let _ = std::fs::copy(&src_ud, &userdata_img);
+                }
+            }
+            let enc_img = inst_dir.join("encryptionkey.img");
+            if !enc_img.is_file() {
+                if let Some(src_enc) = resolve_ro("encryptionkey.img") {
+                    let _ = std::fs::copy(&src_enc, &enc_img);
+                }
+            }
             let mut spec = aetherdroid_backend::CrosvmLaunchSpec::from_instance(
                 crosvm_bin,
                 kernel_path,
-                None,
-                inst_dir.join("system.img"),
-                inst_dir.join("userdata.img"),
+                initrd_path,
+                rootfs_img,
+                userdata_img,
                 &cfg,
                 cfg.network.adb_host_port,
             );
+            if enc_img.is_file() {
+                spec.encryptionkey_img = Some(enc_img);
+            }
             if effective_policy == GraphicsPolicyMode::SafeSoftwareQa
                 || cfg.graphics == GraphicsBackend::SwiftShader
             {

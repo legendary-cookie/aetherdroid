@@ -32,3 +32,9 @@
 
 ## Update: Second-Stage Android Init & VirtIO HAL Modules
 - `crosvm.exe run-mp` reached Android second-stage `init` (`late-init`, `early-fs`, `vold`, `servicemanager`, `VINTF`), and `dlkm_loader` loaded `virtio-gpu.ko`, `virtio_input.ko` (`Crosvm Virtio Keyboard 0`), `virtio_net.ko`, `virtio_pmem.ko`, and `virtio_snd.ko`.
+
+## Root Cause of 24.2s Boot Stall (Verified 2026-12-29)
+- Inspected `/vendor/etc/fstab.ranchu` from live `AetherOS 16`:
+  - `/metadata` is hardcoded to `/dev/block/pci/pci0000:00/0000:00:06.0/by-name/metadata`, whereas under `crosvm.exe run-mp` PCI enumeration `0000:00:06.0` is `virtio_net` (`[1af4:1041]`) and `encryptionkey.img` (`vdb`) is at `0000:00:02.0`.
+  - `crosvm.exe` is currently built without `virgl_renderer` or `gfxstream` 3D GPU backends (`--features "whpx,balloon,gpu"` only), so `SurfaceFlinger` / `hwcomposer` cannot initialize a 3D display surface.
+- **Fixed in `crosvm_runtime.rs` & `aetherdroid-daemon`**: removed stray positional `androidboot.hardware=ranchu` arg after `--params`, allowed `SoftwareVirgl` preflight during hardware-only driver holds, and wired `ramdisk.img` / `system.img` / `encryptionkey.img` / `userdata.img` resolution in `BackendKind::CrosvmWhpx`.
