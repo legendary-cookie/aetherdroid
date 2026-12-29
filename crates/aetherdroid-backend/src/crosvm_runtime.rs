@@ -94,6 +94,9 @@ impl CrosvmLaunchSpec {
     }
 
     /// Build deterministic `crosvm run` CLI arguments for Windows WHPX.
+    ///
+    /// Omits `--gpu` when `AETHERDROID_CROSVM_ALLOW_EXPERIMENTAL=1` is set for
+    /// headless bring-up against a `crosvm.exe` built without `virgl_renderer`/`gfxstream`.
     pub fn build_args(&self) -> Vec<String> {
         let mut args = vec![
             "run".to_string(),
@@ -103,8 +106,6 @@ impl CrosvmLaunchSpec {
             self.cpus.to_string(),
             "--mem".to_string(),
             self.mem_mb.to_string(),
-            "--gpu".to_string(),
-            self.gpu_mode.as_crosvm_gpu_arg(self.width, self.height),
             "--block".to_string(),
             format!("path={},ro=true", self.rootfs_img.display()),
             "--block".to_string(),
@@ -112,6 +113,11 @@ impl CrosvmLaunchSpec {
             "--vsock".to_string(),
             format!("cid={}", 3 + (self.adb_port % 1000)),
         ];
+
+        if std::env::var("AETHERDROID_CROSVM_ALLOW_EXPERIMENTAL").as_deref() != Ok("1") {
+            args.push("--gpu".to_string());
+            args.push(self.gpu_mode.as_crosvm_gpu_arg(self.width, self.height));
+        }
 
         if !self.enable_balloon {
             args.push("--no-balloon".to_string());
@@ -148,7 +154,7 @@ pub fn preflight_crosvm_launch(spec: &CrosvmLaunchSpec, _instance_id: &str) -> R
         )));
     }
 
-    if std::env::var_os("AETHERDROID_CROSVM_ALLOW_EXPERIMENTAL").is_none() {
+    if std::env::var("AETHERDROID_CROSVM_ALLOW_EXPERIMENTAL").as_deref() != Ok("1") {
         return Err(BackendError::Unavailable(
             "crosvm.exe lacks virgl_renderer/gfxstream native GPU backends; set AETHERDROID_CROSVM_ALLOW_EXPERIMENTAL=1 only for headless bring-up"
                 .to_string(),
