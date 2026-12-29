@@ -3403,11 +3403,13 @@ pub(crate) fn evaluate_backend_sw_watchdog_step(
         if audit.passed {
             return BackendSwWatchdogDecision::InitialVerified;
         }
-    } else if audit.alive && (audit.total_modules_inspected == 0 || !audit.errors.is_empty()) {
+    } else if (audit.alive && (audit.total_modules_inspected == 0 || !audit.errors.is_empty()))
+        || (!audit.alive && !audit.errors.is_empty())
+    {
         return BackendSwWatchdogDecision::Violation {
             reason: format!(
-                "SafeSoftwareQa post-verify DLL enumeration failed (modules={}, errors={:?})",
-                audit.total_modules_inspected, audit.errors
+                "SafeSoftwareQa post-verify DLL enumeration failed (alive={}, modules={}, errors={:?})",
+                audit.alive, audit.total_modules_inspected, audit.errors
             ),
         };
     }

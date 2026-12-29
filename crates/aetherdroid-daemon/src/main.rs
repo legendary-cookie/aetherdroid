@@ -6617,11 +6617,13 @@ fn evaluate_daemon_sw_audit(
         if audit.passed {
             return DaemonSwAuditDecision::InitialVerified;
         }
-    } else if audit.alive && (audit.total_modules_inspected == 0 || !audit.errors.is_empty()) {
+    } else if (audit.alive && (audit.total_modules_inspected == 0 || !audit.errors.is_empty()))
+        || (!audit.alive && !audit.errors.is_empty())
+    {
         return DaemonSwAuditDecision::Violation {
             reason: format!(
-                "post-verify DLL enumeration failed (modules={}, errors={:?})",
-                audit.total_modules_inspected, audit.errors
+                "post-verify DLL enumeration failed (alive={}, modules={}, errors={:?})",
+                audit.alive, audit.total_modules_inspected, audit.errors
             ),
             arm_global_estop: true,
         };
