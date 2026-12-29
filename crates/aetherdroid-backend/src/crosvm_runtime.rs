@@ -109,8 +109,9 @@ impl CrosvmLaunchSpec {
 
     /// Build deterministic `crosvm run` CLI arguments with explicit GPU flag control.
     pub fn build_args_with_gpu(&self, include_gpu: bool) -> Vec<String> {
+        let subcmd = if cfg!(windows) { "run-mp" } else { "run" };
         let mut args = vec![
-            "run".to_string(),
+            subcmd.to_string(),
             "--disable-sandbox".to_string(),
             "--hypervisor".to_string(),
             "whpx".to_string(),
@@ -120,7 +121,7 @@ impl CrosvmLaunchSpec {
             self.mem_mb.to_string(),
             "--block".to_string(),
             format!(
-                "path=\"{}\",ro=true",
+                "path=\"{}\",ro=true,sparse=false",
                 self.rootfs_img
                     .display()
                     .to_string()
@@ -129,7 +130,7 @@ impl CrosvmLaunchSpec {
             ),
             "--block".to_string(),
             format!(
-                "path=\"{}\",ro=false",
+                "path=\"{}\",ro=false,sparse=false",
                 self.userdata_img
                     .display()
                     .to_string()

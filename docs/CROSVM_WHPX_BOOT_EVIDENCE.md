@@ -19,3 +19,10 @@
 ## Discovered Windows `crosvm.exe` Blocker for Full Disk Boot
 - Passing `--block` on Windows `crosvm.exe` panics at `src/sys/windows.rs:435:5` (`cfg.block_vhost_user_tube.len() == cfg.disks_auto_vhost_user.len()`, `0 != 1`).
 - Next `aether-crosvm-src` fix: wire `block_vhost_user_tube` / in-process `virtio-blk` fallback when `--disable-sandbox` is active so `--block` attaches `system.img` and `userdata.img`.
+
+## Update: `run-mp` + `--block` (`sparse=false`) Live Boot Evidence
+- **Command**: `crosvm.exe run-mp --disable-sandbox --hypervisor whpx --cpus 2 --mem 1024 --initrd ramdisk.img --block system.img,ro=true,sparse=false --block userdata.img,ro=false,sparse=false --serial type=file,path=...,console,earlycon`
+- **Observed**:
+  - `vhost-user net device ready, starting run loop...`
+  - `disk size 1898971136` (`system.img`) + `vhost-user disk device ready, starting run loop...`
+  - `SELinux: Initializing.`, `smpboot: Total of 2 processors activated (15166.52 BogoMIPS)`, `Trying to unpack rootfs image as initramfs...`, `fuse: init (API version 7.41)`.
