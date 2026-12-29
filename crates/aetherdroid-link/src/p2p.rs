@@ -1,16 +1,12 @@
 //! Free, accountless P2P NAT traversal (RFC 5389 STUN), verified Tailscale detection,
-//! HMAC-SHA256 ICE connectivity checks, AES-256-GCM persistent UDP transport,
-//! and authenticated signaling for AetherLink.
+//! and bounded authenticated signaling for AetherLink.
+//!
+//! Transport security is delegated exclusively to audited standard protocols
+//! (`rustls` TLS 1.3 / `quinn` RFC 9000 QUIC) — no custom packet cryptography.
 
-use aes_gcm::{
-    aead::{Aead, KeyInit},
-    Aes256Gcm, Nonce,
-};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const STUN_MAGIC_COOKIE: u32 = 0x2112_A442;
@@ -18,10 +14,6 @@ const STUN_BINDING_REQUEST: u16 = 0x0001;
 const STUN_BINDING_RESPONSE: u16 = 0x0101;
 const ATTR_MAPPED_ADDRESS: u16 = 0x0001;
 const ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020;
-
-const P2P_MAGIC_PING: &[u8; 4] = b"AP2P";
-const P2P_MAGIC_PONG: &[u8; 4] = b"APOK";
-const P2P_MAGIC_DATA: &[u8; 4] = b"ADAT";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TailscaleStatus {
@@ -243,150 +235,52 @@ pub fn discover_on_bound_socket(
     res
 }
 
-fn hmac_sha256(key: &[u8; 32], msg: &[u8]) -> [u8; 32] {
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
-    for i in 0..32 {
-        ipad[i] ^= key[i];
-        opad[i] ^= key[i];
-    }
-    let mut inner = Sha256::new();
-    inner.update(ipad);
-    inner.update(msg);
-    let inner_hash = inner.finalize();
-    let mut outer = Sha256::new();
-    outer.update(opad);
-    outer.update(inner_hash);
-    outer.finalize().into()
-}
+const MAX_SIGNALING_SESSIONS: usize = 64;
+const MAX_CANDIDATES_PER_SESSION: usize = 16;
+const SIGNALING_SESSION_TTL: Duration = Duration::from_secs(300);
 
-/// Persistent, AES-256-GCM encrypted P2P UDP endpoint with HMAC-SHA256 ICE connectivity checks
-/// and automatic peer-address migration across Wi-Fi <-> cellular switches.
-pub struct PersistentP2pEndpoint {
-    sock: UdpSocket,
-    session_key: [u8; 32],
-    tx_counter: AtomicU64,
-    verified_peer: Option<SocketAddr>,
-    last_verified_at: Option<Instant>,
-}
-
-impl PersistentP2pEndpoint {
-    pub fn bind(bind_addr: &str, session_key: [u8; 32]) -> std::io::Result<Self> {
-        let sock = UdpSocket::bind(bind_addr)?;
-        sock.set_read_timeout(Some(Duration::from_millis(500)))?;
-        Ok(Self {
-            sock,
-            session_key,
-            tx_counter: AtomicU64::new(1),
-            verified_peer: None,
-            last_verified_at: None,
-        })
-    }
-
-    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
-        self.sock.local_addr()
-    }
-
-    pub fn verified_peer(&self) -> Option<SocketAddr> {
-        self.verified_peer
-    }
-
-    pub fn discover_srflx(&self, stun_server: &str, timeout: Duration) -> Option<SocketAddr> {
-        discover_on_bound_socket(&self.sock, stun_server, timeout)
-    }
-
-    /// Send an HMAC-SHA256 authenticated ICE connectivity check Ping to `target`.
-    pub fn send_connectivity_ping(
-        &self,
-        target: SocketAddr,
-        tx_id: [u8; 12],
-    ) -> std::io::Result<()> {
-        let mut pkt = Vec::with_capacity(48);
-        pkt.extend_from_slice(P2P_MAGIC_PING);
-        pkt.extend_from_slice(&tx_id);
-        let mac = hmac_sha256(&self.session_key, &pkt);
-        pkt.extend_from_slice(&mac);
-        self.sock.send_to(&pkt, target)?;
-        Ok(())
-    }
-
-    /// Encrypt and send application data over the persistent P2P socket to the verified peer.
-    pub fn send_encrypted(&self, plaintext: &[u8]) -> std::io::Result<()> {
-        let peer = self.verified_peer.ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::NotConnected, "no verified P2P peer")
-        })?;
-        let seq = self.tx_counter.fetch_add(1, Ordering::Relaxed);
-        let mut nonce_bytes = [0u8; 12];
-        nonce_bytes[4..12].copy_from_slice(&seq.to_be_bytes());
-        let cipher = Aes256Gcm::new_from_slice(&self.session_key)
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
-        let ct = cipher
-            .encrypt(Nonce::from_slice(&nonce_bytes), plaintext)
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
-        let mut pkt = Vec::with_capacity(16 + ct.len());
-        pkt.extend_from_slice(P2P_MAGIC_DATA);
-        pkt.extend_from_slice(&nonce_bytes);
-        pkt.extend_from_slice(&ct);
-        self.sock.send_to(&pkt, peer)?;
-        Ok(())
-    }
-
-    /// Poll one incoming packet: handles authenticated Ping/Pong (updating `verified_peer` on
-    /// network migration) or decrypts `ADAT` application payload.
-    pub fn recv_step(&mut self) -> std::io::Result<Option<Vec<u8>>> {
-        let mut buf = [0u8; 65535];
-        let (n, src) = self.sock.recv_from(&mut buf)?;
-        let pkt = &buf[..n];
-        if pkt.len() >= 48 && &pkt[0..4] == P2P_MAGIC_PING {
-            let mac = hmac_sha256(&self.session_key, &pkt[0..16]);
-            if crate::constant_time_eq(&mac, &pkt[16..48]) {
-                self.verified_peer = Some(src);
-                self.last_verified_at = Some(Instant::now());
-                let mut pong = Vec::with_capacity(48);
-                pong.extend_from_slice(P2P_MAGIC_PONG);
-                pong.extend_from_slice(&pkt[4..16]);
-                let pong_mac = hmac_sha256(&self.session_key, &pong);
-                pong.extend_from_slice(&pong_mac);
-                let _ = self.sock.send_to(&pong, src);
-            }
-            return Ok(None);
-        }
-        if pkt.len() >= 48 && &pkt[0..4] == P2P_MAGIC_PONG {
-            let mac = hmac_sha256(&self.session_key, &pkt[0..16]);
-            if crate::constant_time_eq(&mac, &pkt[16..48]) {
-                self.verified_peer = Some(src);
-                self.last_verified_at = Some(Instant::now());
-            }
-            return Ok(None);
-        }
-        if pkt.len() > 16 && &pkt[0..4] == P2P_MAGIC_DATA {
-            let nonce = Nonce::from_slice(&pkt[4..16]);
-            let cipher = Aes256Gcm::new_from_slice(&self.session_key)
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
-            let pt = cipher
-                .decrypt(nonce, &pkt[16..])
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
-            self.verified_peer = Some(src);
-            self.last_verified_at = Some(Instant::now());
-            return Ok(Some(pt));
-        }
-        Ok(None)
-    }
-}
-
-/// Authenticated signaling hub tracking per-session ICE candidates.
+/// Authenticated signaling hub tracking per-session ICE/QUIC candidates with bounded TTL.
 #[derive(Default)]
 pub struct SignalingHub {
-    sessions: HashMap<String, Vec<P2pCandidate>>,
+    sessions: HashMap<String, (Instant, Vec<P2pCandidate>)>,
 }
 
 impl SignalingHub {
-    pub fn record_candidates(&mut self, session_id: String, candidates: Vec<P2pCandidate>) {
-        self.sessions.insert(session_id, candidates);
+    pub fn record_candidates(
+        &mut self,
+        session_id: String,
+        mut candidates: Vec<P2pCandidate>,
+    ) -> bool {
+        if session_id.is_empty() || session_id.len() > 128 {
+            return false;
+        }
+        let now = Instant::now();
+        self.sessions
+            .retain(|_, (ts, _)| now.duration_since(*ts) < SIGNALING_SESSION_TTL);
+        if self.sessions.len() >= MAX_SIGNALING_SESSIONS && !self.sessions.contains_key(&session_id)
+        {
+            if let Some(oldest_key) = self
+                .sessions
+                .iter()
+                .min_by_key(|(_, (ts, _))| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                self.sessions.remove(&oldest_key);
+            }
+        }
+        candidates.retain(|c| !c.addr.is_empty() && c.addr.len() <= 256);
+        candidates.truncate(MAX_CANDIDATES_PER_SESSION);
+        self.sessions.insert(session_id, (now, candidates));
+        true
     }
 
     pub fn candidates_for(&self, session_id: &str) -> Vec<P2pCandidate> {
-        self.sessions.get(session_id).cloned().unwrap_or_default()
+        let now = Instant::now();
+        self.sessions
+            .get(session_id)
+            .filter(|(ts, _)| now.duration_since(*ts) < SIGNALING_SESSION_TTL)
+            .map(|(_, c)| c.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -435,29 +329,27 @@ mod tests {
     }
 
     #[test]
-    fn persistent_p2p_hole_punch_encrypts_and_migrates_peer_addr() {
-        let key = [0x42u8; 32];
-        let mut host = PersistentP2pEndpoint::bind("127.0.0.1:0", key).unwrap();
-        let mut client = PersistentP2pEndpoint::bind("127.0.0.1:0", key).unwrap();
-        let host_addr = host.local_addr().unwrap();
+    fn signaling_hub_enforces_session_candidate_and_length_caps() {
+        let mut hub = SignalingHub::default();
+        assert!(!hub.record_candidates(String::new(), vec![]));
+        assert!(!hub.record_candidates("x".repeat(129), vec![]));
 
-        client.send_connectivity_ping(host_addr, [7u8; 12]).unwrap();
-        assert!(host.recv_step().unwrap().is_none());
-        assert!(client.recv_step().unwrap().is_none());
-        assert_eq!(host.verified_peer(), Some(client.local_addr().unwrap()));
-
-        client.send_encrypted(b"hello-p2p-v1").unwrap();
-        assert_eq!(
-            host.recv_step().unwrap().as_deref(),
-            Some(b"hello-p2p-v1".as_slice())
-        );
-
-        // Simulate Wi-Fi -> 5G network switch (new client port, same session key)
-        let client_5g = PersistentP2pEndpoint::bind("127.0.0.1:0", key).unwrap();
-        client_5g
-            .send_connectivity_ping(host_addr, [8u8; 12])
-            .unwrap();
-        assert!(host.recv_step().unwrap().is_none());
-        assert_eq!(host.verified_peer(), Some(client_5g.local_addr().unwrap()));
+        let mut cands = Vec::new();
+        for i in 0..24 {
+            cands.push(P2pCandidate {
+                kind: CandidateKind::Host,
+                addr: format!("192.168.88.{i}:47299"),
+                priority: 100,
+            });
+        }
+        cands.push(P2pCandidate {
+            kind: CandidateKind::Relay,
+            addr: "x".repeat(300),
+            priority: 1,
+        });
+        assert!(hub.record_candidates("sess-1".into(), cands));
+        let stored = hub.candidates_for("sess-1");
+        assert_eq!(stored.len(), MAX_CANDIDATES_PER_SESSION);
+        assert!(stored.iter().all(|c| c.addr.len() <= 256));
     }
 }

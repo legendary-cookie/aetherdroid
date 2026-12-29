@@ -1931,7 +1931,9 @@ async fn start_instance_holding_guard(
                 // ALSO runs an independent OS watchdog thread directly inside the backend lifecycle!
                 let audit_deadline = Instant::now() + std::time::Duration::from_secs(45);
                 let mut sw_icd_verified = eff_policy != GraphicsPolicyMode::SafeSoftwareQa;
-                for _ in 0..90 {
+                let mut last_post_verify_audit = Instant::now();
+                let is_sw_qa = eff_policy == GraphicsPolicyMode::SafeSoftwareQa;
+                loop {
                     let same_lease = st_bg
                         .runtimes
                         .read()
@@ -1941,14 +1943,22 @@ async fn start_instance_holding_guard(
                         return;
                     }
 
-                    if !sw_icd_verified {
+                    let should_audit = !sw_icd_verified
+                        || (is_sw_qa
+                            && last_post_verify_audit.elapsed()
+                                >= std::time::Duration::from_secs(5));
+                    if should_audit {
+                        if sw_icd_verified {
+                            last_post_verify_audit = Instant::now();
+                        }
                         let coord = st_bg.coordinator.clone();
+                        let require_sw_icd = !sw_icd_verified;
                         let audit_res = tokio::task::spawn_blocking(move || {
                             let manifest = coord.load_manifest()?;
                             Ok::<_, aetherdroid_lab::LabError>(verify_process_tree_no_hw_vulkan(
                                 pid,
                                 &manifest.blocked_hw_vulkan_dlls_in_software_mode,
-                                true,
+                                require_sw_icd,
                             ))
                         })
                         .await;
@@ -4039,15 +4049,18 @@ async fn link_p2p_info(State(state): State<Arc<DaemonState>>) -> impl IntoRespon
         }
     }
     let tailscale = aetherdroid_link::p2p::detect_tailscale_status();
-    let stun_reflexive_addr =
-        aetherdroid_link::p2p::PersistentP2pEndpoint::bind("0.0.0.0:0", [0u8; 32])
-            .ok()
-            .and_then(|ep| {
-                cfg.stun_servers.first().and_then(|s| {
-                    ep.discover_srflx(s, std::time::Duration::from_millis(800))
-                        .map(|a| a.to_string())
-                })
-            });
+    let stun_reflexive_addr = std::net::UdpSocket::bind("0.0.0.0:0")
+        .ok()
+        .and_then(|sock| {
+            cfg.stun_servers.first().and_then(|s| {
+                aetherdroid_link::p2p::discover_on_bound_socket(
+                    &sock,
+                    s,
+                    std::time::Duration::from_millis(800),
+                )
+                .map(|a| a.to_string())
+            })
+        });
     Json(aetherdroid_link::p2p::P2pConnectivityInfo {
         lan_ips,
         tailscale,
