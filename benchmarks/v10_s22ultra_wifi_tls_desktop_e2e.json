@@ -1,0 +1,14 @@
+{
+  "timestamp_utc": "2026-12-29T07:35:02.6909059Z",
+  "mode": "wifi_pinned_tls_desktop_e2e",
+  "phone_wlan_ip": "192.168.88.30",
+  "host_lan_ip": "192.168.88.4",
+  "tls_port": 47299,
+  "tls_fingerprint_sha256": "ab6f57b3558e0504144f39c3bf2e51ba9201063aff8977faff7ac8763ec7c91f",
+  "wifi_health": "curl: (28) Failed to connect to 192.168.88.4 port 47299 after 4000 ms: Timeout was reached\r\nHTTP:000 TIME:4.001178",
+  "wifi_monitors_http": "curl: (28) Failed to connect to 192.168.88.4 port 47299 after 4002 ms: Timeout was reached\r\n000",
+  "wifi_desktop_info_http": "curl: (28) Failed to connect to 192.168.88.4 port 47299 after 4001 ms: Timeout was reached\r\n000",
+  "wifi_desktop_png": "curl: (28) Failed to connect to 192.168.88.4 port 47299 after 4001 ms: Timeout was reached\r\n000 0 4.001296",
+  "wifi_desktop_h264_bytes": 0,
+  "wifi_desktop_h264_encoder": "unknown"
+}

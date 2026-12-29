@@ -217,6 +217,75 @@ where
     Ok(())
 }
 
+/// Managed `crosvm.exe` child-process handle with clean Drop termination.
+pub struct CrosvmInstanceHandle {
+    child: std::process::Child,
+    pub pid: u32,
+    pub control_pipe: String,
+    pub gpu_mode: CrosvmGpuMode,
+    pub mem_mb: u32,
+    pub shm_fb_name: Option<String>,
+}
+
+impl CrosvmInstanceHandle {
+    /// Returns `true` if the `crosvm.exe` process is still running.
+    pub fn is_running(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    /// Build `crosvm balloon <target_bytes> <control_pipe>` arguments for VirtIO ballooning.
+    pub fn balloon_target_args(control_pipe: &str, target_bytes: u64) -> Vec<String> {
+        vec![
+            "balloon".to_string(),
+            target_bytes.to_string(),
+            control_pipe.to_string(),
+        ]
+    }
+
+    /// Terminate the `crosvm.exe` process and reap its exit status.
+    pub fn stop(&mut self) -> Result<()> {
+        if self.is_running() {
+            let _ = self.child.kill();
+        }
+        let _ = self.child.wait();
+        Ok(())
+    }
+}
+
+impl Drop for CrosvmInstanceHandle {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+/// Spawn a `crosvm.exe` instance after enforcing the fail-closed `preflight_crosvm_launch` gate.
+pub fn spawn_crosvm_instance(
+    spec: &CrosvmLaunchSpec,
+    instance_id: &str,
+    control_pipe: String,
+) -> Result<CrosvmInstanceHandle> {
+    preflight_crosvm_launch(spec, instance_id)?;
+    let args = spec.build_args();
+    let child = std::process::Command::new(&spec.crosvm_bin)
+        .args(&args)
+        .spawn()
+        .map_err(|e| {
+            BackendError::Unavailable(format!(
+                "failed to spawn crosvm.exe at {}: {e}",
+                spec.crosvm_bin.display()
+            ))
+        })?;
+    let pid = child.id();
+    Ok(CrosvmInstanceHandle {
+        child,
+        pid,
+        control_pipe,
+        gpu_mode: spec.gpu_mode,
+        mem_mb: spec.mem_mb,
+        shm_fb_name: spec.shm_fb_name.clone(),
+    })
+}
+
 /// Locate an optional user-provided `crosvm.exe` binary if present.
 pub fn find_crosvm_binary(custom_dir: Option<&Path>) -> Option<PathBuf> {
     if let Some(dir) = custom_dir {
@@ -300,5 +369,26 @@ mod tests {
         assert!(err
             .to_string()
             .contains("active-game enumeration failed (failing closed)"));
+    }
+
+    #[test]
+    fn balloon_target_args_and_spawn_fail_closed() {
+        let args = CrosvmInstanceHandle::balloon_target_args(
+            r"\\.\pipe\aether_crosvm_1",
+            1024 * 1024 * 512,
+        );
+        assert_eq!(
+            args,
+            vec!["balloon", "536870912", r"\\.\pipe\aether_crosvm_1"]
+        );
+
+        let spec = sample_spec(CrosvmGpuMode::SoftwareVirgl);
+        let err =
+            spawn_crosvm_instance(&spec, "test-inst", r"\\.\pipe\aether_crosvm_1".to_string())
+                .err()
+                .expect("spawn_crosvm_instance must fail closed when binary is missing");
+        assert!(err
+            .to_string()
+            .contains("experimental crosvm binary not found"));
     }
 }
