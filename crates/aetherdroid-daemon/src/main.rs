@@ -206,13 +206,19 @@ impl LiveRuntime {
                     "CRITICAL: failed persisting GPU device-loss interlock on unexpected VM exit"
                 ),
             }
-        } else if let Some(ref c) = self.crosvm {
-            if c.gpu_mode == aetherdroid_backend::CrosvmGpuMode::GfxstreamVulkan {
-                warn!(
+        } else if let Some(ref mut c) = self.crosvm {
+            match c.handle_unexpected_exit() {
+                Ok(Some(sig)) => warn!(
                     instance_id = %id,
-                    pid = c.pid(),
-                    "unexpected crosvm hardware-GPU VM exit detected during reconciliation"
-                );
+                    signature = %sig,
+                    "persisted crosvm GPU device-loss / abnormal hardware VM exit interlock in LabCoordinator"
+                ),
+                Ok(None) => {}
+                Err(e) => warn!(
+                    instance_id = %id,
+                    error = %e,
+                    "CRITICAL: failed persisting crosvm GPU device-loss interlock on unexpected VM exit"
+                ),
             }
         }
     }

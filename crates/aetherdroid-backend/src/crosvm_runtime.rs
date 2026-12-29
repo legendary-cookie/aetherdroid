@@ -246,6 +246,8 @@ where
 pub struct CrosvmInstanceHandle {
     child: std::process::Child,
     pub crosvm_bin: PathBuf,
+    pub instance_id: String,
+    pub effective_policy: aetherdroid_lab::GraphicsPolicyMode,
     pub pid: u32,
     pub control_pipe: String,
     pub gpu_mode: CrosvmGpuMode,
@@ -338,8 +340,48 @@ impl CrosvmInstanceHandle {
                 }
             }
         };
-        drop(self.lease_guard.take());
+        if res.is_ok() {
+            drop(self.lease_guard.take());
+        }
         res
+    }
+
+    /// Reconcile a confirmed unexpected VM exit and persist GPU device-loss interlock if hardware GPU was active.
+    pub fn handle_unexpected_exit(&mut self) -> Result<Option<String>> {
+        let status = match self.child.try_wait() {
+            Ok(Some(st)) => st,
+            Ok(None) | Err(_) => {
+                return Err(BackendError::Unavailable(format!(
+                    "refusing unexpected-exit cleanup for crosvm PID {}: process exit is not confirmed",
+                    self.pid
+                )));
+            }
+        };
+        if self.gpu_mode == CrosvmGpuMode::GfxstreamVulkan {
+            let sig = "crosvm_unexpected_hardware_gpu_exit";
+            match LabCoordinator::open_default().and_then(|c| {
+                c.record_gpu_device_loss(
+                    &self.instance_id,
+                    self.pid,
+                    self.effective_policy,
+                    sig,
+                    status.code(),
+                )
+            }) {
+                Ok(_) => {
+                    drop(self.lease_guard.take());
+                    return Ok(Some(sig.to_string()));
+                }
+                Err(e) => {
+                    if let Some(ref mut g) = self.lease_guard {
+                        g.mark_unresolved_device_loss(format!("{sig}: {e}"));
+                    }
+                    return Err(BackendError::Lab(e));
+                }
+            }
+        }
+        drop(self.lease_guard.take());
+        Ok(None)
     }
 }
 
@@ -360,32 +402,35 @@ pub fn spawn_crosvm_instance(
 ) -> Result<CrosvmInstanceHandle> {
     preflight_crosvm_launch(spec, instance_id)?;
     let coordinator = LabCoordinator::open_default()?;
-    let lease_guard = coordinator.preflight_and_acquire_vm(&aetherdroid_lab::VmLeaseRequest {
-        backend: aetherdroid_lab::BackendRuntimeKind::QemuWhpx,
-        agent_id: std::env::var("AETHER_AGENT_ID").unwrap_or_else(|_| "aetherdroidd".into()),
-        workspace_path: std::env::current_dir()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default(),
-        instance_id: instance_id.to_string(),
-        mode: policy_mode,
-        requested_backend,
-        vcpus: spec.cpus.clamp(1, 16),
-        ram_mb: spec.mem_mb.clamp(1024, 16384),
-        quickboot_enabled: false,
-        encrypt_userdata: false,
-        uses_snapshots: false,
-        extra_features: Vec::new(),
-        runtime_root: spec
-            .crosvm_bin
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_default(),
-        executable_override: Some(spec.crosvm_bin.clone()),
-        daemon_exe: std::env::current_exe().ok(),
-        owner_pid_override: None,
-        owner_identity_override: None,
-        hw_reservation_token: None,
-    })?;
+    // Unmanifested crosvm.exe intentionally uses QemuWhpx fallback policy so automated QA modes
+    // fail closed until crosvm.exe is pinned in the trusted manifest.
+    let mut lease_guard =
+        coordinator.preflight_and_acquire_vm(&aetherdroid_lab::VmLeaseRequest {
+            backend: aetherdroid_lab::BackendRuntimeKind::QemuWhpx,
+            agent_id: std::env::var("AETHER_AGENT_ID").unwrap_or_else(|_| "aetherdroidd".into()),
+            workspace_path: std::env::current_dir()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            instance_id: instance_id.to_string(),
+            mode: policy_mode,
+            requested_backend,
+            vcpus: spec.cpus.clamp(1, 16),
+            ram_mb: spec.mem_mb.clamp(1024, 16384),
+            quickboot_enabled: false,
+            encrypt_userdata: false,
+            uses_snapshots: false,
+            extra_features: Vec::new(),
+            runtime_root: spec
+                .crosvm_bin
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_default(),
+            executable_override: Some(spec.crosvm_bin.clone()),
+            daemon_exe: std::env::current_exe().ok(),
+            owner_pid_override: None,
+            owner_identity_override: None,
+            hw_reservation_token: None,
+        })?;
     let effective_socket = spec.control_socket.clone().unwrap_or(control_pipe);
     let mut launch_spec = spec.clone();
     launch_spec.control_socket = Some(effective_socket.clone());
@@ -398,16 +443,35 @@ pub fn spawn_crosvm_instance(
     for (k, v) in &lease_guard.graphics_plan.env_set {
         cmd.env(k, v);
     }
-    let child = cmd.spawn().map_err(|e| {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000 | 0x0000_0004);
+    }
+    let mut child = cmd.spawn().map_err(|e| {
         BackendError::Unavailable(format!(
             "failed to spawn crosvm.exe at {}: {e}",
             spec.crosvm_bin.display()
         ))
     })?;
     let pid = child.id();
+    if let Err(e) = lease_guard.commit_attach_and_resume_vm(pid) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(BackendError::Lab(e));
+    }
+    if lease_guard.graphics_plan.requires_post_spawn_dll_audit {
+        if let Err(e) = lease_guard.verify_post_spawn_software_isolation(pid, false) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(BackendError::Lab(e));
+        }
+    }
     Ok(CrosvmInstanceHandle {
         child,
         crosvm_bin: spec.crosvm_bin.clone(),
+        instance_id: instance_id.to_string(),
+        effective_policy: policy_mode,
         pid,
         control_pipe: effective_socket,
         gpu_mode: spec.gpu_mode,
