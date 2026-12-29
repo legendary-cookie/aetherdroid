@@ -98,6 +98,13 @@ impl CrosvmLaunchSpec {
     /// Omits `--gpu` when `AETHERDROID_CROSVM_ALLOW_EXPERIMENTAL=1` is set for
     /// headless bring-up against a `crosvm.exe` built without `virgl_renderer`/`gfxstream`.
     pub fn build_args(&self) -> Vec<String> {
+        let include_gpu =
+            std::env::var("AETHERDROID_CROSVM_ALLOW_EXPERIMENTAL").as_deref() != Ok("1");
+        self.build_args_with_gpu(include_gpu)
+    }
+
+    /// Build deterministic `crosvm run` CLI arguments with explicit GPU flag control.
+    pub fn build_args_with_gpu(&self, include_gpu: bool) -> Vec<String> {
         let mut args = vec![
             "run".to_string(),
             "--hypervisor".to_string(),
@@ -114,7 +121,7 @@ impl CrosvmLaunchSpec {
             format!("cid={}", 3 + (self.adb_port % 1000)),
         ];
 
-        if std::env::var("AETHERDROID_CROSVM_ALLOW_EXPERIMENTAL").as_deref() != Ok("1") {
+        if include_gpu {
             args.push("--gpu".to_string());
             args.push(self.gpu_mode.as_crosvm_gpu_arg(self.width, self.height));
         }
@@ -212,7 +219,7 @@ mod tests {
 
     #[test]
     fn builds_whpx_balloon_and_software_virgl_args() {
-        let args = sample_spec(CrosvmGpuMode::SoftwareVirgl).build_args();
+        let args = sample_spec(CrosvmGpuMode::SoftwareVirgl).build_args_with_gpu(true);
         assert!(args.windows(2).any(|w| w == ["--hypervisor", "whpx"]));
         assert!(!args.contains(&"--no-balloon".to_string()));
         assert!(args.contains(&"--balloon-page-reporting".to_string()));
@@ -223,10 +230,12 @@ mod tests {
 
     #[test]
     fn builds_gfxstream_vulkan_args_when_requested() {
-        let args = sample_spec(CrosvmGpuMode::GfxstreamVulkan).build_args();
+        let args = sample_spec(CrosvmGpuMode::GfxstreamVulkan).build_args_with_gpu(true);
         assert!(args
             .iter()
             .any(|a| a.contains("backend=gfxstream,width=1280,height=720,vulkan=true")));
+        let headless = sample_spec(CrosvmGpuMode::GfxstreamVulkan).build_args_with_gpu(false);
+        assert!(!headless.contains(&"--gpu".to_string()));
     }
 
     #[test]
