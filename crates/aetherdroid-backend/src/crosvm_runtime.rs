@@ -297,10 +297,9 @@ pub fn spawn_crosvm_instance(
     control_pipe: String,
 ) -> Result<CrosvmInstanceHandle> {
     preflight_crosvm_launch(spec, instance_id)?;
+    let effective_socket = spec.control_socket.clone().unwrap_or(control_pipe);
     let mut launch_spec = spec.clone();
-    if launch_spec.control_socket.is_none() {
-        launch_spec.control_socket = Some(control_pipe.clone());
-    }
+    launch_spec.control_socket = Some(effective_socket.clone());
     let args = launch_spec.build_args();
     let child = std::process::Command::new(&spec.crosvm_bin)
         .args(&args)
@@ -315,7 +314,7 @@ pub fn spawn_crosvm_instance(
     Ok(CrosvmInstanceHandle {
         child,
         pid,
-        control_pipe,
+        control_pipe: effective_socket,
         gpu_mode: spec.gpu_mode,
         mem_mb: spec.mem_mb,
         shm_fb_name: spec.shm_fb_name.clone(),
