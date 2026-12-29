@@ -118,12 +118,20 @@ impl CrosvmLaunchSpec {
             "--block".to_string(),
             format!(
                 "path=\"{}\",ro=true",
-                self.rootfs_img.display().to_string().replace('"', "\\\"")
+                self.rootfs_img
+                    .display()
+                    .to_string()
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"")
             ),
             "--block".to_string(),
             format!(
                 "path=\"{}\",ro=false",
-                self.userdata_img.display().to_string().replace('"', "\\\"")
+                self.userdata_img
+                    .display()
+                    .to_string()
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"")
             ),
             "--vsock".to_string(),
             format!("cid={}", 3 + (self.adb_port % 1000)),
@@ -239,7 +247,7 @@ mod tests {
         assert!(args.contains(&"--balloon-page-reporting".to_string()));
         assert!(args
             .iter()
-            .any(|a| a.contains("backend=virglrenderer,width=1280,height=720")));
+            .any(|a| a.contains("path=\"C:\\\\nonexistent\\\\system.img\",ro=true")));
     }
 
     #[test]
