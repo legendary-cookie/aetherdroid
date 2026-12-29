@@ -1,0 +1,12 @@
+{
+  "timestamp_utc": "2026-12-29T07:37:45.4432641Z",
+  "mode": "adb_reverse_pinned_tls_desktop_e2e",
+  "tls_port": 47299,
+  "tls_fingerprint_sha256": "7bc0e8e369660c53d0b089a58837fcfcd3ac4b61549e5a67b93675c379de1fb4",
+  "tls_health": "{\"ads\":false,\"audio_streaming\":true,\"service\":\"aetherdroidd\",\"status\":\"ok\",\"telemetry\":false,\"tls_fingerprint_sha256\":\"7bc0e8e369660c53d0b089a58837fcfcd3ac4b61549e5a67b93675c379de1fb4\",\"tls_port\":47299,\"version\":\"0.9.0\"}\r\nHTTP:200 TIME:0.022810",
+  "monitors_http": 200,
+  "desktop_info_http": 403,
+  "desktop_png": "403 86 0.015124",
+  "desktop_h264_bytes": 86,
+  "desktop_h264_encoder": "unknown"
+}
