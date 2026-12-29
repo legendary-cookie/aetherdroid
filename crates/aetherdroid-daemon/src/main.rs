@@ -2034,21 +2034,15 @@ async fn start_instance_holding_guard(
                         .await;
                         let adb_c = adb_bin_bg.clone();
                         let ser_c = serial_bg.clone();
-                        let booted = tokio::time::timeout(
-                            std::time::Duration::from_secs(5),
-                            tokio::task::spawn_blocking(move || {
-                                std::process::Command::new(&adb_c)
-                                    .args(["-s", &ser_c, "shell", "getprop", "sys.boot_completed"])
-                                    .output()
-                                    .ok()
-                                    .is_some_and(|o| {
-                                        String::from_utf8_lossy(&o.stdout).trim() == "1"
-                                    })
-                            }),
-                        )
+                        let booted = tokio::task::spawn_blocking(move || {
+                            run_command_bounded_stdout(
+                                &adb_c,
+                                &["-s", &ser_c, "shell", "getprop", "sys.boot_completed"],
+                                std::time::Duration::from_secs(5),
+                            )
+                            .is_some_and(|out| out.trim() == "1")
+                        })
                         .await
-                        .ok()
-                        .and_then(|r| r.ok())
                         .unwrap_or(false);
                         if booted && sw_icd_verified {
                             let _ = tokio::time::timeout(
@@ -2059,12 +2053,9 @@ async fn start_instance_holding_guard(
                             if let Some(apk) = find_aether_home_apk() {
                                 let adb_p = adb_bin_bg.clone();
                                 let ser_p = serial_bg.clone();
-                                let _ = tokio::time::timeout(
-                                    std::time::Duration::from_secs(15),
-                                    tokio::task::spawn_blocking(move || {
-                                        provision_aether_home(&adb_p, &ser_p, &apk)
-                                    }),
-                                )
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    provision_aether_home(&adb_p, &ser_p, &apk)
+                                })
                                 .await;
                             }
                             launcher_provisioned = true;
@@ -6526,6 +6517,43 @@ fn load_instances_fail_closed(inst_file: &Path) -> anyhow::Result<BTreeMap<Uuid,
     load_instances_fail_closed_with_presence(inst_file).map(|(map, _)| map)
 }
 
+fn run_command_bounded_stdout(
+    bin: &Path,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Option<String> {
+    let mut child = std::process::Command::new(bin)
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut buf = String::new();
+                if let Some(mut out) = child.stdout.take() {
+                    use std::io::Read;
+                    let _ = out.read_to_string(&mut buf);
+                }
+                return Some(buf);
+            }
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Ok(None) | Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DaemonSwAuditDecision {
     Continue,
@@ -6642,6 +6670,23 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn bounded_command_kills_and_reaps_timed_out_child() {
+        #[cfg(windows)]
+        let res = run_command_bounded_stdout(
+            Path::new("cmd.exe"),
+            &["/C", "ping -n 5 127.0.0.1 > nul"],
+            std::time::Duration::from_millis(80),
+        );
+        #[cfg(not(windows))]
+        let res = run_command_bounded_stdout(
+            Path::new("sleep"),
+            &["5"],
+            std::time::Duration::from_millis(80),
+        );
+        assert!(res.is_none());
     }
 
     fn sample_dev(role: LinkRole, allowed: Vec<Uuid>, desktop: bool) -> PairedDevice {
