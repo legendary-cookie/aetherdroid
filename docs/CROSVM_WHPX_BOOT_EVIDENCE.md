@@ -29,3 +29,6 @@
 
 ## Update: `androidboot.boot_devices` + `encryptionkey.img` (`metadata`)
 - Adding `encryptionkey.img` (`vdb1: metadata`) + `androidboot.boot_devices=pci0000:00/0000:00:01.0,...,0000:00:06.0` eliminated the first-stage `InitFatalReboot: signal 6` (`partition(s) not found: metadata`), keeping `init` alive past `clocksource: Switched to clocksource tsc`.
+
+## Update: Second-Stage Android Init & VirtIO HAL Modules
+- `crosvm.exe run-mp` reached Android second-stage `init` (`late-init`, `early-fs`, `vold`, `servicemanager`, `VINTF`), and `dlkm_loader` loaded `virtio-gpu.ko`, `virtio_input.ko` (`Crosvm Virtio Keyboard 0`), `virtio_net.ko`, `virtio_pmem.ko`, and `virtio_snd.ko`.

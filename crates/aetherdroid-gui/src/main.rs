@@ -2209,11 +2209,18 @@ impl AetherApp {
         }
 
         if filtered.is_empty() {
-            let (title, sub, cta) = if instances.is_empty() {
+            let daemon_online = self.shared.lock().daemon_online;
+            let (title, sub, cta) = if !daemon_online && instances.is_empty() {
+                (
+                    "Connecting to AetherDroid service…",
+                    "Starting local virtualization daemon. Your devices will appear automatically.",
+                    None,
+                )
+            } else if instances.is_empty() {
                 (
                     "No Android devices yet",
-                    "Create an AetherOS 16 or SDK Compatibility device to start running Android apps.",
-                    Some("New device"),
+                    "Click + New in the toolbar above to create an AetherOS 16 device.",
+                    None,
                 )
             } else {
                 (
