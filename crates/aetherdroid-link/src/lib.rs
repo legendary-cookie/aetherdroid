@@ -10,6 +10,7 @@
 //! - Adaptive streaming quality controller (1080p60 / 720p30 / 540p15).
 
 pub mod annexb;
+pub mod discovery;
 pub mod streaming;
 
 use chrono::{DateTime, Duration, Utc};
