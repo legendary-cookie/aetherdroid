@@ -2566,6 +2566,25 @@ impl RunningAetherInstance {
             None
         };
 
+        // Flush guest ext4 dirty buffers to userdata-qemu.img before signaling shutdown.
+        if let Ok(mut sync_child) = Command::new(&self.adb_bin)
+            .args(["-s", &self.adb_serial, "shell", "sync"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            let sync_deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < sync_deadline {
+                if let Ok(Some(_)) = sync_child.try_wait() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let _ = sync_child.kill();
+            let _ = sync_child.wait();
+        }
+
         let mut adb_kill_ok = false;
         if let Ok(mut adb_child) = Command::new(&self.adb_bin)
             .args(["-s", &self.adb_serial, "emu", "kill"])
@@ -2588,8 +2607,8 @@ impl RunningAetherInstance {
             let _ = adb_child.wait();
         }
 
-        // Wait up to 4s (or 14s when Quickboot is saving RAM state) for clean VM flush & exit.
-        let graceful_secs = if self.quickboot_enabled { 14 } else { 4 };
+        // Wait up to 6s (or 14s when Quickboot is saving RAM state) for clean VM flush & exit.
+        let graceful_secs = if self.quickboot_enabled { 14 } else { 6 };
         let wait_deadline = Instant::now() + Duration::from_secs(graceful_secs);
         while Instant::now() < wait_deadline {
             if let Ok(Some(status)) = self.child.try_wait() {

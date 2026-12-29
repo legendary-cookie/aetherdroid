@@ -4024,6 +4024,39 @@ async fn bootstrap_status_handler() -> Json<serde_json::Value> {
     }))
 }
 
+async fn link_p2p_info(State(state): State<Arc<DaemonState>>) -> impl IntoResponse {
+    let cfg = state.link.config();
+    let relays = state.link.active_relays();
+    let mut lan_ips = Vec::new();
+    let mut tailscale_ips = Vec::new();
+    if let Ok(ifaces) = std::net::UdpSocket::bind("0.0.0.0:0")
+        .and_then(|s| s.connect("8.8.8.8:80").map(|_| s))
+        .and_then(|s| s.local_addr())
+    {
+        let ip = ifaces.ip();
+        if aetherdroid_link::p2p::is_tailscale_cgnat(ip) {
+            tailscale_ips.push(ip.to_string());
+        } else if !ip.is_loopback() {
+            lan_ips.push(ip.to_string());
+        }
+    }
+    let stun_reflexive_addr = cfg.stun_servers.first().and_then(|s| {
+        aetherdroid_link::p2p::discover_stun_reflexive_addr(
+            s,
+            std::time::Duration::from_millis(800),
+        )
+        .map(|a| a.to_string())
+    });
+    Json(aetherdroid_link::p2p::P2pConnectivityInfo {
+        lan_ips,
+        tailscale_ips,
+        stun_reflexive_addr,
+        stun_servers: cfg.stun_servers,
+        configured_relays: relays,
+        direct_free_no_account: true,
+    })
+}
+
 async fn link_quality(
     State(state): State<Arc<DaemonState>>,
     Extension(principal): Extension<AuthPrincipal>,
@@ -6355,6 +6388,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/v1/link/devices/{id}/revoke", post(link_revoke_device))
         .route("/api/v1/link/logs", get(link_logs))
         .route("/api/v1/link/quality", post(link_quality))
+        .route("/api/v1/link/p2p/info", get(link_p2p_info))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,

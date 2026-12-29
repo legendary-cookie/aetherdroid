@@ -434,6 +434,17 @@ mod win32_proc {
             return Err(LabError::Io(std::io::Error::last_os_error()));
         }
         let still_running = exit_code == STILL_ACTIVE;
+        if !still_running {
+            return Ok((
+                false,
+                WinProcessIdentity {
+                    pid,
+                    creation_filetime: 0,
+                    image_path: String::new(),
+                    executable_name: String::new(),
+                },
+            ));
+        }
 
         let mut creation = FileTime::default();
         let mut exit_ft = FileTime::default();
@@ -1789,4 +1800,31 @@ pub fn current_process_identity() -> Result<WinProcessIdentity> {
 
 pub fn normalize_path_buf(p: &Path) -> PathBuf {
     PathBuf::from(normalize_win_path_string(p))
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::os::windows::process::CommandExt;
+
+    #[test]
+    fn zombie_handle_reports_confirmed_dead_without_os_error_31() {
+        let mut child = std::process::Command::new("cmd")
+            .args(["/c", "exit", "0"])
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let _ = child.wait();
+        let handle =
+            win32_proc::OwnedHandle::open(win32_proc::PROCESS_QUERY_LIMITED_INFORMATION, pid);
+        if let Ok(h) = handle {
+            let (alive, _) = win32_proc::read_identity_from_handle(pid, h.raw()).unwrap();
+            assert!(!alive);
+        }
+        assert_eq!(
+            query_process_liveness(pid, 1, r"C:\Windows\System32\cmd.exe"),
+            ProcessLiveness::ConfirmedDead
+        );
+    }
 }

@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 /// Graphics mode selection for `crosvm` (`rutabaga_gfx`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CrosvmGpuMode {
+    /// Native 2D software framebuffer (`backend=2d` — compiled into default `gpu` feature).
+    Software2d,
     /// Software QA mode (`virglrenderer` / `llvmpipe` — zero host Vulkan).
     SoftwareVirgl,
     /// Hardware-accelerated `gfxstream` (FFMPEG-free build).
@@ -36,6 +38,9 @@ impl CrosvmGpuMode {
 
     pub fn as_crosvm_gpu_arg(self, width: u32, height: u32) -> String {
         match self {
+            Self::Software2d => {
+                format!("backend=2d,width={width},height={height}")
+            }
             Self::SoftwareVirgl => {
                 format!("backend=virglrenderer,width={width},height={height},egl=true,gles=true")
             }
@@ -55,6 +60,11 @@ pub struct CrosvmLaunchSpec {
     pub rootfs_img: PathBuf,
     pub encryptionkey_img: Option<PathBuf>,
     pub userdata_img: PathBuf,
+    /// Optional 4 MiB zero stub disk used to pad `ranchu` PCI slots (`vdb`, `vdd`, `vde`)
+    /// so `userdata.img` lands at `vdc` (`0000:00:03.0`) and `encryptionkey.img` (`metadata`)
+    /// lands at `vdf` (`0000:00:06.0`) matching `/vendor/etc/fstab.ranchu`.
+    pub stub_disk_img: Option<PathBuf>,
+    pub vbmeta_params: Option<String>,
     pub cpus: u32,
     pub mem_mb: u32,
     pub width: u32,
@@ -82,6 +92,25 @@ impl CrosvmLaunchSpec {
             .parent()
             .map(|p| p.join("encryptionkey.img"))
             .filter(|p| p.exists());
+        let vbmeta_params = rootfs_img
+            .parent()
+            .map(|p| p.join("VerifiedBootParams.textproto"))
+            .filter(|p| p.is_file())
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|txt| {
+                txt.lines()
+                    .filter_map(|l| {
+                        let l = l.trim();
+                        if l.starts_with("param:") {
+                            l.split('"').nth(1).map(str::to_string)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .filter(|s| !s.is_empty());
         Self {
             crosvm_bin,
             kernel_path,
@@ -89,6 +118,8 @@ impl CrosvmLaunchSpec {
             rootfs_img,
             encryptionkey_img,
             userdata_img,
+            stub_disk_img: None,
+            vbmeta_params,
             cpus: config.vcpus.max(1),
             mem_mb: config.ram_mb.max(512),
             width: config.display.width.max(320),
@@ -116,6 +147,16 @@ impl CrosvmLaunchSpec {
     /// Build deterministic `crosvm run` CLI arguments with explicit GPU flag control.
     pub fn build_args_with_gpu(&self, include_gpu: bool) -> Vec<String> {
         let subcmd = if cfg!(windows) { "run-mp" } else { "run" };
+        let format_block = |p: &Path, ro: bool| -> String {
+            format!(
+                "path=\"{}\",ro={},sparse=false",
+                p.display()
+                    .to_string()
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\""),
+                if ro { "true" } else { "false" }
+            )
+        };
         let mut args = vec![
             subcmd.to_string(),
             "--disable-sandbox".to_string(),
@@ -125,29 +166,36 @@ impl CrosvmLaunchSpec {
             self.cpus.to_string(),
             "--mem".to_string(),
             self.mem_mb.to_string(),
+            // 0000:00:01.0 (vda): system.img
             "--block".to_string(),
-            format!(
-                "path=\"{}\",ro=true,sparse=false",
-                self.rootfs_img
-                    .display()
-                    .to_string()
-                    .replace('\\', "\\\\")
-                    .replace('"', "\\\"")
-            ),
-            "--block".to_string(),
-            format!(
-                "path=\"{}\",ro=false,sparse=false",
-                self.userdata_img
-                    .display()
-                    .to_string()
-                    .replace('\\', "\\\\")
-                    .replace('"', "\\\"")
-            ),
+            format_block(&self.rootfs_img, true),
+        ];
+        if let Some(stub) = &self.stub_disk_img {
+            // 0000:00:02.0 (vdb): stub
+            args.push("--block".to_string());
+            args.push(format_block(stub, true));
+        }
+        // 0000:00:03.0 (vdc when stub present): userdata.img
+        args.push("--block".to_string());
+        args.push(format_block(&self.userdata_img, false));
+        if let Some(stub) = &self.stub_disk_img {
+            // 0000:00:04.0 (vdd) & 0000:00:05.0 (vde): stubs
+            args.push("--block".to_string());
+            args.push(format_block(stub, true));
+            args.push("--block".to_string());
+            args.push(format_block(stub, true));
+        }
+        if let Some(enc) = &self.encryptionkey_img {
+            // 0000:00:06.0 (vdf when stubs present): encryptionkey.img (metadata)
+            args.push("--block".to_string());
+            args.push(format_block(enc, false));
+        }
+        args.extend([
             "--vsock".to_string(),
             format!("cid={}", 3 + (self.adb_port % 1000)),
             "--host-guid".to_string(),
             self.host_guid.clone(),
-        ];
+        ]);
 
         if include_gpu {
             args.push("--gpu".to_string());
@@ -170,21 +218,15 @@ impl CrosvmLaunchSpec {
             args.push(sock.clone());
         }
 
-        if let Some(enc) = &self.encryptionkey_img {
-            args.push("--block".to_string());
-            args.push(format!(
-                "path=\"{}\",ro=false,sparse=false",
-                enc.display()
-                    .to_string()
-                    .replace('\\', "\\\\")
-                    .replace('"', "\\\"")
-            ));
-        }
-
         args.push("--params".to_string());
+        let vbmeta_extra = self
+            .vbmeta_params
+            .as_deref()
+            .map(|s| format!(" {s}"))
+            .unwrap_or_default();
         args.push(format!(
-            "console=ttyS0 earlycon=uart8250,io,0x3f8,115200n8 androidboot.hardware=ranchu androidboot.selinux=permissive androidboot.boot_devices=pci0000:00/0000:00:01.0,pci0000:00/0000:00:02.0,pci0000:00/0000:00:03.0,pci0000:00/0000:00:04.0,pci0000:00/0000:00:05.0,pci0000:00/0000:00:06.0 androidboot.lcd_density=240 androidboot.qemu=1 aetherdroid.width={} aetherdroid.height={}",
-            self.width, self.height
+            "console=ttyS0 earlycon=uart8250,io,0x3f8,115200n8 androidboot.hardware=ranchu androidboot.selinux=permissive androidboot.boot_devices=pci0000:00/0000:00:01.0,pci0000:00/0000:00:02.0,pci0000:00/0000:00:03.0,pci0000:00/0000:00:04.0,pci0000:00/0000:00:05.0,pci0000:00/0000:00:06.0 androidboot.lcd_density=240 androidboot.qemu=1 aetherdroid.width={} aetherdroid.height={}{}",
+            self.width, self.height, vbmeta_extra
         ));
         args.push(self.kernel_path.display().to_string());
         args
@@ -583,6 +625,8 @@ mod tests {
             rootfs_img: PathBuf::from(r"C:\nonexistent\system.img"),
             encryptionkey_img: None,
             userdata_img: PathBuf::from(r"C:\nonexistent\userdata.img"),
+            stub_disk_img: None,
+            vbmeta_params: None,
             cpus: 4,
             mem_mb: 2048,
             width: 1280,

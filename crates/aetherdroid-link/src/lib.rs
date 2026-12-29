@@ -11,6 +11,7 @@
 
 pub mod annexb;
 pub mod discovery;
+pub mod p2p;
 pub mod streaming;
 
 use chrono::{DateTime, Duration, Utc};
