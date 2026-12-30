@@ -155,6 +155,14 @@ impl LiveRuntime {
         self.aether
             .as_ref()
             .map(|a| (a.shm_mapping_name.clone(), a.shm_event_name.clone()))
+            .or_else(|| {
+                self.crosvm.as_ref().and_then(|c| {
+                    c.shm_mapping
+                        .as_ref()
+                        .zip(c.shm_event.as_ref())
+                        .map(|(m, e)| (m.clone(), e.clone()))
+                })
+            })
     }
 
     fn console_port(&self) -> Option<u16> {
@@ -2314,52 +2322,105 @@ async fn start_instance_holding_guard(
                             .filter(|p| p.is_file())
                     })
             };
-            let kernel_path = resolve_ro("kernel-ranchu").ok_or_else(|| {
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    Json(serde_json::json!({
-                        "error": "crosvm guest kernel (kernel-ranchu) not found in runtime, AetherOS image, or instance directory"
-                    })),
-                )
-            })?;
-            let initrd_path = resolve_ro("ramdisk.img");
-            let rootfs_img = resolve_ro("system.img").ok_or_else(|| {
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    Json(serde_json::json!({
-                        "error": "crosvm guest system.img not found in AetherOS image or instance directory"
-                    })),
-                )
-            })?;
-            let userdata_img = inst_dir.join("userdata.img");
-            if !userdata_img.is_file() {
-                if let Some(src_ud) = resolve_ro("userdata.img") {
-                    let _ = std::fs::copy(&src_ud, &userdata_img);
-                }
-            }
-            let enc_img = inst_dir.join("encryptionkey.img");
-            if !enc_img.is_file() {
-                if let Some(src_enc) = resolve_ro("encryptionkey.img") {
-                    let _ = std::fs::copy(&src_enc, &enc_img);
-                }
-            }
-            let mut spec = aetherdroid_backend::CrosvmLaunchSpec::from_instance(
-                crosvm_bin,
-                kernel_path,
-                initrd_path,
-                rootfs_img,
-                userdata_img,
-                &cfg,
-                cfg.network.adb_host_port,
-            );
-            if enc_img.is_file() {
-                spec.encryptionkey_img = Some(enc_img);
-            }
-            if effective_policy == GraphicsPolicyMode::SafeSoftwareQa
+            let cf_dir = os_dir
+                .clone()
+                .filter(|d| d.join("os_disk.img").is_file() && d.join("kernel").is_file())
+                .or_else(|| {
+                    let candidate = probe
+                        .aether_runtime
+                        .as_ref()
+                        .and_then(|r| r.root_dir.parent())
+                        .map(|rt| rt.join("aether-os").join("aetheros-16-crosvm"))
+                        .filter(|d| d.join("os_disk.img").is_file() && d.join("kernel").is_file());
+                    candidate
+                });
+
+            let gpu_mode = if effective_policy == GraphicsPolicyMode::SafeSoftwareQa
                 || cfg.graphics == GraphicsBackend::SwiftShader
             {
-                spec.gpu_mode = aetherdroid_backend::CrosvmGpuMode::SoftwareVirgl;
-            }
+                aetherdroid_backend::CrosvmGpuMode::Software2d
+            } else {
+                aetherdroid_backend::CrosvmGpuMode::from_graphics_backend(cfg.graphics)
+            };
+
+            let mut spec = if let Some(ref cf_img_dir) = cf_dir {
+                let inst_os_disk = inst_dir.join("os_disk.img");
+                if !inst_os_disk.is_file() {
+                    let src_disk = cf_img_dir.join("os_disk.img");
+                    std::fs::copy(&src_disk, &inst_os_disk).map_err(|e| {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({
+                                "error": format!("failed to provision per-instance os_disk.img: {e}")
+                            })),
+                        )
+                    })?;
+                }
+                let mut s = aetherdroid_backend::CrosvmLaunchSpec::from_cuttlefish_instance(
+                    crosvm_bin,
+                    cf_img_dir,
+                    inst_os_disk,
+                    &cfg,
+                    cfg.network.adb_host_port,
+                    gpu_mode,
+                );
+                s.serial_log_path = Some(inst_dir.join("crosvm_serial.log"));
+                s.logcat_log_path = Some(inst_dir.join("crosvm_logcat.log"));
+                s
+            } else {
+                let kernel_path = resolve_ro("kernel-ranchu").ok_or_else(|| {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(serde_json::json!({
+                            "error": "crosvm guest kernel (kernel-ranchu or aetheros-16-crosvm) not found"
+                        })),
+                    )
+                })?;
+                let initrd_path = resolve_ro("ramdisk.img");
+                let rootfs_img = resolve_ro("system.img").ok_or_else(|| {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(serde_json::json!({
+                            "error": "crosvm guest system.img not found in AetherOS image or instance directory"
+                        })),
+                    )
+                })?;
+                let userdata_img = inst_dir.join("userdata.img");
+                if !userdata_img.is_file() {
+                    if let Some(src_ud) = resolve_ro("userdata.img") {
+                        let _ = std::fs::copy(&src_ud, &userdata_img);
+                    }
+                }
+                let enc_img = inst_dir.join("encryptionkey.img");
+                if !enc_img.is_file() {
+                    if let Some(src_enc) = resolve_ro("encryptionkey.img") {
+                        let _ = std::fs::copy(&src_enc, &enc_img);
+                    }
+                }
+                let mut s = aetherdroid_backend::CrosvmLaunchSpec::from_instance(
+                    crosvm_bin,
+                    kernel_path,
+                    initrd_path,
+                    rootfs_img,
+                    userdata_img,
+                    &cfg,
+                    cfg.network.adb_host_port,
+                );
+                if enc_img.is_file() {
+                    s.encryptionkey_img = Some(enc_img);
+                }
+                s.gpu_mode = gpu_mode;
+                s
+            };
+            let nonce = uuid::Uuid::new_v4().simple().to_string();
+            spec.shm_mapping = Some(aetherdroid_core::shm_fb::shm_mapping_name(
+                cfg.network.adb_host_port,
+                &nonce,
+            ));
+            spec.shm_event = Some(aetherdroid_core::shm_fb::shm_event_name(
+                cfg.network.adb_host_port,
+                &nonce,
+            ));
             let control_pipe = format!(r"\\.\pipe\aether_crosvm_{}", id);
             let handle = aetherdroid_backend::spawn_crosvm_instance(
                 &spec,
@@ -2411,6 +2472,9 @@ async fn start_instance_holding_guard(
                 "daemon_pid": std::process::id(),
                 "daemon_sha256": state.daemon_sha256,
                 "pid": pid,
+                "adb_serial": format!("127.0.0.1:{}", cfg.network.adb_host_port),
+                "shm_mapping": spec.shm_mapping,
+                "shm_event": spec.shm_event,
                 "boot_ms": boot_ms,
             })))
         }
@@ -3038,9 +3102,14 @@ async fn display_transport_handler(
         Some((m, e)) => (Some(m), Some(e)),
         None => (None, None),
     };
+    let pid_val = if rt.crosvm.is_some() {
+        serde_json::Value::Null
+    } else {
+        serde_json::json!(rt.pid())
+    };
     Ok(Json(serde_json::json!({
         "backend": rt.backend_label(),
-        "pid": rt.pid(),
+        "pid": pid_val,
         "grpc_port": rt.grpc_port(),
         "shm_mapping": shm_mapping,
         "shm_event": shm_event,

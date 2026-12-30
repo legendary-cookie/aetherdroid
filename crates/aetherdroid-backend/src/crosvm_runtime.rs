@@ -88,9 +88,11 @@ impl CrosvmSecurityProfile {
 /// Configuration for launching an Android guest under `crosvm` WHPX.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CrosvmLaunchSpec {
+    pub layout: CrosvmGuestLayout,
     pub crosvm_bin: PathBuf,
     pub kernel_path: PathBuf,
     pub initrd_path: Option<PathBuf>,
+    pub os_disk_img: Option<PathBuf>,
     pub rootfs_img: PathBuf,
     pub encryptionkey_img: Option<PathBuf>,
     pub userdata_img: PathBuf,
@@ -110,6 +112,10 @@ pub struct CrosvmLaunchSpec {
     pub adb_port: u16,
     pub host_guid: String,
     pub shm_fb_name: Option<String>,
+    pub shm_mapping: Option<String>,
+    pub shm_event: Option<String>,
+    pub serial_log_path: Option<PathBuf>,
+    pub logcat_log_path: Option<PathBuf>,
     pub control_socket: Option<String>,
 }
 
@@ -147,9 +153,11 @@ impl CrosvmLaunchSpec {
             })
             .filter(|s| !s.is_empty());
         Self {
+            layout: CrosvmGuestLayout::RanchuLegacy,
             crosvm_bin,
             kernel_path,
             initrd_path,
+            os_disk_img: None,
             rootfs_img,
             encryptionkey_img,
             userdata_img,
@@ -166,6 +174,55 @@ impl CrosvmLaunchSpec {
             adb_port,
             host_guid: config.id.to_string(),
             shm_fb_name: Some(format!("aether_crosvm_fb_{}", config.id)),
+            shm_mapping: None,
+            shm_event: None,
+            serial_log_path: None,
+            logcat_log_path: None,
+            control_socket: None,
+        }
+    }
+
+    /// Build a Cuttlefish-native GPT `os_disk.img` launch specification.
+    pub fn from_cuttlefish_instance(
+        crosvm_bin: PathBuf,
+        image_dir: &Path,
+        instance_os_disk_img: PathBuf,
+        config: &InstanceConfig,
+        adb_port: u16,
+        gpu_mode: CrosvmGpuMode,
+    ) -> Self {
+        let kernel_path = image_dir.join("kernel");
+        let initrd_path = Some(image_dir.join("ramdisk-combined.img")).filter(|p| p.is_file());
+        let vbmeta_params = std::fs::read_to_string(image_dir.join("vbmeta_params.txt"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Self {
+            layout: CrosvmGuestLayout::CuttlefishGpt,
+            crosvm_bin,
+            kernel_path,
+            initrd_path,
+            os_disk_img: Some(instance_os_disk_img.clone()),
+            rootfs_img: instance_os_disk_img.clone(),
+            encryptionkey_img: None,
+            userdata_img: instance_os_disk_img,
+            stub_disk_img: None,
+            vbmeta_params,
+            security_profile: CrosvmSecurityProfile::from_env(),
+            cpus: config.vcpus.max(1),
+            mem_mb: config.ram_mb.max(512),
+            width: config.display.width.max(320),
+            height: config.display.height.max(240),
+            gpu_mode,
+            enable_balloon: true,
+            enable_free_page_reporting: true,
+            adb_port,
+            host_guid: config.id.to_string(),
+            shm_fb_name: Some(format!("aether_crosvm_fb_{}", config.id)),
+            shm_mapping: None,
+            shm_event: None,
+            serial_log_path: None,
+            logcat_log_path: None,
             control_socket: None,
         }
     }
@@ -201,10 +258,76 @@ impl CrosvmLaunchSpec {
             self.cpus.to_string(),
             "--mem".to_string(),
             self.mem_mb.to_string(),
-            // 0000:00:01.0 (vda): system.img
-            "--block".to_string(),
-            format_block(&self.rootfs_img, true),
         ]);
+
+        if self.layout == CrosvmGuestLayout::CuttlefishGpt {
+            let disk = self.os_disk_img.as_deref().unwrap_or(&self.rootfs_img);
+            args.push("--block".to_string());
+            args.push(format_block(disk, false));
+
+            if include_gpu {
+                args.push("--gpu".to_string());
+                args.push(self.gpu_mode.as_crosvm_gpu_arg(self.width, self.height));
+            }
+            if !self.enable_balloon {
+                args.push("--no-balloon".to_string());
+            } else if self.enable_free_page_reporting {
+                args.push("--balloon-page-reporting".to_string());
+            }
+            if let Some(ref serial_path) = self.serial_log_path {
+                args.push("--serial".to_string());
+                args.push(format!(
+                    "type=file,path={},console,earlycon",
+                    serial_path.display()
+                ));
+            }
+            if let Some(ref logcat_path) = self.logcat_log_path {
+                args.push("--serial".to_string());
+                args.push("type=sink,hardware=virtio-console,num=1".to_string());
+                args.push("--serial".to_string());
+                args.push("type=sink,hardware=virtio-console,num=2".to_string());
+                args.push("--serial".to_string());
+                args.push(format!(
+                    "type=file,path={},hardware=virtio-console,num=3",
+                    logcat_path.display()
+                ));
+            }
+            if let Some(initrd) = &self.initrd_path {
+                args.push("--initrd".to_string());
+                args.push(initrd.display().to_string());
+            }
+            if let Some(sock) = &self.control_socket {
+                args.push("--socket".to_string());
+                args.push(sock.clone());
+            }
+            let vbmeta_extra = self
+                .vbmeta_params
+                .as_deref()
+                .map(|s| format!(" {s}"))
+                .unwrap_or_default();
+            let selinux_mode = match self.security_profile {
+                CrosvmSecurityProfile::Production => "enforcing",
+                CrosvmSecurityProfile::ExperimentalBringup => "permissive",
+            };
+            let (egl_prop, vulkan_prop, gltransport_extra) = match self.gpu_mode {
+                CrosvmGpuMode::Software2d | CrosvmGpuMode::SoftwareVirgl => ("angle", "pastel", ""),
+                CrosvmGpuMode::GfxstreamLavapipe | CrosvmGpuMode::GfxstreamVulkan => (
+                    "angle",
+                    "ranchu",
+                    " androidboot.hardware.gltransport=virtio-gpu-asg",
+                ),
+            };
+            args.push("--params".to_string());
+            args.push(format!(
+                "console=ttyS0 earlycon=uart8250,io,0x3f8,115200n8 printk.devkmsg=on panic=-1 8250.nr_uarts=1 binder.impl=rust loop.max_part=7 init=/init androidboot.force_normal_boot=1{vbmeta_extra} androidboot.vendor.apex.com.android.hardware.gatekeeper=com.android.hardware.gatekeeper.nonsecure androidboot.vendor.apex.com.android.hardware.graphics.composer=com.android.hardware.graphics.composer.ranchu androidboot.vendor.apex.com.android.hardware.keymint=com.android.hardware.keymint.rust_nonsecure androidboot.vendor.apex.com.android.hardware.secure_element=com.android.hardware.secure_element androidboot.vendor.apex.com.android.hardware.strongbox=none androidboot.vendor.apex.com.google.emulated.camera.provider.hal=com.google.emulated.camera.provider.hal androidboot.hardware=cutf_cvm androidboot.fstab_suffix=cf.f2fs.hctr2 androidboot.slot_suffix=_a androidboot.boot_devices=pci0000:00/0000:00:01.0,pci0000:00/0000:00:02.0,pci0000:00/0000:00:03.0,pci0000:00/0000:00:04.0,pci0000:00/0000:00:05.0,pci0000:00/0000:00:06.0 androidboot.lcd_density=240 androidboot.hw_timeout_multiplier=3 androidboot.enable_confirmationui=0 androidboot.serialno=AETHERCROSVM01 androidboot.cpuvulkan.version=4206592 androidboot.hardware.gralloc=minigbm androidboot.hardware.hwcomposer=ranchu androidboot.hardware.hwcomposer.display_finder_mode=drm androidboot.hardware.hwcomposer.display_framebuffer_format=rgba androidboot.hardware.egl={egl_prop} androidboot.hardware.vulkan={vulkan_prop}{gltransport_extra} androidboot.opengles.version=196609 androidboot.selinux={selinux_mode}"
+            ));
+            args.push(self.kernel_path.display().to_string());
+            return args;
+        }
+
+        // 0000:00:01.0 (vda): system.img
+        args.push("--block".to_string());
+        args.push(format_block(&self.rootfs_img, true));
         if let Some(stub) = &self.stub_disk_img {
             // 0000:00:02.0 (vdb): stub
             args.push("--block".to_string());
@@ -304,17 +427,27 @@ where
             spec.kernel_path.display()
         )));
     }
-    if !spec.rootfs_img.is_file() {
-        return Err(BackendError::Unavailable(format!(
-            "crosvm guest rootfs/system image not found at {}",
-            spec.rootfs_img.display()
-        )));
-    }
-    if !spec.userdata_img.is_file() {
-        return Err(BackendError::Unavailable(format!(
-            "crosvm guest userdata image not found at {}",
-            spec.userdata_img.display()
-        )));
+    if spec.layout == CrosvmGuestLayout::CuttlefishGpt {
+        let disk = spec.os_disk_img.as_deref().unwrap_or(&spec.rootfs_img);
+        if !disk.is_file() {
+            return Err(BackendError::Unavailable(format!(
+                "crosvm Cuttlefish os_disk.img not found at {}",
+                disk.display()
+            )));
+        }
+    } else {
+        if !spec.rootfs_img.is_file() {
+            return Err(BackendError::Unavailable(format!(
+                "crosvm guest rootfs/system image not found at {}",
+                spec.rootfs_img.display()
+            )));
+        }
+        if !spec.userdata_img.is_file() {
+            return Err(BackendError::Unavailable(format!(
+                "crosvm guest userdata image not found at {}",
+                spec.userdata_img.display()
+            )));
+        }
     }
 
     if allow_experimental && spec.gpu_mode == CrosvmGpuMode::GfxstreamVulkan {
@@ -355,9 +488,12 @@ pub struct CrosvmInstanceHandle {
     pub effective_policy: aetherdroid_lab::GraphicsPolicyMode,
     pub pid: u32,
     pub control_pipe: String,
+    pub adb_port: u16,
     pub gpu_mode: CrosvmGpuMode,
     pub mem_mb: u32,
     pub shm_fb_name: Option<String>,
+    pub shm_mapping: Option<String>,
+    pub shm_event: Option<String>,
     lease_guard: Option<aetherdroid_lab::VmLeaseGuard>,
 }
 
@@ -419,8 +555,35 @@ impl CrosvmInstanceHandle {
         Ok(())
     }
 
-    /// Terminate the `crosvm.exe` process with a bounded 2-second reap timeout.
+    /// Terminate the `crosvm.exe` process gracefully via `adb shell reboot -p` first,
+    /// then fall back to `kill()` with a bounded reap timeout.
     pub fn stop(&mut self) -> Result<()> {
+        if self.is_running()? && self.adb_port > 0 {
+            let adb_exe = self
+                .crosvm_bin
+                .parent()
+                .and_then(|p| p.parent())
+                .map(|rt| {
+                    rt.join("android-sdk")
+                        .join("platform-tools")
+                        .join("adb.exe")
+                })
+                .filter(|p| p.is_file())
+                .unwrap_or_else(|| PathBuf::from("adb"));
+            let serial = format!("127.0.0.1:{}", self.adb_port);
+            let _ = std::process::Command::new(&adb_exe)
+                .args(["-s", &serial, "shell", "reboot", "-p"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            let graceful_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::time::Instant::now() < graceful_deadline {
+                if !self.is_running()? {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
         if self.is_running()? {
             self.child.kill().map_err(|e| {
                 BackendError::Unavailable(format!("failed to kill crosvm.exe: {e}"))
@@ -543,8 +706,31 @@ pub fn spawn_crosvm_instance(
     let mut cmd = std::process::Command::new(&spec.crosvm_bin);
     cmd.args(&args);
     if let Some(crosvm_dir) = spec.crosvm_bin.parent() {
+        let mut path_parts = vec![crosvm_dir.display().to_string()];
+        if let Some(runtime_dir) = crosvm_dir.parent() {
+            let lib64 = runtime_dir.join("aether-runtime").join("lib64");
+            for sub in [
+                lib64.join("vulkan"),
+                lib64.join("gles_swiftshader"),
+                lib64.clone(),
+            ] {
+                if sub.is_dir() {
+                    path_parts.push(sub.display().to_string());
+                }
+            }
+        }
         let cur_path = std::env::var("PATH").unwrap_or_default();
-        cmd.env("PATH", format!("{};{}", crosvm_dir.display(), cur_path));
+        cmd.env("PATH", format!("{};{cur_path}", path_parts.join(";")));
+    }
+    if spec.adb_port > 0 {
+        cmd.env(
+            "AETHERDROID_CROSVM_ADB_HOST_PORT",
+            spec.adb_port.to_string(),
+        );
+    }
+    if let (Some(map), Some(evt)) = (&spec.shm_mapping, &spec.shm_event) {
+        cmd.env("AETHERDROID_CROSVM_SHM_MAP", map);
+        cmd.env("AETHERDROID_CROSVM_SHM_EVT", evt);
     }
     for rm_key in &lease_guard.graphics_plan.env_remove {
         cmd.env_remove(rm_key);
@@ -583,9 +769,12 @@ pub fn spawn_crosvm_instance(
         effective_policy: policy_mode,
         pid,
         control_pipe: effective_socket,
+        adb_port: spec.adb_port,
         gpu_mode: spec.gpu_mode,
         mem_mb: spec.mem_mb,
         shm_fb_name: spec.shm_fb_name.clone(),
+        shm_mapping: spec.shm_mapping.clone(),
+        shm_event: spec.shm_event.clone(),
         lease_guard: Some(lease_guard),
     })
 }
@@ -662,9 +851,11 @@ mod tests {
 
     fn sample_spec(gpu_mode: CrosvmGpuMode) -> CrosvmLaunchSpec {
         CrosvmLaunchSpec {
+            layout: CrosvmGuestLayout::RanchuLegacy,
             crosvm_bin: PathBuf::from(r"C:\nonexistent\crosvm.exe"),
             kernel_path: PathBuf::from(r"C:\nonexistent\kernel-ranchu"),
             initrd_path: Some(PathBuf::from(r"C:\nonexistent\ramdisk.img")),
+            os_disk_img: None,
             rootfs_img: PathBuf::from(r"C:\nonexistent\system.img"),
             encryptionkey_img: None,
             userdata_img: PathBuf::from(r"C:\nonexistent\userdata.img"),
@@ -681,6 +872,10 @@ mod tests {
             adb_port: 5555,
             host_guid: "00000000-0000-0000-0000-000000000001".to_string(),
             shm_fb_name: Some("aether_crosvm_fb_test".to_string()),
+            shm_mapping: None,
+            shm_event: None,
+            serial_log_path: None,
+            logcat_log_path: None,
             control_socket: None,
         }
     }
