@@ -34,6 +34,24 @@ pub const AETHER_SHM_DEFAULT_SLOT_SIZE: usize = 2560 * 1440 * 4;
 pub const AETHER_SHM_MAX_SLOT_SIZE: usize = 3840 * 2160 * 4; // 4K UHD RGBA8888 cap (33.18 MB/slot)
 pub const AETHER_SHM_FORMAT_RGBA8888: u32 = 1;
 pub const AETHER_SHM_FORMAT_BGRA8888: u32 = 2;
+pub const AETHER_SHM_SLOT_FLAG_DIRTY_RECT: u32 = 1 << 0;
+
+/// Pack a `(x, y, w, h)` dirty rectangle into a 64-bit `ShmSlotHeader.reserved` word.
+#[inline]
+pub const fn pack_dirty_rect(x: u16, y: u16, w: u16, h: u16) -> u64 {
+    (x as u64) | ((y as u64) << 16) | ((w as u64) << 32) | ((h as u64) << 48)
+}
+
+/// Unpack a `(x, y, w, h)` dirty rectangle from `ShmSlotHeader.reserved`.
+#[inline]
+pub const fn unpack_dirty_rect(v: u64) -> (u16, u16, u16, u16) {
+    (
+        (v & 0xFFFF) as u16,
+        ((v >> 16) & 0xFFFF) as u16,
+        ((v >> 32) & 0xFFFF) as u16,
+        ((v >> 48) & 0xFFFF) as u16,
+    )
+}
 
 /// Compute required per-slot capacity (clamped to `[2560*1440*4, 3840*2160*4]`) so high-res displays
 /// up to 4K never drop frames or silently freeze.
@@ -63,6 +81,7 @@ pub struct ShmFrameMeta {
     pub timestamp_us: u64,
     pub format: u32,
     pub generation: u64,
+    pub dirty_rect: Option<(u16, u16, u16, u16)>,
 }
 
 /// Outcome of a single consumer wait/read attempt.
@@ -482,6 +501,8 @@ impl AetherShmReader {
             let height = slot.height.load(Ordering::Acquire);
             let stride = slot.stride.load(Ordering::Acquire);
             let format = slot.format.load(Ordering::Acquire);
+            let sflags = slot.flags.load(Ordering::Acquire);
+            let sreserved = slot.reserved.load(Ordering::Acquire);
             let timestamp_us = slot.timestamp_us.load(Ordering::Acquire);
             let slot_gen = slot.generation.load(Ordering::Acquire);
             let pub_global_seq = slot.pub_global_seq.load(Ordering::Acquire);
@@ -537,11 +558,38 @@ impl AetherShmReader {
                 continue;
             }
 
+            let dirty_rect = if (sflags & AETHER_SHM_SLOT_FLAG_DIRTY_RECT) != 0 {
+                let (dx, dy, dw, dh) = unpack_dirty_rect(sreserved);
+                if dw > 0
+                    && dh > 0
+                    && (dx as u32).saturating_add(dw as u32) <= width
+                    && (dy as u32).saturating_add(dh as u32) <= height
+                {
+                    Some((dx, dy, dw, dh))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let partial_rows = if dst.len() == expected_dst && self.last_global_seq > 0 {
+                dirty_rect.map(|(_, dy, _, dh)| (dy as usize, (dy as usize) + (dh as usize)))
+            } else {
+                None
+            };
             if dst.len() != expected_dst {
                 dst.resize(expected_dst, 0);
             }
             unsafe {
-                if stride_usize == row_bytes {
+                if let Some((y_start, y_end)) = partial_rows {
+                    for row in y_start..y_end {
+                        std::ptr::copy_nonoverlapping(
+                            self.ptr.add(byte_off + row * stride_usize),
+                            dst.as_mut_ptr().add(row * row_bytes),
+                            row_bytes,
+                        );
+                    }
+                } else if stride_usize == row_bytes {
                     std::ptr::copy_nonoverlapping(
                         self.ptr.add(byte_off),
                         dst.as_mut_ptr(),
@@ -562,8 +610,16 @@ impl AetherShmReader {
             if s1 == s2 && (s2 & 1) == 0 {
                 drop(_pin);
                 if format == AETHER_SHM_FORMAT_BGRA8888 {
-                    for px in dst.chunks_exact_mut(4) {
-                        px.swap(0, 2);
+                    if let Some((y_start, y_end)) = partial_rows {
+                        let start_byte = y_start * row_bytes;
+                        let end_byte = y_end * row_bytes;
+                        for px in dst[start_byte..end_byte].chunks_exact_mut(4) {
+                            px.swap(0, 2);
+                        }
+                    } else {
+                        for px in dst.chunks_exact_mut(4) {
+                            px.swap(0, 2);
+                        }
                     }
                 }
                 // Acknowledge only the exact publication sequence belonging to THIS slot so a
@@ -580,6 +636,7 @@ impl AetherShmReader {
                     timestamp_us,
                     format: AETHER_SHM_FORMAT_RGBA8888,
                     generation: slot_gen,
+                    dirty_rect,
                 });
             }
         }

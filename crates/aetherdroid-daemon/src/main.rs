@@ -6716,6 +6716,57 @@ fn evaluate_daemon_sw_audit(
     DaemonSwAuditDecision::Continue
 }
 
+#[allow(dead_code)]
+fn evaluate_crosvm_sw_audit(
+    require_sw_vulkan: bool,
+    sw_icd_verified: bool,
+    now: Instant,
+    audit_deadline: Instant,
+    audit_res: std::result::Result<aetherdroid_lab::ProcessDllAudit, String>,
+) -> DaemonSwAuditDecision {
+    if require_sw_vulkan {
+        return evaluate_daemon_sw_audit(sw_icd_verified, now, audit_deadline, audit_res);
+    }
+    let audit = match audit_res {
+        Ok(a) => a,
+        Err(e) => {
+            return DaemonSwAuditDecision::Violation {
+                reason: format!("crosvm audit manifest/coordinator failure: {e}"),
+                arm_global_estop: true,
+            };
+        }
+    };
+    if !audit.blocked_hw_vulkan_dlls_loaded.is_empty() {
+        return DaemonSwAuditDecision::Violation {
+            reason: format!(
+                "crosvm loaded blocked HW GPU DLLs: {:?}",
+                audit.blocked_hw_vulkan_dlls_loaded
+            ),
+            arm_global_estop: true,
+        };
+    }
+    let non_vk_errors: Vec<&String> = audit
+        .errors
+        .iter()
+        .filter(|e| !e.contains("no expected software Vulkan ICD"))
+        .collect();
+    if (audit.alive && (audit.total_modules_inspected == 0 || !non_vk_errors.is_empty()))
+        || (!audit.alive && !non_vk_errors.is_empty())
+    {
+        return DaemonSwAuditDecision::Violation {
+            reason: format!(
+                "crosvm software-2d DLL audit failed (alive={}, modules={}, errors={:?})",
+                audit.alive, audit.total_modules_inspected, non_vk_errors
+            ),
+            arm_global_estop: true,
+        };
+    }
+    if !sw_icd_verified && audit.alive && audit.total_modules_inspected > 0 {
+        return DaemonSwAuditDecision::InitialVerified;
+    }
+    DaemonSwAuditDecision::Continue
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

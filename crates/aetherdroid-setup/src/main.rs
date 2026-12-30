@@ -1030,7 +1030,37 @@ pub struct PreflightReport {
     pub ffmpeg_detected: bool,
     pub adb_detected: bool,
     pub whpx_dll_present: bool,
+    pub vc_runtime_present: bool,
+    pub crosvm_exe_present: bool,
+    pub gfxstream_dll_present: bool,
+    pub aetheros_image_sha256_verified: bool,
     pub runtime_licensing_note: String,
+}
+
+pub fn verify_aetheros_image_sha256(image_dir: &Path) -> bool {
+    let manifest_path = image_dir.join("SHA256SUMS.txt");
+    if !manifest_path.is_file() {
+        return false;
+    }
+    let Ok(entries) = parse_checksum_manifest(&manifest_path) else {
+        return false;
+    };
+    if entries.is_empty() {
+        return false;
+    }
+    for (rel, expected) in entries {
+        let target = image_dir.join(&rel);
+        if !target.is_file() {
+            return false;
+        }
+        let Ok(actual) = sha256_file(&target) else {
+            return false;
+        };
+        if actual != expected {
+            return false;
+        }
+    }
+    true
 }
 
 pub fn run_preflight(install_dir: &Path, data_dir: &Path) -> PreflightReport {
@@ -1052,6 +1082,18 @@ pub fn run_preflight(install_dir: &Path, data_dir: &Path) -> PreflightReport {
         .is_ok_and(|o| o.status.success())
         || Path::new(r"C:\Android\Sdk\platform-tools\adb.exe").is_file();
     let whpx_dll_present = Path::new(r"C:\Windows\System32\WinHvPlatform.dll").is_file();
+    let vc_runtime_present = Path::new(r"C:\Windows\System32\vcruntime140.dll").is_file()
+        && Path::new(r"C:\Windows\System32\vcruntime140_1.dll").is_file();
+    let crosvm_exe_present = install_dir.join("runtime").join("crosvm.exe").is_file()
+        || install_dir.join("crosvm.exe").is_file();
+    let gfxstream_dll_present = install_dir
+        .join("runtime")
+        .join("libgfxstream_backend.dll")
+        .is_file()
+        || install_dir.join("libgfxstream_backend.dll").is_file();
+    let aetheros_image_sha256_verified =
+        verify_aetheros_image_sha256(&data_dir.join("images").join("aetheros-16-crosvm"))
+            || verify_aetheros_image_sha256(&install_dir.join("images").join("aetheros-16-crosvm"));
     PreflightReport {
         install_dir: install_dir.to_string_lossy().into_owned(),
         data_dir: data_dir.to_string_lossy().into_owned(),
@@ -1060,6 +1102,10 @@ pub fn run_preflight(install_dir: &Path, data_dir: &Path) -> PreflightReport {
         ffmpeg_detected,
         adb_detected,
         whpx_dll_present,
+        vc_runtime_present,
+        crosvm_exe_present,
+        gfxstream_dll_present,
+        aetheros_image_sha256_verified,
         runtime_licensing_note:
             "Installer distributes only Apache/MIT-cleared AetherDroid desktop/companion binaries; public runtime binary redistribution remains on hold pending GPL-2.0-only/Apache-2.0 licensing resolution."
                 .into(),

@@ -280,12 +280,12 @@ impl DeviceSettingsState {
             mode,
             vcpus: inst.config.vcpus,
             ram_gb,
-            bg_fps: 15,
+            bg_fps: inst.config.display.background_fps_limit,
             width: w,
             height: h,
             dpi: inst.config.display.dpi,
             fps_limit: inst.config.display.fps_limit,
-            vsync: true,
+            vsync: inst.config.display.vsync,
             headless: inst.config.display.headless,
             audio_enabled: inst.config.audio_enabled,
             volume: 80,
@@ -443,6 +443,8 @@ pub fn update_config_json(st: &DeviceSettingsState) -> Value {
         "height": st.height,
         "dpi": st.dpi,
         "fps_limit": st.fps_limit,
+        "background_fps_limit": st.bg_fps,
+        "vsync": st.vsync,
         "headless": st.headless,
         "manufacturer": st.manufacturer,
         "model": st.model,
@@ -975,15 +977,10 @@ pub fn show_device_settings_modal(
                                         ui,
                                         p,
                                         "VSync & frame pacing",
-                                        Some("Managed automatically by compositor"),
+                                        Some("Synchronize frame presentation with display refresh"),
                                         false,
                                         |ui| {
-                                            metadata_tag(
-                                                ui,
-                                                p,
-                                                if st.vsync { "Enabled" } else { "Off" },
-                                                None,
-                                            );
+                                            toggle_switch(ui, p, &mut st.vsync);
                                         },
                                     );
                                     settings_group_row(

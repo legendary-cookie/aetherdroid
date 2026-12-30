@@ -38,6 +38,7 @@ pub enum PinKind {
     Tap,
     Dpad,
     Aim,
+    SkillSwipe,
 }
 
 #[derive(Debug, Clone)]
@@ -228,10 +229,17 @@ pub struct EmulatorWindowState {
     pub keymap_advanced: bool,
     pub fullscreen: bool,
     pub sync_all: bool,
+    pub sync_follower: bool,
     pub muted: bool,
     pub overlay_opacity: f32,
     pub gamepad_deadzone: f32,
     pub pins: Vec<KeyPin>,
+    pub selected_pin: Option<usize>,
+    pub rebinding_pin: Option<usize>,
+    pub keymap_package: String,
+    pub fg_fps: u32,
+    pub bg_fps: u32,
+    pub target_fps: Arc<std::sync::atomic::AtomicU32>,
     pub drag_start: Option<(i32, i32, Instant)>,
     pub tex: Option<TextureHandle>,
     pub stream_buf: Arc<Mutex<LiveStreamBuffer>>,
@@ -276,18 +284,36 @@ impl EmulatorWindowState {
         let stop_bg = stop_flag.clone();
         let id_bg = id.clone();
 
+        let fg_fps = inst.config.display.fps_limit.max(1);
+        let bg_fps = inst.config.display.background_fps_limit.max(1);
+        let target_fps = Arc::new(std::sync::atomic::AtomicU32::new(fg_fps));
+        let target_fps_bg = target_fps.clone();
         std::thread::spawn(move || {
-            run_stream_worker(client, id_bg, w, h, buf_bg, stop_bg, ctx, vp_id);
+            run_stream_worker(
+                client,
+                id_bg,
+                w,
+                h,
+                buf_bg,
+                stop_bg,
+                target_fps_bg,
+                ctx,
+                vp_id,
+            );
         });
 
-        Self::with_defaults(
+        let mut win = Self::with_defaults(
             id,
             inst.config.name.clone(),
             inst.config.display.width,
             inst.config.display.height,
             stream_buf,
             stop_flag,
-        )
+        );
+        win.fg_fps = fg_fps;
+        win.bg_fps = bg_fps;
+        win.target_fps = target_fps;
+        win
     }
 
     /// Offline visual QA preview window using an explicit fixture frame (NEVER used in normal launch).
@@ -335,6 +361,7 @@ impl EmulatorWindowState {
             keymap_advanced: false,
             fullscreen: false,
             sync_all: false,
+            sync_follower: false,
             muted: false,
             overlay_opacity: 0.72,
             gamepad_deadzone: 0.15,
@@ -358,6 +385,12 @@ impl EmulatorWindowState {
                     y: 0.58,
                 },
             ],
+            selected_pin: None,
+            rebinding_pin: None,
+            keymap_package: String::new(),
+            fg_fps: 60,
+            bg_fps: 15,
+            target_fps: Arc::new(std::sync::atomic::AtomicU32::new(60)),
             drag_start: None,
             tex: None,
             stream_buf,
@@ -400,6 +433,10 @@ impl EmulatorWindowState {
             return EmulatorAction::CloseWindow;
         }
         let is_focused = vctx.input(|i| i.viewport().focused.unwrap_or(true));
+        self.target_fps.store(
+            if is_focused { self.fg_fps } else { self.bg_fps },
+            Ordering::Relaxed,
+        );
         if self.was_focused && !is_focused {
             self.drag_start = None;
             action = EmulatorAction::ApiPost(
@@ -523,6 +560,27 @@ impl EmulatorWindowState {
                             vctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                         }
                         ui.add_space(4.0);
+                        if self.sync_all || self.sync_follower {
+                            let badge = if self.sync_all {
+                                "SYNC: MASTER"
+                            } else {
+                                "SYNC: FOLLOWER"
+                            };
+                            let (br, _) =
+                                ui.allocate_exact_size(Vec2::new(92.0, 20.0), Sense::hover());
+                            ui.painter().rect_filled(
+                                br,
+                                CornerRadius::same(5),
+                                p.accent.gamma_multiply(0.22),
+                            );
+                            ui.painter().text(
+                                br.center(),
+                                egui::Align2::CENTER_CENTER,
+                                badge,
+                                semibold_font(10.0),
+                                p.accent,
+                            );
+                        }
                         if icon_ghost_btn(ui, p, Icon::Pin, self.always_on_top, "Always on top")
                             .clicked()
                         {
@@ -938,6 +996,24 @@ impl EmulatorWindowState {
 
                         // Progressive-Disclosure Drag-and-Drop Visual Keymapping Overlay
                         if self.keymap_mode {
+                            if let Some(rebind_idx) = self.rebinding_pin {
+                                let captured = vctx.input(|i| {
+                                    i.events.iter().find_map(|ev| match ev {
+                                        egui::Event::Key {
+                                            key,
+                                            pressed: true,
+                                            ..
+                                        } => Some(format!("{:?}", key)),
+                                        _ => None,
+                                    })
+                                });
+                                if let Some(new_key) = captured {
+                                    if let Some(pin) = self.pins.get_mut(rebind_idx) {
+                                        pin.label = new_key;
+                                    }
+                                    self.rebinding_pin = None;
+                                }
+                            }
                             let fill_alpha = (self.overlay_opacity * 115.0).clamp(24.0, 140.0) as u8;
                             let stroke_alpha = (self.overlay_opacity * 255.0).clamp(90.0, 255.0) as u8;
                             for (idx, pin) in self.pins.iter_mut().enumerate() {
@@ -948,27 +1024,40 @@ impl EmulatorWindowState {
                                 let radius = match pin.kind {
                                     PinKind::Dpad => 38.0,
                                     PinKind::Aim => 26.0,
+                                    PinKind::SkillSwipe => 24.0,
                                     PinKind::Tap => 19.0,
                                 };
-                                let ring_col = match pin.kind {
-                                    PinKind::Aim => Color32::from_rgba_unmultiplied(
-                                        p.warn.r(),
-                                        p.warn.g(),
-                                        p.warn.b(),
-                                        stroke_alpha,
-                                    ),
-                                    _ => Color32::from_rgba_unmultiplied(
-                                        p.accent.r(),
-                                        p.accent.g(),
-                                        p.accent.b(),
-                                        stroke_alpha,
-                                    ),
+                                let is_sel = self.selected_pin == Some(idx);
+                                let is_rebind = self.rebinding_pin == Some(idx);
+                                let ring_col = if is_rebind {
+                                    Color32::WHITE
+                                } else {
+                                    match pin.kind {
+                                        PinKind::Aim => Color32::from_rgba_unmultiplied(
+                                            p.warn.r(),
+                                            p.warn.g(),
+                                            p.warn.b(),
+                                            stroke_alpha,
+                                        ),
+                                        PinKind::SkillSwipe => Color32::from_rgba_unmultiplied(
+                                            76,
+                                            175,
+                                            80,
+                                            stroke_alpha,
+                                        ),
+                                        _ => Color32::from_rgba_unmultiplied(
+                                            p.accent.r(),
+                                            p.accent.g(),
+                                            p.accent.b(),
+                                            stroke_alpha,
+                                        ),
+                                    }
                                 };
                                 painter.circle(
                                     center,
                                     radius,
                                     Color32::from_rgba_unmultiplied(14, 17, 22, fill_alpha),
-                                    Stroke::new(1.8, ring_col),
+                                    Stroke::new(if is_sel { 2.6 } else { 1.8 }, ring_col),
                                 );
                                 if pin.kind == PinKind::Aim {
                                     painter.line_segment(
@@ -986,15 +1075,22 @@ impl EmulatorWindowState {
                                         Stroke::new(1.2, ring_col),
                                     );
                                 }
+                                let display_lbl = if is_rebind { "..." } else { &pin.label };
                                 painter.text(
                                     center,
                                     egui::Align2::CENTER_CENTER,
-                                    &pin.label,
+                                    display_lbl,
                                     semibold_font(11.5),
                                     Color32::WHITE,
                                 );
                                 let pr = Rect::from_center_size(center, Vec2::splat(radius * 2.0));
-                                if ui.interact(pr, egui::Id::new(("ekp", idx)), Sense::drag()).dragged() {
+                                let resp = ui.interact(pr, egui::Id::new(("ekp", idx)), Sense::click_and_drag());
+                                if resp.clicked() {
+                                    self.selected_pin = Some(idx);
+                                    self.rebinding_pin = Some(idx);
+                                }
+                                if resp.dragged() {
+                                    self.selected_pin = Some(idx);
                                     if let Some(ptr) = ui.ctx().pointer_interact_pos() {
                                         pin.x = ((ptr.x - draw_rect.left()) / draw_rect.width()).clamp(0.04, 0.96);
                                         pin.y = ((ptr.y - draw_rect.top()) / draw_rect.height()).clamp(0.04, 0.96);
@@ -1046,6 +1142,28 @@ impl EmulatorWindowState {
                                             y: 0.7,
                                         });
                                     }
+                                    if secondary_btn(ui, p, None, "+ Skill/Swipe").clicked() {
+                                        self.pins.push(KeyPin {
+                                            label: "Q".into(),
+                                            kind: PinKind::SkillSwipe,
+                                            x: 0.75,
+                                            y: 0.75,
+                                        });
+                                    }
+                                    if let Some(sel) = self.selected_pin {
+                                        if sel < self.pins.len()
+                                            && secondary_btn(ui, p, None, "Delete").clicked()
+                                        {
+                                            self.pins.remove(sel);
+                                            self.selected_pin = None;
+                                            self.rebinding_pin = None;
+                                        }
+                                    }
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.keymap_package)
+                                            .desired_width(110.0)
+                                            .hint_text("com.game.pkg"),
+                                    );
                                     if self.keymap_advanced {
                                         if secondary_btn(ui, p, None, "+ Aim").clicked() {
                                             self.pins.push(KeyPin {
@@ -1101,16 +1219,25 @@ impl EmulatorWindowState {
                                                     "type": "aim", "toggle_key": "RightClick",
                                                     "center": { "x": kp.x, "y": kp.y }, "sensitivity": 1.0
                                                 }),
+                                                PinKind::SkillSwipe => json!({
+                                                    "type": "skill_swipe", "key": kp.label,
+                                                    "pos": { "x": kp.x, "y": kp.y }, "radius": 0.14
+                                                }),
                                                 PinKind::Tap => json!({
                                                     "type": "tap", "key": kp.label, "pos": { "x": kp.x, "y": kp.y }
                                                 }),
                                             })
                                             .collect();
+                                        let pkg_val = if self.keymap_package.trim().is_empty() {
+                                            Value::Null
+                                        } else {
+                                            json!(self.keymap_package.trim())
+                                        };
                                         action = EmulatorAction::ApiPost(
                                             "/api/v1/keymaps".into(),
                                             Some(json!({
                                                 "name": format!("{} Profile", self.title),
-                                                "package_name": null,
+                                                "package_name": pkg_val,
                                                 "mouse_sensitivity": 1.0,
                                                 "stick_deadzone": 0.12,
                                                 "vibration_enabled": true,
@@ -1420,6 +1547,7 @@ fn run_stream_worker(
     h: u32,
     buf: Arc<Mutex<LiveStreamBuffer>>,
     stop: Arc<AtomicBool>,
+    target_fps: Arc<std::sync::atomic::AtomicU32>,
     ctx: egui::Context,
     vp_id: egui::ViewportId,
 ) {
@@ -1468,10 +1596,21 @@ fn run_stream_worker(
                     let mut raw = Vec::new();
                     let mut frames = 0u32;
                     let mut fps_t0 = Instant::now();
+                    let mut last_frame_t = Instant::now();
                     let mut shm_closed = false;
                     while !stop.load(Ordering::Relaxed) {
                         match shm.wait_and_read_outcome(&mut raw, Duration::from_millis(50)) {
                             aetherdroid_core::shm_fb::ShmReadOutcome::Frame(meta) => {
+                                let fps_cap = target_fps.load(Ordering::Relaxed);
+                                if fps_cap > 0 {
+                                    let min_interval =
+                                        Duration::from_secs_f64(1.0 / fps_cap as f64);
+                                    let since_last = last_frame_t.elapsed();
+                                    if since_last < min_interval {
+                                        std::thread::sleep(min_interval - since_last);
+                                    }
+                                }
+                                last_frame_t = Instant::now();
                                 frames += 1;
                                 let elapsed = fps_t0.elapsed().as_secs_f32();
                                 let cur_fps = if elapsed >= 0.8 {
