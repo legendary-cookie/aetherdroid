@@ -142,6 +142,22 @@ impl LiveRuntime {
                     .as_ref()
                     .map(|a| (a.adb_bin.clone(), a.adb_serial.clone()))
             })
+            .or_else(|| {
+                self.crosvm.as_ref().filter(|c| c.adb_port > 0).map(|c| {
+                    let adb_bin = c
+                        .crosvm_bin
+                        .parent()
+                        .and_then(|p| p.parent())
+                        .map(|rt| {
+                            rt.join("android-sdk")
+                                .join("platform-tools")
+                                .join("adb.exe")
+                        })
+                        .filter(|p| p.is_file())
+                        .unwrap_or_else(|| PathBuf::from("adb"));
+                    (adb_bin, format!("127.0.0.1:{}", c.adb_port))
+                })
+            })
     }
 
     pub(crate) fn grpc_port(&self) -> Option<u16> {

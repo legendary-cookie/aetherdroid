@@ -2219,8 +2219,8 @@ impl AetherApp {
             } else if instances.is_empty() {
                 (
                     "No Android devices yet",
-                    "Click + New in the toolbar above to create an AetherOS 16 device.",
-                    None,
+                    "Create your first AetherOS 16 device to launch Android apps and games.",
+                    Some("New device"),
                 )
             } else {
                 (

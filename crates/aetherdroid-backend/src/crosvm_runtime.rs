@@ -47,6 +47,28 @@ impl CrosvmGpuMode {
         }
     }
 
+    /// Capability-based GPU backend selection that fails closed to software/Lavapipe
+    /// whenever `SafeSoftwareQa` or `driver_hold_blocks_hw` is active.
+    pub fn select_for_policy(
+        requested: GraphicsBackend,
+        effective_policy: aetherdroid_lab::GraphicsPolicyMode,
+        driver_hold_blocks_hw: bool,
+        prefer_lavapipe: bool,
+    ) -> Self {
+        if effective_policy == aetherdroid_lab::GraphicsPolicyMode::SafeSoftwareQa
+            || driver_hold_blocks_hw
+            || requested == GraphicsBackend::SwiftShader
+        {
+            if prefer_lavapipe {
+                Self::GfxstreamLavapipe
+            } else {
+                Self::Software2d
+            }
+        } else {
+            Self::from_graphics_backend(requested)
+        }
+    }
+
     pub fn as_crosvm_gpu_arg(self, width: u32, height: u32) -> String {
         match self {
             Self::Software2d => {
@@ -940,6 +962,37 @@ mod tests {
         assert!(err
             .to_string()
             .contains("active-game enumeration failed (failing closed)"));
+    }
+
+    #[test]
+    fn select_for_policy_never_allows_hw_vulkan_under_hold_or_safe_qa() {
+        assert_eq!(
+            CrosvmGpuMode::select_for_policy(
+                GraphicsBackend::Vulkan,
+                aetherdroid_lab::GraphicsPolicyMode::SafeSoftwareQa,
+                false,
+                true,
+            ),
+            CrosvmGpuMode::GfxstreamLavapipe
+        );
+        assert_eq!(
+            CrosvmGpuMode::select_for_policy(
+                GraphicsBackend::Auto,
+                aetherdroid_lab::GraphicsPolicyMode::NormalConsumerGaming,
+                true,
+                false,
+            ),
+            CrosvmGpuMode::Software2d
+        );
+        assert_eq!(
+            CrosvmGpuMode::select_for_policy(
+                GraphicsBackend::Vulkan,
+                aetherdroid_lab::GraphicsPolicyMode::SingleInstanceHardwareTest,
+                false,
+                false,
+            ),
+            CrosvmGpuMode::GfxstreamVulkan
+        );
     }
 
     #[test]
