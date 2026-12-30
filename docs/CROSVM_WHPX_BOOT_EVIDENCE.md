@@ -45,3 +45,18 @@
   - `init: [libfs_mgr] __mount(source=/dev/block/pci/pci0000:00/0000:00:06.0/by-name/metadata,target=/metadata,type=ext4)=0: Success`
   - `aconfigd_rust::storage_files_manager[251]: writing updated storage records /metadata/aconfig/platform_storage_records.pb`
   - Remaining blocker for full `sys.boot_completed=1`: `crosvm.exe` lacks `virgl_renderer`/`gfxstream` 3D GPU backend (`SurfaceFlinger` / `hwcomposer`).
+
+
+## Stage 1 Breakthrough: Full Interactive Android 16 Boot on Windows `crosvm.exe` (2026-12-30)
+- **Crosvm Fork**: `https://github.com/legendary-cookie/aether-crosvm-whpx` (`aether/v1.0-windows-whpx @ 306a3cf`)
+  - Upstream fixes: `device_virtio_net/src/vhost_user/sys/windows.rs:165` (`is_some_and(Option::is_some)`), `devices/src/virtio/input/mod.rs:511-522` (pipe-close `event_source` removal), `third_party/libslirp-rs/src/context.rs` + `net_util/src/slirp/sys/windows/handler.rs` (loopback-only `AETHERDROID_CROSVM_ADB_HOST_PORT` forwarding).
+  - Binary: `runtime/crosvm/crosvm.exe` (SHA-256 `EA814A4AAB4ACF47D2A5C6C5BE8043B9C1EBFFAA8DC847428016D4E19756D8C1`), built with `--no-default-features --features "whpx,balloon,gpu,gfxstream,audio,net,slirp,android-sparse,qcow,stats,pvclock"`.
+- **Guest Target**: `aether_crosvm_x86_64` (Cuttlefish-native AOSP 16 QPR2, `aether-os/products/aether_crosvm_x86_64.mk`, `os_disk.img` 16592 MiB GPT with `frp`, `super`, `metadata`, `userdata`, `vbmeta*`).
+- **Verified Stage 1 (`backend=2d` + Cuttlefish `pastel` guest SwiftShader)**:
+  - `verify-no-hw-vulkan`: `blocked_hw=[]`
+  - `sys.boot_completed=1`, `ro.build.fingerprint=AetherOS/aether_crosvm_x86_64/vsoc_x86_64_only:Baklava/BP4A.251205.006/eng.aether:userdebug/test-keys`
+  - Running services: `netd`, `zygote64`, `android.hardware.graphics.composer3-service.ranchu`, `audioserver`, `surfaceflinger`, `adbd`, `system_server`, `webview_zygote`
+  - Display & Network: `Physical size: 1280x720`, `inet 10.0.2.4/24 brd 10.0.2.255 scope global eth0`, ADB `127.0.0.1:5570`
+  - App & Input: `SimpleCalculator.apk` installed & launched, `input keyevent` injected, screenshots captured (`v10_crosvm_aetheros_home.png`, `v10_crosvm_aetheros_app.png`)
+  - Persistence & Clean Shutdown: `reboot -p` exited cleanly (`HasExited=True`); file `/data/local/tmp/aether_crosvm_persist.txt`, setting `screen_off_timeout=234567`, and `com.simplemobiletools.calculator` survived reboot.
+- **Note on `backend=gfxstream` + Lavapipe**: `verify-no-hw-vulkan` passed (`sw=["libvulkan_lvp.dll"]`, `blocked_hw=[]`, `passed=true`); full `gfxstream` `sys.boot_completed=1` framework bring-up remains next.

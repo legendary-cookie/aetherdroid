@@ -16,12 +16,23 @@ use std::path::{Path, PathBuf};
 /// Graphics mode selection for `crosvm` (`rutabaga_gfx`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CrosvmGpuMode {
-    /// Native 2D software framebuffer (`backend=2d` — compiled into default `gpu` feature).
+    /// Native 2D software framebuffer (`backend=2d` — Cuttlefish `pastel` guest SwiftShader).
     Software2d,
     /// Software QA mode (`virglrenderer` / `llvmpipe` — zero host Vulkan).
     SoftwareVirgl,
+    /// Host `gfxstream` on Lavapipe software Vulkan (`libvulkan_lvp.dll` — zero HW GPU).
+    GfxstreamLavapipe,
     /// Hardware-accelerated `gfxstream` (FFMPEG-free build).
     GfxstreamVulkan,
+}
+
+/// Guest image layout for `crosvm`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CrosvmGuestLayout {
+    /// Legacy Goldfish/Ranchu 6-slot PCI layout.
+    RanchuLegacy,
+    /// Cuttlefish-native GPT `os_disk.img` layout.
+    CuttlefishGpt,
 }
 
 impl CrosvmGpuMode {
@@ -39,13 +50,17 @@ impl CrosvmGpuMode {
     pub fn as_crosvm_gpu_arg(self, width: u32, height: u32) -> String {
         match self {
             Self::Software2d => {
-                format!("backend=2d,width={width},height={height}")
+                format!(
+                    "backend=2d,max-num-displays=1,displays=[[mode=windowed[{width},{height}],hidden=true]]"
+                )
             }
             Self::SoftwareVirgl => {
                 format!("backend=virglrenderer,width={width},height={height},egl=true,gles=true")
             }
-            Self::GfxstreamVulkan => {
-                format!("backend=gfxstream,width={width},height={height},vulkan=true,gles=true")
+            Self::GfxstreamLavapipe | Self::GfxstreamVulkan => {
+                format!(
+                    "backend=gfxstream,max-num-displays=1,displays=[[mode=windowed[{width},{height}],hidden=true]],context-types=gfxstream-gles:gfxstream-vulkan:gfxstream-composer"
+                )
             }
         }
     }
@@ -170,11 +185,8 @@ impl CrosvmLaunchSpec {
         let subcmd = if cfg!(windows) { "run-mp" } else { "run" };
         let format_block = |p: &Path, ro: bool| -> String {
             format!(
-                "path=\"{}\",ro={},sparse=false",
-                p.display()
-                    .to_string()
-                    .replace('\\', "\\\\")
-                    .replace('"', "\\\""),
+                "path={},ro={},sparse=false",
+                p.display(),
                 if ro { "true" } else { "false" }
             )
         };
@@ -684,7 +696,7 @@ mod tests {
         assert!(args.contains(&"--balloon-page-reporting".to_string()));
         assert!(args
             .iter()
-            .any(|a| a.contains("path=\"C:\\\\nonexistent\\\\system.img\",ro=true")));
+            .any(|a| a.contains("path=C:\\nonexistent\\system.img,ro=true")));
         assert_eq!(
             args.last().map(String::as_str),
             Some(r"C:\nonexistent\kernel-ranchu")
@@ -704,7 +716,7 @@ mod tests {
         let args = sample_spec(CrosvmGpuMode::GfxstreamVulkan).build_args_with_gpu(true);
         assert!(args
             .iter()
-            .any(|a| a.contains("backend=gfxstream,width=1280,height=720,vulkan=true")));
+            .any(|a| a.contains("backend=gfxstream,max-num-displays=1,displays=[[mode=windowed[1280,720],hidden=true]],context-types=gfxstream-gles:gfxstream-vulkan:gfxstream-composer")));
         let headless = sample_spec(CrosvmGpuMode::GfxstreamVulkan).build_args_with_gpu(false);
         assert!(!headless.contains(&"--gpu".to_string()));
     }
