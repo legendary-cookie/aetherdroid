@@ -400,6 +400,16 @@ pub fn aether_os_search_roots(runtime_root: Option<&Path>) -> Vec<PathBuf> {
     if let Ok(cwd) = std::env::current_dir() {
         roots.push(cwd.join("runtime").join("aether-os"));
     }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur = exe.parent();
+        for _ in 0..4 {
+            if let Some(d) = cur {
+                roots.push(d.join("runtime").join("aether-os"));
+                roots.push(d.join("aether-os"));
+                cur = d.parent();
+            }
+        }
+    }
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         roots.push(
             PathBuf::from(local)
@@ -423,6 +433,13 @@ pub fn validate_aether_os_dir(dir: &Path) -> bool {
         "advancedFeatures.ini",
     ];
     required.iter().all(|f| dir.join(f).is_file())
+}
+
+/// Validate that a directory holds a bootable Cuttlefish-native `crosvm` GPT image set (`aetheros-16-crosvm`).
+pub fn validate_aether_os_crosvm_dir(dir: &Path) -> bool {
+    dir.join("os_disk.img").is_file()
+        && dir.join("kernel").is_file()
+        && dir.join("build.prop").is_file()
 }
 
 /// Parse key=value properties from an Android `build.prop` or `advancedFeatures.ini`.
@@ -521,13 +538,23 @@ fn inspect_installed_aether_os(
 /// edition directories (`aetheros-16-lite`, `aetheros-16-dev`) are genuinely built and staged.
 pub fn aether_os_image_catalog(runtime_root: Option<&Path>) -> Vec<AetherOsImageSpec> {
     let roots = aether_os_search_roots(runtime_root);
-    let defs: &[(&str, &str, &str, &str, bool, &str)] = &[
+    let defs: &[(&str, &str, &str, &str, bool, bool, &str)] = &[
+        (
+            "aetheros-16-crosvm",
+            "AetherOS 16 · Native crosvm WHPX (Cuttlefish GPT)",
+            "crosvm",
+            "aetheros-16-crosvm",
+            false,
+            true,
+            "Cuttlefish-native AOSP 16 QPR2 GPT image for our BSD-3-Clause Windows WHPX crosvm VMM (SHM v2 display transport, Lavapipe/2D software fallback, loopback ADB, zero proprietary Google binaries).",
+        ),
         (
             "aetheros-16-gaming",
             "AetherOS 16 · Gaming Edition (Digitalis ARM64)",
             "gaming",
             "aetheros-16-gaming",
             true, // may match canonical `aetheros-16` directory if edition matches gaming
+            false,
             "Source-built AOSP 16 QPR2 with Digitalis ARM64 native bridge, ANGLE-on-Vulkan, virtio-balloon reclamation, and Aether Home. Zero proprietary Google binaries redistributed.",
         ),
         (
@@ -535,6 +562,7 @@ pub fn aether_os_image_catalog(runtime_root: Option<&Path>) -> Vec<AetherOsImage
             "AetherOS 16 · Lite Edition (AFK / Multi-Instance)",
             "lite",
             "aetheros-16-lite",
+            false,
             false,
             "Minimal source-built AOSP 16 QPR2 with Digitalis ARM64 and virtio-balloon free-page reclamation tuned for lowest RAM and multi-instance AFK density.",
         ),
@@ -544,58 +572,67 @@ pub fn aether_os_image_catalog(runtime_root: Option<&Path>) -> Vec<AetherOsImage
             "developer",
             "aetheros-16-dev",
             false,
+            false,
             "Source-built AOSP 16 QPR2 userdebug image with Digitalis ARM64, full ADB root/debugging, and developer profiling tools.",
         ),
     ];
 
     defs.iter()
-        .map(|&(id, name, edition, subdir, allow_canonical, desc)| {
-            let found_dir = roots.iter().find_map(|r| {
-                let direct = r.join(subdir);
-                if validate_aether_os_dir(&direct) {
-                    return Some(direct);
-                }
-                if allow_canonical {
-                    let canonical = r.join("aetheros-16");
-                    if validate_aether_os_dir(&canonical) {
-                        let props = parse_ini_props(&canonical.join("build.prop"));
-                        let prop_ed = props
-                            .get("ro.aetheros.edition")
-                            .map(String::as_str)
-                            .unwrap_or("gaming");
-                        if prop_ed == edition {
-                            return Some(canonical);
+        .map(
+            |&(id, name, edition, subdir, allow_canonical, is_crosvm, desc)| {
+                let found_dir = roots.iter().find_map(|r| {
+                    let direct = r.join(subdir);
+                    if is_crosvm {
+                        if validate_aether_os_crosvm_dir(&direct) {
+                            return Some(direct);
+                        }
+                        return None;
+                    }
+                    if validate_aether_os_dir(&direct) {
+                        return Some(direct);
+                    }
+                    if allow_canonical {
+                        let canonical = r.join("aetheros-16");
+                        if validate_aether_os_dir(&canonical) {
+                            let props = parse_ini_props(&canonical.join("build.prop"));
+                            let prop_ed = props
+                                .get("ro.aetheros.edition")
+                                .map(String::as_str)
+                                .unwrap_or("gaming");
+                            if prop_ed == edition {
+                                return Some(canonical);
+                            }
                         }
                     }
-                }
-                None
-            });
+                    None
+                });
 
-            if let Some(dir) = found_dir {
-                inspect_installed_aether_os(id, name, edition, desc, dir)
-            } else {
-                AetherOsImageSpec {
-                    id: id.into(),
-                    display_name: name.into(),
-                    edition: edition.into(),
-                    android_version: "16".into(),
-                    api_level: 36,
-                    abi: "x86_64,arm64-v8a".into(),
-                    native_bridge: "uninstalled".into(),
-                    arm64_digitalis: false,
-                    virtio_balloon: false,
-                    gms_included: false,
-                    image_dir: roots
-                        .first()
-                        .cloned()
-                        .unwrap_or_else(|| PathBuf::from("runtime/aether-os"))
-                        .join(subdir),
-                    installed: false,
-                    size_mb: 0,
-                    description: desc.into(),
+                if let Some(dir) = found_dir {
+                    inspect_installed_aether_os(id, name, edition, desc, dir)
+                } else {
+                    AetherOsImageSpec {
+                        id: id.into(),
+                        display_name: name.into(),
+                        edition: edition.into(),
+                        android_version: "16".into(),
+                        api_level: 36,
+                        abi: "x86_64,arm64-v8a".into(),
+                        native_bridge: "uninstalled".into(),
+                        arm64_digitalis: false,
+                        virtio_balloon: false,
+                        gms_included: false,
+                        image_dir: roots
+                            .first()
+                            .cloned()
+                            .unwrap_or_else(|| PathBuf::from("runtime/aether-os"))
+                            .join(subdir),
+                        installed: false,
+                        size_mb: 0,
+                        description: desc.into(),
+                    }
                 }
-            }
-        })
+            },
+        )
         .collect()
 }
 

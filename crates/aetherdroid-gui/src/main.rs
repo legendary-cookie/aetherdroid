@@ -3773,11 +3773,11 @@ impl AetherApp {
         let filtered: Vec<&Value> = images
             .iter()
             .filter(|img| {
-                let is_aether = img
+                let rt = img
                     .get("runtime")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("sdk_compatibility")
-                    == "aether_runtime";
+                    .unwrap_or("sdk_compatibility");
+                let is_aether = rt == "aether_runtime" || rt == "crosvm_whpx";
                 match self.image_filter {
                     ImageSourceFilter::All => true,
                     ImageSourceFilter::AetherOs => is_aether,
@@ -3812,7 +3812,7 @@ impl AetherApp {
                         let arm32 = img.get("arm32_supported").and_then(|v| v.as_bool()).unwrap_or(false);
                         let root = img.get("root_supported").and_then(|v| v.as_bool()).unwrap_or(false);
                         let runtime = img.get("runtime").and_then(|v| v.as_str()).unwrap_or("sdk_compatibility");
-                        let is_aether_os = runtime == "aether_runtime";
+                        let is_aether_os = runtime == "aether_runtime" || runtime == "crosvm_whpx";
                         let dl_mb = img.get("download_size_mb").and_then(|v| v.as_u64()).unwrap_or(1500);
                         let patch = img.get("security_patch").and_then(|v| v.as_str()).unwrap_or("—");
                         let is_dl = active_dl.as_deref() == Some(id);

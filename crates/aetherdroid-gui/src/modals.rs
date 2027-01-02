@@ -15,26 +15,32 @@ use serde_json::{json, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngineChoice {
-    /// Independent source-built Qt-free Aether Runtime (`aether-vm-x86_64.exe` + AetherOS 16 + Digitalis ARM64).
+    /// Target v1.0 BSD-3-Clause Windows WHPX `crosvm.exe` backend + Cuttlefish-native AetherOS 16.
+    CrosvmWhpx,
+    /// Legacy local fallback Qt-free Aether Runtime (`aether-vm-x86_64.exe` + AetherOS 16 + Digitalis ARM64).
     AetherRuntime,
-    /// Optional legacy compatibility backend (Google prebuilt Android SDK `emulator.exe` + Google Play images).
+    /// Optional legacy compatibility backend (user-supplied Google Android SDK `emulator.exe` + Play images).
     SdkCompatibility,
 }
 
 impl EngineChoice {
     pub fn summary(self) -> &'static str {
         match self {
+            EngineChoice::CrosvmWhpx => {
+                "Native crosvm WHPX + AetherOS 16 (BSD-3-Clause, Cuttlefish GPT, SHM v2)"
+            }
             EngineChoice::AetherRuntime => {
-                "Source-built Aether Runtime + AetherOS 16 (Digitalis ARM64, virtio-balloon, SHM)"
+                "Legacy local Aether Runtime + AetherOS 16 (Digitalis ARM64, virtio-balloon, SHM)"
             }
             EngineChoice::SdkCompatibility => {
-                "Legacy Google SDK Compatibility backend (opt-in Play Store / SDK testing)"
+                "Opt-in user-supplied Google Android SDK backend (Play Store / SDK testing)"
             }
         }
     }
 
     pub fn backend_str(self) -> &'static str {
         match self {
+            EngineChoice::CrosvmWhpx => "crosvm_whpx",
             EngineChoice::AetherRuntime => "aether_runtime",
             EngineChoice::SdkCompatibility => "aosp_whpx",
         }
@@ -51,6 +57,15 @@ pub enum AndroidEdition {
 impl AndroidEdition {
     pub fn summary_for(self, engine: EngineChoice) -> &'static str {
         match (engine, self) {
+            (EngineChoice::CrosvmWhpx, AndroidEdition::Gaming) => {
+                "AetherOS 16 Cuttlefish-native · crosvm WHPX + SHM v2 + Lavapipe/2D fallback"
+            }
+            (EngineChoice::CrosvmWhpx, AndroidEdition::Lite) => {
+                "AetherOS 16 Cuttlefish-native · crosvm WHPX tuned for AFK / low RAM"
+            }
+            (EngineChoice::CrosvmWhpx, AndroidEdition::Developer) => {
+                "AetherOS 16 Cuttlefish-native · crosvm WHPX + loopback ADB & serial logs"
+            }
             (EngineChoice::AetherRuntime, AndroidEdition::Gaming) => {
                 "AetherOS 16 · Digitalis ARM64 + ANGLE/Vulkan + Aether Home"
             }
@@ -98,6 +113,7 @@ pub fn resolve_image_id_for_engine(
     landscape: bool,
 ) -> &'static str {
     match engine {
+        EngineChoice::CrosvmWhpx => "aetheros-16-crosvm",
         EngineChoice::AetherRuntime => match edition {
             AndroidEdition::Gaming => "aetheros-16-gaming",
             AndroidEdition::Lite => "aetheros-16-lite",
@@ -150,8 +166,8 @@ impl Default for CreateDeviceState {
     fn default() -> Self {
         Self {
             open: false,
-            name: "AetherOS-Gaming".into(),
-            engine: EngineChoice::AetherRuntime,
+            name: "AetherOS-16".into(),
+            engine: EngineChoice::CrosvmWhpx,
             edition: AndroidEdition::Gaming,
             android_ver: AndroidVer::A16,
             landscape: true,
@@ -502,7 +518,7 @@ pub fn show_create_device_modal(
             ui,
             p,
             "Create Android device",
-            Some("Choose Aether Runtime (independent AetherOS 16) or SDK Compatibility."),
+            Some("Choose Native crosvm WHPX (recommended), legacy Aether Runtime, or SDK Compat."),
         ) {
             close = true;
         }
@@ -514,7 +530,7 @@ pub fn show_create_device_modal(
             .show(ui, |ui| {
                 settings_group(ui, p, |ui| {
                     settings_group_row(ui, p, "Device name", None, false, |ui| {
-                        fluent_text_field(ui, p, &mut st.name, "AetherOS-Gaming", 220.0);
+                        fluent_text_field(ui, p, &mut st.name, "AetherOS-16", 220.0);
                     });
 
                     settings_group_row(
@@ -529,7 +545,8 @@ pub fn show_create_device_modal(
                                 p,
                                 &mut st.engine,
                                 &[
-                                    (EngineChoice::AetherRuntime, "Aether Runtime"),
+                                    (EngineChoice::CrosvmWhpx, "Crosvm WHPX"),
+                                    (EngineChoice::AetherRuntime, "Legacy QEMU"),
                                     (EngineChoice::SdkCompatibility, "SDK Compat"),
                                 ],
                             );
@@ -576,18 +593,26 @@ pub fn show_create_device_modal(
 
                     // Live image availability + download action
                     let img_sub = if is_installed {
-                        if st.engine == EngineChoice::AetherRuntime {
-                            format!(
+                        match st.engine {
+                            EngineChoice::CrosvmWhpx => format!(
+                                "AetherOS 16 Cuttlefish-native ready · crosvm WHPX · ~{:.1} GB",
+                                size_mb as f32 / 1024.0
+                            ),
+                            EngineChoice::AetherRuntime => format!(
                                 "Source-built AetherOS 16 ready · Digitalis ARM64 · ~{:.1} GB",
                                 size_mb as f32 / 1024.0
-                            )
-                        } else {
-                            format!("Ready locally · ~{:.1} GB SDK base image", size_mb as f32 / 1024.0)
+                            ),
+                            EngineChoice::SdkCompatibility => format!(
+                                "Ready locally · ~{:.1} GB SDK base image",
+                                size_mb as f32 / 1024.0
+                            ),
                         }
                     } else if is_downloading {
                         "Downloading official Android SDK image…".into()
+                    } else if st.engine == EngineChoice::CrosvmWhpx {
+                        "Stage AetherOS 16 Cuttlefish GPT image under runtime/aether-os/aetheros-16-crosvm".into()
                     } else if st.engine == EngineChoice::AetherRuntime {
-                        "Build or install AetherOS 16 image via aether-os (or switch to SDK Compat)".into()
+                        "Build or install AetherOS 16 image via aether-os (or switch to Crosvm WHPX)".into()
                     } else {
                         format!(
                             "Official SDK download required (~{:.1} GB)",
@@ -1755,6 +1780,11 @@ mod tests {
         assert_eq!(payload["backend"], "aosp_whpx");
         assert_eq!(payload["image_id"], "google-play-15-arm64");
         assert_eq!(payload["root_enabled"], false);
+
+        let st_crosvm = CreateDeviceState::default();
+        let p_crosvm = create_payload_json(&st_crosvm, "Aether-Crosvm".into());
+        assert_eq!(p_crosvm["backend"], "crosvm_whpx");
+        assert_eq!(p_crosvm["image_id"], "aetheros-16-crosvm");
 
         let st_aether = CreateDeviceState {
             engine: EngineChoice::AetherRuntime,

@@ -2353,50 +2353,93 @@ async fn start_instance_holding_guard(
                 .clone()
                 .filter(|d| d.join("os_disk.img").is_file() && d.join("kernel").is_file())
                 .or_else(|| {
-                    let candidate = probe
+                    crosvm_bin
+                        .parent()
+                        .and_then(|p| p.parent())
+                        .map(|rt| rt.join("aether-os").join("aetheros-16-crosvm"))
+                        .filter(|d| d.join("os_disk.img").is_file() && d.join("kernel").is_file())
+                })
+                .or_else(|| {
+                    probe
                         .aether_runtime
                         .as_ref()
                         .and_then(|r| r.root_dir.parent())
                         .map(|rt| rt.join("aether-os").join("aetheros-16-crosvm"))
-                        .filter(|d| d.join("os_disk.img").is_file() && d.join("kernel").is_file());
-                    candidate
+                        .filter(|d| d.join("os_disk.img").is_file() && d.join("kernel").is_file())
                 });
 
-            // Fail closed on driver_health_hold: if coordinator status cannot be read OR reports
-            // an active hardware-GPU driver hold, force Software2d regardless of requested backend.
-            let driver_hold_blocks_hw = state
-                .coordinator
-                .status()
-                .map(|s| s.driver_hold_blocks_hw_qa)
-                .unwrap_or(true);
+            // Fail closed on driver_health_hold & LabCoordinator active-game/estop gates BEFORE
+            // provisioning a 17 GB per-instance os_disk.img copy so blocked starts return 423 in <5ms.
+            let lab_status = state.coordinator.status().map_err(|e| {
+                (
+                    StatusCode::LOCKED,
+                    Json(serde_json::json!({
+                        "error": format!("LabCoordinator status unavailable (failing closed): {e}")
+                    })),
+                )
+            })?;
+            let driver_hold_blocks_hw = lab_status.driver_hold_blocks_hw_qa;
             let gpu_mode = aetherdroid_backend::CrosvmGpuMode::select_for_policy(
                 cfg.graphics,
                 effective_policy,
                 driver_hold_blocks_hw,
                 false,
             );
+            let active_games = aetherdroid_lab::try_detect_active_gaming_processes().map_err(|e| {
+                (
+                    StatusCode::LOCKED,
+                    Json(serde_json::json!({
+                        "error": format!("LabCoordinator active-game enumeration failed (failing closed): {e}")
+                    })),
+                )
+            })?;
+            let hw_gpu_blocked = gpu_mode == aetherdroid_backend::CrosvmGpuMode::GfxstreamVulkan
+                && driver_hold_blocks_hw;
+            if lab_status.emergency_stop_active || hw_gpu_blocked || !active_games.is_empty() {
+                let game_names: Vec<&str> = active_games.iter().map(|g| g.name.as_str()).collect();
+                return Err((
+                    StatusCode::LOCKED,
+                    Json(serde_json::json!({
+                        "error": format!(
+                            "LabCoordinator blocked CrosvmWhpx launch (emergency_stop={}, driver_hold={}, active_games={:?})",
+                            lab_status.emergency_stop_active, hw_gpu_blocked, game_names
+                        )
+                    })),
+                ));
+            }
 
             let mut spec = if let Some(ref cf_img_dir) = cf_dir {
                 let inst_os_disk = inst_dir.join("os_disk.img");
                 if !inst_os_disk.is_file() {
                     let src_disk = cf_img_dir.join("os_disk.img");
                     let partial_disk = inst_dir.join("os_disk.img.partial");
-                    let _ = std::fs::remove_file(&partial_disk);
-                    std::fs::copy(&src_disk, &partial_disk).map_err(|e| {
+                    let dst_disk = inst_os_disk.clone();
+                    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
                         let _ = std::fs::remove_file(&partial_disk);
+                        if let Err(e) = std::fs::copy(&src_disk, &partial_disk) {
+                            let _ = std::fs::remove_file(&partial_disk);
+                            return Err(e);
+                        }
+                        if let Err(e) = std::fs::rename(&partial_disk, &dst_disk) {
+                            let _ = std::fs::remove_file(&partial_disk);
+                            return Err(e);
+                        }
+                        Ok(())
+                    })
+                    .await
+                    .map_err(|e| {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({
+                                "error": format!("os_disk.img provisioning task failed: {e}")
+                            })),
+                        )
+                    })?
+                    .map_err(|e| {
                         (
                             StatusCode::INTERNAL_SERVER_ERROR,
                             Json(serde_json::json!({
                                 "error": format!("failed to provision per-instance os_disk.img: {e}")
-                            })),
-                        )
-                    })?;
-                    std::fs::rename(&partial_disk, &inst_os_disk).map_err(|e| {
-                        let _ = std::fs::remove_file(&partial_disk);
-                        (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            Json(serde_json::json!({
-                                "error": format!("failed to atomically commit os_disk.img: {e}")
                             })),
                         )
                     })?;
@@ -3449,7 +3492,12 @@ async fn list_images(State(state): State<Arc<DaemonState>>) -> Json<serde_json::
     {
         let mut v = serde_json::to_value(&os_img).unwrap();
         if let Some(obj) = v.as_object_mut() {
-            obj.insert("runtime".into(), serde_json::json!("aether_runtime"));
+            let rt_label = if os_img.id == "aetheros-16-crosvm" {
+                "crosvm_whpx"
+            } else {
+                "aether_runtime"
+            };
+            obj.insert("runtime".into(), serde_json::json!(rt_label));
             obj.insert(
                 "download_size_mb".into(),
                 serde_json::json!(os_img.size_mb.max(1200)),
