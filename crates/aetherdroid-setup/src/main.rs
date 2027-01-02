@@ -18,6 +18,7 @@ const PAYLOAD_FILES: &[&str] = &[
     "AetherDroid.exe",
     "aetherdroidd.exe",
     "aetherdroid-cli.exe",
+    "aether-lab.exe",
     "AetherLink.apk",
     "AetherHome.apk",
 ];
@@ -92,6 +93,9 @@ enum Cmd {
         no_registry: bool,
         #[arg(long)]
         purge_data: bool,
+        /// Internal: when relaunched from %TEMP% during self-uninstall, wait for parent PID exit.
+        #[arg(long, hide = true)]
+        wait_parent_pid: Option<u32>,
     },
 }
 
@@ -949,6 +953,25 @@ pub fn snapshot_for_rollback(install_dir: &Path) -> Result<bool> {
     Ok(true)
 }
 
+fn prune_empty_ancestor_dirs(canon_root: &Path, removed_file: &Path) {
+    let mut cur = removed_file.parent();
+    while let Some(dir) = cur {
+        let Ok(canon_dir) = fs::canonicalize(dir) else {
+            break;
+        };
+        if canon_dir == canon_root || !canon_dir.starts_with(canon_root) {
+            break;
+        }
+        if ensure_confined_non_symlink(canon_root, dir, "empty parent directory").is_err() {
+            break;
+        }
+        if fs::remove_dir(dir).is_err() {
+            break;
+        }
+        cur = dir.parent();
+    }
+}
+
 pub fn rollback_installation(install_dir: &Path) -> Result<usize> {
     let canon_root = fs::canonicalize(install_dir)
         .with_context(|| format!("canonicalize {}", install_dir.display()))?;
@@ -1013,8 +1036,20 @@ pub fn rollback_installation(install_dir: &Path) -> Result<usize> {
                 fs::remove_file(&extra).with_context(|| {
                     format!("remove newly introduced file during rollback: {rel}")
                 })?;
+                prune_empty_ancestor_dirs(&canon_root, &extra);
             }
         }
+    }
+    let marker_path = install_dir.join(".portable");
+    if manifest.portable {
+        ensure_confined_non_symlink(&canon_root, &marker_path, ".portable")?;
+        if !marker_path.is_file() {
+            let mut marker = File::create(&marker_path)?;
+            writeln!(marker, "AetherDroid Portable {}", manifest.version)?;
+        }
+    } else if fs::symlink_metadata(&marker_path).is_ok() {
+        ensure_confined_non_symlink(&canon_root, &marker_path, ".portable")?;
+        fs::remove_file(&marker_path)?;
     }
     ensure_confined_non_symlink(&canon_root, &dst_manifest, "install_manifest.json")?;
     fs::write(&dst_manifest, raw)?;
@@ -1063,6 +1098,55 @@ pub fn verify_aetheros_image_sha256(image_dir: &Path) -> bool {
     true
 }
 
+/// Resolve a Windows system binary strictly inside `%SystemRoot%\System32` so a planted
+/// `reg.exe`, `where.exe`, or `powershell.exe` next to `AetherDroid-Setup.exe` can never run (P2-09).
+fn system32_exe(rel: &str) -> PathBuf {
+    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    PathBuf::from(sys_root).join("System32").join(rel)
+}
+
+#[cfg(windows)]
+#[allow(clippy::upper_case_acronyms)]
+mod win_self_uninst {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use std::time::Duration;
+
+    type HANDLE = *mut c_void;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const MOVEFILE_DELAY_UNTIL_REBOOT: u32 = 0x0000_0004;
+
+    extern "system" {
+        fn OpenProcess(desired_access: u32, inherit_handles: i32, process_id: u32) -> HANDLE;
+        fn WaitForSingleObject(handle: HANDLE, milliseconds: u32) -> u32;
+        fn CloseHandle(handle: HANDLE) -> i32;
+        fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+    }
+
+    pub fn wait_for_pid_exit(pid: u32, timeout: Duration) {
+        if pid == 0 {
+            return;
+        }
+        unsafe {
+            let h = OpenProcess(SYNCHRONIZE, 0, pid);
+            if !h.is_null() {
+                let ms = timeout.as_millis().min((u32::MAX - 1) as u128) as u32;
+                let _ = WaitForSingleObject(h, ms);
+                CloseHandle(h);
+            }
+        }
+    }
+
+    pub fn schedule_delete_on_reboot(path: &Path) {
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        wide.push(0);
+        unsafe {
+            let _ = MoveFileExW(wide.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT);
+        }
+    }
+}
+
 pub fn run_preflight(install_dir: &Path, data_dir: &Path) -> PreflightReport {
     let existing_instances_detected = data_dir
         .join("instances.json")
@@ -1072,18 +1156,19 @@ pub fn run_preflight(install_dir: &Path, data_dir: &Path) -> PreflightReport {
         .and_then(|raw| serde_json::from_str::<Vec<serde_json::Value>>(&raw).ok())
         .map(|v| v.len())
         .unwrap_or(0);
-    let ffmpeg_detected = Command::new("where")
+    let where_bin = system32_exe("where.exe");
+    let ffmpeg_detected = Command::new(&where_bin)
         .arg("ffmpeg.exe")
         .output()
         .is_ok_and(|o| o.status.success());
-    let adb_detected = Command::new("where")
+    let adb_detected = Command::new(&where_bin)
         .arg("adb.exe")
         .output()
         .is_ok_and(|o| o.status.success())
         || Path::new(r"C:\Android\Sdk\platform-tools\adb.exe").is_file();
-    let whpx_dll_present = Path::new(r"C:\Windows\System32\WinHvPlatform.dll").is_file();
-    let vc_runtime_present = Path::new(r"C:\Windows\System32\vcruntime140.dll").is_file()
-        && Path::new(r"C:\Windows\System32\vcruntime140_1.dll").is_file();
+    let whpx_dll_present = system32_exe("WinHvPlatform.dll").is_file();
+    let vc_runtime_present =
+        system32_exe("vcruntime140.dll").is_file() && system32_exe("vcruntime140_1.dll").is_file();
     let crosvm_exe_present = install_dir.join("runtime").join("crosvm.exe").is_file()
         || install_dir.join("crosvm.exe").is_file();
     let gfxstream_dll_present = install_dir
@@ -1107,22 +1192,35 @@ pub fn run_preflight(install_dir: &Path, data_dir: &Path) -> PreflightReport {
         gfxstream_dll_present,
         aetheros_image_sha256_verified,
         runtime_licensing_note:
-            "Installer distributes only Apache/MIT-cleared AetherDroid desktop/companion binaries; public runtime binary redistribution remains on hold pending GPL-2.0-only/Apache-2.0 licensing resolution."
+            "Installer stages only permissive/MPL-2.0/OFL-1.1/CDLA-Permissive-2.0 AetherDroid desktop/companion binaries (see THIRD_PARTY_LICENSES.md). SHA-256 verification detects corruption/tampering against install_manifest.json; Authenticode signing and public runtime binary redistribution remain on hold pending legal clearance."
                 .into(),
     }
 }
 
 pub fn verify_installation(install_dir: &Path) -> Result<usize> {
+    let canon_root = fs::canonicalize(install_dir)
+        .with_context(|| format!("canonicalize {}", install_dir.display()))?;
     let manifest_path = install_dir.join("install_manifest.json");
+    ensure_confined_non_symlink(&canon_root, &manifest_path, "install_manifest.json")?;
     let raw = fs::read_to_string(&manifest_path)
         .with_context(|| format!("read {}", manifest_path.display()))?;
     let manifest: InstallManifest = serde_json::from_str(&raw)?;
+    let mut tracked_lower = std::collections::BTreeSet::new();
     for (rel, expected) in &manifest.files {
+        if !is_safe_relative_path(rel) {
+            bail!("Unsafe manifest path blocked during verify: {rel}");
+        }
         let target = install_dir.join(rel);
-        if !target.is_file() {
+        ensure_confined_non_symlink(&canon_root, &target, rel)?;
+        let canon_target = fs::canonicalize(&target)
+            .with_context(|| format!("Missing installed file: {}", target.display()))?;
+        if !canon_target.starts_with(&canon_root) {
+            bail!("Manifest path escapes install directory: {rel}");
+        }
+        if !canon_target.is_file() {
             bail!("Missing installed file: {}", target.display());
         }
-        let actual = sha256_file(&target)?;
+        let actual = sha256_file(&canon_target)?;
         if actual != *expected {
             bail!(
                 "Checksum mismatch for {}: expected {}, got {}",
@@ -1131,8 +1229,62 @@ pub fn verify_installation(install_dir: &Path) -> Result<usize> {
                 actual
             );
         }
+        tracked_lower.insert(rel.replace('\\', "/").to_ascii_lowercase());
     }
+    // P2-15: Detect sideloaded/planted executable binaries (*.dll, *.exe, *.sys) inside install_dir.
+    fn scan_unlisted_binaries(
+        root: &Path,
+        dir: &Path,
+        tracked_lower: &std::collections::BTreeSet<String>,
+    ) -> Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if dir == root && name.starts_with(".rollback") {
+                continue;
+            }
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                scan_unlisted_binaries(root, &path, tracked_lower)?;
+            } else if meta.is_file() {
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if matches!(ext.as_str(), "dll" | "exe" | "sys") {
+                    let rel = path
+                        .strip_prefix(root)
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                        .to_ascii_lowercase();
+                    if !tracked_lower.contains(&rel) {
+                        bail!("Unlisted executable/DLL detected in install directory: {rel}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    scan_unlisted_binaries(&canon_root, &canon_root, &tracked_lower)?;
     Ok(manifest.files.len())
+}
+
+/// Detect whether an installation directory is portable by checking `install_manifest.json`
+/// BEFORE uninstall removes it (falling back to `.portable` / `portable.flag` markers).
+pub fn detect_installed_portable(install_dir: &Path) -> bool {
+    let manifest_path = install_dir.join("install_manifest.json");
+    if let Ok(raw) = fs::read_to_string(&manifest_path) {
+        if let Ok(m) = serde_json::from_str::<InstallManifest>(&raw) {
+            return m.portable;
+        }
+    }
+    install_dir.join(".portable").is_file() || install_dir.join("portable.flag").is_file()
 }
 
 pub fn uninstall_files(install_dir: &Path) -> Result<usize> {
@@ -1150,7 +1302,13 @@ pub fn uninstall_files(install_dir: &Path) -> Result<usize> {
                 .with_context(|| format!("read {}", manifest_path.display()))?;
             let manifest: InstallManifest = serde_json::from_str(&raw)
                 .with_context(|| format!("parse {}", manifest_path.display()))?;
-            for rel in manifest.files.keys() {
+
+            // P2-12: Validate EVERY manifest key and path up front BEFORE deleting any file so
+            // an invalid/escaping entry never leaves a half-uninstalled tree.
+            type ValidatedUninstallTarget = (String, String, Option<(PathBuf, PathBuf)>);
+            let mut validated_targets: Vec<ValidatedUninstallTarget> =
+                Vec::with_capacity(manifest.files.len());
+            for (rel, expected_sha) in &manifest.files {
                 if !is_safe_relative_path(rel) {
                     bail!("Unsafe manifest path blocked during uninstall: {rel}");
                 }
@@ -1162,21 +1320,54 @@ pub fn uninstall_files(install_dir: &Path) -> Result<usize> {
                         if !canon_target.starts_with(&canon_root) {
                             bail!("Manifest path escapes install directory: {rel}");
                         }
-                        if meta.is_file() {
-                            match fs::remove_file(&canon_target) {
-                                Ok(()) => removed += 1,
-                                Err(e) => undeleted.push(format!("{rel} ({e})")),
-                            }
-                        } else {
-                            undeleted.push(format!("{rel} (unexpected non-file artifact)"));
+                        if !meta.is_file() {
+                            bail!("Manifest path is not a regular file: {rel}");
                         }
+                        validated_targets.push((
+                            rel.clone(),
+                            expected_sha.clone(),
+                            Some((p, canon_target)),
+                        ));
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => undeleted.push(format!("{rel} (metadata error: {e})")),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        validated_targets.push((rel.clone(), expected_sha.clone(), None));
+                    }
+                    Err(e) => {
+                        return Err(e)
+                            .with_context(|| format!("inspect {rel} during uninstall preflight"));
+                    }
                 }
             }
-            if let Err(e) = fs::remove_file(&manifest_path) {
-                undeleted.push(format!("install_manifest.json ({e})"));
+
+            let mut surviving_files = BTreeMap::new();
+            for (rel, expected_sha, target_opt) in validated_targets {
+                if let Some((p, canon_target)) = target_opt {
+                    match fs::remove_file(&canon_target) {
+                        Ok(()) => {
+                            removed += 1;
+                            prune_empty_ancestor_dirs(&canon_root, &p);
+                        }
+                        Err(e) => {
+                            undeleted.push(format!("{rel} ({e})"));
+                            surviving_files.insert(rel, expected_sha);
+                        }
+                    }
+                }
+            }
+
+            // P1-03 / P2-12: Delete `install_manifest.json` ONLY when all tracked files were
+            // deleted; otherwise rewrite it with ONLY the surviving files so recovery/re-uninstall
+            // remains tracked instead of turning into an unmanaged tree.
+            if surviving_files.is_empty() {
+                if let Err(e) = fs::remove_file(&manifest_path) {
+                    undeleted.push(format!("install_manifest.json ({e})"));
+                }
+            } else {
+                let mut partial_manifest = manifest.clone();
+                partial_manifest.files = surviving_files;
+                if let Ok(json) = serde_json::to_string_pretty(&partial_manifest) {
+                    let _ = fs::write(&manifest_path, json);
+                }
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1221,24 +1412,25 @@ pub fn uninstall_files(install_dir: &Path) -> Result<usize> {
 
 #[cfg(windows)]
 fn register_windows_uninstall(install_dir: &Path) {
+    let dir_clean = install_dir
+        .to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .to_string();
     let exe = install_dir.join("AetherDroid.exe");
     let setup = install_dir.join("AetherDroid-Setup.exe");
     let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\AetherDroid";
-    let uninst = format!(
-        "\"{}\" uninstall --dir \"{}\"",
-        setup.display(),
-        install_dir.display()
-    );
+    let uninst = format!("\"{}\" uninstall --dir \"{}\"", setup.display(), dir_clean);
     let pairs = [
         ("DisplayName", APP_NAME),
         ("DisplayVersion", APP_VERSION),
         ("Publisher", "AetherDroid"),
-        ("InstallLocation", install_dir.to_str().unwrap_or("")),
+        ("InstallLocation", dir_clean.as_str()),
         ("DisplayIcon", exe.to_str().unwrap_or("")),
         ("UninstallString", &uninst),
     ];
+    let reg_bin = system32_exe("reg.exe");
     for (name, val) in pairs {
-        let _ = Command::new("reg.exe")
+        let _ = Command::new(&reg_bin)
             .args(["add", key, "/v", name, "/t", "REG_SZ", "/d", val, "/f"])
             .status();
     }
@@ -1247,7 +1439,9 @@ fn register_windows_uninstall(install_dir: &Path) {
 #[cfg(windows)]
 fn unregister_windows_uninstall() {
     let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\AetherDroid";
-    let _ = Command::new("reg.exe").args(["delete", key, "/f"]).status();
+    let _ = Command::new(system32_exe("reg.exe"))
+        .args(["delete", key, "/f"])
+        .status();
 }
 
 #[cfg(windows)]
@@ -1256,23 +1450,23 @@ fn create_windows_shortcuts(install_dir: &Path) {
     if !exe.is_file() {
         return;
     }
-    let script = format!(
-        r#"$ws = New-Object -ComObject WScript.Shell
+    // P2-09 / P2-10: Use System32 PowerShell and pass paths via environment variables (zero
+    // string interpolation -> immune to ASCII or Unicode smart-quote injection).
+    let script = r#"$ws = New-Object -ComObject WScript.Shell
 $desk = [Environment]::GetFolderPath('Desktop')
 $sm = Join-Path ([Environment]::GetFolderPath('Programs')) 'AetherDroid'
 New-Item -ItemType Directory -Force -Path $sm | Out-Null
-foreach ($lnk in @((Join-Path $desk 'AetherDroid.lnk'), (Join-Path $sm 'AetherDroid.lnk'))) {{
+foreach ($lnk in @((Join-Path $desk 'AetherDroid.lnk'), (Join-Path $sm 'AetherDroid.lnk'))) {
     $s = $ws.CreateShortcut($lnk)
-    $s.TargetPath = '{}'
-    $s.WorkingDirectory = '{}'
+    $s.TargetPath = $env:AD_SHORTCUT_TARGET
+    $s.WorkingDirectory = $env:AD_SHORTCUT_WORKDIR
     $s.Description = 'AetherDroid Android Emulator'
     $s.Save()
-}}"#,
-        exe.display().to_string().replace('\'', "''"),
-        install_dir.display().to_string().replace('\'', "''"),
-    );
-    let _ = Command::new("powershell.exe")
-        .args(["-NoProfile", "-Command", &script])
+}"#;
+    let _ = Command::new(system32_exe(r"WindowsPowerShell\v1.0\powershell.exe"))
+        .env("AD_SHORTCUT_TARGET", exe.as_os_str())
+        .env("AD_SHORTCUT_WORKDIR", install_dir.as_os_str())
+        .args(["-NoProfile", "-Command", script])
         .status();
 }
 
@@ -1282,9 +1476,78 @@ fn remove_windows_shortcuts() {
 $sm = Join-Path ([Environment]::GetFolderPath('Programs')) 'AetherDroid'
 if (Test-Path $desk) { Remove-Item $desk -Force }
 if (Test-Path $sm) { Remove-Item $sm -Recurse -Force }"#;
-    let _ = Command::new("powershell.exe")
+    let _ = Command::new(system32_exe(r"WindowsPowerShell\v1.0\powershell.exe"))
         .args(["-NoProfile", "-Command", script])
         .status();
+}
+
+/// Purge user data safely respecting portable vs standard installation mode (P1-04).
+pub fn purge_user_data_for_mode(
+    install_dir: &Path,
+    is_portable: bool,
+    local_app_data: Option<&Path>,
+) -> Result<()> {
+    if is_portable {
+        let portable_data = install_dir.join("data");
+        match fs::symlink_metadata(&portable_data) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    bail!(
+                        "Refusing to purge symlinked portable data directory {}",
+                        portable_data.display()
+                    );
+                }
+                if let Ok(canon_root) = fs::canonicalize(install_dir) {
+                    ensure_confined_non_symlink(&canon_root, &portable_data, "data")?;
+                }
+                fs::remove_dir_all(&portable_data).with_context(|| {
+                    format!(
+                        "failed to purge portable data directory {}",
+                        portable_data.display()
+                    )
+                })?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "failed inspecting portable data directory {}",
+                        portable_data.display()
+                    )
+                });
+            }
+        }
+        return Ok(());
+    }
+
+    let local = local_app_data.context(
+        "LOCALAPPDATA is not set; cannot verify/purge standard install user data directories",
+    )?;
+    for target_dir in [
+        local.join("aetherdroid").join(APP_NAME),
+        local.join(APP_NAME),
+    ] {
+        match fs::symlink_metadata(&target_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    bail!(
+                        "Refusing to purge symlinked data directory {}",
+                        target_dir.display()
+                    );
+                }
+                fs::remove_dir_all(&target_dir).with_context(|| {
+                    format!("failed to purge data directory {}", target_dir.display())
+                })?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("failed inspecting data directory {}", target_dir.display())
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 fn resolve_default_payload() -> PathBuf {
@@ -1355,7 +1618,7 @@ fn main() -> Result<()> {
             allow_unverified_dev,
         } => {
             let dest = dir.unwrap_or_else(default_install_dir);
-            let portable = dest.join(".portable").exists();
+            let portable = dest.join(".portable").exists() || dest.join("portable.flag").exists();
             let cur_exe = std::env::current_exe().ok();
             let manifest = install_from_payload_transaction(
                 &payload,
@@ -1405,44 +1668,72 @@ fn main() -> Result<()> {
             dir,
             no_registry,
             purge_data,
+            wait_parent_pid,
         } => {
             let dest = dir.unwrap_or_else(default_install_dir);
-            let removed = uninstall_files(&dest)?;
             #[cfg(windows)]
-            if !no_registry {
+            if let Some(ppid) = wait_parent_pid {
+                win_self_uninst::wait_for_pid_exit(ppid, std::time::Duration::from_secs(5));
+            } else if let (Ok(cur_exe), Ok(canon_dest)) = (
+                std::env::current_exe().and_then(fs::canonicalize),
+                fs::canonicalize(&dest),
+            ) {
+                // P1-03: Windows cannot delete a running image, so when invoked from inside
+                // `install_dir` (e.g. Add/Remove Programs UninstallString), copy to %TEMP%,
+                // schedule temp cleanup on reboot, and relaunch with `--wait-parent-pid`.
+                if cur_exe.starts_with(&canon_dest) {
+                    let nanos = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    let my_pid = std::process::id();
+                    let temp_exe = std::env::temp_dir()
+                        .join(format!("AetherDroid-Uninstall-{my_pid}-{nanos}.exe"));
+                    fs::copy(&cur_exe, &temp_exe).with_context(|| {
+                        format!(
+                            "failed to stage self-uninstall helper {}",
+                            temp_exe.display()
+                        )
+                    })?;
+                    win_self_uninst::schedule_delete_on_reboot(&temp_exe);
+                    let mut child_cmd = Command::new(&temp_exe);
+                    child_cmd
+                        .arg("uninstall")
+                        .arg("--dir")
+                        .arg(&dest)
+                        .arg("--wait-parent-pid")
+                        .arg(my_pid.to_string());
+                    if no_registry {
+                        child_cmd.arg("--no-registry");
+                    }
+                    if purge_data {
+                        child_cmd.arg("--purge-data");
+                    }
+                    child_cmd.spawn().with_context(|| {
+                        format!(
+                            "failed to spawn self-uninstall helper {}",
+                            temp_exe.display()
+                        )
+                    })?;
+                    println!(
+                        "Launched self-uninstall helper for {} (waiting for PID {my_pid})",
+                        dest.display()
+                    );
+                    return Ok(());
+                }
+            }
+            // P1-04 / P2-11: Capture portable mode BEFORE `uninstall_files` deletes the manifest.
+            let is_portable = detect_installed_portable(&dest);
+            let uninstall_res = uninstall_files(&dest);
+            #[cfg(windows)]
+            if !is_portable && !no_registry {
                 unregister_windows_uninstall();
                 remove_windows_shortcuts();
             }
+            let removed = uninstall_res?;
             if purge_data {
-                // P2-9: Fail closed if LOCALAPPDATA is unavailable or metadata inspection fails.
-                let local = std::env::var("LOCALAPPDATA").context(
-                    "LOCALAPPDATA is not set; cannot verify/purge user data directories",
-                )?;
-                // Match `directories::ProjectDirs::from("dev", "aetherdroid", "AetherDroid")` (DEF-PKG-004 / P2-9)
-                for target_dir in [
-                    PathBuf::from(&local).join("aetherdroid").join(APP_NAME),
-                    PathBuf::from(&local).join(APP_NAME),
-                ] {
-                    match fs::symlink_metadata(&target_dir) {
-                        Ok(meta) => {
-                            if meta.file_type().is_symlink() {
-                                bail!(
-                                    "Refusing to purge symlinked data directory {}",
-                                    target_dir.display()
-                                );
-                            }
-                            fs::remove_dir_all(&target_dir).with_context(|| {
-                                format!("failed to purge data directory {}", target_dir.display())
-                            })?;
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => {
-                            return Err(e).with_context(|| {
-                                format!("failed inspecting data directory {}", target_dir.display())
-                            });
-                        }
-                    }
-                }
+                let local_env = std::env::var("LOCALAPPDATA").ok().map(PathBuf::from);
+                purge_user_data_for_mode(&dest, is_portable, local_env.as_deref())?;
             }
             println!("Uninstalled {removed} files from {}", dest.display());
         }
@@ -1863,5 +2154,238 @@ mod tests {
         // P2-9: Malformed install_manifest.json MUST cause uninstall_files to fail closed!
         fs::write(dest_dir.path().join("install_manifest.json"), b"{corrupt").unwrap();
         assert!(uninstall_files(dest_dir.path()).is_err());
+    }
+
+    #[test]
+    fn portable_install_repair_and_nested_dir_uninstall_cleanly_removes_tree() {
+        let payload_dir = tempdir().unwrap();
+        let meta_dir = tempdir().unwrap();
+        let install_parent = tempdir().unwrap();
+        let dest_dir = install_parent.path().join("AetherDroid-Portable");
+
+        fs::create_dir_all(payload_dir.path().join("docs")).unwrap();
+        fs::write(payload_dir.path().join("AetherDroid.exe"), b"gui-v1").unwrap();
+        fs::write(payload_dir.path().join("aetherdroidd.exe"), b"daemon-v1").unwrap();
+        fs::write(payload_dir.path().join("aether-lab.exe"), b"lab-v1").unwrap();
+        fs::write(
+            payload_dir.path().join("docs").join("INSTALLATION.md"),
+            b"# Install Guide",
+        )
+        .unwrap();
+        fs::write(payload_dir.path().join("portable.flag"), b"portable=1\n").unwrap();
+
+        let sums = meta_dir.path().join("SHA256SUMS.txt");
+        fs::write(
+            &sums,
+            format!(
+                "{}  AetherDroid.exe\n{}  aetherdroidd.exe\n{}  aether-lab.exe\n{}  docs/INSTALLATION.md\n{}  portable.flag\n",
+                sha256_file(&payload_dir.path().join("AetherDroid.exe")).unwrap(),
+                sha256_file(&payload_dir.path().join("aetherdroidd.exe")).unwrap(),
+                sha256_file(&payload_dir.path().join("aether-lab.exe")).unwrap(),
+                sha256_file(&payload_dir.path().join("docs").join("INSTALLATION.md")).unwrap(),
+                sha256_file(&payload_dir.path().join("portable.flag")).unwrap(),
+            ),
+        )
+        .unwrap();
+
+        let m = install_from_payload_transaction(
+            payload_dir.path(),
+            &dest_dir,
+            true,
+            Some(&sums),
+            false,
+            true,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(m.files.len(), 5);
+        assert!(m.portable);
+        assert!(dest_dir.join(".portable").is_file());
+        assert!(dest_dir.join("portable.flag").is_file());
+        assert_eq!(verify_installation(&dest_dir).unwrap(), 5);
+
+        // Delete a tracked binary and corrupt a nested doc; repair restores both and preserves portable mode
+        fs::remove_file(dest_dir.join("aether-lab.exe")).unwrap();
+        fs::write(dest_dir.join("docs").join("INSTALLATION.md"), b"tampered").unwrap();
+        assert!(verify_installation(&dest_dir).is_err());
+
+        let repaired = install_from_payload_transaction(
+            payload_dir.path(),
+            &dest_dir,
+            true,
+            Some(&sums),
+            false,
+            true,
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(repaired.files.len(), 5);
+        assert!(dest_dir.join(".portable").is_file());
+        assert_eq!(verify_installation(&dest_dir).unwrap(), 5);
+
+        // Clean uninstall removes files, nested empty `docs/`, `.portable`, and root install dir
+        let removed = uninstall_files(&dest_dir).unwrap();
+        assert_eq!(removed, 5);
+        assert!(!dest_dir.exists());
+    }
+
+    #[test]
+    fn rollback_reconciles_portable_marker_prunes_nested_dirs_and_rejects_tampered_snapshot() {
+        let v1_dir = tempdir().unwrap();
+        let v2_dir = tempdir().unwrap();
+        let meta_dir = tempdir().unwrap();
+        let dest_dir = tempdir().unwrap();
+
+        // Rollback without snapshot fails cleanly
+        assert!(rollback_installation(dest_dir.path()).is_err());
+
+        fs::write(v1_dir.path().join("AetherDroid.exe"), b"gui-v1").unwrap();
+        fs::write(v1_dir.path().join("aetherdroidd.exe"), b"daemon-v1").unwrap();
+        let v1_sums = meta_dir.path().join("v1.sums");
+        fs::write(
+            &v1_sums,
+            format!(
+                "{}  AetherDroid.exe\n{}  aetherdroidd.exe\n",
+                sha256_file(&v1_dir.path().join("AetherDroid.exe")).unwrap(),
+                sha256_file(&v1_dir.path().join("aetherdroidd.exe")).unwrap(),
+            ),
+        )
+        .unwrap();
+
+        install_from_payload_with_policy(
+            v1_dir.path(),
+            dest_dir.path(),
+            false,
+            Some(&v1_sums),
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(!dest_dir.path().join(".portable").exists());
+
+        // Upgrade to v2 with portable=true + nested docs/UPGRADE.md
+        fs::create_dir_all(v2_dir.path().join("docs")).unwrap();
+        fs::write(v2_dir.path().join("AetherDroid.exe"), b"gui-v2").unwrap();
+        fs::write(v2_dir.path().join("aetherdroidd.exe"), b"daemon-v2").unwrap();
+        fs::write(v2_dir.path().join("docs").join("UPGRADE.md"), b"v2-doc").unwrap();
+        let v2_sums = meta_dir.path().join("v2.sums");
+        fs::write(
+            &v2_sums,
+            format!(
+                "{}  AetherDroid.exe\n{}  aetherdroidd.exe\n{}  docs/UPGRADE.md\n",
+                sha256_file(&v2_dir.path().join("AetherDroid.exe")).unwrap(),
+                sha256_file(&v2_dir.path().join("aetherdroidd.exe")).unwrap(),
+                sha256_file(&v2_dir.path().join("docs").join("UPGRADE.md")).unwrap(),
+            ),
+        )
+        .unwrap();
+
+        install_from_payload_with_policy(
+            v2_dir.path(),
+            dest_dir.path(),
+            true,
+            Some(&v2_sums),
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(dest_dir.path().join(".portable").is_file());
+        assert!(dest_dir.path().join("docs").join("UPGRADE.md").is_file());
+
+        // Tampered rollback snapshot must fail closed before mutating live v2 files
+        let rb_gui = dest_dir.path().join(".rollback").join("AetherDroid.exe");
+        let orig_rb = fs::read(&rb_gui).unwrap();
+        fs::write(&rb_gui, b"tampered-rollback").unwrap();
+        assert!(rollback_installation(dest_dir.path()).is_err());
+        assert_eq!(
+            fs::read(dest_dir.path().join("AetherDroid.exe")).unwrap(),
+            b"gui-v2"
+        );
+        fs::write(&rb_gui, orig_rb).unwrap();
+
+        // Valid rollback restores v1, removes `.portable`, removes `docs/UPGRADE.md`, and prunes `docs/`
+        let restored = rollback_installation(dest_dir.path()).unwrap();
+        assert_eq!(restored, 2);
+        assert_eq!(
+            fs::read(dest_dir.path().join("AetherDroid.exe")).unwrap(),
+            b"gui-v1"
+        );
+        assert!(!dest_dir.path().join(".portable").exists());
+        assert!(!dest_dir.path().join("docs").exists());
+        assert_eq!(verify_installation(dest_dir.path()).unwrap(), 2);
+    }
+
+    #[test]
+    fn verify_aetheros_image_sha256_validates_and_rejects_corruption() {
+        let img_dir = tempdir().unwrap();
+        assert!(!verify_aetheros_image_sha256(img_dir.path()));
+
+        let os_disk = img_dir.path().join("os_disk.img");
+        fs::write(&os_disk, b"synthetic-aetheros-gpt-image").unwrap();
+        let sha = sha256_file(&os_disk).unwrap();
+        fs::write(
+            img_dir.path().join("SHA256SUMS.txt"),
+            format!("{sha}  os_disk.img\n"),
+        )
+        .unwrap();
+        assert!(verify_aetheros_image_sha256(img_dir.path()));
+
+        fs::write(&os_disk, b"corrupted-image").unwrap();
+        assert!(!verify_aetheros_image_sha256(img_dir.path()));
+    }
+
+    #[test]
+    fn portable_purge_never_touches_standard_localappdata_and_verify_blocks_sideloaded_dll() {
+        let payload_dir = tempdir().unwrap();
+        let sums_dir = tempdir().unwrap();
+        let install_dir = tempdir().unwrap();
+        let fake_local = tempdir().unwrap();
+
+        let gui = payload_dir.path().join("AetherDroid.exe");
+        fs::write(&gui, b"gui-v1").unwrap();
+        let sums = sums_dir.path().join("SHA256SUMS.txt");
+        fs::write(
+            &sums,
+            format!("{}  AetherDroid.exe\n", sha256_file(&gui).unwrap()),
+        )
+        .unwrap();
+
+        install_from_payload_checked(
+            payload_dir.path(),
+            install_dir.path(),
+            true,
+            Some(&sums),
+            true,
+        )
+        .unwrap();
+        assert!(detect_installed_portable(install_dir.path()));
+
+        // P2-15: Planted sideloaded DLL must fail verification!
+        let planted_dll = install_dir.path().join("version.dll");
+        fs::write(&planted_dll, b"evil-sideload").unwrap();
+        assert!(verify_installation(install_dir.path()).is_err());
+        fs::remove_file(&planted_dll).unwrap();
+        assert_eq!(verify_installation(install_dir.path()).unwrap(), 1);
+
+        // P1-04: Portable purge deletes ONLY `<install_dir>\data` and NEVER touches fake LOCALAPPDATA!
+        let std_data = fake_local.path().join("aetherdroid").join(APP_NAME);
+        fs::create_dir_all(&std_data).unwrap();
+        let std_vm = std_data.join("instances.json");
+        fs::write(&std_vm, b"precious-standard-vm").unwrap();
+        let portable_data = install_dir.path().join("data");
+        fs::create_dir_all(&portable_data).unwrap();
+        fs::write(portable_data.join("portable.db"), b"portable-only").unwrap();
+
+        purge_user_data_for_mode(install_dir.path(), true, Some(fake_local.path())).unwrap();
+        assert!(
+            !portable_data.exists(),
+            "portable data dir should be purged"
+        );
+        assert!(
+            std_vm.is_file(),
+            "standard LOCALAPPDATA VM data must NEVER be touched by portable uninstall"
+        );
     }
 }

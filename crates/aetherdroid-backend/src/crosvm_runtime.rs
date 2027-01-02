@@ -12,6 +12,8 @@ use aetherdroid_core::{GraphicsBackend, InstanceConfig};
 use aetherdroid_lab::LabCoordinator;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::sync::Arc;
 
 /// Graphics mode selection for `crosvm` (`rutabaga_gfx`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,6 +86,32 @@ impl CrosvmGpuMode {
                     "backend=gfxstream,max-num-displays=1,displays=[[mode=windowed[{width},{height}],hidden=true]],context-types=gfxstream-gles:gfxstream-vulkan:gfxstream-composer"
                 )
             }
+        }
+    }
+
+    /// Preventive Vulkan-loader environment hardening applied to `crosvm.exe` at spawn time
+    /// so software modes cannot implicitly probe or load host hardware GPU Vulkan ICDs.
+    pub fn preventive_vulkan_env(
+        self,
+    ) -> (
+        &'static [&'static str],
+        &'static [(&'static str, &'static str)],
+    ) {
+        match self {
+            Self::Software2d | Self::SoftwareVirgl => (
+                &[
+                    "VK_ICD_FILENAMES",
+                    "VK_DRIVER_FILES",
+                    "VK_ADD_DRIVER_FILES",
+                    "VK_INSTANCE_LAYERS",
+                ],
+                &[
+                    ("VK_LOADER_DRIVERS_DISABLE", "*"),
+                    ("VK_LOADER_LAYERS_DISABLE", "*"),
+                ],
+            ),
+            Self::GfxstreamLavapipe => (&["VK_ICD_FILENAMES", "VK_ADD_DRIVER_FILES"], &[]),
+            Self::GfxstreamVulkan => (&[], &[]),
         }
     }
 }
@@ -502,9 +530,11 @@ where
     Ok(())
 }
 
-/// Managed `crosvm.exe` child-process handle with clean Drop termination.
+/// Managed `crosvm.exe` child-process handle with Job Object isolation and clean Drop termination.
 pub struct CrosvmInstanceHandle {
     child: std::process::Child,
+    #[cfg(windows)]
+    job: Option<Arc<crate::aether_runtime::win_job::ProcessJobObject>>,
     pub crosvm_bin: PathBuf,
     pub instance_id: String,
     pub effective_policy: aetherdroid_lab::GraphicsPolicyMode,
@@ -526,6 +556,11 @@ impl CrosvmInstanceHandle {
 
     pub fn lease_id(&self) -> Option<uuid::Uuid> {
         self.lease_guard.as_ref().map(|g| g.lease.lease_id)
+    }
+
+    #[cfg(windows)]
+    pub fn job_handle(&self) -> Option<Arc<crate::aether_runtime::win_job::ProcessJobObject>> {
+        self.job.clone()
     }
 
     /// Returns `Ok(true)` if the `crosvm.exe` process is still running, `Ok(false)` if exited.
@@ -607,9 +642,11 @@ impl CrosvmInstanceHandle {
             }
         }
         if self.is_running()? {
-            self.child.kill().map_err(|e| {
-                BackendError::Unavailable(format!("failed to kill crosvm.exe: {e}"))
-            })?;
+            #[cfg(windows)]
+            if let Some(ref job) = self.job {
+                let _ = job.terminate();
+            }
+            let _ = self.child.kill();
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         let res = loop {
@@ -760,6 +797,15 @@ pub fn spawn_crosvm_instance(
     for (k, v) in &lease_guard.graphics_plan.env_set {
         cmd.env(k, v);
     }
+    // Apply preventive Vulkan-loader isolation AFTER graphics_plan so Software2d/SoftwareVirgl
+    // can never probe host Vulkan ICDs and Lavapipe cannot inherit ambient VK_ICD_FILENAMES.
+    let (vk_remove, vk_set) = spec.gpu_mode.preventive_vulkan_env();
+    for rm_key in vk_remove {
+        cmd.env_remove(rm_key);
+    }
+    for (k, v) in vk_set {
+        cmd.env(k, v);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -772,13 +818,38 @@ pub fn spawn_crosvm_instance(
         ))
     })?;
     let pid = child.id();
+    #[cfg(windows)]
+    let job = {
+        use std::os::windows::io::AsRawHandle;
+        let j = crate::aether_runtime::win_job::ProcessJobObject::new().map_err(|e| {
+            let _ = child.kill();
+            let _ = child.wait();
+            BackendError::Unavailable(format!("failed to create crosvm Job Object: {e}"))
+        })?;
+        if let Err(e) = j.assign(child.as_raw_handle()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(BackendError::Unavailable(format!(
+                "failed to assign suspended crosvm PID {pid} to Job Object: {e}"
+            )));
+        }
+        Some(Arc::new(j))
+    };
     if let Err(e) = lease_guard.commit_attach_and_resume_vm(pid) {
+        #[cfg(windows)]
+        if let Some(ref j) = job {
+            let _ = j.terminate();
+        }
         let _ = child.kill();
         let _ = child.wait();
         return Err(BackendError::Lab(e));
     }
     if lease_guard.graphics_plan.requires_post_spawn_dll_audit {
         if let Err(e) = lease_guard.verify_post_spawn_software_isolation(pid, false) {
+            #[cfg(windows)]
+            if let Some(ref j) = job {
+                let _ = j.terminate();
+            }
             let _ = child.kill();
             let _ = child.wait();
             return Err(BackendError::Lab(e));
@@ -786,6 +857,8 @@ pub fn spawn_crosvm_instance(
     }
     Ok(CrosvmInstanceHandle {
         child,
+        #[cfg(windows)]
+        job,
         crosvm_bin: spec.crosvm_bin.clone(),
         instance_id: instance_id.to_string(),
         effective_policy: policy_mode,
@@ -1061,5 +1134,32 @@ mod tests {
         assert!(has_colocated_gfxstream_dll(&fake_crosvm));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preventive_vulkan_env_blocks_hw_icd_loading_in_software_modes() {
+        let (rm_2d, set_2d) = CrosvmGpuMode::Software2d.preventive_vulkan_env();
+        assert!(rm_2d.contains(&"VK_ICD_FILENAMES"));
+        assert!(rm_2d.contains(&"VK_DRIVER_FILES"));
+        assert!(rm_2d.contains(&"VK_ADD_DRIVER_FILES"));
+        assert!(set_2d.contains(&("VK_LOADER_DRIVERS_DISABLE", "*")));
+        assert!(set_2d.contains(&("VK_LOADER_LAYERS_DISABLE", "*")));
+
+        let (rm_lvp, set_lvp) = CrosvmGpuMode::GfxstreamLavapipe.preventive_vulkan_env();
+        assert!(rm_lvp.contains(&"VK_ICD_FILENAMES"));
+        assert!(rm_lvp.contains(&"VK_ADD_DRIVER_FILES"));
+        assert!(!rm_lvp.contains(&"VK_DRIVER_FILES"));
+        assert!(set_lvp.is_empty());
+
+        // Driver hold MUST force Software2d even if Vulkan was requested under a HW policy.
+        assert_eq!(
+            CrosvmGpuMode::select_for_policy(
+                GraphicsBackend::Vulkan,
+                aetherdroid_lab::GraphicsPolicyMode::SingleInstanceHardwareTest,
+                true,
+                false,
+            ),
+            CrosvmGpuMode::Software2d
+        );
     }
 }

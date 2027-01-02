@@ -1416,6 +1416,100 @@ pub fn warn_banner(ui: &mut Ui, p: &Palette, message: &str) {
         });
 }
 
+/// User action returned by [`reconnect_banner`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReconnectBannerAction {
+    None,
+    Reconnect,
+    Diagnostics,
+}
+
+/// Non-intrusive Windows 11 InfoBar reconnect banner rendered whenever `daemon_online == false`.
+/// Surfaces live retry backoff countdown, concise error diagnostics, and a manual "Reconnect" CTA.
+#[allow(clippy::too_many_arguments)]
+pub fn reconnect_banner(
+    ui: &mut Ui,
+    p: &Palette,
+    endpoint: &str,
+    reconnecting: bool,
+    retry_attempt: u32,
+    next_retry_secs: Option<u64>,
+    last_error: Option<&str>,
+    can_reconnect: bool,
+) -> ReconnectBannerAction {
+    let mut act = ReconnectBannerAction::None;
+    let fill = if p.is_light {
+        Color32::from_rgb(254, 246, 232)
+    } else {
+        Color32::from_rgb(42, 34, 24)
+    };
+    let stroke = if p.is_light {
+        Color32::from_rgb(232, 198, 132)
+    } else {
+        Color32::from_rgb(104, 80, 42)
+    };
+
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0, stroke))
+        .corner_radius(CornerRadius::same(RADIUS_MD))
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                if reconnecting {
+                    loading_spinner(ui, p, 15.0);
+                } else {
+                    let (ir, _) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
+                    paint_icon(ui.painter(), ir, Icon::AlertTriangle, p.warn);
+                }
+                ui.add_space(4.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.5;
+                    let title = if reconnecting {
+                        format!("Reconnecting to AetherDroid daemon ({endpoint})…")
+                    } else if let Some(secs) = next_retry_secs {
+                        if retry_attempt > 0 {
+                            format!(
+                                "Daemon offline ({endpoint}) · Auto-retry #{retry_attempt} in {secs}s"
+                            )
+                        } else {
+                            format!("Connecting to AetherDroid daemon ({endpoint}) · Retry in {secs}s")
+                        }
+                    } else {
+                        format!("Daemon offline ({endpoint})")
+                    };
+                    ui.label(RichText::new(title).font(semibold_font(12.5)).color(p.text));
+                    if let Some(err) = last_error {
+                        let concise: String = if err.chars().count() > 110 {
+                            format!("{}…", err.chars().take(109).collect::<String>())
+                        } else {
+                            err.to_string()
+                        };
+                        ui.label(RichText::new(concise).size(11.5).color(p.text_sec));
+                    }
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if secondary_button(
+                        ui,
+                        p,
+                        Some(Icon::Restart),
+                        if reconnecting { "Retrying…" } else { "Reconnect" },
+                        can_reconnect && !reconnecting,
+                    )
+                    .clicked()
+                    {
+                        act = ReconnectBannerAction::Reconnect;
+                    }
+                    if subtle_button(ui, p, Some(Icon::Info), "Diagnostics").clicked() {
+                        act = ReconnectBannerAction::Diagnostics;
+                    }
+                });
+            });
+        });
+    act
+}
+
 /// Quiet selectable filter pill (used for device groups & image source filters).
 pub fn filter_pill(ui: &mut Ui, p: &Palette, label: &str, active: bool) -> Response {
     let font = if active {

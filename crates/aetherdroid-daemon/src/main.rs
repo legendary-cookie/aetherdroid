@@ -1971,25 +1971,29 @@ async fn start_instance_holding_guard(
                     let should_audit = !sw_icd_verified
                         || (is_sw_qa
                             && last_post_verify_audit.elapsed()
-                                >= std::time::Duration::from_secs(5));
+                                >= std::time::Duration::from_secs(1));
                     if should_audit {
                         if sw_icd_verified {
                             last_post_verify_audit = Instant::now();
                         }
                         let coord = st_bg.coordinator.clone();
                         let require_sw_icd = !sw_icd_verified;
-                        let audit_res = tokio::task::spawn_blocking(move || {
-                            let manifest = coord.load_manifest().map_err(|e| e.to_string())?;
-                            Ok::<_, String>(verify_process_tree_no_hw_vulkan(
-                                pid,
-                                &manifest.blocked_hw_vulkan_dlls_in_software_mode,
-                                require_sw_icd,
-                            ))
-                        })
+                        let audit_res = tokio::time::timeout(
+                            std::time::Duration::from_secs(3),
+                            tokio::task::spawn_blocking(move || {
+                                let manifest = coord.load_manifest().map_err(|e| e.to_string())?;
+                                Ok::<_, String>(verify_process_tree_no_hw_vulkan(
+                                    pid,
+                                    &manifest.blocked_hw_vulkan_dlls_in_software_mode,
+                                    require_sw_icd,
+                                ))
+                            }),
+                        )
                         .await;
                         let flattened = match audit_res {
-                            Ok(inner) => inner,
-                            Err(e) => Err(format!("task join failure: {e}")),
+                            Ok(Ok(inner)) => inner,
+                            Ok(Err(e)) => Err(format!("task join failure: {e}")),
+                            Err(_) => Err("DLL audit timed out after 3s (fail-closed)".into()),
                         };
                         let violation: Option<(String, bool)> = match evaluate_daemon_sw_audit(
                             sw_icd_verified,
@@ -2313,7 +2317,14 @@ async fn start_instance_holding_guard(
                 )
             })?;
             let inst_dir = state.storage.instance_dir(id);
-            let _ = std::fs::create_dir_all(&inst_dir);
+            std::fs::create_dir_all(&inst_dir).map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "error": format!("failed to create instance directory {}: {e}", inst_dir.display())
+                    })),
+                )
+            })?;
             let os_dir = aetherdroid_backend::resolve_aether_os_image(
                 probe.aether_runtime.as_ref().map(|r| r.root_dir.as_path()),
                 &cfg.image_id,
@@ -2351,23 +2362,41 @@ async fn start_instance_holding_guard(
                     candidate
                 });
 
-            let gpu_mode = if effective_policy == GraphicsPolicyMode::SafeSoftwareQa
-                || cfg.graphics == GraphicsBackend::SwiftShader
-            {
-                aetherdroid_backend::CrosvmGpuMode::Software2d
-            } else {
-                aetherdroid_backend::CrosvmGpuMode::from_graphics_backend(cfg.graphics)
-            };
+            // Fail closed on driver_health_hold: if coordinator status cannot be read OR reports
+            // an active hardware-GPU driver hold, force Software2d regardless of requested backend.
+            let driver_hold_blocks_hw = state
+                .coordinator
+                .status()
+                .map(|s| s.driver_hold_blocks_hw_qa)
+                .unwrap_or(true);
+            let gpu_mode = aetherdroid_backend::CrosvmGpuMode::select_for_policy(
+                cfg.graphics,
+                effective_policy,
+                driver_hold_blocks_hw,
+                false,
+            );
 
             let mut spec = if let Some(ref cf_img_dir) = cf_dir {
                 let inst_os_disk = inst_dir.join("os_disk.img");
                 if !inst_os_disk.is_file() {
                     let src_disk = cf_img_dir.join("os_disk.img");
-                    std::fs::copy(&src_disk, &inst_os_disk).map_err(|e| {
+                    let partial_disk = inst_dir.join("os_disk.img.partial");
+                    let _ = std::fs::remove_file(&partial_disk);
+                    std::fs::copy(&src_disk, &partial_disk).map_err(|e| {
+                        let _ = std::fs::remove_file(&partial_disk);
                         (
                             StatusCode::INTERNAL_SERVER_ERROR,
                             Json(serde_json::json!({
                                 "error": format!("failed to provision per-instance os_disk.img: {e}")
+                            })),
+                        )
+                    })?;
+                    std::fs::rename(&partial_disk, &inst_os_disk).map_err(|e| {
+                        let _ = std::fs::remove_file(&partial_disk);
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({
+                                "error": format!("failed to atomically commit os_disk.img: {e}")
                             })),
                         )
                     })?;
@@ -2457,6 +2486,13 @@ async fn start_instance_holding_guard(
             })?;
             let pid = handle.pid();
             let crosvm_lease_id = handle.lease_id();
+            #[cfg(windows)]
+            let crosvm_job = handle.job_handle();
+            let crosvm_require_sw_vulkan =
+                spec.gpu_mode == aetherdroid_backend::CrosvmGpuMode::GfxstreamLavapipe;
+            let enforce_sw_watchdog = effective_policy == GraphicsPolicyMode::SafeSoftwareQa
+                || driver_hold_blocks_hw
+                || spec.gpu_mode != aetherdroid_backend::CrosvmGpuMode::GfxstreamVulkan;
             let boot_ms = start.elapsed().as_millis() as u64;
             let live_state = if cfg.display.headless {
                 InstanceState::AfkHeadless
@@ -2479,6 +2515,117 @@ async fn start_instance_holding_guard(
                     recovery_count: 0,
                 },
             );
+            if enforce_sw_watchdog {
+                let st_bg = state.clone();
+                let expected_lease_id = crosvm_lease_id;
+                tokio::spawn(async move {
+                    let audit_deadline = Instant::now() + std::time::Duration::from_secs(45);
+                    let mut sw_verified = false;
+                    let mut last_post_verify_audit = Instant::now();
+                    loop {
+                        let same_lease = st_bg
+                            .runtimes
+                            .read()
+                            .get(&id)
+                            .is_some_and(|r| r.lease_id() == expected_lease_id);
+                        if !same_lease {
+                            return;
+                        }
+                        let should_audit = !sw_verified
+                            || last_post_verify_audit.elapsed()
+                                >= std::time::Duration::from_secs(1);
+                        if should_audit {
+                            if sw_verified {
+                                last_post_verify_audit = Instant::now();
+                            }
+                            let coord = st_bg.coordinator.clone();
+                            let require_sw_icd = crosvm_require_sw_vulkan && !sw_verified;
+                            let audit_res = tokio::time::timeout(
+                                std::time::Duration::from_secs(3),
+                                tokio::task::spawn_blocking(move || {
+                                    let manifest =
+                                        coord.load_manifest().map_err(|e| e.to_string())?;
+                                    Ok::<_, String>(verify_process_tree_no_hw_vulkan(
+                                        pid,
+                                        &manifest.blocked_hw_vulkan_dlls_in_software_mode,
+                                        require_sw_icd,
+                                    ))
+                                }),
+                            )
+                            .await;
+                            let flattened = match audit_res {
+                                Ok(Ok(inner)) => inner,
+                                Ok(Err(e)) => Err(format!("task join failure: {e}")),
+                                Err(_) => Err("DLL audit timed out after 3s (fail-closed)".into()),
+                            };
+                            let violation = match evaluate_crosvm_sw_audit(
+                                crosvm_require_sw_vulkan,
+                                sw_verified,
+                                Instant::now(),
+                                audit_deadline,
+                                flattened,
+                            ) {
+                                DaemonSwAuditDecision::InitialVerified => {
+                                    sw_verified = true;
+                                    None
+                                }
+                                DaemonSwAuditDecision::Continue => None,
+                                DaemonSwAuditDecision::Violation {
+                                    reason,
+                                    arm_global_estop,
+                                } => Some((
+                                    format!("SafeSoftwareQa CrosvmWhpx PID {pid}: {reason}"),
+                                    arm_global_estop,
+                                )),
+                            };
+                            if let Some((reason, arm_global_estop)) = violation {
+                                // Immediate fail-closed termination via Job Object BEFORE taking
+                                // any lifecycle lock so the offending process tree cannot execute
+                                // for up to 5s while waiting on lock contention.
+                                warn!("CRITICAL {reason} — terminating Job Object immediately");
+                                #[cfg(windows)]
+                                if let Some(ref job) = crosvm_job {
+                                    let _ = job.terminate();
+                                }
+                                if arm_global_estop {
+                                    let _ = st_bg.coordinator.trigger_emergency_stop(
+                                        &reason,
+                                        "aetherdroidd-crosvm-sw-audit",
+                                    );
+                                }
+                                let mut acquired_guard = None;
+                                for _ in 0..100 {
+                                    if let Ok(g) = st_bg.try_lock_instance(id) {
+                                        acquired_guard = Some(g);
+                                        break;
+                                    }
+                                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                                }
+                                let still_matches = st_bg
+                                    .runtimes
+                                    .read()
+                                    .get(&id)
+                                    .is_some_and(|r| r.lease_id() == expected_lease_id);
+                                if still_matches {
+                                    if let Some(guard) = acquired_guard {
+                                        let _ = stop_instance_with_guard(st_bg.clone(), id, guard)
+                                            .await;
+                                    } else {
+                                        let _ = st_bg.coordinator.trigger_emergency_stop(
+                                            &format!(
+                                                "{reason} (lifecycle lock busy during forced stop)"
+                                            ),
+                                            "aetherdroidd-crosvm-sw-audit",
+                                        );
+                                    }
+                                }
+                                return;
+                            }
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+                    }
+                });
+            }
             Ok(Json(serde_json::json!({
                 "status": "started",
                 "backend": "crosvm_whpx",
@@ -6716,7 +6863,6 @@ fn evaluate_daemon_sw_audit(
     DaemonSwAuditDecision::Continue
 }
 
-#[allow(dead_code)]
 fn evaluate_crosvm_sw_audit(
     require_sw_vulkan: bool,
     sw_icd_verified: bool,
@@ -6771,6 +6917,111 @@ fn evaluate_crosvm_sw_audit(
 mod tests {
     use super::*;
     use axum::http::Method;
+
+    #[test]
+    fn crosvm_sw_audit_enforces_2d_and_lavapipe_lifetime_isolation() {
+        let start = Instant::now();
+        let deadline = start + std::time::Duration::from_secs(45);
+        let after_45s = deadline + std::time::Duration::from_secs(30);
+
+        // Software2d: zero host Vulkan DLL is expected & allowed, still inspects full process tree.
+        let sw2d_ok = aetherdroid_lab::ProcessDllAudit {
+            root_pid: 200,
+            alive: true,
+            inspected_pids: vec![200, 201],
+            total_modules_inspected: 393,
+            require_sw_icd_loaded: false,
+            software_vulkan_dlls_loaded: vec![],
+            blocked_hw_vulkan_dlls_loaded: vec![],
+            passed: false,
+            errors: vec!["no expected software Vulkan ICD (libvulkan_lvp.dll / vk_swiftshader.dll) observed yet".into()],
+        };
+        assert_eq!(
+            evaluate_crosvm_sw_audit(false, false, start, deadline, Ok(sw2d_ok.clone())),
+            DaemonSwAuditDecision::InitialVerified
+        );
+        assert_eq!(
+            evaluate_crosvm_sw_audit(false, true, after_45s, deadline, Ok(sw2d_ok)),
+            DaemonSwAuditDecision::Continue
+        );
+
+        // Late HW Vulkan DLL loaded after 45s MUST trigger Violation + global E-stop.
+        let late_hw = aetherdroid_lab::ProcessDllAudit {
+            root_pid: 200,
+            alive: true,
+            inspected_pids: vec![200, 201],
+            total_modules_inspected: 400,
+            require_sw_icd_loaded: false,
+            software_vulkan_dlls_loaded: vec![],
+            blocked_hw_vulkan_dlls_loaded: vec!["amdvlk64.dll (pid=201)".into()],
+            passed: false,
+            errors: vec![],
+        };
+        assert!(matches!(
+            evaluate_crosvm_sw_audit(false, true, after_45s, deadline, Ok(late_hw)),
+            DaemonSwAuditDecision::Violation {
+                arm_global_estop: true,
+                ..
+            }
+        ));
+
+        // Dead process with non-Vulkan enumeration error MUST fail closed.
+        let dead_err = aetherdroid_lab::ProcessDllAudit {
+            root_pid: 200,
+            alive: false,
+            inspected_pids: vec![200],
+            total_modules_inspected: 0,
+            require_sw_icd_loaded: false,
+            software_vulkan_dlls_loaded: vec![],
+            blocked_hw_vulkan_dlls_loaded: vec![],
+            passed: false,
+            errors: vec!["OpenProcess failed: access denied".into()],
+        };
+        assert!(matches!(
+            evaluate_crosvm_sw_audit(false, true, after_45s, deadline, Ok(dead_err)),
+            DaemonSwAuditDecision::Violation {
+                arm_global_estop: true,
+                ..
+            }
+        ));
+
+        // Clean process exit with zero non-Vulkan errors continues cleanly (lease loop exits).
+        let clean_exit = aetherdroid_lab::ProcessDllAudit {
+            root_pid: 200,
+            alive: false,
+            inspected_pids: vec![],
+            total_modules_inspected: 0,
+            require_sw_icd_loaded: false,
+            software_vulkan_dlls_loaded: vec![],
+            blocked_hw_vulkan_dlls_loaded: vec![],
+            passed: false,
+            errors: vec![],
+        };
+        assert_eq!(
+            evaluate_crosvm_sw_audit(false, true, after_45s, deadline, Ok(clean_exit)),
+            DaemonSwAuditDecision::Continue
+        );
+
+        // GfxstreamLavapipe mode delegates strictly to evaluate_daemon_sw_audit (requires SW ICD).
+        let lvp_missing = aetherdroid_lab::ProcessDllAudit {
+            root_pid: 200,
+            alive: true,
+            inspected_pids: vec![200],
+            total_modules_inspected: 400,
+            require_sw_icd_loaded: true,
+            software_vulkan_dlls_loaded: vec![],
+            blocked_hw_vulkan_dlls_loaded: vec![],
+            passed: false,
+            errors: vec!["no expected software Vulkan ICD".into()],
+        };
+        assert!(matches!(
+            evaluate_crosvm_sw_audit(true, false, after_45s, deadline, Ok(lvp_missing)),
+            DaemonSwAuditDecision::Violation {
+                arm_global_estop: false,
+                ..
+            }
+        ));
+    }
 
     #[test]
     fn daemon_sw_audit_survives_past_45s_and_catches_late_hw_dll_and_manifest_err() {

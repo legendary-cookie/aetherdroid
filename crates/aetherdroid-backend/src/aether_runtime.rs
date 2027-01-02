@@ -51,7 +51,7 @@ pub const CONSOLE_PORT_MAX: u16 = 5682;
 
 #[cfg(windows)]
 #[allow(clippy::upper_case_acronyms)]
-pub(crate) mod win_job {
+pub mod win_job {
     use std::ffi::c_void;
 
     pub type HANDLE = *mut c_void;
@@ -151,7 +151,7 @@ pub(crate) mod win_job {
             }
         }
 
-        pub fn assign(&self, proc_handle: HANDLE) -> std::io::Result<()> {
+        pub(crate) fn assign(&self, proc_handle: HANDLE) -> std::io::Result<()> {
             if self.0.is_null() {
                 return Err(std::io::Error::other("job object handle is null"));
             }
@@ -195,7 +195,7 @@ pub(crate) mod win_job {
     }
 
     /// Mark an open Windows file as NTFS sparse (`FSCTL_SET_SPARSE`); fails closed on error (P1-06).
-    pub fn set_file_sparse(handle: HANDLE) -> std::io::Result<()> {
+    pub(crate) fn set_file_sparse(handle: HANDLE) -> std::io::Result<()> {
         const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
         let mut returned: u32 = 0;
         let ok = unsafe {

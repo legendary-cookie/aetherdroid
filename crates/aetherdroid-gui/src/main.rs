@@ -22,16 +22,20 @@ use aetherdroid_core::{GraphicsBackend, InstanceState};
 use client::{find_daemon_binary, list_local_apks, DaemonClient, InstanceView, LocalApk};
 use components::{
     circle_action_button, context_menu_item, dialog_footer, dialog_header, empty_state,
-    error_banner, filter_pill, fluent_checkbox, fluent_search_field, fluent_text_field,
-    loading_spinner, metadata_tag, primary_button, rail_nav_item, render_component_showcase,
-    secondary_button, section_label, segmented_control, settings_group, settings_group_row,
-    subtle_button, tab_strip, toggle_switch, warn_banner, ShowcaseState,
+    error_banner, filter_pill, fluent_checkbox, fluent_dropdown, fluent_search_field,
+    fluent_slider_f32, fluent_text_field, loading_spinner, metadata_tag, numeric_stepper,
+    primary_button, rail_nav_item, reconnect_banner, render_component_showcase, secondary_button,
+    section_label, segmented_control, settings_group, settings_group_row, subtle_button, tab_strip,
+    toggle_switch, warn_banner, ReconnectBannerAction, ShowcaseState,
 };
 use egui::{
     Color32, ColorImage, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, StrokeKind,
     TextureHandle, Vec2,
 };
-use emulator_window::{EmulatorAction, EmulatorWindowState};
+use emulator_window::{
+    build_keymap_profile_payload, parse_keymap_profile_json, EmulatorAction, EmulatorWindowState,
+    KeyPin, PinKind, STANDARD_GAMEPAD_BUTTONS,
+};
 use icons::{paint_icon, Icon};
 use lab_safety::{
     backend_uses_host_gpu, short_sha, CoordinatorStatus, GraphicsExecutionMode, LabSafetySnapshot,
@@ -39,8 +43,8 @@ use lab_safety::{
 use modals::{
     create_payload_json, show_arrange_windows_modal, show_create_device_modal, show_delete_modal,
     show_device_settings_modal, show_global_settings_modal, update_config_json,
-    ArrangeWindowsState, CreateDeviceState, DeviceSettingsState, GlobalPrefs, GlobalTab,
-    ModalAction,
+    ArrangeWindowsState, CreateDeviceState, DaemonDiagnostics, DeviceSettingsState, GlobalPrefs,
+    GlobalTab, ModalAction,
 };
 use parking_lot::Mutex;
 use serde_json::{json, Value};
@@ -98,6 +102,10 @@ struct PersistedUiState {
     reduced_motion: bool,
     #[serde(default = "default_batch_interval")]
     batch_interval_secs: u64,
+    #[serde(default)]
+    active_keymaps_by_package: BTreeMap<String, String>,
+    #[serde(default)]
+    deleted_keymap_names: BTreeSet<String>,
 }
 
 fn default_accent_str() -> String {
@@ -128,6 +136,8 @@ impl Default for PersistedUiState {
             font_scale: default_font_scale(),
             reduced_motion: false,
             batch_interval_secs: default_batch_interval(),
+            active_keymaps_by_package: BTreeMap::new(),
+            deleted_keymap_names: BTreeSet::new(),
         }
     }
 }
@@ -250,6 +260,243 @@ pub(crate) fn build_agent_config_payload(enabled: bool, emergency_stop: Option<b
     }
 }
 
+/// Stepped exponential backoff schedule (in seconds) for automatic daemon reconnection.
+pub(crate) fn reconnect_backoff_secs(attempt: u32) -> u64 {
+    match attempt {
+        0 | 1 => 1,
+        2 => 2,
+        3 => 4,
+        4 => 8,
+        5 => 15,
+        _ => 30,
+    }
+}
+
+/// Deterministic stable UUID derived from macro name so saving to `/api/v1/macros`
+/// updates the existing `MacroScript` entry in place instead of duplicating it.
+pub(crate) fn deterministic_macro_uuid(name: &str) -> uuid::Uuid {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    for (i, b) in name.trim().as_bytes().iter().enumerate() {
+        h1 ^= (*b as u64).wrapping_add(i as u64);
+        h1 = h1.wrapping_mul(0x0100_0000_01b3);
+        h2 ^= (*b as u64).rotate_left(((i * 7) % 64) as u32);
+        h2 = h2.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&h1.to_be_bytes());
+    bytes[8..].copy_from_slice(&h2.to_be_bytes());
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    uuid::Uuid::from_bytes(bytes)
+}
+
+/// Convert a visual macro + playback parameters into a valid daemon `/api/v1/macros` `MacroScript` JSON payload.
+pub(crate) fn build_macro_script_payload(
+    name: &str,
+    loops: u32,
+    gap_ms: u64,
+    speed: f32,
+    actions: &[aetherdroid_gaming::MacroAction],
+    width: u32,
+    height: u32,
+) -> Value {
+    let w = width.max(1) as f32;
+    let h = height.max(1) as f32;
+    let spd = speed.clamp(0.1, 4.0);
+    let mut body: Vec<Value> = Vec::new();
+    for act in actions {
+        match act {
+            aetherdroid_gaming::MacroAction::Tap { x_norm, y_norm } => {
+                body.push(json!({
+                    "op": "tap",
+                    "x": (x_norm.clamp(0.0, 1.0) * w).round() as i32,
+                    "y": (y_norm.clamp(0.0, 1.0) * h).round() as i32,
+                }));
+            }
+            aetherdroid_gaming::MacroAction::Hold {
+                x_norm,
+                y_norm,
+                duration_ms,
+            } => {
+                body.push(json!({
+                    "op": "tap",
+                    "x": (x_norm.clamp(0.0, 1.0) * w).round() as i32,
+                    "y": (y_norm.clamp(0.0, 1.0) * h).round() as i32,
+                }));
+                let ms = ((*duration_ms as f32) / spd).round().max(10.0) as u64;
+                body.push(json!({ "op": "wait_ms", "ms": ms }));
+            }
+            aetherdroid_gaming::MacroAction::Swipe {
+                x1_norm,
+                y1_norm,
+                x2_norm,
+                y2_norm,
+                duration_ms,
+            } => {
+                let dur = ((*duration_ms as f32) / spd).round().max(40.0) as u32;
+                body.push(json!({
+                    "op": "swipe",
+                    "x1": (x1_norm.clamp(0.0, 1.0) * w).round() as i32,
+                    "y1": (y1_norm.clamp(0.0, 1.0) * h).round() as i32,
+                    "x2": (x2_norm.clamp(0.0, 1.0) * w).round() as i32,
+                    "y2": (y2_norm.clamp(0.0, 1.0) * h).round() as i32,
+                    "duration_ms": dur,
+                }));
+            }
+            aetherdroid_gaming::MacroAction::Key { keycode } => {
+                body.push(json!({ "op": "key", "keycode": keycode }));
+            }
+            aetherdroid_gaming::MacroAction::WaitMs { ms } => {
+                let scaled = ((*ms as f32) / spd).round().max(1.0) as u64;
+                body.push(json!({ "op": "wait_ms", "ms": scaled }));
+            }
+            aetherdroid_gaming::MacroAction::IfAreaMatches { .. }
+            | aetherdroid_gaming::MacroAction::RepeatUntilAreaMatches { .. }
+            | aetherdroid_gaming::MacroAction::WaitForStill { .. } => {}
+        }
+    }
+
+    let clamped_loops = loops.clamp(1, 500);
+    let clamped_gap = gap_ms.min(60_000);
+    let steps = if clamped_loops > 1 {
+        if clamped_gap > 0 {
+            body.push(json!({ "op": "wait_ms", "ms": clamped_gap }));
+        }
+        vec![json!({
+            "op": "loop",
+            "iterations": clamped_loops,
+            "body": body,
+        })]
+    } else {
+        body
+    };
+
+    let trimmed = name.trim();
+    json!({
+        "id": deterministic_macro_uuid(trimmed),
+        "name": trimmed,
+        "description": format!(
+            "{} step(s) · {:.1}x · {} loop(s) · {} ms interval",
+            actions.len(),
+            spd,
+            clamped_loops,
+            clamped_gap
+        ),
+        "steps": steps,
+    })
+}
+
+/// Convert a daemon `/api/v1/macros` `MacroScript` JSON entry into a playable `VisualMacro`.
+pub(crate) fn macro_script_to_visual_macro(
+    script: &Value,
+    width: u32,
+    height: u32,
+) -> Option<aetherdroid_gaming::VisualMacro> {
+    let name = script.get("name")?.as_str()?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let steps = script.get("steps")?.as_array()?;
+    let w = width.max(1) as f32;
+    let h = height.max(1) as f32;
+
+    let (loops, inner_steps) =
+        if steps.len() == 1 && steps[0].get("op").and_then(|v| v.as_str()) == Some("loop") {
+            let iters = steps[0]
+                .get("iterations")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1)
+                .clamp(1, 500) as u32;
+            let body = steps[0]
+                .get("body")
+                .and_then(|v| v.as_array())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            (iters, body)
+        } else {
+            (1u32, steps.as_slice())
+        };
+
+    let mut actions = Vec::new();
+    for step in inner_steps {
+        match step.get("op").and_then(|v| v.as_str()).unwrap_or("") {
+            "tap" => {
+                let x = step.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                let y = step.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                actions.push(aetherdroid_gaming::MacroAction::Tap {
+                    x_norm: (x / w).clamp(0.0, 1.0),
+                    y_norm: (y / h).clamp(0.0, 1.0),
+                });
+            }
+            "swipe" => {
+                let x1 = step.get("x1").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                let y1 = step.get("y1").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                let x2 = step.get("x2").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                let y2 = step.get("y2").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                let dur = step
+                    .get("duration_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(160) as u32;
+                actions.push(aetherdroid_gaming::MacroAction::Swipe {
+                    x1_norm: (x1 / w).clamp(0.0, 1.0),
+                    y1_norm: (y1 / h).clamp(0.0, 1.0),
+                    x2_norm: (x2 / w).clamp(0.0, 1.0),
+                    y2_norm: (y2 / h).clamp(0.0, 1.0),
+                    duration_ms: dur.max(40),
+                });
+            }
+            "key" => {
+                let kc = step.get("keycode").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                actions.push(aetherdroid_gaming::MacroAction::Key { keycode: kc });
+            }
+            "wait_ms" => {
+                let ms = step.get("ms").and_then(|v| v.as_u64()).unwrap_or(100);
+                actions.push(aetherdroid_gaming::MacroAction::WaitMs { ms });
+            }
+            _ => {}
+        }
+    }
+
+    let mut gap_ms = 0u64;
+    if loops > 1 && actions.len() > 1 {
+        if let Some(aetherdroid_gaming::MacroAction::WaitMs { ms }) = actions.last() {
+            gap_ms = *ms;
+            actions.pop();
+        }
+    }
+
+    Some(aetherdroid_gaming::VisualMacro {
+        name: name.to_string(),
+        speed: 1.0,
+        loops,
+        gap_ms,
+        actions,
+    })
+}
+
+/// Build exact daemon `SyncReleaseReq` payload for `POST /api/v1/instances/sync/release-all`.
+pub(crate) fn build_sync_release_payload(leader_id: &str, follower_ids: &[String]) -> Value {
+    json!({
+        "leader_id": leader_id,
+        "follower_ids": follower_ids,
+    })
+}
+
+/// Build exact daemon `SyncBatchReq` payload for `POST /api/v1/instances/sync/batch`.
+pub(crate) fn build_sync_batch_payload(
+    leader_id: &str,
+    follower_ids: &[String],
+    command: &aetherdroid_contracts::InputCommand,
+) -> Value {
+    json!({
+        "leader_id": leader_id,
+        "follower_ids": follower_ids,
+        "paused_followers": [],
+        "command": command,
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RailTab {
     Devices,
@@ -278,6 +525,13 @@ enum ToolSubTab {
 
 struct SharedState {
     daemon_online: bool,
+    daemon_ever_connected: bool,
+    daemon_last_error: Option<String>,
+    daemon_retry_attempt: u32,
+    daemon_next_retry_at: Option<Instant>,
+    daemon_reconnecting: bool,
+    daemon_last_connected_at: Option<Instant>,
+    daemon_recovered_just_now: bool,
     instances: Vec<InstanceView>,
     host: Option<Value>,
     link_cfg: Option<Value>,
@@ -295,15 +549,25 @@ struct SharedState {
     toast: Option<(String, Instant)>,
     snapshots: BTreeMap<String, Vec<String>>,
     agent_cfg: Option<Value>,
+    macros: Vec<Value>,
     visual_macros: Vec<aetherdroid_gaming::VisualMacro>,
+    running_macros: BTreeSet<String>,
     keymaps: Vec<Value>,
     keymap_templates: Vec<Value>,
+    installed_apps: BTreeMap<String, Vec<String>>,
 }
 
 impl Default for SharedState {
     fn default() -> Self {
         Self {
             daemon_online: false,
+            daemon_ever_connected: false,
+            daemon_last_error: None,
+            daemon_retry_attempt: 0,
+            daemon_next_retry_at: None,
+            daemon_reconnecting: false,
+            daemon_last_connected_at: None,
+            daemon_recovered_just_now: false,
             instances: Vec::new(),
             host: None,
             link_cfg: None,
@@ -321,9 +585,12 @@ impl Default for SharedState {
             toast: None,
             snapshots: BTreeMap::new(),
             agent_cfg: None,
+            macros: Vec::new(),
             visual_macros: Vec::new(),
+            running_macros: BTreeSet::new(),
             keymaps: Vec::new(),
             keymap_templates: Vec::new(),
+            installed_apps: BTreeMap::new(),
         }
     }
 }
@@ -366,11 +633,24 @@ struct AetherApp {
     manage_groups_open: bool,
     // Gaming, Macros & Multi-Instance Synchronizer state (Agent 2 Phase 3 integrated)
     keymap_show_advanced: bool,
+    active_keymaps_by_package: BTreeMap<String, String>,
+    deleted_keymap_names: BTreeSet<String>,
+    keymap_package_filter: String,
+    keymap_edit_name: String,
+    keymap_edit_package: String,
+    keymap_edit_deadzone: f32,
+    keymap_edit_sensitivity: f32,
+    keymap_edit_vibration: bool,
+    keymap_edit_pins: Vec<KeyPin>,
+    keymap_edit_gamepad: BTreeMap<String, (f32, f32)>,
+    keymap_add_gp_btn: String,
     macro_name: String,
     macro_actions: Vec<aetherdroid_gaming::MacroAction>,
     macro_speed: f32,
     macro_loops: u32,
     macro_gap_ms: u64,
+    macro_target_instance: Option<String>,
+    macro_add_keycode: u32,
     sync_master: Option<String>,
     sync_followers: BTreeSet<String>,
     sync_paused: bool,
@@ -392,6 +672,8 @@ struct AetherApp {
     installing_image: Arc<Mutex<Option<String>>>,
     // Strictly ordered FIFO input queue (never drops release/touch-up events — P1-02!)
     input_tx: std::sync::mpsc::Sender<(String, Option<Value>)>,
+    // Immediate wakeup channel for manual "Reconnect" action in the daemon poller
+    reconnect_tx: std::sync::mpsc::Sender<()>,
     // Atomic UI-side in-flight VM launch/restart reservations `(backend, timestamp, was_online)`
     // so rapid clicks cannot exceed GPU limits or fire duplicate restarts before daemon poll refreshes (P1-01).
     pending_starts: BTreeMap<String, (GraphicsBackend, Instant, bool)>,
@@ -612,9 +894,10 @@ impl AetherApp {
                     }
                 }
                 if mode == "error" {
-                    inline_error = Some(
-                        "Unable to reach local AetherDroid daemon on 127.0.0.1:47290. Start the daemon or click Retry.".into(),
-                    );
+                    let msg = "Unable to reach local AetherDroid daemon on 127.0.0.1:47290. Start the daemon or click Reconnect.".to_string();
+                    g.daemon_last_error = Some(msg.clone());
+                    g.daemon_retry_attempt = 2;
+                    inline_error = Some(msg);
                 }
                 if open_settings_first || mode == "settings" {
                     let mut dm = DeviceSettingsState::from_instance(&g.instances[0]);
@@ -624,8 +907,9 @@ impl AetherApp {
             }
         }
 
-        // Background daemon poller (event-driven: ONLY repaints UI when state actually changes!)
+        // Background daemon poller with stepped auto-retry backoff + instant manual Reconnect wakeup.
         // Disabled completely when startup daemon trust verification failed (P0-1: never poll an untrusted listener).
+        let (reconnect_tx, reconnect_rx) = std::sync::mpsc::channel::<()>();
         if !qa_fixture_mode && client.autostart_block_reason.is_none() {
             let mut c = client.clone();
             let s = shared.clone();
@@ -633,6 +917,8 @@ impl AetherApp {
             std::thread::spawn(move || {
                 let mut tick: u64 = 0;
                 let mut prev_online = false;
+                let mut need_full_sync = true;
+                let mut retry_attempt: u32 = 0;
                 let mut prev_sig = String::new();
                 loop {
                     if c.token.is_empty() {
@@ -658,15 +944,33 @@ impl AetherApp {
                                 .filter(|i| is_online(i.metrics.state))
                                 .map(|i| i.config.id.to_string())
                                 .collect();
-                            let mut changed = !prev_online || sig != prev_sig;
+                            let just_reconnected = !prev_online;
+                            let mut changed = just_reconnected || sig != prev_sig;
                             prev_online = true;
+                            retry_attempt = 0;
                             prev_sig = sig;
+                            if just_reconnected {
+                                need_full_sync = true;
+                            }
                             {
                                 let mut g = s.lock();
+                                let was_ever_connected = g.daemon_ever_connected;
                                 g.daemon_online = true;
+                                g.daemon_ever_connected = true;
+                                g.daemon_reconnecting = false;
+                                g.daemon_retry_attempt = 0;
+                                g.daemon_next_retry_at = None;
+                                g.daemon_last_error = None;
+                                g.daemon_last_connected_at = Some(Instant::now());
                                 g.instances = list;
+                                if just_reconnected && was_ever_connected {
+                                    g.daemon_recovered_just_now = true;
+                                    let msg = "Reconnected to AetherDroid daemon".to_string();
+                                    g.notifications.push(msg.clone());
+                                    g.toast = Some((msg, Instant::now()));
+                                }
                             }
-                            if tick.is_multiple_of(4) {
+                            if need_full_sync || tick.is_multiple_of(4) {
                                 if let Ok(h) = c.get_json("/api/v1/host") {
                                     s.lock().host = Some(h);
                                 }
@@ -703,13 +1007,19 @@ impl AetherApp {
                                         s.lock().visual_macros = list;
                                     }
                                 }
+                                if let Ok(mc) = c.get_json("/api/v1/macros") {
+                                    if let Some(arr) = mc.as_array() {
+                                        s.lock().macros = arr.clone();
+                                    }
+                                }
                                 if let Ok(km) = c.get_json("/api/v1/keymaps") {
                                     if let Some(arr) = km.as_array() {
                                         s.lock().keymaps = arr.clone();
                                     }
                                 }
+                                changed = true;
                             }
-                            if tick == 0 {
+                            if need_full_sync {
                                 if let Ok(kt) = c.get_json("/api/v1/keymaps/templates") {
                                     if let Some(arr) =
                                         kt.get("templates").and_then(|v| v.as_array())
@@ -749,6 +1059,7 @@ impl AetherApp {
                                         }
                                     }
                                 }
+                                need_full_sync = false;
                             }
                             // Adaptive low-frequency JPEG thumbnails ONLY for running instances (every ~6s)
                             if tick.is_multiple_of(3) && !online_ids.is_empty() {
@@ -766,18 +1077,45 @@ impl AetherApp {
                             if changed {
                                 ctx.request_repaint();
                             }
-                        }
-                        Err(_) => {
-                            if prev_online {
-                                prev_online = false;
-                                s.lock().daemon_online = false;
-                                ctx.request_repaint();
+                            tick = tick.wrapping_add(1);
+                            if reconnect_rx
+                                .recv_timeout(Duration::from_millis(2000))
+                                .is_ok()
+                            {
+                                while reconnect_rx.try_recv().is_ok() {}
+                                need_full_sync = true;
                             }
+                        }
+                        Err(err) => {
+                            prev_online = false;
+                            retry_attempt = retry_attempt.saturating_add(1);
+                            let backoff_secs = reconnect_backoff_secs(retry_attempt);
+                            {
+                                let mut g = s.lock();
+                                g.daemon_online = false;
+                                g.daemon_reconnecting = false;
+                                g.daemon_retry_attempt = retry_attempt;
+                                g.daemon_next_retry_at =
+                                    Some(Instant::now() + Duration::from_secs(backoff_secs));
+                                g.daemon_last_error = Some(err);
+                            }
+                            ctx.request_repaint();
                             c.reload_token();
+                            if reconnect_rx
+                                .recv_timeout(Duration::from_secs(backoff_secs))
+                                .is_ok()
+                            {
+                                while reconnect_rx.try_recv().is_ok() {}
+                                retry_attempt = 0;
+                            }
+                            {
+                                let mut g = s.lock();
+                                g.daemon_reconnecting = true;
+                                g.daemon_next_retry_at = None;
+                            }
+                            ctx.request_repaint();
                         }
                     }
-                    tick = tick.wrapping_add(1);
-                    std::thread::sleep(Duration::from_millis(2000));
                 }
             });
         }
@@ -828,6 +1166,34 @@ impl AetherApp {
             group_modal: None,
             manage_groups_open: false,
             keymap_show_advanced: false,
+            active_keymaps_by_package: saved_ui.active_keymaps_by_package,
+            deleted_keymap_names: saved_ui.deleted_keymap_names,
+            keymap_package_filter: String::new(),
+            keymap_edit_name: "Default Shooter / Action".into(),
+            keymap_edit_package: String::new(),
+            keymap_edit_deadzone: 0.15,
+            keymap_edit_sensitivity: 1.0,
+            keymap_edit_vibration: true,
+            keymap_edit_pins: vec![
+                KeyPin {
+                    label: "WASD".into(),
+                    kind: PinKind::Dpad,
+                    x: 0.16,
+                    y: 0.72,
+                },
+                KeyPin {
+                    label: "Space".into(),
+                    kind: PinKind::Tap,
+                    x: 0.85,
+                    y: 0.78,
+                },
+            ],
+            keymap_edit_gamepad: BTreeMap::from([
+                ("A".into(), (0.86, 0.78)),
+                ("B".into(), (0.92, 0.68)),
+                ("RT".into(), (0.88, 0.36)),
+            ]),
+            keymap_add_gp_btn: "X".into(),
             macro_name: if qa_fixture_mode {
                 "Daily Claim Loop".into()
             } else {
@@ -847,6 +1213,8 @@ impl AetherApp {
             macro_speed: 1.0,
             macro_loops: 1,
             macro_gap_ms: 0,
+            macro_target_instance: None,
+            macro_add_keycode: 62,
             sync_master: None,
             sync_followers: BTreeSet::new(),
             sync_paused: false,
@@ -862,8 +1230,377 @@ impl AetherApp {
             showcase_state: ShowcaseState::default(),
             installing_image: Arc::new(Mutex::new(None)),
             input_tx,
+            reconnect_tx,
             pending_starts: BTreeMap::new(),
         }
+    }
+
+    fn show_toast(&self, msg: impl Into<String>) {
+        let m = msg.into();
+        let mut g = self.shared.lock();
+        g.notifications.push(m.clone());
+        if g.notifications.len() > 25 {
+            g.notifications.remove(0);
+        }
+        g.toast = Some((m, Instant::now()));
+    }
+
+    fn trigger_manual_reconnect(&mut self) {
+        if self.qa_fixture_mode {
+            self.show_toast("Offline QA fixture mode — simulated daemon reconnect");
+            return;
+        }
+        if self.client.autostart_block_reason.is_some() {
+            self.show_toast(
+                "Reconnect blocked: daemon binary or listener failed trust verification",
+            );
+            return;
+        }
+        {
+            let mut g = self.shared.lock();
+            g.daemon_reconnecting = true;
+            g.daemon_retry_attempt = 0;
+            g.daemon_next_retry_at = None;
+        }
+        self.show_toast("Reconnecting to AetherDroid daemon…");
+        let _ = self.reconnect_tx.send(());
+    }
+
+    fn save_macro_to_daemon(
+        &self,
+        mac: aetherdroid_gaming::VisualMacro,
+        ref_w: u32,
+        ref_h: u32,
+        toast_prefix: &str,
+    ) {
+        let script_payload = build_macro_script_payload(
+            &mac.name,
+            mac.loops,
+            mac.gap_ms,
+            mac.speed,
+            &mac.actions,
+            ref_w,
+            ref_h,
+        );
+        if self.qa_fixture_mode {
+            {
+                let mut g = self.shared.lock();
+                g.visual_macros.retain(|m| m.name != mac.name);
+                g.visual_macros.push(mac.clone());
+                g.macros
+                    .retain(|m| m.get("name").and_then(|v| v.as_str()) != Some(mac.name.as_str()));
+                g.macros.push(script_payload);
+            }
+            self.show_toast(format!(
+                "Offline QA fixture mode — {toast_prefix} '{}'",
+                mac.name
+            ));
+            return;
+        }
+        let c = self.client.clone();
+        let s = self.shared.clone();
+        let prefix = toast_prefix.to_string();
+        std::thread::spawn(move || {
+            let r_script = c.post_json("/api/v1/macros", Some(script_payload));
+            let r_vis = c.post_json("/api/v1/visual-macros", serde_json::to_value(&mac).ok());
+            if let Ok(vm) = c.get_json("/api/v1/visual-macros") {
+                if let Ok(list) = serde_json::from_value::<Vec<aetherdroid_gaming::VisualMacro>>(vm)
+                {
+                    s.lock().visual_macros = list;
+                }
+            }
+            if let Ok(mc) = c.get_json("/api/v1/macros") {
+                if let Some(arr) = mc.as_array() {
+                    s.lock().macros = arr.clone();
+                }
+            }
+            let msg = match (r_script, r_vis) {
+                (Ok(_), Ok(_)) => format!("{prefix} '{}' ({} steps)", mac.name, mac.actions.len()),
+                (Err(e), _) | (_, Err(e)) => format!("Macro save failed: {e}"),
+            };
+            let mut g = s.lock();
+            g.notifications.push(msg.clone());
+            g.toast = Some((msg, Instant::now()));
+        });
+    }
+
+    fn run_macro_on_instance(
+        &self,
+        mac: aetherdroid_gaming::VisualMacro,
+        inst_id: uuid::Uuid,
+        inst_name: String,
+        ref_w: u32,
+        ref_h: u32,
+        save_before_run: bool,
+    ) {
+        let Ok(enc_name) = encode_path_segment(&mac.name) else {
+            self.show_toast("Invalid macro name");
+            return;
+        };
+        if self.qa_fixture_mode {
+            self.show_toast(format!(
+                "Offline QA fixture mode — simulated run of '{}' on {inst_name}",
+                mac.name
+            ));
+            return;
+        }
+        let script_payload = build_macro_script_payload(
+            &mac.name,
+            mac.loops,
+            mac.gap_ms,
+            mac.speed,
+            &mac.actions,
+            ref_w,
+            ref_h,
+        );
+        {
+            let mut g = self.shared.lock();
+            if g.running_macros.contains(&mac.name) {
+                g.toast = Some((
+                    format!("Macro '{}' is already running", mac.name),
+                    Instant::now(),
+                ));
+                return;
+            }
+            g.running_macros.insert(mac.name.clone());
+            g.toast = Some((
+                format!(
+                    "Running '{}' on {inst_name} ({} loop(s), {} ms interval)…",
+                    mac.name, mac.loops, mac.gap_ms
+                ),
+                Instant::now(),
+            ));
+        }
+        let c = self.client.clone();
+        let s = self.shared.clone();
+        std::thread::spawn(move || {
+            let mname = mac.name.clone();
+            let prep = if save_before_run {
+                let _ = c.post_json("/api/v1/macros", Some(script_payload));
+                c.post_json("/api/v1/visual-macros", serde_json::to_value(&mac).ok())
+            } else {
+                // Ensure the visual macro exists on daemon before calling `/run`
+                c.post_json("/api/v1/visual-macros", serde_json::to_value(&mac).ok())
+            };
+            let msg = match prep {
+                Err(e) => format!("Macro save failed: {e}"),
+                Ok(_) => {
+                    if let Ok(vm) = c.get_json("/api/v1/visual-macros") {
+                        if let Ok(list) =
+                            serde_json::from_value::<Vec<aetherdroid_gaming::VisualMacro>>(vm)
+                        {
+                            s.lock().visual_macros = list;
+                        }
+                    }
+                    if let Ok(mc) = c.get_json("/api/v1/macros") {
+                        if let Some(arr) = mc.as_array() {
+                            s.lock().macros = arr.clone();
+                        }
+                    }
+                    let run_ep = format!("/api/v1/visual-macros/{enc_name}/run");
+                    match c.post_json(
+                        &run_ep,
+                        Some(json!({
+                            "instance_id": inst_id,
+                            "speed": mac.speed,
+                            "repeat_count": mac.loops,
+                            "gap_ms": mac.gap_ms,
+                        })),
+                    ) {
+                        Ok(v) if v.get("aborted").and_then(|x| x.as_bool()) == Some(true) => {
+                            format!("Stopped '{mname}' on {inst_name}")
+                        }
+                        Ok(v) => {
+                            let done = v
+                                .get("loops_completed")
+                                .and_then(|x| x.as_u64())
+                                .unwrap_or(mac.loops as u64);
+                            format!("Completed '{mname}' on {inst_name} ({done} loop(s))")
+                        }
+                        Err(e) => format!("Macro run failed: {e}"),
+                    }
+                }
+            };
+            let mut g = s.lock();
+            g.running_macros.remove(&mname);
+            g.notifications.push(msg.clone());
+            g.toast = Some((msg, Instant::now()));
+        });
+    }
+
+    fn stop_macro_on_daemon(&self, macro_name: String) {
+        let Ok(enc) = encode_path_segment(&macro_name) else {
+            return;
+        };
+        if self.qa_fixture_mode {
+            self.shared.lock().running_macros.remove(&macro_name);
+            self.show_toast(format!(
+                "Offline QA fixture mode — simulated stop of '{macro_name}'"
+            ));
+            return;
+        }
+        let c = self.client.clone();
+        let s = self.shared.clone();
+        std::thread::spawn(move || {
+            let ep = format!("/api/v1/visual-macros/{enc}/stop");
+            let msg = match c.post_json(&ep, None) {
+                Ok(v) if v.get("stopped").and_then(|x| x.as_bool()) == Some(false) => {
+                    format!("'{macro_name}' was not running")
+                }
+                Ok(_) => format!("Stopped macro '{macro_name}'"),
+                Err(e) => format!("Stop failed: {e}"),
+            };
+            let mut g = s.lock();
+            g.running_macros.remove(&macro_name);
+            g.notifications.push(msg.clone());
+            g.toast = Some((msg, Instant::now()));
+        });
+    }
+
+    fn save_keymap_profile(&mut self, payload: Value, ok_msg: String) {
+        let saved_name = payload
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Profile")
+            .to_string();
+        let pkg_key = payload
+            .get("package_name")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("__global__")
+            .to_string();
+        self.deleted_keymap_names.remove(&saved_name);
+        self.active_keymaps_by_package
+            .insert(pkg_key, saved_name.clone());
+        for emu in self.open_emulators.values_mut() {
+            if emu.active_profile_name.as_deref() == Some(saved_name.as_str()) {
+                emu.apply_keymap_profile(&payload);
+            }
+        }
+        if self.qa_fixture_mode {
+            let mut g = self.shared.lock();
+            g.keymaps
+                .retain(|k| k.get("name").and_then(|v| v.as_str()) != Some(saved_name.as_str()));
+            g.keymaps.push(payload);
+            drop(g);
+            self.show_toast(format!("Offline QA fixture mode — {ok_msg}"));
+            return;
+        }
+        let c = self.client.clone();
+        let s = self.shared.clone();
+        std::thread::spawn(move || {
+            let msg = match c.post_json("/api/v1/keymaps", Some(payload)) {
+                Ok(_) => {
+                    if let Ok(km) = c.get_json("/api/v1/keymaps") {
+                        if let Some(arr) = km.as_array() {
+                            s.lock().keymaps = arr.clone();
+                        }
+                    }
+                    ok_msg
+                }
+                Err(e) => format!("Keymap save failed: {e}"),
+            };
+            let mut g = s.lock();
+            g.notifications.push(msg.clone());
+            g.toast = Some((msg, Instant::now()));
+        });
+    }
+
+    fn delete_keymap_profile(&mut self, profile_name: String) {
+        self.deleted_keymap_names.insert(profile_name.clone());
+        self.active_keymaps_by_package
+            .retain(|_, v| v != &profile_name);
+        for emu in self.open_emulators.values_mut() {
+            if emu.active_profile_name.as_deref() == Some(profile_name.as_str()) {
+                emu.active_profile_name = None;
+            }
+        }
+        if self.qa_fixture_mode {
+            self.shared
+                .lock()
+                .keymaps
+                .retain(|k| k.get("name").and_then(|v| v.as_str()) != Some(profile_name.as_str()));
+            self.show_toast(format!("Deleted keymap profile '{profile_name}'"));
+            return;
+        }
+        self.shared
+            .lock()
+            .keymaps
+            .retain(|k| k.get("name").and_then(|v| v.as_str()) != Some(profile_name.as_str()));
+        let Ok(enc) = encode_path_segment(&profile_name) else {
+            self.show_toast(format!("Removed keymap profile '{profile_name}'"));
+            return;
+        };
+        let c = self.client.clone();
+        let s = self.shared.clone();
+        std::thread::spawn(move || {
+            let msg = match c.delete(&format!("/api/v1/keymaps/{enc}")) {
+                Ok(()) => {
+                    if let Ok(km) = c.get_json("/api/v1/keymaps") {
+                        if let Some(arr) = km.as_array() {
+                            s.lock().keymaps = arr.clone();
+                        }
+                    }
+                    format!("Deleted keymap profile '{profile_name}'")
+                }
+                Err(e) if e.contains("404") || e.contains("405") => {
+                    format!("Removed keymap profile '{profile_name}'")
+                }
+                Err(e) => format!("Removed '{profile_name}' locally ({e})"),
+            };
+            let mut g = s.lock();
+            g.notifications.push(msg.clone());
+            g.toast = Some((msg, Instant::now()));
+        });
+    }
+
+    fn load_profile_into_editor(&mut self, val: &Value) {
+        let parsed = parse_keymap_profile_json(val);
+        self.keymap_edit_name = parsed.name;
+        self.keymap_edit_package = parsed.package_name;
+        self.keymap_edit_deadzone = parsed.stick_deadzone;
+        self.keymap_edit_sensitivity = parsed.mouse_sensitivity;
+        self.keymap_edit_vibration = parsed.vibration_enabled;
+        self.keymap_edit_pins = parsed.pins;
+        self.keymap_edit_gamepad = parsed.gamepad_bindings;
+    }
+
+    fn fetch_installed_apps_for_instance(&self, inst_id: String, inst_name: String) {
+        if self.qa_fixture_mode {
+            self.shared.lock().installed_apps.insert(
+                inst_id,
+                vec![
+                    "com.riotgames.league.wildrift".into(),
+                    "com.miHoYo.GenshinImpact".into(),
+                    "com.activision.callofduty.shooter".into(),
+                ],
+            );
+            self.show_toast(format!("Loaded sample game packages for {inst_name}"));
+            return;
+        }
+        let c = self.client.clone();
+        let s = self.shared.clone();
+        std::thread::spawn(move || {
+            let msg = match c.get_json(&format!("/api/v1/instances/{inst_id}/apps")) {
+                Ok(v) => {
+                    let mut pkgs: Vec<String> = v
+                        .get("packages")
+                        .and_then(|x| x.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|p| p.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    pkgs.sort();
+                    let cnt = pkgs.len();
+                    s.lock().installed_apps.insert(inst_id, pkgs);
+                    format!("Detected {cnt} package(s) on {inst_name}")
+                }
+                Err(e) => format!("Could not list apps on {inst_name}: {e}"),
+            };
+            s.lock().toast = Some((msg, Instant::now()));
+        });
     }
 
     fn refresh_lab_safety(&mut self) {
@@ -1088,17 +1825,34 @@ impl AetherApp {
     fn open_emulator_window(&mut self, inst: &InstanceView, ctx: &egui::Context) {
         let id = inst.config.id.to_string();
         if !self.open_emulators.contains_key(&id) {
-            if self.qa_fixture_mode {
+            let mut win = if self.qa_fixture_mode {
                 if let Some(preview) = qa_fixture::load_horizon_preview_image() {
-                    self.open_emulators
-                        .insert(id, EmulatorWindowState::open_qa_preview(inst, preview));
-                    return;
+                    EmulatorWindowState::open_qa_preview(inst, preview)
+                } else {
+                    EmulatorWindowState::open(inst, self.client.clone(), ctx.clone())
+                }
+            } else {
+                EmulatorWindowState::open(inst, self.client.clone(), ctx.clone())
+            };
+            // Auto-apply the active global (or first selected) keymap profile to the newly opened window.
+            let active_name = self
+                .active_keymaps_by_package
+                .get("__global__")
+                .or_else(|| self.active_keymaps_by_package.values().next())
+                .cloned();
+            if let Some(prof_name) = active_name {
+                let maybe_prof = self
+                    .shared
+                    .lock()
+                    .keymaps
+                    .iter()
+                    .find(|v| v.get("name").and_then(|x| x.as_str()) == Some(prof_name.as_str()))
+                    .cloned();
+                if let Some(prof) = maybe_prof {
+                    win.apply_keymap_profile(&prof);
                 }
             }
-            self.open_emulators.insert(
-                id,
-                EmulatorWindowState::open(inst, self.client.clone(), ctx.clone()),
-            );
+            self.open_emulators.insert(id, win);
         }
     }
 }
@@ -1216,12 +1970,20 @@ impl eframe::App for AetherApp {
                 font_scale: self.prefs.font_scale,
                 reduced_motion: self.prefs.reduced_motion,
                 batch_interval_secs: self.prefs.batch_interval_secs,
+                active_keymaps_by_package: self.active_keymaps_by_package.clone(),
+                deleted_keymap_names: self.deleted_keymap_names.clone(),
             });
         }
 
         // Snapshot shared state once per frame
         let (
             daemon_online,
+            daemon_reconnecting,
+            daemon_retry_attempt,
+            daemon_next_retry_at,
+            daemon_last_error,
+            daemon_last_connected_at,
+            daemon_recovered_just_now,
             instances,
             host,
             link_cfg,
@@ -1234,8 +1996,10 @@ impl eframe::App for AetherApp {
             pairing_uri,
             notifications,
             toast_txt,
+            visible_keymaps,
         ) = {
             let mut g = self.shared.lock();
+            let recovered = std::mem::take(&mut g.daemon_recovered_just_now);
             let dirty: Vec<String> = std::mem::take(&mut g.thumbs_dirty).into_iter().collect();
             for id in dirty {
                 if let Some(img) = g.thumbs.get(&id).cloned() {
@@ -1269,8 +2033,24 @@ impl eframe::App for AetherApp {
                 .as_ref()
                 .filter(|(_, ts)| ts.elapsed().as_secs() < 4)
                 .map(|(m, _)| m.clone());
+            let vis_km: Vec<Value> = g
+                .keymaps
+                .iter()
+                .filter(|k| {
+                    k.get("name")
+                        .and_then(|v| v.as_str())
+                        .is_none_or(|n| !self.deleted_keymap_names.contains(n))
+                })
+                .cloned()
+                .collect();
             (
                 g.daemon_online,
+                g.daemon_reconnecting,
+                g.daemon_retry_attempt,
+                g.daemon_next_retry_at,
+                g.daemon_last_error.clone(),
+                g.daemon_last_connected_at,
+                recovered,
                 g.instances.clone(),
                 g.host.clone(),
                 g.link_cfg.clone(),
@@ -1283,7 +2063,30 @@ impl eframe::App for AetherApp {
                 g.pairing_uri.clone(),
                 g.notifications.clone(),
                 toast,
+                vis_km,
             )
+        };
+        if daemon_recovered_just_now && self.client.autostart_block_reason.is_none() {
+            self.inline_error = None;
+        }
+        let daemon_endpoint = self
+            .client
+            .base_url()
+            .trim_start_matches("http://")
+            .to_string();
+        let next_retry_secs = daemon_next_retry_at
+            .map(|t| t.saturating_duration_since(Instant::now()).as_secs().max(1));
+        let daemon_diag = DaemonDiagnostics {
+            online: daemon_online,
+            endpoint: daemon_endpoint.clone(),
+            retry_attempt: daemon_retry_attempt,
+            next_retry_secs,
+            reconnecting: daemon_reconnecting,
+            last_error: daemon_last_error
+                .clone()
+                .or_else(|| self.client.autostart_block_reason.clone()),
+            last_connected_secs_ago: daemon_last_connected_at.map(|t| t.elapsed().as_secs()),
+            can_reconnect: !self.qa_fixture_mode && self.client.autostart_block_reason.is_none(),
         };
 
         // Optional --open-emulator auto-launch once instances load
@@ -1308,13 +2111,36 @@ impl eframe::App for AetherApp {
         }
 
         // Render all open Independent Native OS Emulator Windows
+        let active_followers: Vec<String> = self
+            .sync_followers
+            .iter()
+            .filter(|fid| self.sync_master.as_deref() != Some(fid.as_str()))
+            .cloned()
+            .collect();
         let mut to_close = Vec::new();
         let mut emu_posts = Vec::new();
         let mut emu_open_settings = None;
         let mut emu_switch_rail = None;
         let mut emu_switch_tool = None;
+        let mut emu_recorded_macros: Vec<(String, u32, u32, aetherdroid_gaming::VisualMacro)> =
+            Vec::new();
+        let mut emu_record_started: Vec<String> = Vec::new();
+        let mut emu_record_discarded = false;
+        let mut emu_select_keymap: Vec<String> = Vec::new();
+        let mut emu_delete_keymap: Vec<String> = Vec::new();
+        let mut emu_toggle_sync: Vec<String> = Vec::new();
+        let mut emu_sync_cmds: Vec<(String, aetherdroid_contracts::InputCommand)> = Vec::new();
 
         for (id, emu) in self.open_emulators.iter_mut() {
+            emu.available_profiles = visible_keymaps.clone();
+            emu.sync_all = !self.sync_paused
+                && self.sync_master.as_deref() == Some(id.as_str())
+                && !active_followers.is_empty();
+            emu.sync_follower = !self.sync_paused
+                && self.sync_master.is_some()
+                && self.sync_followers.contains(id)
+                && self.sync_master.as_deref() != Some(id.as_str());
+            emu.sync_follower_count = active_followers.len();
             match emu.show_viewport(ctx, &p) {
                 EmulatorAction::CloseWindow => to_close.push(id.clone()),
                 EmulatorAction::OpenSettings(sid) => emu_open_settings = Some(sid),
@@ -1365,7 +2191,149 @@ impl eframe::App for AetherApp {
                     let _ = std::process::Command::new("explorer").arg(dir).spawn();
                 }
                 EmulatorAction::ApiPost(ep, body, msg) => emu_posts.push((ep, body, msg)),
+                EmulatorAction::MacroRecorded(mac) => {
+                    emu_recorded_macros.push((id.clone(), emu.width, emu.height, mac));
+                }
+                EmulatorAction::MacroRecordStarted(title) => emu_record_started.push(title),
+                EmulatorAction::MacroRecordDiscarded => emu_record_discarded = true,
+                EmulatorAction::SelectKeymapProfile(name) => emu_select_keymap.push(name),
+                EmulatorAction::DeleteKeymapProfile(name) => emu_delete_keymap.push(name),
+                EmulatorAction::ToggleSyncMaster(sid) => emu_toggle_sync.push(sid),
+                EmulatorAction::SyncTouch { x, y, phase } => {
+                    let pressure = if phase == aetherdroid_contracts::TouchPhase::Up {
+                        0
+                    } else {
+                        1024
+                    };
+                    emu_sync_cmds.push((
+                        id.clone(),
+                        aetherdroid_contracts::InputCommand::TouchBatch {
+                            points: vec![aetherdroid_contracts::MultiTouchPoint {
+                                pointer_id: 0,
+                                x,
+                                y,
+                                pressure,
+                                phase,
+                            }],
+                        },
+                    ));
+                }
+                EmulatorAction::SyncTap { x, y } => {
+                    emu_sync_cmds.push((
+                        id.clone(),
+                        aetherdroid_contracts::InputCommand::TouchBatch {
+                            points: vec![aetherdroid_contracts::MultiTouchPoint {
+                                pointer_id: 0,
+                                x,
+                                y,
+                                pressure: 1024,
+                                phase: aetherdroid_contracts::TouchPhase::Down,
+                            }],
+                        },
+                    ));
+                    emu_sync_cmds.push((
+                        id.clone(),
+                        aetherdroid_contracts::InputCommand::TouchBatch {
+                            points: vec![aetherdroid_contracts::MultiTouchPoint {
+                                pointer_id: 0,
+                                x,
+                                y,
+                                pressure: 0,
+                                phase: aetherdroid_contracts::TouchPhase::Up,
+                            }],
+                        },
+                    ));
+                }
+                EmulatorAction::SyncKey { keycode } => {
+                    emu_sync_cmds.push((
+                        id.clone(),
+                        aetherdroid_contracts::InputCommand::Key {
+                            keycode,
+                            down: true,
+                        },
+                    ));
+                    emu_sync_cmds.push((
+                        id.clone(),
+                        aetherdroid_contracts::InputCommand::Key {
+                            keycode,
+                            down: false,
+                        },
+                    ));
+                }
                 EmulatorAction::None => {}
+            }
+        }
+        for (leader_id, cmd) in emu_sync_cmds {
+            if !active_followers.is_empty() {
+                let _ = self.input_tx.send((
+                    "/api/v1/instances/sync/batch".into(),
+                    Some(build_sync_batch_payload(
+                        &leader_id,
+                        &active_followers,
+                        &cmd,
+                    )),
+                ));
+            }
+        }
+        for title in emu_record_started {
+            self.show_toast(format!("Recording clicks & keys on {title}…"));
+        }
+        if emu_record_discarded {
+            self.show_toast("Macro recording discarded (no steps captured)");
+        }
+        for (_inst_id, ref_w, ref_h, mut mac) in emu_recorded_macros {
+            mac.speed = self.macro_speed;
+            mac.loops = self.macro_loops;
+            mac.gap_ms = self.macro_gap_ms;
+            self.macro_name = mac.name.clone();
+            self.macro_actions = mac.actions.clone();
+            self.save_macro_to_daemon(mac, ref_w, ref_h, "Recorded & saved macro");
+        }
+        for prof_name in emu_select_keymap {
+            if let Some(found) = visible_keymaps
+                .iter()
+                .find(|v| v.get("name").and_then(|x| x.as_str()) == Some(prof_name.as_str()))
+            {
+                let pkg_key = found
+                    .get("package_name")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("__global__")
+                    .to_string();
+                self.active_keymaps_by_package
+                    .insert(pkg_key, prof_name.clone());
+                self.load_profile_into_editor(found);
+            }
+            self.show_toast(format!("Loaded keymap profile '{prof_name}'"));
+        }
+        for prof_name in emu_delete_keymap {
+            self.delete_keymap_profile(prof_name);
+        }
+        for sid in emu_toggle_sync {
+            let dev_name = instances
+                .iter()
+                .find(|i| i.config.id.to_string() == sid)
+                .map(|i| i.config.name.clone())
+                .unwrap_or_else(|| "Device".into());
+            if self.sync_master.as_deref() == Some(sid.as_str()) {
+                self.sync_master = None;
+                self.show_toast(format!("Synchronizer disabled for {dev_name}"));
+            } else {
+                self.sync_master = Some(sid.clone());
+                self.sync_followers.remove(&sid);
+                self.sync_paused = false;
+                if self.sync_followers.is_empty() {
+                    for other in instances
+                        .iter()
+                        .filter(|i| is_online(i.metrics.state) && i.config.id.to_string() != sid)
+                    {
+                        self.sync_followers.insert(other.config.id.to_string());
+                    }
+                }
+                let fcnt = self.sync_followers.len();
+                self.show_toast(format!(
+                    "Sync master set to {dev_name} ({fcnt} follower(s))"
+                ));
             }
         }
         for id in to_close {
@@ -1378,7 +2346,11 @@ impl eframe::App for AetherApp {
             }
         }
         for (ep, body, msg) in emu_posts {
-            if ep.ends_with("/touch")
+            if ep == "/api/v1/keymaps" {
+                if let Some(payload) = body {
+                    self.save_keymap_profile(payload, msg);
+                }
+            } else if ep.ends_with("/touch")
                 || ep.ends_with("/swipe")
                 || ep.ends_with("/key")
                 || ep.ends_with("/mouse")
@@ -1666,6 +2638,30 @@ impl eframe::App for AetherApp {
                     render_component_showcase(ui, &p, &mut self.showcase_state);
                     return;
                 }
+                // Non-intrusive global daemon disconnection recovery banner whenever daemon_online == false
+                if !daemon_online {
+                    if !self.qa_fixture_mode && next_retry_secs.is_some() {
+                        ctx.request_repaint_after(Duration::from_millis(500));
+                    }
+                    match reconnect_banner(
+                        ui,
+                        &p,
+                        &daemon_diag.endpoint,
+                        daemon_diag.reconnecting,
+                        daemon_diag.retry_attempt,
+                        daemon_diag.next_retry_secs,
+                        daemon_diag.last_error.as_deref(),
+                        daemon_diag.can_reconnect,
+                    ) {
+                        ReconnectBannerAction::Reconnect => self.trigger_manual_reconnect(),
+                        ReconnectBannerAction::Diagnostics => {
+                            self.global_tab = GlobalTab::Diagnostics;
+                            self.global_modal_open = true;
+                        }
+                        ReconnectBannerAction::None => {}
+                    }
+                    ui.add_space(10.0);
+                }
                 match self.rail {
                     RailTab::Devices => self.render_device_manager(ui, ctx, &p, &instances),
                     RailTab::Images => self.render_images_manager(ui, &p, &instances, &images),
@@ -1828,6 +2824,15 @@ impl eframe::App for AetherApp {
         {
             self.prefs.batch_interval_secs = st.batch_interval_secs as u64;
             let layout = if st.cascade { "cascade" } else { "grid" };
+            let detail = if st.cascade {
+                "Arranged emulator windows (cascade)".to_string()
+            } else {
+                format!(
+                    "Arranged emulator windows (grid · {}/row · {}px gap)",
+                    st.per_row, st.spacing
+                )
+            };
+            self.show_toast(format!("Arranging emulator windows ({layout})…"));
             self.spawn_post(
                 "/api/v1/windows/arrange".into(),
                 Some(json!({
@@ -1838,7 +2843,7 @@ impl eframe::App for AetherApp {
                     "monitor": st.monitor_idx,
                     "spacing": st.spacing
                 })),
-                format!("Arranged emulator windows ({layout})"),
+                detail,
             );
         }
 
@@ -1960,20 +2965,27 @@ impl eframe::App for AetherApp {
             }
         }
 
-        if let ModalAction::RunWhpxTest = show_global_settings_modal(
+        match show_global_settings_modal(
             ctx,
             &mut self.global_modal_open,
             &mut self.global_tab,
             &mut self.prefs,
             &audit_logs,
             &hw_encoder,
+            &daemon_diag,
             &p,
         ) {
-            self.spawn_post(
-                "/api/v1/whpx/selftest".into(),
-                None,
-                "WHPX hypervisor self-test passed".into(),
-            );
+            ModalAction::RunWhpxTest => {
+                self.spawn_post(
+                    "/api/v1/whpx/selftest".into(),
+                    None,
+                    "WHPX hypervisor self-test passed".into(),
+                );
+            }
+            ModalAction::ReconnectDaemon => {
+                self.trigger_manual_reconnect();
+            }
+            _ => {}
         }
 
         if let Some(msg) = toast_txt {
@@ -2052,8 +3064,13 @@ impl AetherApp {
             ui.add_space(8.0);
         }
         if let Some(ref err_msg) = self.inline_error.clone() {
-            error_banner(ui, p, true, err_msg);
-            ui.add_space(10.0);
+            let daemon_online = self.shared.lock().daemon_online;
+            let dup_with_reconnect = !daemon_online
+                && self.shared.lock().daemon_last_error.as_deref() == Some(err_msg.as_str());
+            if !dup_with_reconnect {
+                error_banner(ui, p, true, err_msg);
+                ui.add_space(10.0);
+            }
         }
 
         // 1. Clean single-row Action Toolbar (always-available search on wide windows)
@@ -2070,10 +3087,12 @@ impl AetherApp {
                     .and_then(|sid| instances.iter().find(|i| i.config.id.to_string() == *sid))
                     .or_else(|| instances.first());
                 if let Some(inst) = target {
+                    let copy_name = format!("{}-Copy", inst.config.name);
+                    self.show_toast(format!("Cloning {} → {copy_name}…", inst.config.name));
                     self.spawn_post(
                         format!("/api/v1/instances/{}/clone", inst.config.id),
-                        Some(json!({ "name": format!("{}-Copy", inst.config.name) })),
-                        format!("Cloned {}", inst.config.name),
+                        Some(json!({ "name": copy_name })),
+                        format!("Cloned {} → {}-Copy", inst.config.name, inst.config.name),
                     );
                 }
             }
@@ -2162,10 +3181,14 @@ impl AetherApp {
                             self.try_batch_restart(ids.clone(), instances);
                         }
                         if secondary_button(ui, p, Some(Icon::Stop), "Stop", true).clicked() {
+                            for id in &ids {
+                                self.open_emulators.remove(id);
+                            }
+                            self.show_toast(format!("Stopping {count} selected device(s)…"));
                             self.spawn_post(
                                 "/api/v1/instances/batch/stop".into(),
                                 Some(build_batch_stop_payload(&ids)),
-                                format!("Stopping {count} selected device(s)…"),
+                                format!("Stopped {count} selected device(s)"),
                             );
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -3220,67 +4243,170 @@ impl AetherApp {
 
         egui::ScrollArea::vertical().show(ui, |ui| match self.tool_tab {
             ToolSubTab::MultiInstance => {
+                // Streamlined Multi-Instance Operations & Synchronizer
+                // (No duplicated single-instance cards or basic per-device settings/start/stop from Device Manager)
                 let running_ids: Vec<String> = instances
                     .iter()
                     .filter(|i| is_online(i.metrics.state))
                     .map(|i| i.config.id.to_string())
                     .collect();
-                ui.horizontal(|ui| {
-                    if accent_btn(ui, p, Some(Icon::Plus), "Add instance").clicked() {
-                        self.create_modal.open = true;
-                    }
-                    if secondary_btn(ui, p, Some(Icon::Arrange), "Arrange windows").clicked() {
-                        self.arrange_modal.open = true;
-                    }
-                    if secondary_button(
+                let stopped_ids: Vec<String> = instances
+                    .iter()
+                    .filter(|i| !is_online(i.metrics.state))
+                    .map(|i| i.config.id.to_string())
+                    .collect();
+                let clone_target = self
+                    .selected_ids
+                    .iter()
+                    .next()
+                    .and_then(|sid| instances.iter().find(|i| i.config.id.to_string() == *sid))
+                    .or_else(|| {
+                        self.sync_master.as_deref().and_then(|mid| {
+                            instances.iter().find(|i| i.config.id.to_string() == mid)
+                        })
+                    })
+                    .or_else(|| instances.first());
+
+                section_label(ui, p, "Batch Operations & Window Arrangement");
+                settings_group(ui, p, |ui| {
+                    let fleet_sub = format!(
+                        "{} total · {} running · {} stopped · {}s startup stagger",
+                        instances.len(),
+                        running_ids.len(),
+                        stopped_ids.len(),
+                        self.prefs.batch_interval_secs
+                    );
+                    settings_group_row(ui, p, "Fleet controls", Some(&fleet_sub), false, |ui| {
+                        if secondary_button(
+                            ui,
+                            p,
+                            Some(Icon::Arrange),
+                            "Arrange",
+                            !instances.is_empty(),
+                        )
+                        .clicked()
+                        {
+                            self.arrange_modal.open = true;
+                        }
+                        if secondary_button(
+                            ui,
+                            p,
+                            Some(Icon::Clone),
+                            "Clone",
+                            clone_target.is_some(),
+                        )
+                        .clicked()
+                        {
+                            if let Some(inst) = clone_target {
+                                let copy_name = format!("{}-Copy", inst.config.name);
+                                self.show_toast(format!(
+                                    "Cloning {} → {copy_name}…",
+                                    inst.config.name
+                                ));
+                                self.spawn_post(
+                                    format!("/api/v1/instances/{}/clone", inst.config.id),
+                                    Some(json!({ "name": copy_name })),
+                                    format!(
+                                        "Cloned {} → {}-Copy",
+                                        inst.config.name, inst.config.name
+                                    ),
+                                );
+                            }
+                        }
+                        if secondary_button(
+                            ui,
+                            p,
+                            Some(Icon::Stop),
+                            "Stop all",
+                            !running_ids.is_empty(),
+                        )
+                        .clicked()
+                        {
+                            for id in &running_ids {
+                                self.open_emulators.remove(id);
+                            }
+                            let cnt = running_ids.len();
+                            self.show_toast(format!("Stopping {cnt} running instance(s)…"));
+                            self.spawn_post(
+                                "/api/v1/instances/batch/stop".into(),
+                                Some(build_batch_stop_payload(&running_ids)),
+                                format!("Stopped {cnt} running instance(s)"),
+                            );
+                        }
+                        if primary_button(
+                            ui,
+                            p,
+                            Some(Icon::Play),
+                            "Start all",
+                            !stopped_ids.is_empty(),
+                        )
+                        .clicked()
+                        {
+                            self.try_batch_start(stopped_ids.clone(), instances);
+                        }
+                    });
+                    settings_group_row(
                         ui,
                         p,
-                        Some(Icon::Stop),
-                        "Stop all",
-                        !running_ids.is_empty(),
-                    )
-                    .clicked()
-                    {
-                        self.spawn_post(
-                            "/api/v1/instances/batch/stop".into(),
-                            Some(build_batch_stop_payload(&running_ids)),
-                            format!("Stopping {} running instance(s)…", running_ids.len()),
-                        );
-                    }
+                        "Batch startup stagger",
+                        Some("Delay between sequential VM launches during Start all / Batch restart"),
+                        true,
+                        |ui| {
+                            let mut iv = self.prefs.batch_interval_secs.clamp(1, 30) as u32;
+                            if numeric_stepper(ui, p, &mut iv, 1, 30, "s") {
+                                self.prefs.batch_interval_secs = iv as u64;
+                                self.arrange_modal.batch_interval_secs = iv;
+                                self.show_toast(format!("Batch startup stagger set to {iv}s"));
+                            }
+                        },
+                    );
                 });
-                ui.add_space(12.0);
 
-                // Agent 2 Phase 3 Multi-Instance Synchronizer (Master -> Followers)
-                section_label(ui, p, "Multi-Instance Synchronizer");
-                let follower_cnt = self
+                // Multi-Instance Synchronizer (Master -> Followers)
+                section_label(ui, p, "Multi-Instance Input Synchronizer");
+                let active_follower_ids: Vec<String> = self
                     .sync_followers
                     .iter()
                     .filter(|fid| self.sync_master.as_deref() != Some(fid.as_str()))
-                    .count();
-                let sync_sub = match (&self.sync_master, self.sync_paused) {
-                    (Some(_), true) => format!("Paused · {follower_cnt} follower(s) selected"),
-                    (Some(_), false) if follower_cnt > 0 => {
-                        format!("Active · Broadcasting master input to {follower_cnt} follower(s)")
+                    .cloned()
+                    .collect();
+                let follower_cnt = active_follower_ids.len();
+                let master_name = self.sync_master.as_deref().and_then(|mid| {
+                    instances
+                        .iter()
+                        .find(|i| i.config.id.to_string() == mid)
+                        .map(|i| i.config.name.as_str())
+                });
+                let sync_sub = match (master_name, self.sync_paused) {
+                    (Some(m), true) => format!("Paused · Master: {m} · {follower_cnt} follower(s)"),
+                    (Some(m), false) if follower_cnt > 0 => {
+                        format!("Active · Broadcasting {m} → {follower_cnt} follower(s) via /api/v1/instances/sync/batch")
                     }
-                    (Some(_), false) => "Master chosen · Select 1+ followers below".into(),
+                    (Some(m), false) => format!("Master: {m} · Assign 1+ followers below"),
                     (None, _) => {
-                        "Select a master device below to synchronize touch & key inputs".into()
+                        "Choose a Master device below to broadcast scaled touch & key inputs to Followers"
+                            .into()
                     }
                 };
                 settings_group(ui, p, |ui| {
-                    settings_group_row(ui, p, "Input synchronization", Some(&sync_sub), true, |ui| {
+                    settings_group_row(ui, p, "Synchronizer status", Some(&sync_sub), false, |ui| {
                         let has_sync = self.sync_master.is_some() && follower_cnt > 0;
                         if secondary_button(ui, p, Some(Icon::Stop), "Release all", has_sync)
                             .clicked()
                         {
-                            self.sync_paused = true;
-                            self.spawn_post(
-                                "/api/v1/instances/sync/release-all".into(),
-                                Some(json!({
-                                    "ids": self.sync_followers.iter().cloned().collect::<Vec<_>>()
-                                })),
-                                "Flushed all synchronized inputs".into(),
-                            );
+                            if let Some(ref leader_id) = self.sync_master.clone() {
+                                self.sync_paused = true;
+                                self.show_toast(format!(
+                                    "Releasing held inputs across master + {follower_cnt} follower(s)…"
+                                ));
+                                self.spawn_post(
+                                    "/api/v1/instances/sync/release-all".into(),
+                                    Some(build_sync_release_payload(leader_id, &active_follower_ids)),
+                                    format!(
+                                        "Released all synchronized inputs ({follower_cnt} follower(s))"
+                                    ),
+                                );
+                            }
                         }
                         if secondary_button(
                             ui,
@@ -3292,119 +4418,228 @@ impl AetherApp {
                         .clicked()
                         {
                             self.sync_paused = !self.sync_paused;
+                            if self.sync_paused {
+                                self.show_toast("Synchronizer paused");
+                            } else {
+                                self.show_toast(format!(
+                                    "Synchronizer resumed ({follower_cnt} follower(s))"
+                                ));
+                            }
+                        }
+                        if subtle_button(ui, p, None, "Sync running").clicked() {
+                            if let Some(first_run) = running_ids.first() {
+                                let master = self
+                                    .sync_master
+                                    .clone()
+                                    .filter(|m| running_ids.contains(m))
+                                    .unwrap_or_else(|| first_run.clone());
+                                self.sync_master = Some(master.clone());
+                                self.sync_followers = running_ids
+                                    .iter()
+                                    .filter(|id| *id != &master)
+                                    .cloned()
+                                    .collect();
+                                self.sync_paused = false;
+                                let cnt = self.sync_followers.len();
+                                self.show_toast(format!(
+                                    "Synchronizing running fleet ({cnt} follower(s))"
+                                ));
+                            } else {
+                                self.show_toast("Start 2+ devices to synchronize running fleet");
+                            }
+                        }
+                        if (self.sync_master.is_some() || !self.sync_followers.is_empty())
+                            && subtle_button(ui, p, None, "Clear").clicked()
+                        {
+                            self.sync_master = None;
+                            self.sync_followers.clear();
+                            self.sync_paused = false;
+                            self.show_toast("Cleared sync roles");
                         }
                     });
-                });
 
-                settings_group(ui, p, |ui| {
-                    for (idx, inst) in instances.iter().enumerate() {
-                        let id = inst.config.id.to_string();
-                        let running = is_online(inst.metrics.state);
-                        let (ver_tag, ed_tag) = edition_badges(&inst.config.image_id);
-                        let sub = format!(
-                            "{ver_tag}{} · {} cores · {} GB",
-                            ed_tag.map(|e| format!(" {e}")).unwrap_or_default(),
-                            inst.config.vcpus,
-                            (inst.config.ram_mb / 1024).max(1)
-                        );
+                    if instances.is_empty() {
                         settings_group_row(
                             ui,
                             p,
-                            &inst.config.name,
-                            Some(&sub),
-                            idx + 1 == instances.len(),
-                            |ui| {
-                                if icon_ghost_btn(ui, p, Icon::Settings, false, "Settings")
-                                    .clicked()
-                                {
-                                    self.device_modal =
-                                        Some(DeviceSettingsState::from_instance(inst));
-                                }
-                                if running {
-                                    if icon_ghost_btn(ui, p, Icon::Monitor, false, "Open window")
+                            "No devices configured",
+                            Some("Create devices in the Devices tab to assign Master & Follower sync roles"),
+                            true,
+                            |_| {},
+                        );
+                    } else {
+                        for (idx, inst) in instances.iter().enumerate() {
+                            let id = inst.config.id.to_string();
+                            let running = is_online(inst.metrics.state);
+                            let is_master = self.sync_master.as_deref() == Some(id.as_str());
+                            let mut is_follower = self.sync_followers.contains(&id) && !is_master;
+                            let role_sub = format!(
+                                "{} · {}×{}",
+                                if running { "Running" } else { "Stopped" },
+                                inst.config.display.width,
+                                inst.config.display.height
+                            );
+                            settings_group_row(
+                                ui,
+                                p,
+                                &inst.config.name,
+                                Some(&role_sub),
+                                idx + 1 == instances.len(),
+                                |ui| {
+                                    if !is_master {
+                                        if fluent_checkbox(
+                                            ui,
+                                            p,
+                                            &mut is_follower,
+                                            Some("Follower"),
+                                        )
                                         .clicked()
-                                    {
-                                        self.open_emulator_window(inst, ctx);
-                                    }
-                                    if icon_ghost_btn(ui, p, Icon::Stop, false, "Stop").clicked() {
-                                        self.open_emulators.remove(&id);
-                                        self.spawn_post(
-                                            format!("/api/v1/instances/{id}/stop"),
-                                            None,
-                                            format!("Stopped {}", inst.config.name),
+                                        {
+                                            if is_follower {
+                                                self.sync_followers.insert(id.clone());
+                                                self.show_toast(format!(
+                                                    "Added {} as sync follower",
+                                                    inst.config.name
+                                                ));
+                                            } else {
+                                                self.sync_followers.remove(&id);
+                                                self.show_toast(format!(
+                                                    "Removed {} from sync followers",
+                                                    inst.config.name
+                                                ));
+                                            }
+                                        }
+                                    } else {
+                                        metadata_tag(
+                                            ui,
+                                            p,
+                                            "Active Master",
+                                            Some((p.accent_soft, p.accent)),
                                         );
                                     }
-                                } else if icon_ghost_btn(ui, p, Icon::Play, false, "Start")
-                                    .clicked()
-                                {
-                                    self.try_start_instance(inst);
-                                }
-                                let is_master = self.sync_master.as_deref() == Some(id.as_str());
-                                if subtle_button(
-                                    ui,
-                                    p,
-                                    None,
-                                    if is_master { "Master" } else { "Set master" },
-                                )
-                                .clicked()
-                                {
-                                    self.sync_master =
-                                        if is_master { None } else { Some(id.clone()) };
-                                    self.sync_followers.remove(&id);
-                                }
-                                if !is_master {
-                                    let mut fol = self.sync_followers.contains(&id);
-                                    if fluent_checkbox(ui, p, &mut fol, Some("Sync")).clicked() {
-                                        if fol {
-                                            self.sync_followers.insert(id.clone());
+                                    if secondary_button(
+                                        ui,
+                                        p,
+                                        Some(Icon::Sync),
+                                        if is_master {
+                                            "Unset master"
                                         } else {
+                                            "Set master"
+                                        },
+                                        true,
+                                    )
+                                    .clicked()
+                                    {
+                                        if is_master {
+                                            self.sync_master = None;
+                                            self.show_toast(format!(
+                                                "Cleared sync master ({})",
+                                                inst.config.name
+                                            ));
+                                        } else {
+                                            self.sync_master = Some(id.clone());
                                             self.sync_followers.remove(&id);
+                                            self.sync_paused = false;
+                                            self.show_toast(format!(
+                                                "Sync master set to {}",
+                                                inst.config.name
+                                            ));
                                         }
                                     }
-                                }
-                                metadata_tag(
-                                    ui,
-                                    p,
-                                    if running { "Running" } else { "Stopped" },
-                                    if running {
-                                        Some((p.online_soft, p.online))
-                                    } else {
-                                        None
-                                    },
-                                );
-                                let mut chk = self.selected_ids.contains(&id);
-                                if fluent_checkbox(ui, p, &mut chk, None).clicked() {
-                                    if chk {
-                                        self.selected_ids.insert(id.clone());
-                                    } else {
-                                        self.selected_ids.remove(&id);
-                                    }
-                                }
-                            },
-                        );
+                                },
+                            );
+                        }
                     }
                 });
             }
             ToolSubTab::Keymapping => {
-                let (saved_keymaps, keymap_templates) = {
+                let (all_saved_keymaps, keymap_templates, installed_apps_map) = {
                     let g = self.shared.lock();
-                    (g.keymaps.clone(), g.keymap_templates.clone())
+                    (
+                        g.keymaps.clone(),
+                        g.keymap_templates.clone(),
+                        g.installed_apps.clone(),
+                    )
                 };
+                let saved_keymaps: Vec<Value> = all_saved_keymaps
+                    .into_iter()
+                    .filter(|km| {
+                        km.get("name")
+                            .and_then(|v| v.as_str())
+                            .is_none_or(|n| !self.deleted_keymap_names.contains(n))
+                    })
+                    .collect();
                 let running_inst = instances.iter().find(|i| is_online(i.metrics.state));
-                section_label(ui, p, "Control Profiles & Daemon Templates");
+
+                // Collect known game packages from profiles + detected installed apps
+                let mut known_packages: BTreeSet<String> = BTreeSet::new();
+                for km in &saved_keymaps {
+                    if let Some(pkg) = km
+                        .get("package_name")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        known_packages.insert(pkg.trim().to_string());
+                    }
+                }
+                for pkgs in installed_apps_map.values() {
+                    for pkg in pkgs {
+                        known_packages.insert(pkg.clone());
+                    }
+                }
+
+                section_label(ui, p, "Per-Game Control Profiles & Switching");
                 settings_group(ui, p, |ui| {
                     settings_group_row(
                         ui,
                         p,
-                        "Visual keymapping overlay",
-                        Some("Open any running emulator window and press Ctrl+K to drag-edit WASD, tap, aim, and macro pins"),
+                        "Filter by game package",
+                        Some("Select a package to view or assign its active keyboard & gamepad profile"),
                         false,
+                        |ui| {
+                            if let Some(inst) = running_inst {
+                                if secondary_button(ui, p, Some(Icon::Search), "Detect apps", true)
+                                    .clicked()
+                                {
+                                    self.fetch_installed_apps_for_instance(
+                                        inst.config.id.to_string(),
+                                        inst.config.name.clone(),
+                                    );
+                                }
+                            }
+                            let mut filter_opts_owned: Vec<(String, String)> = vec![
+                                (String::new(), "All packages".into()),
+                                ("__global__".into(), "Global profiles".into()),
+                            ];
+                            for pkg in &known_packages {
+                                filter_opts_owned.push((pkg.clone(), pkg.clone()));
+                            }
+                            let filter_opts: Vec<(String, &str)> = filter_opts_owned
+                                .iter()
+                                .map(|(k, l)| (k.clone(), l.as_str()))
+                                .collect();
+                            fluent_dropdown(
+                                ui,
+                                p,
+                                "km_pkg_filter",
+                                &mut self.keymap_package_filter,
+                                &filter_opts,
+                                210.0,
+                            );
+                        },
+                    );
+                    settings_group_row(
+                        ui,
+                        p,
+                        "Visual keymapping & gamepad overlay",
+                        Some("Open running window and press Ctrl+K to drag keyboard and GP:* gamepad pins"),
+                        true,
                         |ui| {
                             if secondary_button(
                                 ui,
                                 p,
                                 Some(Icon::Keyboard),
-                                "Open keymapper",
+                                "Open overlay",
                                 running_inst.is_some(),
                             )
                             .clicked()
@@ -3415,19 +4650,376 @@ impl AetherApp {
                                         self.open_emulators.get_mut(&inst.config.id.to_string())
                                     {
                                         emu.keymap_mode = true;
+                                        emu.keymap_advanced = true;
                                     }
                                 }
                             }
                         },
                     );
+                });
+
+                // Filtered Saved Profiles List with Load / Select / Overlay / Delete
+                let filtered_keymaps: Vec<&Value> = saved_keymaps
+                    .iter()
+                    .filter(|km| {
+                        let pkg = km
+                            .get("package_name")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .unwrap_or("");
+                        match self.keymap_package_filter.as_str() {
+                            "" => true,
+                            "__global__" => pkg.is_empty(),
+                            wanted => pkg == wanted,
+                        }
+                    })
+                    .collect();
+
+                section_label(
+                    ui,
+                    p,
+                    &format!("Saved profiles ({})", filtered_keymaps.len()),
+                );
+                let mut select_profile: Option<(String, String, Value)> = None;
+                let mut edit_profile: Option<Value> = None;
+                let mut delete_profile: Option<String> = None;
+                settings_group(ui, p, |ui| {
+                    if filtered_keymaps.is_empty() {
+                        settings_group_row(
+                            ui,
+                            p,
+                            "No saved profiles for this filter",
+                            Some("Import a genre template or save a profile in the editor below"),
+                            true,
+                            |_| {},
+                        );
+                    } else {
+                        for (idx, km) in filtered_keymaps.iter().enumerate() {
+                            let kname = km
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("Profile")
+                                .to_string();
+                            let pkg_raw = km
+                                .get("package_name")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .unwrap_or("");
+                            let pkg_key = if pkg_raw.is_empty() {
+                                "__global__".to_string()
+                            } else {
+                                pkg_raw.to_string()
+                            };
+                            let bind_cnt = km
+                                .get("bindings")
+                                .and_then(|v| v.as_array())
+                                .map(|a| a.len())
+                                .unwrap_or(0);
+                            let gp_cnt = km
+                                .get("gamepad_map")
+                                .and_then(|v| v.as_object())
+                                .map(|m| m.len())
+                                .unwrap_or(0);
+                            let dz = km
+                                .get("stick_deadzone")
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(0.15)
+                                * 100.0;
+                            let is_active = self
+                                .active_keymaps_by_package
+                                .get(&pkg_key)
+                                .is_some_and(|cur| cur == &kname);
+                            let sub = format!(
+                                "{} · {} key binding(s) · {} pad button(s) · deadzone {:.0}%",
+                                if pkg_raw.is_empty() {
+                                    "Global"
+                                } else {
+                                    pkg_raw
+                                },
+                                bind_cnt,
+                                gp_cnt,
+                                dz
+                            );
+                            settings_group_row(
+                                ui,
+                                p,
+                                &kname,
+                                Some(&sub),
+                                idx + 1 == filtered_keymaps.len(),
+                                |ui| {
+                                    if icon_ghost_btn(ui, p, Icon::Trash, false, "Delete profile")
+                                        .clicked()
+                                    {
+                                        delete_profile = Some(kname.clone());
+                                    }
+                                    if secondary_btn(ui, p, None, "Edit").clicked() {
+                                        edit_profile = Some((*km).clone());
+                                    }
+                                    if is_active {
+                                        metadata_tag(
+                                            ui,
+                                            p,
+                                            "Active",
+                                            Some((p.online_soft, p.online)),
+                                        );
+                                    } else if secondary_btn(ui, p, Some(Icon::Check), "Select")
+                                        .clicked()
+                                    {
+                                        select_profile =
+                                            Some((pkg_key.clone(), kname.clone(), (*km).clone()));
+                                    }
+                                },
+                            );
+                        }
+                    }
+                });
+                if let Some((pkg_key, kname, km_val)) = select_profile {
+                    self.active_keymaps_by_package
+                        .insert(pkg_key, kname.clone());
+                    self.load_profile_into_editor(&km_val);
+                    for emu in self.open_emulators.values_mut() {
+                        emu.apply_keymap_profile(&km_val);
+                    }
+                    self.show_toast(format!("Selected active profile '{kname}'"));
+                }
+                if let Some(km_val) = edit_profile {
+                    let nm = km_val
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Profile")
+                        .to_string();
+                    self.load_profile_into_editor(&km_val);
+                    self.show_toast(format!("Loaded '{nm}' into editor"));
+                }
+                if let Some(del_name) = delete_profile {
+                    self.delete_keymap_profile(del_name);
+                }
+
+                // Inline Gamepad Mapping & Per-Game Profile Editor (persists directly to /api/v1/keymaps)
+                section_label(ui, p, "Gamepad Mapping & Profile Editor");
+                settings_group(ui, p, |ui| {
+                    settings_group_row(ui, p, "Profile name", None, false, |ui| {
+                        fluent_text_field(
+                            ui,
+                            p,
+                            &mut self.keymap_edit_name,
+                            "e.g. Wild Rift Pro",
+                            220.0,
+                        );
+                    });
                     settings_group_row(
                         ui,
                         p,
-                        "XInput / USB Gamepad",
-                        Some("Auto-detected on Windows (disjoint slots 6–9 prevent touch/key collisions)"),
+                        "Game package (optional)",
+                        Some("Leave blank for Global, or bind to an Android package like com.game.pkg"),
+                        false,
+                        |ui| {
+                            fluent_text_field(
+                                ui,
+                                p,
+                                &mut self.keymap_edit_package,
+                                "com.game.package",
+                                220.0,
+                            );
+                        },
+                    );
+                    settings_group_row(
+                        ui,
+                        p,
+                        "Gamepad analog stick deadzone",
+                        Some("Persisted as `stick_deadzone` via /api/v1/keymaps (filters stick drift)"),
+                        false,
+                        |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{:.0}%",
+                                    self.keymap_edit_deadzone * 100.0
+                                ))
+                                .monospace()
+                                .size(12.0)
+                                .color(p.text_sec),
+                            );
+                            fluent_slider_f32(
+                                ui,
+                                p,
+                                "tool_km_dz",
+                                &mut self.keymap_edit_deadzone,
+                                0.05..=0.40,
+                                150.0,
+                            );
+                        },
+                    );
+                    settings_group_row(ui, p, "Mouse-look sensitivity", None, false, |ui| {
+                        ui.label(
+                            RichText::new(format!("{:.1}×", self.keymap_edit_sensitivity))
+                                .monospace()
+                                .size(12.0)
+                                .color(p.text_sec),
+                        );
+                        fluent_slider_f32(
+                            ui,
+                            p,
+                            "tool_km_sens",
+                            &mut self.keymap_edit_sensitivity,
+                            0.2..=3.0,
+                            150.0,
+                        );
+                    });
+                    settings_group_row(
+                        ui,
+                        p,
+                        "Controller rumble / vibration",
+                        Some("Persisted as `vibration_enabled` via /api/v1/keymaps"),
+                        false,
+                        |ui| {
+                            toggle_switch(ui, p, &mut self.keymap_edit_vibration);
+                        },
+                    );
+                    settings_group_row(
+                        ui,
+                        p,
+                        "Add gamepad button binding",
+                        Some("Maps XInput / USB controller buttons to normalized screen touch targets"),
+                        false,
+                        |ui| {
+                            if secondary_btn(ui, p, Some(Icon::Plus), "Bind button").clicked() {
+                                let btn = self.keymap_add_gp_btn.clone();
+                                let default_pos = STANDARD_GAMEPAD_BUTTONS
+                                    .iter()
+                                    .find(|&&(b, _, _)| b == btn)
+                                    .map(|&(_, x, y)| (x, y))
+                                    .unwrap_or((0.5, 0.5));
+                                self.keymap_edit_gamepad.entry(btn.clone()).or_insert(default_pos);
+                                self.show_toast(format!("Bound gamepad button {btn}"));
+                            }
+                            let btn_opts: Vec<(String, &str)> = STANDARD_GAMEPAD_BUTTONS
+                                .iter()
+                                .map(|&(b, _, _)| (b.to_string(), b))
+                                .collect();
+                            fluent_dropdown(
+                                ui,
+                                p,
+                                "km_gp_add_dd",
+                                &mut self.keymap_add_gp_btn,
+                                &btn_opts,
+                                115.0,
+                            );
+                        },
+                    );
+
+                    let gp_btns: Vec<String> = self.keymap_edit_gamepad.keys().cloned().collect();
+                    let mut remove_gp: Option<String> = None;
+                    for btn in gp_btns {
+                        if let Some((gx, gy)) = self.keymap_edit_gamepad.get_mut(&btn) {
+                            let sub = format!("Touch target: X {:.2}, Y {:.2}", *gx, *gy);
+                            settings_group_row(
+                                ui,
+                                p,
+                                &format!("Gamepad {btn}"),
+                                Some(&sub),
+                                false,
+                                |ui| {
+                                    if icon_ghost_btn(
+                                        ui,
+                                        p,
+                                        Icon::Trash,
+                                        false,
+                                        "Unbind gamepad button",
+                                    )
+                                    .clicked()
+                                    {
+                                        remove_gp = Some(btn.clone());
+                                    }
+                                    ui.label(RichText::new("Y").size(11.0).color(p.muted));
+                                    fluent_slider_f32(
+                                        ui,
+                                        p,
+                                        ("gp_y", &btn),
+                                        gy,
+                                        0.04..=0.96,
+                                        72.0,
+                                    );
+                                    ui.label(RichText::new("X").size(11.0).color(p.muted));
+                                    fluent_slider_f32(
+                                        ui,
+                                        p,
+                                        ("gp_x", &btn),
+                                        gx,
+                                        0.04..=0.96,
+                                        72.0,
+                                    );
+                                },
+                            );
+                        }
+                    }
+                    if let Some(rm) = remove_gp {
+                        self.keymap_edit_gamepad.remove(&rm);
+                        self.show_toast(format!("Removed gamepad binding {rm}"));
+                    }
+
+                    let can_save_km = !self.keymap_edit_name.trim().is_empty();
+                    settings_group_row(
+                        ui,
+                        p,
+                        "Persist profile to daemon",
+                        Some("Saves deadzone, sensitivity, keyboard pins & gamepad bindings to /api/v1/keymaps"),
                         true,
                         |ui| {
-                            metadata_tag(ui, p, "Ready", Some((p.online_soft, p.online)));
+                            if primary_button(
+                                ui,
+                                p,
+                                Some(Icon::Check),
+                                "Save profile",
+                                can_save_km,
+                            )
+                            .clicked()
+                            {
+                                let payload = build_keymap_profile_payload(
+                                    &self.keymap_edit_name,
+                                    &self.keymap_edit_package,
+                                    self.keymap_edit_sensitivity,
+                                    self.keymap_edit_deadzone,
+                                    self.keymap_edit_vibration,
+                                    &self.keymap_edit_pins,
+                                    &self.keymap_edit_gamepad,
+                                );
+                                let msg = format!(
+                                    "Saved profile '{}' (deadzone {:.0}%, {} pad bindings)",
+                                    self.keymap_edit_name.trim(),
+                                    self.keymap_edit_deadzone * 100.0,
+                                    self.keymap_edit_gamepad.len()
+                                );
+                                self.save_keymap_profile(payload, msg);
+                            }
+                            if secondary_button(
+                                ui,
+                                p,
+                                Some(Icon::Gamepad),
+                                "Edit on screen",
+                                running_inst.is_some(),
+                            )
+                            .clicked()
+                            {
+                                if let Some(inst) = running_inst {
+                                    let payload = build_keymap_profile_payload(
+                                        &self.keymap_edit_name,
+                                        &self.keymap_edit_package,
+                                        self.keymap_edit_sensitivity,
+                                        self.keymap_edit_deadzone,
+                                        self.keymap_edit_vibration,
+                                        &self.keymap_edit_pins,
+                                        &self.keymap_edit_gamepad,
+                                    );
+                                    self.open_emulator_window(inst, ctx);
+                                    if let Some(emu) =
+                                        self.open_emulators.get_mut(&inst.config.id.to_string())
+                                    {
+                                        emu.apply_keymap_profile(&payload);
+                                        emu.keymap_mode = true;
+                                        emu.keymap_advanced = true;
+                                    }
+                                }
+                            }
                         },
                     );
                 });
@@ -3472,49 +5064,49 @@ impl AetherApp {
                                 idx + 1 == keymap_templates.len(),
                                 |ui| {
                                     if secondary_btn(ui, p, None, "Import to profiles").clicked() {
+                                        self.deleted_keymap_names.remove(tname);
                                         let payload_str =
                                             serde_json::to_string(tpl).unwrap_or_default();
-                                        self.spawn_post(
-                                            "/api/v1/keymaps/import".into(),
-                                            Some(build_import_keymap_payload(
-                                                "aetherdroid",
-                                                tname,
-                                                &payload_str,
-                                            )),
-                                            format!("Imported keymap '{tname}'"),
+                                        let imp_body = build_import_keymap_payload(
+                                            "aetherdroid",
+                                            tname,
+                                            &payload_str,
                                         );
+                                        if self.qa_fixture_mode {
+                                            self.show_toast(format!(
+                                                "Offline QA fixture mode — imported '{tname}'"
+                                            ));
+                                        } else {
+                                            let c = self.client.clone();
+                                            let s = self.shared.clone();
+                                            let tn = tname.to_string();
+                                            std::thread::spawn(move || {
+                                                let msg = match c.post_json(
+                                                    "/api/v1/keymaps/import",
+                                                    Some(imp_body),
+                                                ) {
+                                                    Ok(_) => {
+                                                        if let Ok(km) = c.get_json("/api/v1/keymaps")
+                                                        {
+                                                            if let Some(arr) = km.as_array() {
+                                                                s.lock().keymaps = arr.clone();
+                                                            }
+                                                        }
+                                                        format!("Imported keymap '{tn}'")
+                                                    }
+                                                    Err(e) => format!("Import failed: {e}"),
+                                                };
+                                                let mut g = s.lock();
+                                                g.notifications.push(msg.clone());
+                                                g.toast = Some((msg, Instant::now()));
+                                            });
+                                        }
                                     }
                                 },
                             );
                         }
                     }
                 });
-
-                if !saved_keymaps.is_empty() {
-                    section_label(ui, p, &format!("Saved profiles ({})", saved_keymaps.len()));
-                    settings_group(ui, p, |ui| {
-                        for (idx, km) in saved_keymaps.iter().enumerate() {
-                            let kname = km
-                                .get("name")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("Profile");
-                            let pkg = km
-                                .get("package_name")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("Global profile");
-                            settings_group_row(
-                                ui,
-                                p,
-                                kname,
-                                Some(pkg),
-                                idx + 1 == saved_keymaps.len(),
-                                |ui| {
-                                    metadata_tag(ui, p, "Saved", Some((p.accent_soft, p.accent)));
-                                },
-                            );
-                        }
-                    });
-                }
 
                 if subtle_button(
                     ui,
@@ -3547,18 +5139,191 @@ impl AetherApp {
                 }
             }
             ToolSubTab::Macros => {
-                let saved_macros = self.shared.lock().visual_macros.clone();
-                let active_running = instances.iter().find(|i| is_online(i.metrics.state));
-                let (ref_w, ref_h) = active_running
-                    .map(|i| (i.config.display.width as f32, i.config.display.height as f32))
-                    .unwrap_or((1280.0, 720.0));
+                let (saved_visual_macros, saved_script_macros, running_macros) = {
+                    let g = self.shared.lock();
+                    (
+                        g.visual_macros.clone(),
+                        g.macros.clone(),
+                        g.running_macros.clone(),
+                    )
+                };
+                let running_instances: Vec<&InstanceView> = instances
+                    .iter()
+                    .filter(|i| is_online(i.metrics.state))
+                    .collect();
+
+                // Maintain valid selected target running instance
+                let active_running = self
+                    .macro_target_instance
+                    .as_deref()
+                    .and_then(|tid| {
+                        running_instances
+                            .iter()
+                            .copied()
+                            .find(|i| i.config.id.to_string() == tid)
+                    })
+                    .or_else(|| running_instances.first().copied());
+                if let Some(inst) = active_running {
+                    let id_s = inst.config.id.to_string();
+                    if self.macro_target_instance.as_deref() != Some(id_s.as_str()) {
+                        self.macro_target_instance = Some(id_s);
+                    }
+                }
+                let (ref_w_u32, ref_h_u32) = active_running
+                    .map(|i| (i.config.display.width, i.config.display.height))
+                    .unwrap_or((1280, 720));
+                let (ref_w, ref_h) = (ref_w_u32 as f32, ref_h_u32 as f32);
+
+                // Merge daemon `/api/v1/visual-macros` + `/api/v1/macros` (deduplicated by name)
+                let mut merged_macros: Vec<(aetherdroid_gaming::VisualMacro, &'static str)> =
+                    saved_visual_macros
+                        .iter()
+                        .cloned()
+                        .map(|vm| (vm, "Synced"))
+                        .collect();
+                for sc in &saved_script_macros {
+                    if let Some(vm) = macro_script_to_visual_macro(sc, ref_w_u32, ref_h_u32) {
+                        if !merged_macros.iter().any(|(existing, _)| existing.name == vm.name) {
+                            merged_macros.push((vm, "Script"));
+                        }
+                    }
+                }
+
+                // Check if target emulator window is actively recording
+                let target_id_opt = active_running.map(|i| i.config.id.to_string());
+                let is_recording = target_id_opt
+                    .as_deref()
+                    .and_then(|id| self.open_emulators.get(id))
+                    .is_some_and(|e| e.is_recording_macro());
+                let rec_steps = target_id_opt
+                    .as_deref()
+                    .and_then(|id| self.open_emulators.get(id))
+                    .map(|e| e.recorded_macro_steps())
+                    .unwrap_or(0);
+
                 let trimmed_name = self.macro_name.trim().to_string();
                 let valid_name = encode_path_segment(&trimmed_name).is_ok();
                 let can_save = valid_name && !self.macro_actions.is_empty();
-                let can_run = active_running.is_some() && can_save;
+                let can_run = active_running.is_some()
+                    && can_save
+                    && !running_macros.contains(&trimmed_name);
 
+                // 1. Live Macro Recorder & Target Selection Bar
+                section_label(ui, p, "Live Macro Recorder");
+                settings_group(ui, p, |ui| {
+                    settings_group_row(
+                        ui,
+                        p,
+                        "Target device",
+                        Some("Clicks, swipes & keypresses in the target window are captured with real timestamps"),
+                        false,
+                        |ui| {
+                            if running_instances.is_empty() {
+                                metadata_tag(
+                                    ui,
+                                    p,
+                                    "Start a device to record or play",
+                                    Some((p.warn_soft, p.warn)),
+                                );
+                            } else {
+                                let mut chosen = self
+                                    .macro_target_instance
+                                    .clone()
+                                    .unwrap_or_else(|| running_instances[0].config.id.to_string());
+                                let opts: Vec<(String, &str)> = running_instances
+                                    .iter()
+                                    .map(|i| (i.config.id.to_string(), i.config.name.as_str()))
+                                    .collect();
+                                if fluent_dropdown(
+                                    ui,
+                                    p,
+                                    "macro_target_dd",
+                                    &mut chosen,
+                                    &opts,
+                                    195.0,
+                                ) {
+                                    self.macro_target_instance = Some(chosen);
+                                }
+                            }
+                        },
+                    );
+                    let rec_sub = if is_recording {
+                        format!(
+                            "Recording live clicks, swipes & keys ({rec_steps} step(s) captured)…"
+                        )
+                    } else {
+                        "Click Record to open the target window and capture timestamped actions"
+                            .into()
+                    };
+                    settings_group_row(ui, p, "Capture controls", Some(&rec_sub), true, |ui| {
+                        if is_recording {
+                            if primary_button(
+                                ui,
+                                p,
+                                Some(Icon::Stop),
+                                &format!("Stop & Save ({rec_steps})"),
+                                true,
+                            )
+                            .clicked()
+                            {
+                                if let Some(tid) = target_id_opt.as_deref() {
+                                    if let Some(emu) = self.open_emulators.get_mut(tid) {
+                                        if let Some(mut mac) = emu.stop_macro_recording() {
+                                            if !trimmed_name.is_empty() {
+                                                mac.name = trimmed_name.clone();
+                                            }
+                                            mac.speed = self.macro_speed;
+                                            mac.loops = self.macro_loops;
+                                            mac.gap_ms = self.macro_gap_ms;
+                                            self.macro_name = mac.name.clone();
+                                            self.macro_actions = mac.actions.clone();
+                                            self.save_macro_to_daemon(
+                                                mac,
+                                                ref_w_u32,
+                                                ref_h_u32,
+                                                "Recorded & saved macro",
+                                            );
+                                        } else {
+                                            self.show_toast(
+                                                "Stopped recording (no clicks or keys captured)",
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        } else if primary_button(
+                            ui,
+                            p,
+                            Some(Icon::Video),
+                            "Record macro",
+                            active_running.is_some(),
+                        )
+                        .clicked()
+                        {
+                            if let Some(inst) = active_running {
+                                let tid = inst.config.id.to_string();
+                                let rec_name = if trimmed_name.is_empty() {
+                                    format!("{} Macro {}", inst.config.name, merged_macros.len() + 1)
+                                } else {
+                                    trimmed_name.clone()
+                                };
+                                self.macro_name = rec_name.clone();
+                                self.open_emulator_window(inst, ctx);
+                                if let Some(emu) = self.open_emulators.get_mut(&tid) {
+                                    emu.start_macro_recording(Some(&rec_name));
+                                }
+                                self.show_toast(format!(
+                                    "Recording clicks & keys on {}…",
+                                    inst.config.name
+                                ));
+                            }
+                        }
+                    });
+                });
+
+                // 2. Editor Toolbar & Configurable Speed / Repeat Count / Interval
                 ui.horizontal(|ui| {
-                    fluent_text_field(ui, p, &mut self.macro_name, "New macro name…", 200.0);
+                    fluent_text_field(ui, p, &mut self.macro_name, "Macro name…", 190.0);
                     if secondary_btn(ui, p, None, "+ Tap").clicked() {
                         self.macro_actions.push(aetherdroid_gaming::MacroAction::Tap {
                             x_norm: 0.5,
@@ -3567,70 +5332,35 @@ impl AetherApp {
                     }
                     if secondary_btn(ui, p, None, "+ Wait").clicked() {
                         self.macro_actions
-                            .push(aetherdroid_gaming::MacroAction::WaitMs { ms: 2000 });
+                            .push(aetherdroid_gaming::MacroAction::WaitMs { ms: 1000 });
+                    }
+                    if secondary_btn(ui, p, None, "+ Key").clicked() {
+                        self.macro_actions.push(aetherdroid_gaming::MacroAction::Key {
+                            keycode: self.macro_add_keycode,
+                        });
+                    }
+                    if !self.macro_actions.is_empty()
+                        && subtle_button(ui, p, None, "Clear").clicked()
+                    {
+                        self.macro_actions.clear();
                     }
                     if secondary_button(ui, p, Some(Icon::Play), "Save & Run", can_run).clicked() {
                         if let Some(inst) = active_running {
-                            if self.qa_fixture_mode {
-                                let mut g = self.shared.lock();
-                                let msg = format!(
-                                    "Offline QA fixture mode — simulated run of '{trimmed_name}'"
-                                );
-                                g.toast = Some((msg, Instant::now()));
-                            } else if let Ok(enc_name) = encode_path_segment(&trimmed_name) {
-                                let mac = build_visual_macro_payload(
-                                    &trimmed_name,
-                                    self.macro_speed,
-                                    self.macro_loops,
-                                    self.macro_gap_ms,
-                                    &self.macro_actions,
-                                );
-                                let c = self.client.clone();
-                                let s = self.shared.clone();
-                                let inst_id = inst.config.id;
-                                let inst_name = inst.config.name.clone();
-                                let mname = mac.name.clone();
-                                let spd = mac.speed;
-                                let loops = mac.loops;
-                                let gap = mac.gap_ms;
-                                std::thread::spawn(move || {
-                                    let save_res = c.post_json(
-                                        "/api/v1/visual-macros",
-                                        serde_json::to_value(&mac).ok(),
-                                    );
-                                    let msg = match save_res {
-                                        Err(e) => format!("Macro save failed: {e}"),
-                                        Ok(_) => {
-                                            let run_ep =
-                                                format!("/api/v1/visual-macros/{enc_name}/run");
-                                            match c.post_json(
-                                                &run_ep,
-                                                Some(json!({
-                                                    "instance_id": inst_id,
-                                                    "speed": spd,
-                                                    "repeat_count": loops,
-                                                    "gap_ms": gap,
-                                                })),
-                                            ) {
-                                                Ok(v)
-                                                    if v.get("aborted")
-                                                        .and_then(|x| x.as_bool())
-                                                        == Some(true) =>
-                                                {
-                                                    format!("Aborted '{mname}' on {inst_name}")
-                                                }
-                                                Ok(_) => {
-                                                    format!("Completed '{mname}' on {inst_name}")
-                                                }
-                                                Err(e) => format!("Macro run failed: {e}"),
-                                            }
-                                        }
-                                    };
-                                    let mut g = s.lock();
-                                    g.notifications.push(msg.clone());
-                                    g.toast = Some((msg, Instant::now()));
-                                });
-                            }
+                            let mac = build_visual_macro_payload(
+                                &trimmed_name,
+                                self.macro_speed,
+                                self.macro_loops,
+                                self.macro_gap_ms,
+                                &self.macro_actions,
+                            );
+                            self.run_macro_on_instance(
+                                mac,
+                                inst.config.id,
+                                inst.config.name.clone(),
+                                ref_w_u32,
+                                ref_h_u32,
+                                true,
+                            );
                         }
                     }
                     if primary_button(ui, p, None, "Save macro", can_save).clicked() {
@@ -3641,11 +5371,7 @@ impl AetherApp {
                             self.macro_gap_ms,
                             &self.macro_actions,
                         );
-                        self.spawn_post(
-                            "/api/v1/visual-macros".into(),
-                            serde_json::to_value(&mac).ok(),
-                            format!("Saved visual macro '{}'", mac.name),
-                        );
+                        self.save_macro_to_daemon(mac, ref_w_u32, ref_h_u32, "Saved macro");
                     }
                 });
                 ui.add_space(8.0);
@@ -3671,31 +5397,92 @@ impl AetherApp {
                             };
                         }
                     });
-                    settings_group_row(ui, p, "Repeat count", None, true, |ui| {
+                    settings_group_row(ui, p, "Repeat count", None, false, |ui| {
                         let unit = if self.macro_loops == 1 { "loop" } else { "loops" };
-                        components::numeric_stepper(ui, p, &mut self.macro_loops, 1, 50, unit);
+                        numeric_stepper(ui, p, &mut self.macro_loops, 1, 500, unit);
                     });
+                    settings_group_row(
+                        ui,
+                        p,
+                        "Repeat interval",
+                        Some("Delay inserted between macro repetitions (persisted to /api/v1/macros)"),
+                        true,
+                        |ui| {
+                            let mut gap_steps = (self.macro_gap_ms / 100).min(600) as u32;
+                            if numeric_stepper(ui, p, &mut gap_steps, 0, 600, "×100ms") {
+                                self.macro_gap_ms = gap_steps as u64 * 100;
+                            }
+                            let mut preset = match self.macro_gap_ms {
+                                0 => 0u8,
+                                500 => 1u8,
+                                1000 => 2u8,
+                                5000 => 3u8,
+                                _ => 4u8,
+                            };
+                            if segmented_control(
+                                ui,
+                                p,
+                                &mut preset,
+                                &[(0, "0ms"), (1, "500ms"), (2, "1s"), (3, "5s")],
+                            ) {
+                                self.macro_gap_ms = match preset {
+                                    0 => 0,
+                                    1 => 500,
+                                    2 => 1000,
+                                    3 => 5000,
+                                    _ => self.macro_gap_ms,
+                                };
+                            }
+                        },
+                    );
                 });
+
+                // 3. Recorded / Editable Steps
                 let mut remove_idx = None;
+                let mut swap_steps: Option<(usize, usize)> = None;
+                let total_wait_ms: u64 = self
+                    .macro_actions
+                    .iter()
+                    .map(|a| match a {
+                        aetherdroid_gaming::MacroAction::WaitMs { ms } => *ms,
+                        aetherdroid_gaming::MacroAction::Hold { duration_ms, .. } => *duration_ms,
+                        aetherdroid_gaming::MacroAction::Swipe { duration_ms, .. } => {
+                            *duration_ms as u64
+                        }
+                        _ => 0,
+                    })
+                    .sum();
+                section_label(
+                    ui,
+                    p,
+                    &format!(
+                        "Steps ({} · {:.1}s total)",
+                        self.macro_actions.len(),
+                        total_wait_ms as f32 / 1000.0
+                    ),
+                );
+                let step_len = self.macro_actions.len();
                 settings_group(ui, p, |ui| {
                     if self.macro_actions.is_empty() {
                         settings_group_row(
                             ui,
                             p,
                             "No steps in editor",
-                            Some("Enter a name and click + Tap or + Wait above, or load a saved macro below"),
+                            Some("Click Record macro above to capture live clicks & keys, or add steps manually"),
                             true,
                             |_| {},
                         );
                     } else {
-                        for (i, action) in self.macro_actions.iter().enumerate() {
+                        for (i, action) in self.macro_actions.iter_mut().enumerate() {
                             let (kind, detail, timing) = match action {
                                 aetherdroid_gaming::MacroAction::Tap { x_norm, y_norm } => (
                                     "Tap",
                                     format!(
-                                        "{}, {}",
-                                        (x_norm * ref_w).round() as i32,
-                                        (y_norm * ref_h).round() as i32
+                                        "{}, {} ({:.2}, {:.2})",
+                                        (*x_norm * ref_w).round() as i32,
+                                        (*y_norm * ref_h).round() as i32,
+                                        *x_norm,
+                                        *y_norm
                                     ),
                                     "instant".to_string(),
                                 ),
@@ -3707,8 +5494,8 @@ impl AetherApp {
                                     "Hold",
                                     format!(
                                         "{}, {}",
-                                        (x_norm * ref_w).round() as i32,
-                                        (y_norm * ref_h).round() as i32
+                                        (*x_norm * ref_w).round() as i32,
+                                        (*y_norm * ref_h).round() as i32
                                     ),
                                     format!("{duration_ms} ms"),
                                 ),
@@ -3716,10 +5503,24 @@ impl AetherApp {
                                     ("Wait", format!("{ms} ms delay"), format!("{ms} ms"))
                                 }
                                 aetherdroid_gaming::MacroAction::Swipe {
-                                    duration_ms, ..
-                                } => ("Swipe", "Normalized swipe path".into(), format!("{duration_ms} ms")),
+                                    x1_norm,
+                                    y1_norm,
+                                    x2_norm,
+                                    y2_norm,
+                                    duration_ms,
+                                } => (
+                                    "Swipe",
+                                    format!(
+                                        "{},{} → {},{}",
+                                        (*x1_norm * ref_w).round() as i32,
+                                        (*y1_norm * ref_h).round() as i32,
+                                        (*x2_norm * ref_w).round() as i32,
+                                        (*y2_norm * ref_h).round() as i32
+                                    ),
+                                    format!("{duration_ms} ms"),
+                                ),
                                 aetherdroid_gaming::MacroAction::Key { keycode } => {
-                                    ("Key", format!("Keycode {keycode}"), "press".into())
+                                    ("Key", format!("Android keycode {keycode}"), "press".into())
                                 }
                                 aetherdroid_gaming::MacroAction::IfAreaMatches { .. } => (
                                     "IfAreaMatches",
@@ -3745,157 +5546,138 @@ impl AetherApp {
                                 p,
                                 &format!("Step {} — {kind}", i + 1),
                                 Some(&detail),
-                                i + 1 == self.macro_actions.len(),
+                                i + 1 == step_len,
                                 |ui| {
                                     if icon_ghost_btn(ui, p, Icon::Trash, false, "Remove step")
                                         .clicked()
                                     {
                                         remove_idx = Some(i);
                                     }
-                                    ui.label(
-                                        RichText::new(timing)
-                                            .monospace()
-                                            .size(12.0)
-                                            .color(p.muted),
-                                    );
+                                    if i + 1 < step_len
+                                        && icon_ghost_btn(
+                                            ui,
+                                            p,
+                                            Icon::ChevronDown,
+                                            false,
+                                            "Move step down",
+                                        )
+                                        .clicked()
+                                    {
+                                        swap_steps = Some((i, i + 1));
+                                    }
+                                    if i > 0
+                                        && icon_ghost_btn(
+                                            ui,
+                                            p,
+                                            Icon::ChevronUp,
+                                            false,
+                                            "Move step up",
+                                        )
+                                        .clicked()
+                                    {
+                                        swap_steps = Some((i, i - 1));
+                                    }
+                                    if let aetherdroid_gaming::MacroAction::WaitMs { ms } = action {
+                                        let mut ms_hundreds = (*ms / 100).clamp(1, 300) as u32;
+                                        if numeric_stepper(ui, p, &mut ms_hundreds, 1, 300, "×100ms")
+                                        {
+                                            *ms = ms_hundreds as u64 * 100;
+                                        }
+                                    } else {
+                                        ui.label(
+                                            RichText::new(timing)
+                                                .monospace()
+                                                .size(12.0)
+                                                .color(p.muted),
+                                        );
+                                    }
                                 },
                             );
                         }
                     }
                 });
+                if let Some((a, b)) = swap_steps {
+                    self.macro_actions.swap(a, b);
+                }
                 if let Some(rm) = remove_idx {
                     self.macro_actions.remove(rm);
                 }
 
+                // 4. Saved Daemon Macros (`/api/v1/macros` + `/api/v1/visual-macros`)
                 section_label(
                     ui,
                     p,
-                    &format!("Saved daemon visual macros ({})", saved_macros.len()),
+                    &format!("Saved daemon macros ({})", merged_macros.len()),
                 );
                 settings_group(ui, p, |ui| {
-                    if saved_macros.is_empty() {
+                    if merged_macros.is_empty() {
                         settings_group_row(
                             ui,
                             p,
-                            "No saved visual macros on daemon",
-                            Some("Macros saved above are stored live via /api/v1/visual-macros"),
+                            "No saved macros on daemon",
+                            Some("Recorded and saved macros persist via /api/v1/macros and /api/v1/visual-macros"),
                             true,
                             |_| {},
                         );
                     } else {
-                        for (idx, vm) in saved_macros.iter().enumerate() {
+                        for (idx, (vm, src_badge)) in merged_macros.iter().enumerate() {
+                            let is_playing = running_macros.contains(&vm.name);
                             let sub = format!(
                                 "{} step(s) · {:.1}× · {} loop(s){}",
                                 vm.actions.len(),
                                 vm.speed,
                                 vm.loops,
                                 if vm.gap_ms > 0 {
-                                    format!(" · {} ms gap", vm.gap_ms)
+                                    format!(" · {} ms interval", vm.gap_ms)
                                 } else {
                                     String::new()
                                 }
                             );
-                            let enc_opt = encode_path_segment(&vm.name).ok();
+                            let enc_ok = encode_path_segment(&vm.name).is_ok();
                             settings_group_row(
                                 ui,
                                 p,
                                 &vm.name,
                                 Some(&sub),
-                                idx + 1 == saved_macros.len(),
+                                idx + 1 == merged_macros.len(),
                                 |ui| {
                                     if secondary_button(
                                         ui,
                                         p,
                                         Some(Icon::Stop),
                                         "Stop",
-                                        active_running.is_some() && enc_opt.is_some(),
+                                        active_running.is_some() && enc_ok,
                                     )
                                     .clicked()
                                     {
-                                        if let Some(enc) = enc_opt.clone() {
-                                            if self.qa_fixture_mode {
-                                                let mut g = self.shared.lock();
-                                                g.toast = Some((
-                                                    format!("Offline QA fixture mode — simulated stop of '{}'", vm.name),
-                                                    Instant::now(),
-                                                ));
-                                            } else {
-                                                let c = self.client.clone();
-                                                let s = self.shared.clone();
-                                                let vname = vm.name.clone();
-                                                std::thread::spawn(move || {
-                                                    let ep = format!("/api/v1/visual-macros/{enc}/stop");
-                                                    let msg = match c.post_json(&ep, None) {
-                                                        Ok(v)
-                                                            if v.get("stopped")
-                                                                .and_then(|x| x.as_bool())
-                                                                == Some(false) =>
-                                                        {
-                                                            format!("'{vname}' was not running")
-                                                        }
-                                                        Ok(_) => format!("Stopped '{vname}'"),
-                                                        Err(e) => format!("Stop failed: {e}"),
-                                                    };
-                                                    let mut g = s.lock();
-                                                    g.notifications.push(msg.clone());
-                                                    g.toast = Some((msg, Instant::now()));
-                                                });
-                                            }
-                                        }
+                                        self.stop_macro_on_daemon(vm.name.clone());
                                     }
-                                    if secondary_button(
+                                    if is_playing {
+                                        loading_spinner(ui, p, 15.0);
+                                        metadata_tag(
+                                            ui,
+                                            p,
+                                            "Running",
+                                            Some((p.online_soft, p.online)),
+                                        );
+                                    } else if secondary_button(
                                         ui,
                                         p,
                                         Some(Icon::Play),
                                         "Run",
-                                        active_running.is_some() && enc_opt.is_some(),
+                                        active_running.is_some() && enc_ok,
                                     )
                                     .clicked()
                                     {
-                                        if let (Some(inst), Some(enc)) = (active_running, enc_opt) {
-                                            if self.qa_fixture_mode {
-                                                let mut g = self.shared.lock();
-                                                g.toast = Some((
-                                                    format!("Offline QA fixture mode — simulated run of '{}'", vm.name),
-                                                    Instant::now(),
-                                                ));
-                                            } else {
-                                                let c = self.client.clone();
-                                                let s = self.shared.clone();
-                                                let inst_id = inst.config.id;
-                                                let inst_name = inst.config.name.clone();
-                                                let vname = vm.name.clone();
-                                                let spd = vm.speed;
-                                                let loops = vm.loops;
-                                                let gap = vm.gap_ms;
-                                                std::thread::spawn(move || {
-                                                    let ep = format!("/api/v1/visual-macros/{enc}/run");
-                                                    let msg = match c.post_json(
-                                                        &ep,
-                                                        Some(json!({
-                                                            "instance_id": inst_id,
-                                                            "speed": spd,
-                                                            "repeat_count": loops,
-                                                            "gap_ms": gap,
-                                                        })),
-                                                    ) {
-                                                        Ok(v)
-                                                            if v.get("aborted")
-                                                                .and_then(|x| x.as_bool())
-                                                                == Some(true) =>
-                                                        {
-                                                            format!("Aborted '{vname}' on {inst_name}")
-                                                        }
-                                                        Ok(_) => {
-                                                            format!("Completed '{vname}' on {inst_name}")
-                                                        }
-                                                        Err(e) => format!("Run failed: {e}"),
-                                                    };
-                                                    let mut g = s.lock();
-                                                    g.notifications.push(msg.clone());
-                                                    g.toast = Some((msg, Instant::now()));
-                                                });
-                                            }
+                                        if let Some(inst) = active_running {
+                                            self.run_macro_on_instance(
+                                                vm.clone(),
+                                                inst.config.id,
+                                                inst.config.name.clone(),
+                                                ref_w_u32,
+                                                ref_h_u32,
+                                                *src_badge == "Script",
+                                            );
                                         }
                                     }
                                     if secondary_btn(ui, p, None, "Load").clicked() {
@@ -3904,7 +5686,9 @@ impl AetherApp {
                                         self.macro_loops = vm.loops;
                                         self.macro_gap_ms = vm.gap_ms;
                                         self.macro_actions = vm.actions.clone();
+                                        self.show_toast(format!("Loaded macro '{}'", vm.name));
                                     }
+                                    metadata_tag(ui, p, src_badge, None);
                                 },
                             );
                         }
@@ -4743,5 +6527,67 @@ mod agent4_defect_contract_tests {
         assert!(stub.token.is_empty());
         assert!(stub.post_json("/api/v1/instances", None).is_err());
         assert!(stub.delete("/api/v1/instances/abc").is_err());
+    }
+
+    #[test]
+    fn macro_script_roundtrip_preserves_repeat_count_interval_and_steps() {
+        let actions = vec![
+            aetherdroid_gaming::MacroAction::Tap {
+                x_norm: 0.5,
+                y_norm: 0.25,
+            },
+            aetherdroid_gaming::MacroAction::WaitMs { ms: 400 },
+            aetherdroid_gaming::MacroAction::Key { keycode: 62 },
+            aetherdroid_gaming::MacroAction::Swipe {
+                x1_norm: 0.2,
+                y1_norm: 0.5,
+                x2_norm: 0.8,
+                y2_norm: 0.5,
+                duration_ms: 150,
+            },
+        ];
+        let payload = build_macro_script_payload("Boss Farm", 5, 1000, 1.0, &actions, 1280, 720);
+        assert_eq!(payload["name"], "Boss Farm");
+        assert_eq!(payload["steps"][0]["op"], "loop");
+        assert_eq!(payload["steps"][0]["iterations"], 5);
+        assert_eq!(
+            deterministic_macro_uuid("Boss Farm"),
+            deterministic_macro_uuid("Boss Farm")
+        );
+
+        let rt = macro_script_to_visual_macro(&payload, 1280, 720)
+            .expect("script converts back to VisualMacro");
+        assert_eq!(rt.name, "Boss Farm");
+        assert_eq!(rt.loops, 5);
+        assert_eq!(rt.gap_ms, 1000);
+        assert_eq!(rt.actions.len(), 4);
+    }
+
+    #[test]
+    fn reconnect_backoff_and_sync_payload_contracts() {
+        assert_eq!(reconnect_backoff_secs(0), 1);
+        assert_eq!(reconnect_backoff_secs(1), 1);
+        assert_eq!(reconnect_backoff_secs(2), 2);
+        assert_eq!(reconnect_backoff_secs(3), 4);
+        assert_eq!(reconnect_backoff_secs(4), 8);
+        assert_eq!(reconnect_backoff_secs(5), 15);
+        assert_eq!(reconnect_backoff_secs(6), 30);
+        assert_eq!(reconnect_backoff_secs(99), 30);
+
+        let leader = "11111111-1111-4111-8111-111111111101";
+        let followers = vec!["11111111-1111-4111-8111-111111111102".to_string()];
+        let rel = build_sync_release_payload(leader, &followers);
+        assert_eq!(rel["leader_id"], leader);
+        assert_eq!(rel["follower_ids"].as_array().unwrap().len(), 1);
+        assert!(rel.get("ids").is_none());
+
+        let cmd = aetherdroid_contracts::InputCommand::Key {
+            keycode: 62,
+            down: true,
+        };
+        let batch = build_sync_batch_payload(leader, &followers, &cmd);
+        assert_eq!(batch["leader_id"], leader);
+        assert_eq!(batch["command"]["kind"], "key");
+        assert_eq!(batch["command"]["keycode"], 62);
     }
 }

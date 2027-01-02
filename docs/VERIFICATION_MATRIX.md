@@ -1,23 +1,36 @@
 # AetherDroid v1.0 Verification Matrix
 
 Classification levels:
-- `Not implemented`
+- `Planned`
 - `Implemented`
-- `Built`
+- `Compiled`
 - `Unit-tested`
 - `Integration-tested`
 - `Physical hardware verified`
 - `Release-approved`
 
+Last updated: `2027-01-02` (post Claude Opus 5.5 independent cross-family risk-gate audits 1 & 2, with all P0/P1 findings resolved and re-verified).
+
 | Component / Capability | Status | Evidence / Notes |
 | --- | --- | --- |
-| **AetherOS 16 Cuttlefish-native (`crosvm.exe` 2D + `pastel`)** | `Integration-tested` | `sys.boot_completed=1` (<8s warm boot), ADB, networking, `SimpleCalculator.apk` install/launch, clean `reboot -p`, reboot persistence |
-| **AetherOS 16 (`crosvm.exe` `backend=gfxstream` + Lavapipe)** | `Integration-tested` | `sys.boot_completed=1` in 9.9s; `verify-no-hw-vulkan` PASS (`libvulkan_lvp.dll`, `blocked_hw=[]`); continuous SHM frame verification pending host idle (`Active Games: 0`) |
-| **Win32 SHM v2 Framebuffer (`aether_shm.rs` + `shm_fb.rs`)** | `Integration-tested` | Owner-only SDDL DACL, `ERROR_ALREADY_EXISTS` on mapping & event, live `1280x720` RGBA/BGRA verified on `backend=2d` (`shm_live_frame.png`) |
-| **Daemon `CrosvmWhpx` Integration (`aetherdroid-daemon`)** | `Unit-tested` | Cuttlefish GPT auto-detection, per-instance `os_disk.img`, SHM nonce, `adb_pair`, `display-transport`; live daemon start blocked by `Active Games: 1` |
-| **Desktop GUI (`aetherdroid-gui`)** | `Built` | `cargo test --workspace` + `cargo clippy -- -D warnings` + release build PASS; live `CrosvmWhpx` viewport pending host idle |
-| **AetherOS 11 & 12L Targets + SELinux Enforcing + Berberis** | `Implemented` | `aether-os @ 7fc423f`: `aether_11_x86_64.mk`, `aether_12l_light_x86_64.mk`, `sepolicy/vendor/aether_crosvm.te`; full AOSP WSL2 image builds pending |
-| **AetherLink Android (`aetherlink-android-rc @ 98e4e2d`)** | `Physical hardware verified` | Gradle 8.10.2 wrapper + `testDebugUnitTest assembleDebug` PASS; installed & launched on Samsung Galaxy S22 Ultra (`R5CT43RHBYV`) with 0 crashes |
-| **AetherLink Rust Engine (`aetherdroid-link`)** | `Unit-tested` | `cargo test -p aetherdroid-link` 24/24 PASS (RBAC, replay protection, relay SSRF allowlist, Tailscale detection) |
-| **Competitive Benchmark Harness** | `Implemented` | `scripts/benchmark_emulators.py` |
+| **AetherOS 16 Cuttlefish-native (`crosvm.exe` 2D + `pastel`)** | `Integration-tested` | `sys.boot_completed=1` (<8s warm boot), loopback-only ADB, networking, `SimpleCalculator.apk` install/launch, clean `reboot -p`, reboot persistence (`aether-crosvm-whpx @ 306a3cf` -> `b671385`) |
+| **AetherOS 16 (`crosvm.exe` `backend=gfxstream` + Lavapipe)** | `Integration-tested` | `sys.boot_completed=1` in **9.9s**; `verify-no-hw-vulkan` PASS (`libvulkan_lvp.dll`, `blocked_hw=[]`); continuous `gfxstream` SHM frame soak pending idle host (`Active Games: 0`, `Free RAM >= 6144 MB`) |
+| **Win32 SHM v2 Framebuffer (`aether_shm.rs` + `shm_fb.rs`)** | `Integration-tested` | Owner-only SDDL DACL, `ERROR_ALREADY_EXISTS` squatting fail-closed on mapping & event, Dekker `SeqCst` seqlock handshake, 250ms stale-pin reclamation, dropped-frame `force_full`, rotation/skip-safe dirty-rect partial copy, live `1280x720` capture on `backend=2d` (`shm_live_frame.png`), `aether-crosvm-whpx @ b671385` (`6/6` tests), `aetherdroid-core` unit tests PASS |
+| **Daemon `CrosvmWhpx` Integration & Lifetime Watchdog (`aetherdroid-daemon` + `aetherdroid-backend`)** | `Unit-tested` | Cuttlefish GPT auto-detection, atomic `os_disk.img.partial` provisioning, Windows `ProcessJobObject` attachment (`KILL_ON_JOB_CLOSE`), preventive Vulkan-loader env hardening (`VK_LOADER_DRIVERS_DISABLE=*` for 2D), fail-closed `driver_health_hold -> Software2d`, 1s continuous watchdog with 3s audit timeout and immediate 0 ms Job Object kill on violation; live daemon/GUI VM launch blocked by host `Active Games: 1` & `Free RAM: 1804 MB` |
+| **Read-Only DXGI Capability Probe & Frame Pacing (`aetherdroid-renderer`)** | `Unit-tested` | Read-only Win32 `dxgi.dll` COM adapter enumeration (`CreateDXGIFactory1` -> `EnumAdapters1` -> `GetDesc1`, zero D3D/Vulkan device creation; verified by Claude Opus 5.5 Audit 1), fail-closed `recommend_graphics_backend`, `p50`/`p95` frame-time metrics & `adaptive_sleep_budget` (`11/11` tests PASS) |
+| **Desktop GUI (`aetherdroid-gui`)** | `Unit-tested` | Real `MacroRecorder` with configurable repeat (`1..=500`) & interval, W3C keymap code normalization + profile name sanitization, draggable `GP:*` gamepad pins, Windows 11 InfoBar reconnect banner + Diagnostics tab, streamlined Multi-Instance controls (`16/16` GUI tests PASS, release binary built); live `CrosvmWhpx` viewport run pending host idle |
+| **Windows Installer, Portable Packager & Self-Uninstall (`aetherdroid-setup` + `scripts/build_release_package.ps1`)** | `Integration-tested` | Transactional staging, external `SHA256SUMS.txt` enforcement, sideloaded DLL/EXE detection in `verify`, `%TEMP%` self-uninstall helper (verified E2E from installed `AetherDroid-Setup.exe`), portable `--purge-data` & ARP isolation, System32 absolute helper paths, env-var shortcut creation, **8/8 E2E lifecycle stages PASS** on `pwsh` 7 & Windows PowerShell 5.1; Authenticode + detached manifest signature signing still required before public binary release |
+| **AetherLink Android Companion (`aetherlink-android-rc @ e8f9f2a`)** | `Physical hardware verified` | Strict Gradle dependency locking (`LockMode.STRICT`, `app/gradle.lockfile` 86 packages: **0 OSV / 0 Trivy CVEs**), QR token-leak fix, generation-token `H264StreamPlayer` stop/start safety, trailing-edge `NetworkMonitor`. Verified on physical **Samsung Galaxy S22 Ultra (`R5CT43RHBYV`, Android 14)**: ECDSA P-256 pinned TLS pairing + 401 rejection, **synthetic media transport E2E** (602 HW-decoded `c2.qti.avc.decoder` frames @ `29.9 FPS avg`, `3 ms avg` decode, 0 drops, 1,109 PCM audio frames, 6/6 touch/swipe/key events, 0 crashes). Live cross-network emulator VM streaming remains pending host idle |
+| **AetherLink Rust Engine (`aetherdroid-link`)** | `Unit-tested` | `24/24` unit tests PASS (scoped RBAC, replay protection, relay SSRF allowlist, Tailscale detection; custom P2P crypto removed in `0bf806c`) |
+| **AetherOS 11 & 12L Targets + SELinux Enforcing + Berberis (`aether-os @ aeda214`)** | `Implemented` | `aether_11_x86_64.mk`, `aether_12l_light_x86_64.mk`, `sepolicy/vendor/aether_crosvm.te`, Berberis ARM64 hooks, kernel module inventory aligned (`97 + 44 = 141`); full AOSP 11/12L builds & enforcing live soak pending |
+| **Competitive Benchmark Harness (`scripts/run_competitive_benchmarks.py`)** | `Unit-tested` | `COMPETITIVE_BENCHMARK_SELF_TEST: PASS`; MuMuPlayer & LDPlayer14 detected on host, live comparative run blocked by host `Active Games: 1` & `Free RAM < 6144 MB` |
+| **Supply-Chain & Security Scans (`gitleaks`, `osv-scanner`, `trivy`)** | `Integration-tested` | `gitleaks`: 0 leaks across tracked repos (`aetherdroid`, `aether-crosvm-whpx`, `aetherlink-android-rc`, `aether-os`); `aetherdroid`: 0 CVEs in Trivy / 0 CVEs in OSV (3 unmaintained advisories only), 0 GPL/AGPL crates; `aetherlink-android-rc`: 0 OSV / 0 Trivy CVEs; `aether-crosvm-src/Cargo.lock`: 21 upstream ChromiumOS workspace crates flagged by OSV (including unused `openssl 0.10.51` and `lz4_flex 0.11.1`, tracked for upstream sync before binary redistribution) |
 | **Hardware Vulkan (`amdvlk64.dll` on RX 9070 XT)** | `Blocked` | `driver_health_hold = true` preserved; never bypassed |
+| **Public Binary Redistribution Release Gate** | `Blocked` | Held pending Authenticode/detached signing, `aether-crosvm-src` upstream crate refresh, full live `CrosvmWhpx` GUI + SELinux Enforcing soak, and legal compliance sign-off |
+
+---
+
+## Independent Cross-Family Review Summary (Claude Opus 5.5)
+
+- **Audit 1 (`claude-opus-5-5-medium`, Virtualization / SHM v2 / DXGI / Watchdog):** **0 P0 findings**; all 5 P1 findings (seqlock `SeqCst` Dekker fence + pin re-check, 250ms stale-pin reclamation, 3s watchdog audit timeout, immediate 0 ms Job Object kill before lock wait, preventive Vulkan-loader env hardening + 1s continuous audit cadence) and key P2 findings (`driver_health_hold -> Software2d` wiring, release-ordered `magic`, `PID 0` dead check, busy-spin prevention, dropped-frame `force_full`, `virtio_gpu.rs` cursor flush + `ErrInvalidResourceId`, atomic `os_disk.img.partial`) were fixed and re-verified (`aether-crosvm-whpx @ b671385` + `aetherdroid`).
+- **Audit 2 (`claude-opus-5-5-medium`, AetherLink / Setup Installer / GUI / Supply Chain):** **0 P0 findings**; all actionable P1 findings (QR code token-leak before pairing completion, `H264StreamPlayer` stop/start generation race & socket disconnect, Add/Remove Programs installed self-uninstall, portable `--purge-data` / ARP isolation, Gradle `LockMode.STRICT`) and high-impact P2 findings (`NetworkMonitor` default-network signature diffing & trailing-edge debounce, `CancellationException` rethrow, System32 absolute helper paths, env-var shortcut creation, sideloaded DLL detection in `verify`, W3C keymap normalization & profile name sanitization, `aether-crosvm-src` OSV/Trivy scan) were fixed and re-verified (`aetherlink-android-rc @ e8f9f2a` + `aetherdroid`). Authenticode & detached signature verification (Audit 2 P1-06) remains transparently gated behind the active public binary redistribution hold.

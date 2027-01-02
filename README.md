@@ -21,7 +21,8 @@
 
 | Repository | Purpose |
 |---|---|
-| `legendary-cookie/aetherdroid` | Pure-Rust desktop GUI (`AetherDroid.exe`), headless daemon (`aetherdroidd.exe`), CLI (`aetherdroid-cli.exe`), setup (`AetherDroid-Setup.exe`), 14 Rust crates, `AetherHome` |
+| `legendary-cookie/aetherdroid` | Pure-Rust desktop GUI (`AetherDroid.exe`), headless daemon (`aetherdroidd.exe`), CLI (`aetherdroid-cli.exe`), lab coordinator (`aether-lab.exe`), installer (`AetherDroid-Setup.exe`), 14 Rust crates, `AetherHome` |
+| `legendary-cookie/aether-crosvm-whpx` | BSD-3-Clause Windows WHPX `crosvm` fork (`backend=2d` + `backend=gfxstream` Lavapipe `9.9 s` boot, Win32 SHM v2 dirty-rect producer) |
 | `legendary-cookie/aether-runtime` | Pinned 60-repo Windows VM manifest, Qt-free headless / WHPX XSAVE / SHM v2 patch series, reproducible VS 2026 build script |
 | `legendary-cookie/aether-os` | `AetherOS 16` (`aether_x86_64`) AOSP product overlay, Digitalis ARM64 integration, fail-closed notice exporter & build script |
 | `legendary-cookie/aether-os-manifest` | Pinned 1,011-repo AOSP 16 QPR2 + Digitalis ARM64 + Goldfish kernel repo manifest |
@@ -53,4 +54,7 @@
 - [`LEGAL_AND_LICENSING.md`](LEGAL_AND_LICENSING.md) — Open-source licenses & **pre-redistribution legal gates** (GPL-2.0-only/Apache-2.0 gRPC linking review & prebuilt `kernel-ranchu` corresponding source)
 - [`BENCHMARKS_V090.md`](BENCHMARKS_V090.md) — Complete-system footprint, latency, GPU, QCOW2 restore, and 1×/2×/4× scaling benchmarks
 - [`COMPATIBILITY_V090.md`](COMPATIBILITY_V090.md) — 32-APK compatibility & Digitalis ARM64 matrix (including honest failure reporting)
+- [`docs/VERIFICATION_MATRIX.md`](docs/VERIFICATION_MATRIX.md) — Current v1.0 7-tier verification matrix & Claude Opus 5.5 independent audit summary
+- [`docs/CROSVM_WHPX_BOOT_EVIDENCE.md`](docs/CROSVM_WHPX_BOOT_EVIDENCE.md) — Windows WHPX `crosvm.exe` Stage 1 (`backend=2d`) and Stage 2 (`backend=gfxstream` + Lavapipe `9.9 s`) evidence
+- [`docs/INSTALLATION.md`](docs/INSTALLATION.md) · [`docs/SYSTEM_REQUIREMENTS.md`](docs/SYSTEM_REQUIREMENTS.md) · [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md) · [`docs/KNOWN_LIMITATIONS.md`](docs/KNOWN_LIMITATIONS.md) · [`docs/THIRD_PARTY_LICENSES.md`](docs/THIRD_PARTY_LICENSES.md) · [`docs/RELEASE_NOTES_V1.0.md`](docs/RELEASE_NOTES_V1.0.md)
 - [`ACCEPTANCE_V090.md`](ACCEPTANCE_V090.md) — 20-point v0.9.0 release acceptance checklist

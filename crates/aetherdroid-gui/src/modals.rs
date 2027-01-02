@@ -393,6 +393,18 @@ impl Default for GlobalPrefs {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct DaemonDiagnostics {
+    pub online: bool,
+    pub endpoint: String,
+    pub retry_attempt: u32,
+    pub next_retry_secs: Option<u64>,
+    pub reconnecting: bool,
+    pub last_error: Option<String>,
+    pub last_connected_secs_ago: Option<u64>,
+    pub can_reconnect: bool,
+}
+
 #[allow(clippy::large_enum_variant)]
 pub enum ModalAction {
     None,
@@ -402,6 +414,7 @@ pub enum ModalAction {
     TrimMemory(String),
     ApplyArrange(ArrangeWindowsState),
     RunWhpxTest,
+    ReconnectDaemon,
 }
 
 pub fn create_payload_json(st: &CreateDeviceState, name: String) -> Value {
@@ -1367,6 +1380,7 @@ pub fn show_global_settings_modal(
     prefs: &mut GlobalPrefs,
     audit_logs: &[Value],
     hw_encoder: &str,
+    diag: &DaemonDiagnostics,
     p: &Palette,
 ) -> ModalAction {
     if !*open {
@@ -1531,12 +1545,87 @@ pub fn show_global_settings_modal(
                         .color(p.text),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if secondary_button(ui, p, None, "Run WHPX Self-Test", true).clicked() {
+                        if secondary_button(ui, p, None, "Run WHPX Self-Test", diag.online)
+                            .clicked()
+                        {
                             action = ModalAction::RunWhpxTest;
                         }
                     });
                 });
                 ui.add_space(8.0);
+                settings_group(ui, p, |ui| {
+                    let status_sub = if diag.online {
+                        match diag.last_connected_secs_ago {
+                            Some(s) if s <= 3 => format!("{} · Healthy heartbeat", diag.endpoint),
+                            Some(s) => format!("{} · Last heartbeat {s}s ago", diag.endpoint),
+                            None => diag.endpoint.clone(),
+                        }
+                    } else if diag.reconnecting {
+                        format!("{} · Attempting reconnection…", diag.endpoint)
+                    } else if let Some(next_s) = diag.next_retry_secs {
+                        format!(
+                            "{} · Auto-retry #{} in {}s",
+                            diag.endpoint, diag.retry_attempt, next_s
+                        )
+                    } else {
+                        format!("{} · Disconnected", diag.endpoint)
+                    };
+                    settings_group_row(
+                        ui,
+                        p,
+                        "Daemon connection",
+                        Some(&status_sub),
+                        diag.last_error.is_none(),
+                        |ui| {
+                            if !diag.online
+                                && secondary_button(
+                                    ui,
+                                    p,
+                                    Some(Icon::Restart),
+                                    if diag.reconnecting {
+                                        "Retrying…"
+                                    } else {
+                                        "Reconnect"
+                                    },
+                                    diag.can_reconnect && !diag.reconnecting,
+                                )
+                                .clicked()
+                            {
+                                action = ModalAction::ReconnectDaemon;
+                            }
+                            if diag.reconnecting {
+                                loading_spinner(ui, p, 14.0);
+                            }
+                            metadata_tag(
+                                ui,
+                                p,
+                                if diag.online { "Online" } else { "Offline" },
+                                if diag.online {
+                                    Some((p.online_soft, p.online))
+                                } else {
+                                    Some((p.warn_soft, p.warn))
+                                },
+                            );
+                        },
+                    );
+                    if let Some(ref err) = diag.last_error {
+                        settings_group_row(
+                            ui,
+                            p,
+                            "Last connection diagnostic",
+                            Some(err),
+                            true,
+                            |ui| {
+                                metadata_tag(
+                                    ui,
+                                    p,
+                                    &format!("Retry #{}", diag.retry_attempt),
+                                    Some((p.danger_soft, p.danger)),
+                                );
+                            },
+                        );
+                    }
+                });
                 egui::Frame::new()
                     .fill(p.input_bg)
                     .stroke(Stroke::new(1.0, p.divider))
@@ -1544,7 +1633,7 @@ pub fn show_global_settings_modal(
                     .inner_margin(egui::Margin::same(10))
                     .show(ui, |ui| {
                         egui::ScrollArea::vertical()
-                            .max_height(200.0)
+                            .max_height(150.0)
                             .show(ui, |ui| {
                                 if audit_logs.is_empty() {
                                     error_banner(ui, p, false, "No audit events recorded yet.");

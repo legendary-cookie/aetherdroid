@@ -256,10 +256,10 @@ mod win32 {
             .saturating_add((rem as u128 * 1_000_000u128 / f as u128) as u64)
     }
 
-    /// Verify a Windows PID is still alive (returns false if process exited).
+    /// Verify a Windows PID is still alive (returns false if PID is 0 or process exited).
     pub fn is_pid_alive(pid: u32) -> bool {
         if pid == 0 {
-            return true;
+            return false;
         }
         unsafe {
             let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
@@ -308,6 +308,9 @@ pub struct AetherShmReader {
     cached_generation: u64,
     cached_producer_pid: u32,
     last_global_seq: u64,
+    last_rejected_gseq: u64,
+    last_width: u32,
+    last_height: u32,
 }
 
 #[cfg(windows)]
@@ -382,6 +385,8 @@ impl AetherShmReader {
                 || num_slots != (AETHER_SHM_NUM_SLOTS as usize)
                 || slot_size == 0
                 || slot_size > AETHER_SHM_MAX_SLOT_SIZE
+                || generation == 0
+                || producer_pid == 0
                 || shutdown != 0
             {
                 win32::CloseHandle(mapping);
@@ -425,6 +430,9 @@ impl AetherShmReader {
                 cached_generation: generation,
                 cached_producer_pid: producer_pid,
                 last_global_seq: 0,
+                last_rejected_gseq: 0,
+                last_width: 0,
+                last_height: 0,
             })
         }
     }
@@ -455,9 +463,10 @@ impl AetherShmReader {
             return ShmReadOutcome::Closed;
         }
         let mut gseq = hdr.global_seq.load(Ordering::Acquire);
-        if gseq <= self.last_global_seq {
+        if gseq <= self.last_global_seq || gseq == self.last_rejected_gseq {
             if !self.event.is_null() {
-                let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+                // Clamp strictly below `u32::MAX` (`INFINITE`) so a dead producer never blocks forever.
+                let ms = timeout.as_millis().min((u32::MAX - 1) as u128) as u32;
                 unsafe {
                     win32::WaitForSingleObject(self.event, ms);
                 }
@@ -470,7 +479,7 @@ impl AetherShmReader {
                 return ShmReadOutcome::Closed;
             }
             gseq = hdr.global_seq.load(Ordering::Acquire);
-            if gseq <= self.last_global_seq {
+            if gseq <= self.last_global_seq || gseq == self.last_rejected_gseq {
                 if !win32::is_pid_alive(self.cached_producer_pid) {
                     return ShmReadOutcome::Closed;
                 }
@@ -482,14 +491,17 @@ impl AetherShmReader {
         for _attempt in 0..4 {
             let slot_idx = hdr.active_slot.load(Ordering::Acquire) as usize;
             if slot_idx >= self.cached_num_slots {
+                self.last_rejected_gseq = gseq;
                 return ShmReadOutcome::NoNewFrame;
             }
             let slot_hdr_off =
                 AETHER_SHM_GLOBAL_HEADER_SIZE + slot_idx * AETHER_SHM_SLOT_HEADER_SIZE;
             let slot = unsafe { &*(self.ptr.add(slot_hdr_off) as *const ShmSlotHeader) };
 
-            // Atomically reserve this slot BEFORE checking slot_seq so producer will not reclaim it.
+            // Atomically reserve this slot BEFORE checking slot_seq so producer will not reclaim it,
+            // paired with a SeqCst Dekker fence matching the producer's odd-seq + SeqCst handshake.
             slot.readers.fetch_add(1, Ordering::AcqRel);
+            std::sync::atomic::fence(Ordering::SeqCst);
             let _pin = ReaderPin(&slot.readers);
 
             let s1 = slot.slot_seq.load(Ordering::Acquire);
@@ -520,6 +532,7 @@ impl AetherShmReader {
                 if s_chk != s1 {
                     continue;
                 }
+                self.last_rejected_gseq = gseq;
                 return ShmReadOutcome::NoNewFrame;
             }
 
@@ -572,7 +585,12 @@ impl AetherShmReader {
             } else {
                 None
             };
-            let partial_rows = if dst.len() == expected_dst && self.last_global_seq > 0 {
+            let partial_rows = if dst.len() == expected_dst
+                && self.last_global_seq > 0
+                && ack_seq == self.last_global_seq.saturating_add(1)
+                && self.last_width == width
+                && self.last_height == height
+            {
                 dirty_rect.map(|(_, dy, _, dh)| (dy as usize, (dy as usize) + (dh as usize)))
             } else {
                 None
@@ -626,9 +644,13 @@ impl AetherShmReader {
                 // newer frame published during our copy is never skipped, and strictly reject
                 // zero / duplicate / regressive sequences before returning `Frame` (P1-08).
                 if ack_seq == 0 || ack_seq <= self.last_global_seq {
+                    self.last_rejected_gseq = gseq;
                     return ShmReadOutcome::NoNewFrame;
                 }
                 self.last_global_seq = ack_seq;
+                self.last_rejected_gseq = 0;
+                self.last_width = width;
+                self.last_height = height;
                 return ShmReadOutcome::Frame(ShmFrameMeta {
                     width,
                     height,
@@ -640,6 +662,7 @@ impl AetherShmReader {
                 });
             }
         }
+        self.last_rejected_gseq = gseq;
         ShmReadOutcome::NoNewFrame
     }
 
@@ -683,6 +706,8 @@ pub struct AetherShmWriter {
     num_slots: u32,
     generation: u64,
     next_cursor: usize,
+    stale_pin_since: [Option<std::time::Instant>; AETHER_SHM_NUM_SLOTS as usize],
+    force_full: bool,
 }
 
 #[cfg(windows)]
@@ -789,6 +814,8 @@ impl AetherShmWriter {
                 num_slots,
                 generation,
                 next_cursor: 0,
+                stale_pin_since: [None; AETHER_SHM_NUM_SLOTS as usize],
+                force_full: false,
             })
         }
     }
@@ -802,16 +829,36 @@ impl AetherShmWriter {
         rgba: &[u8],
         timestamp_us: u64,
     ) -> bool {
+        self.publish_frame_dirty(width, height, format, rgba, timestamp_us, None)
+    }
+
+    /// Publish a frame with an optional dirty rectangle `(x, y, w, h)` packed into
+    /// `ShmSlotHeader.reserved` (`AETHER_SHM_SLOT_FLAG_DIRTY_RECT`). Invalid or out-of-bounds
+    /// rectangles (and any frame following a dropped publish) fail closed to a full-frame update.
+    pub fn publish_frame_dirty(
+        &mut self,
+        width: u32,
+        height: u32,
+        format: u32,
+        rgba: &[u8],
+        timestamp_us: u64,
+        dirty_rect: Option<(u16, u16, u16, u16)>,
+    ) -> bool {
+        const STALE_PIN_TIMEOUT: Duration = Duration::from_millis(250);
         if format != AETHER_SHM_FORMAT_RGBA8888 && format != AETHER_SHM_FORMAT_BGRA8888 {
+            self.force_full = true;
             return false;
         }
         let Some(stride) = width.checked_mul(4) else {
+            self.force_full = true;
             return false;
         };
         let Some(expected) = (stride as usize).checked_mul(height as usize) else {
+            self.force_full = true;
             return false;
         };
         if expected == 0 || expected > self.slot_size || rgba.len() < expected {
+            self.force_full = true;
             return false;
         }
 
@@ -819,8 +866,10 @@ impl AetherShmWriter {
         let active = hdr.active_slot.load(Ordering::Relaxed) as usize;
         let has_published = hdr.global_seq.load(Ordering::Relaxed) > 0;
         let n = self.num_slots as usize;
+        let now = std::time::Instant::now();
 
-        // Pick a slot that is NOT currently active (once published) AND has zero pinned readers.
+        // Pick a slot that is NOT currently active (once published) AND has zero pinned readers
+        // (reclaiming stale leaked pins held >250ms via compare_exchange + seqlock bump).
         let mut chosen = None;
         for step in 0..n {
             let cand = (self.next_cursor + step) % n;
@@ -829,12 +878,36 @@ impl AetherShmWriter {
             }
             let sh_off = AETHER_SHM_GLOBAL_HEADER_SIZE + cand * AETHER_SHM_SLOT_HEADER_SIZE;
             let sh = unsafe { &*(self.ptr.add(sh_off) as *const ShmSlotHeader) };
-            if sh.readers.load(Ordering::Acquire) == 0 {
+            let readers = sh.readers.load(Ordering::Acquire);
+            if readers == 0 {
+                self.stale_pin_since[cand] = None;
+                chosen = Some(cand);
+                break;
+            }
+            let first_seen = *self.stale_pin_since[cand].get_or_insert(now);
+            if now.saturating_duration_since(first_seen) >= STALE_PIN_TIMEOUT
+                && sh
+                    .readers
+                    .compare_exchange(readers, 0, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                let cur_seq = sh.slot_seq.load(Ordering::Relaxed);
+                let bumped = if (cur_seq & 1) == 0 {
+                    cur_seq.wrapping_add(2)
+                } else {
+                    cur_seq.wrapping_add(1)
+                };
+                sh.slot_seq.store(bumped, Ordering::Release);
+                self.stale_pin_since[cand] = None;
+                eprintln!(
+                    "[aetherdroid-core::shm_fb] WARN reclaimed stale reader pin on slot {cand} (leaked readers={readers}) after >250ms"
+                );
                 chosen = Some(cand);
                 break;
             }
         }
         let Some(slot_idx) = chosen else {
+            self.force_full = true;
             return false;
         };
         self.next_cursor = (slot_idx + 1) % n;
@@ -848,10 +921,11 @@ impl AetherShmWriter {
             cur_seq + 2
         };
         // Mark slot as actively mutating (odd), then re-check readers == 0 to close pin race.
-        slot.slot_seq.store(odd_seq, Ordering::Release);
+        slot.slot_seq.store(odd_seq, Ordering::Relaxed);
         std::sync::atomic::fence(Ordering::SeqCst);
         if slot.readers.load(Ordering::Acquire) != 0 {
             slot.slot_seq.store(odd_seq + 1, Ordering::Release);
+            self.force_full = true;
             return false;
         }
 
@@ -864,6 +938,21 @@ impl AetherShmWriter {
         slot.height.store(height, Ordering::Relaxed);
         slot.stride.store(stride, Ordering::Relaxed);
         slot.format.store(format, Ordering::Relaxed);
+        let effective_dirty = if self.force_full { None } else { dirty_rect };
+        if let Some((dx, dy, dw, dh)) = effective_dirty.filter(|&(dx, dy, dw, dh)| {
+            dw > 0
+                && dh > 0
+                && (dx as u32).saturating_add(dw as u32) <= width
+                && (dy as u32).saturating_add(dh as u32) <= height
+        }) {
+            slot.flags
+                .store(AETHER_SHM_SLOT_FLAG_DIRTY_RECT, Ordering::Relaxed);
+            slot.reserved
+                .store(pack_dirty_rect(dx, dy, dw, dh), Ordering::Relaxed);
+        } else {
+            slot.flags.store(0, Ordering::Relaxed);
+            slot.reserved.store(0, Ordering::Relaxed);
+        }
         slot.timestamp_us.store(timestamp_us, Ordering::Relaxed);
         slot.generation.store(self.generation, Ordering::Relaxed);
         slot.pub_global_seq.store(next_global, Ordering::Relaxed);
@@ -872,6 +961,7 @@ impl AetherShmWriter {
 
         hdr.active_slot.store(slot_idx as u32, Ordering::Release);
         hdr.global_seq.store(next_global, Ordering::Release);
+        self.force_full = false;
         if !self.event.is_null() {
             unsafe {
                 win32::SetEvent(self.event);
@@ -1344,5 +1434,174 @@ mod tests {
             required_shm_slot_size(1280, 720),
             AETHER_SHM_DEFAULT_SLOT_SIZE
         );
+    }
+
+    #[test]
+    fn dirty_rect_partial_copy_rotation_skip_and_bounds_fallback() {
+        assert_eq!(
+            unpack_dirty_rect(pack_dirty_rect(12, 34, 560, 780)),
+            (12, 34, 560, 780)
+        );
+        let (m_name, e_name) = unique_names("dirty_rect");
+        let mut writer = AetherShmWriter::create(&m_name, &e_name, 32 * 32 * 4).unwrap();
+        let mut reader = AetherShmReader::open(&m_name, &e_name).unwrap();
+        let mut dst = Vec::new();
+
+        // Frame 1 (8x4 RGBA): full frame filled with [10, 20, 30, 255]
+        let frame1 = [10u8, 20, 30, 255].repeat(8 * 4);
+        assert!(writer.publish_frame_dirty(
+            8,
+            4,
+            AETHER_SHM_FORMAT_RGBA8888,
+            &frame1,
+            100,
+            Some((0, 1, 8, 1)),
+        ));
+        let meta1 = reader
+            .wait_and_read_rgba(&mut dst, Duration::from_millis(200))
+            .expect("frame 1");
+        assert_eq!(meta1.seq, 1);
+        assert_eq!(dst, frame1); // First frame always copies full frame.
+
+        // Frame 2 (8x4 BGRA): row 1 changed to red in BGRA ([0, 0, 250, 255]), other rows differ in source
+        // to prove ONLY dirty row 1 is copied & swapped while rows 0, 2, 3 stay preserved in dst.
+        let mut frame2 = [99u8, 88, 77, 255].repeat(8 * 4);
+        for x in 0..8 {
+            let off = (8 + x) * 4;
+            frame2[off..off + 4].copy_from_slice(&[0, 0, 250, 255]); // BGRA -> RGBA [250, 0, 0, 255]
+        }
+        assert!(writer.publish_frame_dirty(
+            8,
+            4,
+            AETHER_SHM_FORMAT_BGRA8888,
+            &frame2,
+            200,
+            Some((0, 1, 8, 1)),
+        ));
+        let meta2 = reader
+            .wait_and_read_rgba(&mut dst, Duration::from_millis(200))
+            .expect("frame 2");
+        assert_eq!(meta2.seq, 2);
+        assert_eq!(meta2.dirty_rect, Some((0, 1, 8, 1)));
+        assert_eq!(&dst[0..4], &[10, 20, 30, 255]); // Row 0 untouched!
+        assert_eq!(&dst[8 * 4..8 * 4 + 4], &[250, 0, 0, 255]); // Row 1 copied & BGRA->RGBA swapped!
+        assert_eq!(&dst[16 * 4..16 * 4 + 4], &[10, 20, 30, 255]); // Row 2 untouched!
+
+        // Frame 3 + Frame 4: reader skips Frame 3 -> Frame 4 MUST fall back to full copy even with dirty_rect!
+        let frame3 = [50u8, 60, 70, 255].repeat(8 * 4);
+        assert!(writer.publish_frame_dirty(
+            8,
+            4,
+            AETHER_SHM_FORMAT_RGBA8888,
+            &frame3,
+            300,
+            Some((0, 0, 8, 1)),
+        ));
+        let frame4 = [77u8, 88, 99, 255].repeat(8 * 4);
+        assert!(writer.publish_frame_dirty(
+            8,
+            4,
+            AETHER_SHM_FORMAT_RGBA8888,
+            &frame4,
+            400,
+            Some((0, 3, 8, 1)),
+        ));
+        let meta4 = reader
+            .wait_and_read_rgba(&mut dst, Duration::from_millis(200))
+            .expect("frame 4");
+        assert_eq!(meta4.seq, 4);
+        assert_eq!(dst, frame4); // Skipped frame -> full frame copied cleanly!
+
+        // Frame 5 (4x8 rotated — SAME byte count as 8x4!): MUST fall back to full copy!
+        let frame5 = [11u8, 22, 33, 255].repeat(4 * 8);
+        assert!(writer.publish_frame_dirty(
+            4,
+            8,
+            AETHER_SHM_FORMAT_RGBA8888,
+            &frame5,
+            500,
+            Some((0, 0, 4, 2)),
+        ));
+        let meta5 = reader
+            .wait_and_read_rgba(&mut dst, Duration::from_millis(200))
+            .expect("frame 5");
+        assert_eq!(meta5.width, 4);
+        assert_eq!(meta5.height, 8);
+        assert_eq!(dst, frame5);
+
+        // Frame 6: out-of-bounds dirty rect MUST fail closed to flags=0 (`dirty_rect == None`).
+        let frame6 = [44u8, 55, 66, 255].repeat(4 * 8);
+        assert!(writer.publish_frame_dirty(
+            4,
+            8,
+            AETHER_SHM_FORMAT_RGBA8888,
+            &frame6,
+            600,
+            Some((2, 0, 4, 8)), // 2 + 4 > 4 out of bounds!
+        ));
+        let meta6 = reader
+            .wait_and_read_rgba(&mut dst, Duration::from_millis(200))
+            .expect("frame 6");
+        assert_eq!(meta6.dirty_rect, None);
+        assert_eq!(dst, frame6);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stale_pin_reclamation_and_dropped_frame_force_full() {
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        let map = shm_mapping_name(5599, &nonce);
+        let evt = shm_event_name(5599, &nonce);
+        let mut writer = AetherShmWriter::create(&map, &evt, 8 * 4 * 4).unwrap();
+        let mut reader = AetherShmReader::open(&map, &evt).unwrap();
+        assert!(!win32::is_pid_alive(0), "PID 0 must never count as alive");
+
+        let frame1 = [1u8, 2, 3, 255].repeat(8 * 4);
+        assert!(writer.publish_frame(8, 4, AETHER_SHM_FORMAT_RGBA8888, &frame1, 100));
+        let mut dst = Vec::new();
+        assert!(reader
+            .wait_and_read_rgba(&mut dst, Duration::from_millis(100))
+            .is_some());
+
+        // Simulate 3 crashed readers pinning all non-active slots permanently.
+        let hdr = unsafe { &*(writer.ptr as *const ShmGlobalHeader) };
+        let active = hdr.active_slot.load(Ordering::Acquire) as usize;
+        for idx in 0..(AETHER_SHM_NUM_SLOTS as usize) {
+            if idx != active {
+                let sh_off = AETHER_SHM_GLOBAL_HEADER_SIZE + idx * AETHER_SHM_SLOT_HEADER_SIZE;
+                let slot = unsafe { &*(writer.ptr.add(sh_off) as *const ShmSlotHeader) };
+                slot.readers.store(1, Ordering::Release);
+            }
+        }
+        // Immediate publish drops and forces the next publish to emit a full frame.
+        let frame2 = [9u8, 8, 7, 255].repeat(8 * 4);
+        assert!(!writer.publish_frame_dirty(
+            8,
+            4,
+            AETHER_SHM_FORMAT_RGBA8888,
+            &frame2,
+            200,
+            Some((0, 0, 8, 1)),
+        ));
+        assert!(writer.force_full);
+
+        std::thread::sleep(Duration::from_millis(280));
+        let frame3 = [42u8, 43, 44, 255].repeat(8 * 4);
+        assert!(writer.publish_frame_dirty(
+            8,
+            4,
+            AETHER_SHM_FORMAT_RGBA8888,
+            &frame3,
+            300,
+            Some((0, 0, 8, 1)),
+        ));
+        let meta3 = reader
+            .wait_and_read_rgba(&mut dst, Duration::from_millis(200))
+            .expect("frame 3 after stale-pin reclaim");
+        assert_eq!(
+            meta3.dirty_rect, None,
+            "dropped frame must force full frame"
+        );
+        assert_eq!(dst, frame3);
     }
 }
